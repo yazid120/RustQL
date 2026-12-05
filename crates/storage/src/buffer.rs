@@ -66,6 +66,10 @@ struct Inner {
     disk: DiskManager,
 }
 
+/// The smallest number of frames a pool is given. The B+tree holds at most
+/// three guards at once, so four frames always leave one to evict into.
+pub const MIN_CAPACITY: usize = 4;
+
 /// A fixed-capacity page cache over a `DiskManager`. `Send + Sync`; share it
 /// as `Arc<BufferPool>`.
 pub struct BufferPool {
@@ -74,8 +78,10 @@ pub struct BufferPool {
 }
 
 impl BufferPool {
-    /// Creates a pool with `capacity` frames over `disk`.
+    /// Creates a pool with `capacity` frames over `disk`. A capacity below
+    /// `MIN_CAPACITY` is raised to `MIN_CAPACITY`.
     pub fn new(disk: DiskManager, capacity: usize) -> BufferPool {
+        let capacity = capacity.max(MIN_CAPACITY);
         let frames = (0..capacity)
             .map(|_| RwLock::new(Box::new([0u8; PAGE_SIZE])))
             .collect();
@@ -121,10 +127,22 @@ impl BufferPool {
             // Claim a frame before allocating, so a full pool leaks no page.
             let (f, mut buf) = self.claim_victim(inner)?;
             let id = inner.disk.allocate_page()?;
-            if inner.page_table.contains_key(&id) {
-                return Err(Error::Corrupt(format!(
-                    "freshly allocated page {id:?} is already cached"
-                )));
+            if let Some(stale) = inner.page_table.get(&id).copied() {
+                // A free page should never be cached (`delete_page` unmaps
+                // it). If it is, its bytes are stale: an unpinned copy is
+                // simply discarded. A pinned one means someone still uses a
+                // page the disk just handed out again: real corruption.
+                if stale != f {
+                    if inner.meta[stale].pin_count > 0 {
+                        return Err(Error::Corrupt(format!(
+                            "freshly allocated page {id:?} is pinned in the pool"
+                        )));
+                    }
+                    inner.page_table.remove(&id);
+                    inner.meta[stale] = FrameMeta::default();
+                }
+                // `stale == f`: the victim frame held the stale copy; it is
+                // unmapped and overwritten below like any victim.
             }
             if let Some(old) = inner.meta[f].page {
                 inner.page_table.remove(&old);
@@ -208,6 +226,15 @@ impl BufferPool {
             result?;
         }
         self.lock_inner().disk.sync()
+    }
+
+    /// Flushes every dirty page, syncs the file and closes the pool,
+    /// reporting any error (dropping the pool flushes too, but can only
+    /// ignore failures). The caller must hold no guards, which `self` by
+    /// value guarantees.
+    pub fn close(self) -> Result<()> {
+        // On success, `Drop` then finds nothing dirty.
+        self.flush_all()
     }
 
     /// Total pages in the underlying file, including the header page.
@@ -408,7 +435,7 @@ mod tests {
     #[test]
     fn eviction_round_trips_through_disk() {
         let (_g, p) = tmp();
-        let pool = pool(&p, 2);
+        let pool = pool(&p, MIN_CAPACITY);
         let mut ids = Vec::new();
         for i in 0..10u8 {
             let mut g = pool.new_page().unwrap();
@@ -424,10 +451,62 @@ mod tests {
     #[test]
     fn all_pinned_is_exhausted() {
         let (_g, p) = tmp();
-        let pool = pool(&p, 2);
-        let _a = pool.new_page().unwrap();
-        let _b = pool.new_page().unwrap();
+        let pool = pool(&p, MIN_CAPACITY);
+        let held: Vec<_> = (0..MIN_CAPACITY)
+            .map(|_| pool.new_page().unwrap())
+            .collect();
         assert!(matches!(pool.new_page(), Err(Error::PoolExhausted)));
+        drop(held);
+        assert!(pool.new_page().is_ok());
+    }
+
+    #[test]
+    fn capacity_is_clamped_to_minimum() {
+        let (_g, p) = tmp();
+        let pool = pool(&p, 0);
+        // A zero-frame pool would fail every fetch; the clamp gives it four.
+        let held: Vec<_> = (0..MIN_CAPACITY)
+            .map(|_| pool.new_page().unwrap())
+            .collect();
+        assert!(matches!(pool.new_page(), Err(Error::PoolExhausted)));
+        drop(held);
+    }
+
+    #[test]
+    fn close_flushes_dirty_pages() {
+        let (_g, p) = tmp();
+        let pool = pool(&p, MIN_CAPACITY);
+        let id = {
+            let mut g = pool.new_page().unwrap();
+            *g = [5; PAGE_SIZE];
+            g.page_id()
+        };
+        pool.close().unwrap();
+        let mut dm = DiskManager::open(&p).unwrap();
+        let mut out = [0u8; PAGE_SIZE];
+        dm.read_page(id, &mut out).unwrap();
+        assert_eq!(out, [5u8; PAGE_SIZE]);
+    }
+
+    #[test]
+    fn new_page_discards_stale_unpinned_copy_of_free_page() {
+        let (_g, p) = tmp();
+        let pool = pool(&p, MIN_CAPACITY);
+        let id = {
+            let mut g = pool.new_page().unwrap();
+            *g = [3; PAGE_SIZE];
+            g.page_id()
+        };
+        // Free the page on disk behind the pool's back, leaving a stale
+        // cached copy (the pool API itself never does this).
+        pool.lock_inner().disk.deallocate_page(id).unwrap();
+        let g = pool.new_page().unwrap();
+        assert_eq!(g.page_id(), id);
+        assert_eq!(*g, [0u8; PAGE_SIZE]);
+        drop(g);
+        let inner = pool.lock_inner();
+        let mapped = inner.meta.iter().filter(|m| m.page == Some(id)).count();
+        assert_eq!(mapped, 1, "exactly one frame maps the page");
     }
 
     #[test]
