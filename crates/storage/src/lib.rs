@@ -8,6 +8,7 @@ mod btree;
 #[cfg(test)]
 pub(crate) mod test_util;
 
+pub use btree::BTree;
 pub use buffer::{BufferPool, PageReadGuard, PageWriteGuard};
 pub use disk::DiskManager;
 pub use error::{Error, Result};

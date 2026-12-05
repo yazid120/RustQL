@@ -18,12 +18,10 @@
 //!
 //! Corruption policy: every read goes through bounds-checked helpers that
 //! yield 0 / an empty slice for out-of-range offsets, so accessors never
-//! panic on a corrupt page (they just return garbage). `kind()` is the real
-//! validation entry point and returns `Corrupt` on an unknown type byte.
+//! panic on a corrupt page (they just return garbage). `validate()` is the
+//! real validation entry point: the tree calls it on every node page it reads,
+//! so a corrupt page becomes `Error::Corrupt` before any accessor sees it.
 //! Mutators return `false` / do nothing rather than panic on bad headers.
-
-// Task 4 (the B+tree) uses these functions; it removes this allow.
-#![allow(dead_code)]
 
 use std::cmp::Ordering;
 
@@ -93,11 +91,56 @@ pub(crate) fn len(buf: &PageBuf) -> usize {
     rd16(buf, 2)
 }
 
+/// Checks the header and every slot of a node page, so that afterwards the
+/// accessors read real cells: the type byte is known, `free_start` is exactly
+/// the end of the slot array, `free_start <= free_end <= PAGE_SIZE`, and every
+/// cell lies within `[free_end, PAGE_SIZE)` with key and entry sizes within
+/// `MAX_KEY` / `MAX_ENTRY` (which the split algorithm relies on).
+pub(crate) fn validate(buf: &PageBuf) -> Result<()> {
+    let leaf = kind(buf)? == NodeKind::Leaf;
+    let n = len(buf);
+    let free_start = rd16(buf, 4);
+    let free_end = rd16(buf, 6);
+    if free_start != HEADER + SLOT * n || free_start > free_end || free_end > PAGE_SIZE {
+        return Err(Error::Corrupt(format!(
+            "bad node header: {n} cells, free_start {free_start}, free_end {free_end}"
+        )));
+    }
+    let fixed = if leaf { 4 } else { 10 };
+    for i in 0..n {
+        let off = slot_off(buf, i);
+        if off < free_end || off + fixed > PAGE_SIZE {
+            return Err(Error::Corrupt(format!(
+                "slot {i} offset {off} outside cell area [{free_end}, {PAGE_SIZE})"
+            )));
+        }
+        let klen = rd16(buf, off);
+        let vlen = if leaf { rd16(buf, off + 2) } else { 0 };
+        if klen > MAX_KEY || klen + vlen > MAX_ENTRY || off + fixed + klen + vlen > PAGE_SIZE {
+            return Err(Error::Corrupt(format!(
+                "slot {i} cell at {off} (key {klen}, value {vlen} bytes) is oversized or overruns the page"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Bytes a leaf entry occupies in a page: slot plus cell.
+pub(crate) fn leaf_cell_need(key_len: usize, value_len: usize) -> usize {
+    SLOT + 4 + key_len + value_len
+}
+
+/// Bytes an internal entry occupies in a page: slot plus cell.
+pub(crate) fn internal_cell_need(key_len: usize) -> usize {
+    SLOT + 10 + key_len
+}
+
 fn slot_off(buf: &PageBuf, i: usize) -> usize {
     rd16(buf, HEADER + SLOT * i)
 }
 
 pub(crate) fn key_at(buf: &PageBuf, i: usize) -> &[u8] {
+    debug_assert!(i < len(buf));
     let off = slot_off(buf, i);
     let klen = rd16(buf, off);
     let start = off + if is_leaf(buf) { 4 } else { 10 };
@@ -105,6 +148,7 @@ pub(crate) fn key_at(buf: &PageBuf, i: usize) -> &[u8] {
 }
 
 pub(crate) fn value_at(buf: &PageBuf, i: usize) -> &[u8] {
+    debug_assert!(i < len(buf));
     let off = slot_off(buf, i);
     let klen = rd16(buf, off);
     let vlen = rd16(buf, off + 2);
@@ -113,6 +157,7 @@ pub(crate) fn value_at(buf: &PageBuf, i: usize) -> &[u8] {
 }
 
 pub(crate) fn child_at(buf: &PageBuf, i: usize) -> PageId {
+    debug_assert!(i < len(buf));
     PageId(rd64(buf, slot_off(buf, i) + 2))
 }
 
@@ -321,6 +366,22 @@ mod tests {
             assert!(leaf_put(&mut buf, &[0xFF, j as u8], &value), "insert {j}");
         }
         assert!(len(&buf) > n as usize / 2);
+    }
+
+    #[test]
+    fn validate_rejects_bad_offsets() {
+        let mut buf = [0u8; PAGE_SIZE];
+        init(&mut buf, NodeKind::Leaf);
+        assert!(leaf_insert_at(&mut buf, 0, b"k", b"v"));
+        assert!(validate(&buf).is_ok());
+        let good = buf;
+        // Slot 0 pointing into the header (below free_end).
+        wr16(&mut buf, HEADER, 3);
+        assert!(matches!(validate(&buf), Err(Error::Corrupt(_))));
+        // Slot 0 pointing so close to the page end that the cell overruns it.
+        buf = good;
+        wr16(&mut buf, HEADER, PAGE_SIZE - 2);
+        assert!(matches!(validate(&buf), Err(Error::Corrupt(_))));
     }
 
     #[test]
