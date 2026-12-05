@@ -3,6 +3,8 @@ pub mod disk;
 pub mod error;
 pub mod page;
 
+mod btree;
+
 #[cfg(test)]
 pub(crate) mod test_util;
 
