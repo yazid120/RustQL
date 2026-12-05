@@ -210,6 +210,11 @@ impl BufferPool {
         self.lock_inner().disk.sync()
     }
 
+    /// Total pages in the underlying file, including the header page.
+    pub fn page_count(&self) -> u64 {
+        self.lock_inner().disk.page_count()
+    }
+
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -14,15 +14,28 @@
 //!
 //! Frame locks are not reentrant, so no guard is ever held across recursion
 //! into a child: a node is read, its child id computed and the guard dropped
-//! before descending. At most two guards are held at once (the node being
-//! split plus its freshly allocated right sibling), so a pool of a few frames
-//! never hits `PoolExhausted`.
+//! before descending. At most three guards are held at once: a split holds
+//! the node plus its freshly allocated right sibling, a merge holds the parent
+//! plus the two children being merged. So a pool of a few frames never hits
+//! `PoolExhausted`. A page is freed (`delete_page`) only after every guard on
+//! it has been dropped, and `RangeIter` holds no guard between `next` calls.
 //!
-//! Concurrency: single writer (`insert` takes `&mut self`); latch crabbing for
-//! concurrent writers is deferred to Milestone 5.
+//! # Delete
+//!
+//! After removing from a child, if the child's `used_bytes < PAGE_SIZE / 4`
+//! it is merged with an adjacent sibling (the right one, or the left one when
+//! it is the rightmost child) if the result fits in one page; there is no
+//! redistribution. The right node of the pair is always folded into the left
+//! one and freed, so the leaf chain only needs `left.aux = right.aux`. An
+//! internal root left with zero keys is replaced by its `aux` child.
+//!
+//! Concurrency: single writer (`insert`/`delete` take `&mut self`); latch
+//! crabbing for concurrent writers is deferred to Milestone 5.
 
 pub(crate) mod node;
 
+use std::collections::VecDeque;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::buffer::BufferPool;
@@ -37,6 +50,19 @@ const MAX_DEPTH: usize = 32;
 /// What a child reports to its parent after an insert: the separator key and
 /// the new right sibling to link in, if the child split.
 type Split = Option<(Vec<u8>, PageId)>;
+
+/// A node lighter than this after losing an entry tries to merge.
+const UNDERFULL: usize = PAGE_SIZE / 4;
+
+/// What `delete_from` saw in a node while holding only a read guard.
+enum Step {
+    /// A leaf without the key: nothing to change.
+    Missing,
+    /// A leaf holding the key.
+    Leaf,
+    /// An internal node: the child position (0 = `aux`) and its id.
+    Child(usize, PageId),
+}
 
 /// A B+tree mapping byte-string keys to byte-string values.
 pub struct BTree {
@@ -114,6 +140,73 @@ impl BTree {
             self.grow_root(root, &sep, right)?;
         }
         Ok(old)
+    }
+
+    /// Removes `key`, returning its value if it was present. Underfull nodes
+    /// on the path are merged with a sibling when the result fits a page.
+    pub fn delete(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if key.len() > MAX_KEY {
+            return Ok(None); // can never have been inserted
+        }
+        let root = self.root()?;
+        let (old, _) = self.delete_from(root, key, 0)?;
+        if old.is_some() {
+            self.collapse_root()?;
+        }
+        Ok(old)
+    }
+
+    /// Iterates the entries with keys within `start..end` in ascending order.
+    /// Empty or inverted ranges yield nothing (they never panic). The bounds
+    /// are copied, so the iterator borrows neither them nor the tree.
+    pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<RangeIter> {
+        let start = start.map(<[u8]>::to_vec);
+        let end = end.map(<[u8]>::to_vec);
+        let empty = match (&start, &end) {
+            (Bound::Included(s), Bound::Included(e)) => s > e,
+            (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) => {
+                s >= e
+            }
+            _ => false,
+        };
+        let next_leaf = if empty {
+            PageId::HEADER
+        } else {
+            self.first_leaf(&start)?
+        };
+        Ok(RangeIter {
+            pool: Arc::clone(&self.pool),
+            start,
+            end,
+            buf: VecDeque::new(),
+            next_leaf,
+            visited: 0,
+        })
+    }
+
+    /// Iterates every entry in ascending key order.
+    pub fn iter(&self) -> Result<RangeIter> {
+        self.range(Bound::Unbounded, Bound::Unbounded)
+    }
+
+    /// The leaf where a scan starting at `start` begins: the leftmost leaf
+    /// for `Unbounded`, else the leaf whose range contains the start key.
+    fn first_leaf(&self, start: &Bound<Vec<u8>>) -> Result<PageId> {
+        let mut page = self.root()?;
+        for _ in 0..MAX_DEPTH {
+            let g = self.pool.fetch_read(page)?;
+            node::validate(&g)?;
+            match node::kind(&g)? {
+                NodeKind::Leaf => return Ok(page),
+                NodeKind::Internal => {
+                    page = match start {
+                        Bound::Unbounded => child_at_pos(&g, 0)?,
+                        Bound::Included(k) | Bound::Excluded(k) => child_for(&g, k)?,
+                    }
+                }
+            }
+        }
+        Err(too_deep())
     }
 
     fn root(&self) -> Result<PageId> {
@@ -290,18 +383,267 @@ impl BTree {
             }
             g.page_id()
         };
+        self.set_root(new_root)
+    }
+
+    fn set_root(&self, root: PageId) -> Result<()> {
         let mut meta = self.pool.fetch_write(self.meta)?;
-        meta[0..8].copy_from_slice(&new_root.0.to_le_bytes());
+        meta[0..8].copy_from_slice(&root.0.to_le_bytes());
+        Ok(())
+    }
+
+    /// Recursive delete from the subtree rooted at `page`. Returns the old
+    /// value and whether `page` lost an entry and is now underfull (so the
+    /// caller should try to merge it). Holds no guard across the recursion.
+    fn delete_from(
+        &self,
+        page: PageId,
+        key: &[u8],
+        depth: usize,
+    ) -> Result<(Option<Vec<u8>>, bool)> {
+        if depth >= MAX_DEPTH {
+            return Err(too_deep());
+        }
+        let step = {
+            let g = self.pool.fetch_read(page)?;
+            node::validate(&g)?;
+            match node::kind(&g)? {
+                NodeKind::Leaf if node::search(&g, key).is_ok() => Step::Leaf,
+                NodeKind::Leaf => Step::Missing,
+                NodeKind::Internal => {
+                    let pos = child_pos(&g, key);
+                    Step::Child(pos, child_at_pos(&g, pos)?)
+                }
+            }
+        };
+        match step {
+            Step::Missing => Ok((None, false)),
+            Step::Leaf => {
+                let mut g = self.pool.fetch_write(page)?;
+                match node::search(&g, key) {
+                    Ok(i) => {
+                        let old = node::value_at(&g, i).to_vec();
+                        node::remove_at(&mut g, i);
+                        Ok((Some(old), node::used_bytes(&g) < UNDERFULL))
+                    }
+                    Err(_) => Ok((None, false)),
+                }
+            }
+            Step::Child(pos, child) => {
+                let (old, child_underfull) = self.delete_from(child, key, depth + 1)?;
+                let underfull = child_underfull && self.merge_child(page, pos)?;
+                Ok((old, underfull))
+            }
+        }
+    }
+
+    /// Tries to merge the child at position `pos` (0 = `aux`) of internal
+    /// node `parent` with its right sibling, or its left one if it is the
+    /// rightmost child. The right node of the pair is folded into the left
+    /// one, its separator and pointer leave the parent, and its page is
+    /// freed. Returns whether a merge happened and left the parent underfull.
+    ///
+    /// Holds three guards (parent, left, right); all are dropped before the
+    /// emptied page is freed.
+    fn merge_child(&self, parent: PageId, pos: usize) -> Result<bool> {
+        let mut pg = self.pool.fetch_write(parent)?;
+        node::validate(&pg)?;
+        let n = node::len(&pg);
+        if n == 0 {
+            return Ok(false); // only `aux`: no sibling to merge with
+        }
+        // Left child at position `l`, right child at `l + 1` = cell `l`,
+        // whose key is the separator between them.
+        let l = pos.min(n - 1);
+        let left_id = child_at_pos(&pg, l)?;
+        let right_id = child_at_pos(&pg, l + 1)?;
+        if left_id == right_id || left_id == parent || right_id == parent {
+            // Fetching either would self-deadlock on a non-reentrant lock.
+            return Err(Error::Corrupt(format!(
+                "internal node {parent:?} has a repeated or self child pointer"
+            )));
+        }
+        let sep = node::key_at(&pg, l).to_vec();
+        let mut lg = self.pool.fetch_write(left_id)?;
+        node::validate(&lg)?;
+        let rg = self.pool.fetch_write(right_id)?;
+        node::validate(&rg)?;
+        let kind = node::kind(&lg)?;
+        if node::kind(&rg)? != kind {
+            return Err(Error::Corrupt(format!(
+                "siblings {left_id:?} and {right_id:?} are of different kinds"
+            )));
+        }
+        if kind == NodeKind::Leaf && node::aux(&lg) != right_id {
+            // Merging would unlink every leaf chained between them.
+            return Err(Error::Corrupt(format!(
+                "leaf {left_id:?} is not chained to its sibling {right_id:?}"
+            )));
+        }
+        // Both nodes' slots and cells plus one header (plus the pulled-down
+        // separator for internal nodes) must fit one page.
+        let mut need = node::used_bytes(&lg) + node::used_bytes(&rg) - node::HEADER;
+        if kind == NodeKind::Internal {
+            need += node::internal_cell_need(sep.len());
+        }
+        if need > PAGE_SIZE {
+            return Ok(false);
+        }
+        let merged = match kind {
+            NodeKind::Leaf => {
+                let entries: Vec<(Vec<u8>, Vec<u8>)> = [&*lg, &*rg]
+                    .into_iter()
+                    .flat_map(|b| {
+                        (0..node::len(b)).map(move |i| {
+                            (node::key_at(b, i).to_vec(), node::value_at(b, i).to_vec())
+                        })
+                    })
+                    .collect();
+                let mut buf = build_leaf(&entries)?;
+                node::set_aux(&mut buf, node::aux(&rg));
+                buf
+            }
+            NodeKind::Internal => {
+                let cells = |b: &PageBuf| -> Vec<(Vec<u8>, PageId)> {
+                    (0..node::len(b))
+                        .map(|i| (node::key_at(b, i).to_vec(), node::child_at(b, i)))
+                        .collect()
+                };
+                let mut entries = cells(&lg);
+                entries.push((sep, node::aux(&rg)));
+                entries.extend(cells(&rg));
+                build_internal(node::aux(&lg), &entries)?
+            }
+        };
+        // Every fallible step is done: install.
+        *lg = merged;
+        node::remove_at(&mut pg, l);
+        let parent_underfull = node::used_bytes(&pg) < UNDERFULL;
+        drop(rg);
+        drop(lg);
+        drop(pg);
+        self.pool.delete_page(right_id)?;
+        Ok(parent_underfull)
+    }
+
+    /// While the root is an internal node with zero keys, makes its only
+    /// child the root and frees the old root page.
+    fn collapse_root(&self) -> Result<()> {
+        for _ in 0..MAX_DEPTH {
+            let root = self.root()?;
+            let child = {
+                let g = self.pool.fetch_read(root)?;
+                node::validate(&g)?;
+                if node::kind(&g)? == NodeKind::Leaf || node::len(&g) > 0 {
+                    return Ok(());
+                }
+                child_at_pos(&g, 0)?
+            };
+            if child == root || child == self.meta {
+                return Err(Error::Corrupt(format!(
+                    "empty root {root:?} points at {child:?}"
+                )));
+            }
+            self.set_root(child)?;
+            self.pool.delete_page(root)?;
+        }
+        Err(too_deep())
+    }
+}
+
+/// Iterator returned by `BTree::range` and `BTree::iter`, yielding
+/// `(key, value)` pairs in ascending key order.
+///
+/// It copies out one leaf's matching entries at a time and holds no page
+/// guard between `next` calls, following the leaves' `aux` links. An error is
+/// yielded once, after which the iterator ends.
+pub struct RangeIter {
+    pool: Arc<BufferPool>,
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+    buf: VecDeque<(Vec<u8>, Vec<u8>)>,
+    /// The next leaf to load; `PageId::HEADER` (0) means the scan is over.
+    next_leaf: PageId,
+    /// Leaves loaded so far; more than the file has pages means a cycle.
+    visited: u64,
+}
+
+impl RangeIter {
+    /// Copies the matching entries of leaf `next_leaf` into `buf` and
+    /// advances `next_leaf` (to 0 once past the end bound).
+    fn load_leaf(&mut self) -> Result<()> {
+        if self.visited >= self.pool.page_count() {
+            return Err(Error::Corrupt("cycle in the B+tree leaf chain".to_string()));
+        }
+        self.visited += 1;
+        let g = self.pool.fetch_read(self.next_leaf)?;
+        node::validate(&g)?;
+        if node::kind(&g)? != NodeKind::Leaf {
+            return Err(Error::Corrupt(format!(
+                "leaf chain reaches non-leaf page {:?}",
+                self.next_leaf
+            )));
+        }
+        let from = match &self.start {
+            Bound::Unbounded => 0,
+            Bound::Included(k) => node::search(&g, k).unwrap_or_else(|i| i),
+            Bound::Excluded(k) => node::search(&g, k).map_or_else(|i| i, |i| i + 1),
+        };
+        self.next_leaf = node::aux(&g);
+        for i in from..node::len(&g) {
+            let key = node::key_at(&g, i);
+            let past_end = match &self.end {
+                Bound::Unbounded => false,
+                Bound::Included(e) => key > e.as_slice(),
+                Bound::Excluded(e) => key >= e.as_slice(),
+            };
+            if past_end {
+                self.next_leaf = PageId::HEADER;
+                break;
+            }
+            self.buf
+                .push_back((key.to_vec(), node::value_at(&g, i).to_vec()));
+        }
         Ok(())
     }
 }
 
-/// The child of internal node `buf` whose range contains `key`.
-fn child_for(buf: &PageBuf, key: &[u8]) -> Result<PageId> {
-    let child = match node::search(buf, key) {
-        Ok(i) => node::child_at(buf, i),
-        Err(0) => node::aux(buf),
-        Err(i) => node::child_at(buf, i - 1),
+impl Iterator for RangeIter {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(entry) = self.buf.pop_front() {
+                return Some(Ok(entry));
+            }
+            if self.next_leaf == PageId::HEADER {
+                return None;
+            }
+            if let Err(e) = self.load_leaf() {
+                self.next_leaf = PageId::HEADER;
+                self.buf.clear();
+                return Some(Err(e));
+            }
+        }
+    }
+}
+
+impl std::iter::FusedIterator for RangeIter {}
+
+/// The position (0 = `aux`, `i + 1` = `child_at(i)`) of the child of
+/// internal node `buf` whose range contains `key`.
+fn child_pos(buf: &PageBuf, key: &[u8]) -> usize {
+    match node::search(buf, key) {
+        Ok(i) => i + 1,
+        Err(i) => i,
+    }
+}
+
+/// The child at position `pos` (see `child_pos`) of internal node `buf`.
+fn child_at_pos(buf: &PageBuf, pos: usize) -> Result<PageId> {
+    let child = match pos {
+        0 => node::aux(buf),
+        _ => node::child_at(buf, pos - 1),
     };
     if child == PageId::HEADER {
         return Err(Error::Corrupt(
@@ -309,6 +651,11 @@ fn child_for(buf: &PageBuf, key: &[u8]) -> Result<PageId> {
         ));
     }
     Ok(child)
+}
+
+/// The child of internal node `buf` whose range contains `key`.
+fn child_for(buf: &PageBuf, key: &[u8]) -> Result<PageId> {
+    child_at_pos(buf, child_pos(buf, key))
 }
 
 /// Splits by bytes: the smallest `m` with `sum(sizes[..m]) >= total / 2`,
@@ -500,5 +847,254 @@ mod tests {
             })
         ));
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    fn keys(it: RangeIter) -> Vec<Vec<u8>> {
+        it.map(|r| r.unwrap().0).collect()
+    }
+
+    fn k(s: &str) -> Bound<&[u8]> {
+        Bound::Included(s.as_bytes())
+    }
+
+    fn x(s: &str) -> Bound<&[u8]> {
+        Bound::Excluded(s.as_bytes())
+    }
+
+    fn big_value(i: u32) -> Vec<u8> {
+        let mut v = vec![(i % 251) as u8; 100];
+        v[..4].copy_from_slice(&i.to_le_bytes());
+        v
+    }
+
+    fn root_kind(t: &BTree) -> NodeKind {
+        let g = t.pool.fetch_read(t.root().unwrap()).unwrap();
+        node::kind(&g).unwrap()
+    }
+
+    #[test]
+    fn delete_returns_old_value_and_removes() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 16);
+        t.insert(b"a", b"1").unwrap();
+        t.insert(b"b", b"2").unwrap();
+        t.insert(b"c", b"3").unwrap();
+        assert_eq!(t.delete(b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(t.get(b"b").unwrap(), None);
+        assert_eq!(t.delete(b"b").unwrap(), None);
+        assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(t.get(b"c").unwrap(), Some(b"3".to_vec()));
+        assert_eq!(keys(t.iter().unwrap()), vec![b"a".to_vec(), b"c".to_vec()]);
+
+        // Multi-level: delete every even key, then every odd one, so leaves
+        // and internal nodes merge and the root collapses back to a leaf.
+        for i in 0..5_000u32 {
+            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+                .unwrap();
+        }
+        assert_eq!(root_kind(&t), NodeKind::Internal);
+        for i in (0..5_000u32).step_by(2) {
+            let key = format!("key{i:08}");
+            assert_eq!(
+                t.delete(key.as_bytes()).unwrap(),
+                Some(big_value(i)),
+                "{key}"
+            );
+        }
+        for i in 0..5_000u32 {
+            let key = format!("key{i:08}");
+            let want = (i % 2 == 1).then(|| big_value(i));
+            assert_eq!(t.get(key.as_bytes()).unwrap(), want, "{key}");
+        }
+        for i in (1..5_000u32).step_by(2) {
+            let key = format!("key{i:08}");
+            assert_eq!(
+                t.delete(key.as_bytes()).unwrap(),
+                Some(big_value(i)),
+                "{key}"
+            );
+        }
+        assert_eq!(root_kind(&t), NodeKind::Leaf);
+        assert_eq!(keys(t.iter().unwrap()), vec![b"a".to_vec(), b"c".to_vec()]);
+    }
+
+    /// 1000-byte keys make internal nodes hold ~16 cells, so 2000 keys build
+    /// a tree at least three levels deep and random deletes merge internal
+    /// nodes (both right and left merges). A 4-frame pool proves no more
+    /// than three guards are ever held at once.
+    #[test]
+    fn random_deletes_merge_internal_nodes() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 4);
+        let long_key = |i: u32| {
+            let mut key = vec![b'.'; 1000];
+            key[..6].copy_from_slice(format!("{i:06}").as_bytes());
+            key
+        };
+        for i in 0..2_000u32 {
+            t.insert(&long_key(i), &i.to_le_bytes()).unwrap();
+        }
+        let depth = {
+            let (mut page, mut depth) = (t.root().unwrap(), 1);
+            loop {
+                let g = t.pool.fetch_read(page).unwrap();
+                if node::kind(&g).unwrap() == NodeKind::Leaf {
+                    break depth;
+                }
+                page = node::aux(&g);
+                depth += 1;
+            }
+        };
+        assert!(depth >= 3, "depth {depth}");
+        let mut order: Vec<u32> = (0..2_000).collect();
+        let mut rng = Lcg(7);
+        for i in (1..order.len()).rev() {
+            let j = (rng.next() % (i as u64 + 1)) as usize;
+            order.swap(i, j);
+        }
+        let (gone, kept) = order.split_at(1_500);
+        for &i in gone {
+            assert_eq!(
+                t.delete(&long_key(i)).unwrap(),
+                Some(i.to_le_bytes().to_vec())
+            );
+        }
+        let mut want: Vec<u32> = kept.to_vec();
+        want.sort_unstable();
+        let got: Vec<Vec<u8>> = keys(t.iter().unwrap());
+        assert_eq!(got, want.iter().map(|&i| long_key(i)).collect::<Vec<_>>());
+        for &i in gone {
+            assert_eq!(t.get(&long_key(i)).unwrap(), None);
+        }
+        for &i in kept {
+            assert_eq!(
+                t.delete(&long_key(i)).unwrap(),
+                Some(i.to_le_bytes().to_vec())
+            );
+        }
+        assert_eq!(t.iter().unwrap().count(), 0);
+        // Still usable afterwards.
+        t.insert(b"again", b"1").unwrap();
+        assert_eq!(keys(t.iter().unwrap()), vec![b"again".to_vec()]);
+    }
+
+    #[test]
+    fn delete_missing_is_none() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 16);
+        assert_eq!(t.delete(b"nope").unwrap(), None);
+        t.insert(b"a", b"1").unwrap();
+        assert_eq!(t.delete(b"b").unwrap(), None);
+        assert_eq!(t.delete(b"").unwrap(), None);
+        assert_eq!(t.delete(&[0u8; 2000]).unwrap(), None);
+        assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn range_bounds() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 16);
+        for i in 0..100u32 {
+            t.insert(format!("k{i:02}").as_bytes(), &i.to_le_bytes())
+                .unwrap();
+        }
+        let names = |r: std::ops::Range<u32>| -> Vec<Vec<u8>> {
+            r.map(|i| format!("k{i:02}").into_bytes()).collect()
+        };
+        let got: Vec<(Vec<u8>, Vec<u8>)> = t
+            .range(k("k10"), x("k20"))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        let want: Vec<(Vec<u8>, Vec<u8>)> = (10..20u32)
+            .map(|i| (format!("k{i:02}").into_bytes(), i.to_le_bytes().to_vec()))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(
+            keys(t.range(Bound::Unbounded, k("k05")).unwrap()),
+            names(0..6)
+        );
+        assert_eq!(
+            keys(t.range(x("k97"), Bound::Unbounded).unwrap()),
+            names(98..100)
+        );
+    }
+
+    #[test]
+    fn iter_spans_many_leaves() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 16);
+        for i in 0..20_000u32 {
+            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+                .unwrap();
+        }
+        let mut n = 0u32;
+        let mut prev: Option<Vec<u8>> = None;
+        for entry in t.iter().unwrap() {
+            let (key, value) = entry.unwrap();
+            assert_eq!(key, format!("key{n:08}").into_bytes());
+            assert_eq!(value, big_value(n));
+            if let Some(p) = &prev {
+                assert!(p < &key, "not strictly ascending at {n}");
+            }
+            prev = Some(key);
+            n += 1;
+        }
+        assert_eq!(n, 20_000);
+    }
+
+    #[test]
+    fn degenerate_ranges_are_empty() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 16);
+        let count = |it: RangeIter| it.collect::<Result<Vec<_>>>().unwrap().len();
+        assert_eq!(count(t.iter().unwrap()), 0);
+        assert_eq!(count(t.range(k("a"), k("z")).unwrap()), 0);
+        for i in 0..100u32 {
+            t.insert(format!("k{i:02}").as_bytes(), b"v").unwrap();
+        }
+        assert_eq!(count(t.range(k("k50"), k("k10")).unwrap()), 0);
+        assert_eq!(count(t.range(x("k50"), x("k10")).unwrap()), 0);
+        assert_eq!(count(t.range(x("k50"), x("k50")).unwrap()), 0);
+        assert_eq!(count(t.range(k("k50"), x("k50")).unwrap()), 0);
+        assert_eq!(count(t.range(x("k50"), k("k50")).unwrap()), 0);
+        // Not degenerate: a single key.
+        assert_eq!(count(t.range(k("k50"), k("k50")).unwrap()), 1);
+    }
+
+    #[test]
+    fn delete_all_then_reinsert_reuses_pages() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 16);
+        for i in 0..20_000u32 {
+            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+                .unwrap();
+        }
+        for i in 0..20_000u32 {
+            let key = format!("key{i:08}");
+            assert_eq!(
+                t.delete(key.as_bytes()).unwrap(),
+                Some(big_value(i)),
+                "{key}"
+            );
+        }
+        assert_eq!(t.iter().unwrap().count(), 0);
+        assert_eq!(root_kind(&t), NodeKind::Leaf);
+        // Freed pages stay in the file, so this is the first peak.
+        let peak = t.pool.page_count();
+        for i in 0..20_000u32 {
+            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+                .unwrap();
+        }
+        t.pool.flush_all().unwrap();
+        let after = t.pool.page_count();
+        assert!(
+            after <= peak + peak / 10,
+            "grew from {peak} to {after} pages"
+        );
+        for i in 0..20_000u32 {
+            let key = format!("key{i:08}");
+            assert_eq!(t.get(key.as_bytes()).unwrap(), Some(big_value(i)), "{key}");
+        }
     }
 }

@@ -31,7 +31,8 @@ use crate::page::{PAGE_SIZE, PageBuf, PageId};
 pub(crate) const MAX_KEY: usize = 1024;
 pub(crate) const MAX_ENTRY: usize = 4000;
 
-const HEADER: usize = 16;
+/// Bytes of node header before the slot array (an empty node uses exactly this).
+pub(crate) const HEADER: usize = 16;
 const SLOT: usize = 2;
 const TYPE_LEAF: u8 = 1;
 const TYPE_INTERNAL: u8 = 2;
