@@ -43,6 +43,11 @@ impl DiskManager {
                 "file is {len} bytes, shorter than one page"
             )));
         }
+        if len % PAGE_SIZE as u64 != 0 {
+            return Err(Error::Corrupt(format!(
+                "file is {len} bytes, not a whole number of pages"
+            )));
+        }
         let mut hdr = [0u8; PAGE_SIZE];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut hdr)?;
@@ -273,6 +278,22 @@ mod tests {
         }
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
         f.set_len(PAGE_SIZE as u64 + 100).unwrap();
+        drop(f);
+        assert!(matches!(DiskManager::open(&p), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn open_rejects_partial_trailing_page() {
+        let (_g, p) = tmp();
+        {
+            let mut dm = DiskManager::open(&p).unwrap();
+            dm.allocate_page().unwrap();
+            dm.sync().unwrap();
+        }
+        // The header still claims 2 pages, which the file does hold in full,
+        // but a torn third page trails them.
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(2 * PAGE_SIZE as u64 + 100).unwrap();
         drop(f);
         assert!(matches!(DiskManager::open(&p), Err(Error::Corrupt(_))));
     }
