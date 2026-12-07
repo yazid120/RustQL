@@ -233,8 +233,12 @@ impl Database {
                 continue;
             };
             let tree = BTree::open(std::sync::Arc::clone(&self.pool), def.tree_meta)?;
-            tree.destroy()?;
+            // `destroy` writes free-list links to disk at once, so the catalog
+            // entry is removed and flushed first: a crash in between then leaks
+            // the table's pages instead of leaving them with two owners.
             self.catalog.remove(name)?;
+            self.pool.flush_all()?;
+            tree.destroy()?;
         }
         Ok(QueryResult::Affected { rows: 0 })
     }

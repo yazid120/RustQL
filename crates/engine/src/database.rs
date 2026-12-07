@@ -39,6 +39,10 @@ impl Database {
         let root = pool.root_pointer();
         let catalog = if root == 0 {
             let catalog = Catalog::create(Arc::clone(&pool))?;
+            // The header is written immediately, so the catalog's pages must
+            // reach disk first: a header pointing at unwritten pages would
+            // leave the file unopenable.
+            pool.flush_all()?;
             pool.set_root_pointer(catalog.meta_page().0)?;
             catalog
         } else {
@@ -57,12 +61,17 @@ impl Database {
     }
 
     /// Parses all statements first (a syntax error runs nothing), then runs
-    /// them in order, stopping at the first error.
+    /// them in order, stopping at the first error. Each successful write
+    /// statement is flushed to disk before the next one runs, so a crash can
+    /// only lose (or tear) the statement in progress.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
         let statements = parse(sql)?;
         let mut results = Vec::with_capacity(statements.len());
         for stmt in &statements {
             results.push(self.run(stmt)?);
+            if is_write(stmt) {
+                self.pool.flush_all()?;
+            }
         }
         Ok(results)
     }
@@ -94,6 +103,14 @@ impl Database {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
+
+/// True for statements that can change the file.
+fn is_write(stmt: &Statement) -> bool {
+    !matches!(
+        stmt,
+        Statement::Select(_) | Statement::ShowTables | Statement::Describe(_)
+    )
 }
 
 #[cfg(test)]
@@ -413,6 +430,43 @@ mod tests {
         assert_eq!(r[4][4], t("1"));
         assert_eq!(r[5][2], t("NO"));
         assert_eq!(r[5][3], t("PRI"));
+    }
+
+    /// `mem::forget` skips `close` and every `Drop` flush, like a killed process.
+    #[test]
+    fn survives_kill_without_close() {
+        let (_g, p) = tmp();
+        // A fresh file whose catalog was never flushed by `close`.
+        std::mem::forget(Database::open(&p).unwrap());
+        let mut db = Database::open(&p).unwrap();
+        assert!(rows(db.execute("SHOW TABLES").unwrap()).is_empty());
+
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        std::mem::forget(db);
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(
+            rows(db.execute("SELECT * FROM t").unwrap()),
+            vec![vec![Value::Int(1), t("a")], vec![Value::Int(2), t("b")]]
+        );
+
+        db.execute("UPDATE t SET v = 'z' WHERE id = 2; DELETE FROM t WHERE id = 1")
+            .unwrap();
+        std::mem::forget(db);
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(
+            rows(db.execute("SELECT * FROM t").unwrap()),
+            vec![vec![Value::Int(2), t("z")]]
+        );
+
+        db.execute("DROP TABLE t").unwrap();
+        std::mem::forget(db);
+        let mut db = Database::open(&p).unwrap();
+        assert!(rows(db.execute("SHOW TABLES").unwrap()).is_empty());
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+        db.close().unwrap();
     }
 
     #[test]
