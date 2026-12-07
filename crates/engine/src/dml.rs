@@ -199,9 +199,17 @@ impl Database {
                     _ => {}
                 }
             }
-            for (v, col) in row.iter().zip(&def.columns) {
+            for (i, (v, col)) in row.iter().zip(&def.columns).enumerate() {
                 if *v == Value::Null && !col.nullable {
-                    return Err(cannot_be_null(&col.name));
+                    // An omitted column got its default; NULL here means it
+                    // has none (MySQL strict mode: 1364, not 1048).
+                    if targets.contains(&i) {
+                        return Err(cannot_be_null(&col.name));
+                    }
+                    return Err(Error::sql(
+                        1364,
+                        format!("Field '{}' doesn't have a default value", col.name),
+                    ));
                 }
             }
             let key = if def.primary_key.is_empty() {
@@ -762,6 +770,10 @@ mod tests {
         );
         assert_eq!(
             err(&mut db, "INSERT INTO n (id) VALUES (2)"),
+            "ERROR 1364: Field 'd' doesn't have a default value"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO n (id, d) VALUES (2, NULL)"),
             "ERROR 1048: Column 'd' cannot be null"
         );
         assert_eq!(
