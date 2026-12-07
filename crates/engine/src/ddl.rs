@@ -5,6 +5,7 @@ use rustql_storage::BTree;
 
 use crate::catalog::{Column, TableDef};
 use crate::database::{Database, QueryResult};
+use crate::dml::row_too_large;
 use crate::error::{Error, Result};
 use crate::types::{coerce, type_name};
 use crate::value::Value;
@@ -13,6 +14,8 @@ use crate::value::Value;
 const MAX_KEY: u64 = 1024;
 /// Column count limit (the catalog stores counts as u16).
 const MAX_COLUMNS: usize = 4096;
+/// Longest table or column name, in characters.
+const MAX_IDENTIFIER: usize = 64;
 
 fn invalid_default(column: &str) -> Error {
     Error::sql(1067, format!("Invalid default value for '{column}'"))
@@ -20,6 +23,17 @@ fn invalid_default(column: &str) -> Error {
 
 pub(crate) fn no_such_table(name: &str) -> Error {
     Error::sql(1146, format!("Table '{name}' doesn't exist"))
+}
+
+/// ERROR 1059 if `name` is longer than MySQL allows.
+fn check_identifier(name: &str) -> Result<()> {
+    if name.chars().count() > MAX_IDENTIFIER {
+        return Err(Error::sql(
+            1059,
+            format!("Identifier name '{name}' is too long"),
+        ));
+    }
+    Ok(())
 }
 
 fn is_integer(ty: &DataType) -> bool {
@@ -70,6 +84,10 @@ impl Database {
     }
 
     pub(crate) fn create_table(&mut self, ct: &CreateTable) -> Result<QueryResult> {
+        check_identifier(&ct.name)?;
+        for c in &ct.columns {
+            check_identifier(&c.name)?;
+        }
         if ct.columns.len() > MAX_COLUMNS {
             return Err(Error::sql(1117, "Too many columns"));
         }
@@ -213,6 +231,10 @@ impl Database {
         };
         if let Err(e) = self.catalog.put(&def) {
             let _ = tree.destroy();
+            // The definition does not fit in one catalog entry.
+            if let Error::Storage(rustql_storage::Error::EntryTooLarge { .. }) = e {
+                return Err(row_too_large());
+            }
             return Err(e);
         }
         Ok(QueryResult::Affected { rows: 0 })

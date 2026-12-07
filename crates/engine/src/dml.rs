@@ -36,7 +36,7 @@ fn cannot_be_null(column: &str) -> Error {
     Error::sql(1048, format!("Column '{column}' cannot be null"))
 }
 
-fn row_too_large() -> Error {
+pub(crate) fn row_too_large() -> Error {
     Error::sql(
         1118,
         format!(

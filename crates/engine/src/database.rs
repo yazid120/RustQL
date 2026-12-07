@@ -421,6 +421,42 @@ mod tests {
     }
 
     #[test]
+    fn identifier_and_definition_limits() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let long = "t".repeat(65);
+        assert_eq!(
+            err(&mut db, &format!("CREATE TABLE {long} (a INT)")),
+            format!("ERROR 1059: Identifier name '{long}' is too long")
+        );
+        assert_eq!(
+            err(&mut db, &format!("CREATE TABLE t (a INT, `{long}` INT)")),
+            format!("ERROR 1059: Identifier name '{long}' is too long")
+        );
+        // 64 characters is the limit, counted in characters, not bytes.
+        let max = "é".repeat(64);
+        db.execute(&format!("CREATE TABLE `{max}` (`{max}` INT)"))
+            .unwrap();
+        assert_eq!(
+            rows(db.execute("SHOW TABLES").unwrap()),
+            vec![vec![t(&max)]]
+        );
+        db.execute(&format!("DROP TABLE `{max}`")).unwrap();
+
+        // 60 columns with 64-character names: over 4000 bytes of definition.
+        let cols: Vec<String> = (0..60).map(|i| format!("c{i:063} INT")).collect();
+        let before = db.pool.page_count();
+        assert_eq!(
+            err(&mut db, &format!("CREATE TABLE wide ({})", cols.join(", "))),
+            "ERROR 1118: Row size too large. The maximum row size for the used table type is 4000 bytes"
+        );
+        assert!(rows(db.execute("SHOW TABLES").unwrap()).is_empty());
+        // The failed table's tree was freed, so a new table reuses its pages.
+        db.execute("CREATE TABLE small (a INT)").unwrap();
+        assert_eq!(db.pool.page_count(), before);
+    }
+
+    #[test]
     fn defaults_and_key_nullability() {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();

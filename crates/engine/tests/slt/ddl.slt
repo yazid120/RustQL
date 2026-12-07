@@ -214,6 +214,19 @@ CREATE TABLE bad (a INT, A INT)
 statement error ERROR 1060: Duplicate column name 'a'
 CREATE TABLE bad (a INT, b INT, PRIMARY KEY (a, a))
 
+# Names are at most 64 characters.
+statement error ERROR 1059: Identifier name 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' is too long
+CREATE TABLE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (x INT)
+
+statement error ERROR 1059: Identifier name 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' is too long
+CREATE TABLE bad (x INT, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb INT)
+
+statement ok
+CREATE TABLE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb INT)
+
+statement ok
+DROP TABLE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
 statement error ERROR 1068: Multiple primary key defined
 CREATE TABLE bad (a INT PRIMARY KEY, b INT PRIMARY KEY)
 
