@@ -1,0 +1,868 @@
+//! Expression evaluation with MySQL NULL semantics.
+
+use std::cmp::Ordering;
+
+use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
+
+use crate::error::{Error, Result};
+use crate::value::{Value, parse_date, parse_datetime};
+
+const SECS_PER_DAY: i64 = 86_400;
+
+/// The columns an expression can refer to: one table (or none) and its column names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scope {
+    /// Lowercased table name, if any.
+    pub table: Option<String>,
+    /// Column names as written.
+    pub columns: Vec<String>,
+}
+
+impl Scope {
+    /// Index of the column, matching names case-insensitively. A qualifier must match
+    /// the scope's table.
+    pub fn resolve(&self, table: Option<&str>, name: &str) -> Option<usize> {
+        if let Some(t) = table {
+            match &self.table {
+                Some(own) if own.eq_ignore_ascii_case(t) => {}
+                _ => return None,
+            }
+        }
+        self.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+    }
+}
+
+fn unknown_column(table: Option<&str>, name: &str, clause: &str) -> Error {
+    let full = match table {
+        Some(t) => format!("{t}.{name}"),
+        None => name.to_string(),
+    };
+    Error::sql(1054, format!("Unknown column '{full}' in '{clause}'"))
+}
+
+/// Fails with ERROR 1054 if any column in `expr` does not resolve in `scope`.
+pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
+    match expr {
+        Expr::Literal(_) => Ok(()),
+        Expr::Column { table, name } => {
+            if scope.resolve(table.as_deref(), name).is_some() {
+                Ok(())
+            } else {
+                Err(unknown_column(table.as_deref(), name, clause))
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
+            check_columns(expr, scope, clause)
+        }
+        Expr::Binary { left, right, .. } => {
+            check_columns(left, scope, clause)?;
+            check_columns(right, scope, clause)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            check_columns(expr, scope, clause)?;
+            check_columns(pattern, scope, clause)
+        }
+        Expr::InList { expr, list, .. } => {
+            check_columns(expr, scope, clause)?;
+            list.iter()
+                .try_for_each(|e| check_columns(e, scope, clause))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            check_columns(expr, scope, clause)?;
+            check_columns(low, scope, clause)?;
+            check_columns(high, scope, clause)
+        }
+    }
+}
+
+/// A number after numeric-context conversion.
+#[derive(Debug, Clone, Copy)]
+enum Num {
+    I(i64),
+    F(f64),
+}
+
+impl Num {
+    fn as_f64(self) -> f64 {
+        match self {
+            Num::I(i) => i as f64,
+            Num::F(f) => f,
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        match self {
+            Num::I(i) => i == 0,
+            Num::F(f) => f == 0.0,
+        }
+    }
+}
+
+/// Leading numeric prefix of text: optional spaces, sign, digits, fraction, exponent.
+fn text_to_num(s: &str) -> Num {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut digits = i - int_start;
+    let mut is_float = false;
+    if i < b.len() && b[i] == b'.' {
+        let mut j = i + 1;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if digits > 0 || j > i + 1 {
+            digits += j - i - 1;
+            is_float = true;
+            i = j;
+        }
+    }
+    if digits == 0 {
+        return Num::I(0);
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            is_float = true;
+            i = j;
+        }
+    }
+    let Some(prefix) = s.get(start..i) else {
+        return Num::I(0);
+    };
+    if !is_float && let Ok(n) = prefix.parse::<i64>() {
+        return Num::I(n);
+    }
+    Num::F(prefix.parse::<f64>().unwrap_or(0.0))
+}
+
+fn date_arith_error() -> Error {
+    Error::sql(1210, "Incorrect arguments to date arithmetic")
+}
+
+fn bigint_overflow() -> Error {
+    Error::sql(1690, "BIGINT value is out of range")
+}
+
+fn double_overflow() -> Error {
+    Error::sql(1690, "DOUBLE value is out of range")
+}
+
+/// Converts a value to a number for arithmetic; `None` for NULL.
+fn to_num(v: &Value) -> Result<Option<Num>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Int(i) => Ok(Some(Num::I(*i))),
+        Value::Double(d) => Ok(Some(Num::F(*d))),
+        Value::Text(s) => Ok(Some(text_to_num(s))),
+        Value::Date(_) | Value::DateTime(_) => Err(date_arith_error()),
+    }
+}
+
+/// Whether the value counts as TRUE in a condition.
+pub fn is_true(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Int(i) => *i != 0,
+        Value::Double(d) => *d != 0.0,
+        Value::Text(s) => !text_to_num(s).is_zero(),
+        Value::Date(_) | Value::DateTime(_) => true,
+    }
+}
+
+fn num_cmp(a: Num, b: Num) -> Option<Ordering> {
+    match (a, b) {
+        (Num::I(x), Num::I(y)) => Some(x.cmp(&y)),
+        _ => a.as_f64().partial_cmp(&b.as_f64()),
+    }
+}
+
+/// Number for comparison: ints, doubles, and text via its numeric prefix.
+fn cmp_num(v: &Value) -> Option<Num> {
+    match v {
+        Value::Int(i) => Some(Num::I(*i)),
+        Value::Double(d) => Some(Num::F(*d)),
+        Value::Text(s) => Some(text_to_num(s)),
+        _ => None,
+    }
+}
+
+/// Compares a temporal value with text (temporal on the left).
+fn temporal_vs_text(t: &Value, s: &str) -> Option<Ordering> {
+    match t {
+        Value::Date(d) => {
+            if let Some(p) = parse_date(s) {
+                Some(d.cmp(&p))
+            } else {
+                let p = parse_datetime(s)?;
+                Some((i64::from(*d) * SECS_PER_DAY).cmp(&p))
+            }
+        }
+        Value::DateTime(dt) => Some(dt.cmp(&parse_datetime(s)?)),
+        _ => None,
+    }
+}
+
+fn temporal_secs(v: &Value) -> Option<i64> {
+    match v {
+        Value::Date(d) => Some(i64::from(*d) * SECS_PER_DAY),
+        Value::DateTime(s) => Some(*s),
+        _ => None,
+    }
+}
+
+/// Orders two values; `None` when either is NULL or they are incomparable.
+pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => None,
+        (Value::Text(x), Value::Text(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
+        (Value::Date(x), Value::Date(y)) => Some(x.cmp(y)),
+        (Value::Date(_) | Value::DateTime(_), Value::Date(_) | Value::DateTime(_)) => {
+            Some(temporal_secs(a)?.cmp(&temporal_secs(b)?))
+        }
+        (Value::Date(_) | Value::DateTime(_), Value::Text(s)) => temporal_vs_text(a, s),
+        (Value::Text(s), Value::Date(_) | Value::DateTime(_)) => {
+            temporal_vs_text(b, s).map(Ordering::reverse)
+        }
+        (Value::Date(_) | Value::DateTime(_), _) | (_, Value::Date(_) | Value::DateTime(_)) => None,
+        _ => num_cmp(cmp_num(a)?, cmp_num(b)?),
+    }
+}
+
+/// SQL pattern matching: `%` any run, `_` one char, `\` escapes. Case-sensitive.
+pub fn like(text: &str, pattern: &str) -> bool {
+    #[derive(PartialEq)]
+    enum Tok {
+        Any,
+        One,
+        Lit(char),
+    }
+    let mut toks = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        toks.push(match c {
+            '%' => Tok::Any,
+            '_' => Tok::One,
+            '\\' => Tok::Lit(chars.next().unwrap_or('\\')),
+            c => Tok::Lit(c),
+        });
+    }
+    let t: Vec<char> = text.chars().collect();
+    let (mut ti, mut pi) = (0, 0);
+    // Position of the last `%` and the text index it currently absorbs up to.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        match toks.get(pi) {
+            Some(Tok::Any) => {
+                star = Some((pi, ti));
+                pi += 1;
+                continue;
+            }
+            Some(Tok::One) => {
+                ti += 1;
+                pi += 1;
+                continue;
+            }
+            Some(Tok::Lit(c)) if t.get(ti) == Some(c) => {
+                ti += 1;
+                pi += 1;
+                continue;
+            }
+            _ => {}
+        }
+        match star {
+            Some((sp, st)) => {
+                pi = sp + 1;
+                ti = st + 1;
+                star = Some((sp, st + 1));
+            }
+            None => return false,
+        }
+    }
+    toks.get(pi..)
+        .is_none_or(|rest| rest.iter().all(|k| *k == Tok::Any))
+}
+
+fn bool_val(b: bool) -> Value {
+    Value::Int(i64::from(b))
+}
+
+fn is_null(v: &Value) -> bool {
+    matches!(v, Value::Null)
+}
+
+fn cmp_value(a: &Value, b: &Value, f: impl Fn(Ordering) -> bool) -> Value {
+    match compare(a, b) {
+        Some(o) => bool_val(f(o)),
+        None => Value::Null,
+    }
+}
+
+fn check_finite(f: f64) -> Result<Value> {
+    if f.is_finite() {
+        Ok(Value::Double(f))
+    } else {
+        Err(double_overflow())
+    }
+}
+
+fn to_i64_trunc(n: Num) -> Result<i64> {
+    match n {
+        Num::I(i) => Ok(i),
+        Num::F(f) => {
+            let t = f.trunc();
+            if (i64::MIN as f64..-(i64::MIN as f64)).contains(&t) {
+                Ok(t as i64)
+            } else {
+                Err(bigint_overflow())
+            }
+        }
+    }
+}
+
+fn arithmetic(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
+    // Date operands are errors even when the other side is NULL.
+    let (a, b) = (to_num(l)?, to_num(r)?);
+    let (Some(a), Some(b)) = (a, b) else {
+        return Ok(Value::Null);
+    };
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => match (a, b) {
+            (Num::I(x), Num::I(y)) => {
+                let res = match op {
+                    BinaryOp::Add => x.checked_add(y),
+                    BinaryOp::Sub => x.checked_sub(y),
+                    _ => x.checked_mul(y),
+                };
+                res.map(Value::Int).ok_or_else(bigint_overflow)
+            }
+            _ => {
+                let (x, y) = (a.as_f64(), b.as_f64());
+                check_finite(match op {
+                    BinaryOp::Add => x + y,
+                    BinaryOp::Sub => x - y,
+                    _ => x * y,
+                })
+            }
+        },
+        BinaryOp::Div => {
+            let y = b.as_f64();
+            if y == 0.0 {
+                return Ok(Value::Null);
+            }
+            check_finite(a.as_f64() / y)
+        }
+        BinaryOp::IntDiv => {
+            let (x, y) = (to_i64_trunc(a)?, to_i64_trunc(b)?);
+            if y == 0 {
+                return Ok(Value::Null);
+            }
+            x.checked_div(y).map(Value::Int).ok_or_else(bigint_overflow)
+        }
+        BinaryOp::Mod => match (a, b) {
+            (Num::I(x), Num::I(y)) => {
+                if y == 0 {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Int(x.wrapping_rem(y)))
+                }
+            }
+            _ => {
+                let y = b.as_f64();
+                if y == 0.0 {
+                    return Ok(Value::Null);
+                }
+                check_finite(a.as_f64() % y)
+            }
+        },
+        _ => Ok(Value::Null),
+    }
+}
+
+/// Three-valued AND over already-evaluated operands.
+fn and3(l: &Value, r: &Value) -> Value {
+    let lf = !is_null(l) && !is_true(l);
+    let rf = !is_null(r) && !is_true(r);
+    if lf || rf {
+        bool_val(false)
+    } else if is_null(l) || is_null(r) {
+        Value::Null
+    } else {
+        bool_val(true)
+    }
+}
+
+fn not3(v: &Value) -> Value {
+    if is_null(v) {
+        Value::Null
+    } else {
+        bool_val(!is_true(v))
+    }
+}
+
+fn eval_binary(
+    op: &BinaryOp,
+    left: &Expr,
+    right: &Expr,
+    scope: &Scope,
+    row: &[Value],
+) -> Result<Value> {
+    match op {
+        BinaryOp::And => {
+            let l = eval(left, scope, row)?;
+            if !is_null(&l) && !is_true(&l) {
+                return Ok(bool_val(false));
+            }
+            let r = eval(right, scope, row)?;
+            return Ok(and3(&l, &r));
+        }
+        BinaryOp::Or => {
+            let l = eval(left, scope, row)?;
+            if is_true(&l) {
+                return Ok(bool_val(true));
+            }
+            let r = eval(right, scope, row)?;
+            if is_true(&r) {
+                return Ok(bool_val(true));
+            }
+            return Ok(if is_null(&l) || is_null(&r) {
+                Value::Null
+            } else {
+                bool_val(false)
+            });
+        }
+        _ => {}
+    }
+    let l = eval(left, scope, row)?;
+    let r = eval(right, scope, row)?;
+    Ok(match op {
+        BinaryOp::Eq => cmp_value(&l, &r, |o| o == Ordering::Equal),
+        BinaryOp::NotEq => cmp_value(&l, &r, |o| o != Ordering::Equal),
+        BinaryOp::Lt => cmp_value(&l, &r, |o| o == Ordering::Less),
+        BinaryOp::LtEq => cmp_value(&l, &r, |o| o != Ordering::Greater),
+        BinaryOp::Gt => cmp_value(&l, &r, |o| o == Ordering::Greater),
+        BinaryOp::GtEq => cmp_value(&l, &r, |o| o != Ordering::Less),
+        BinaryOp::NullSafeEq => match (&l, &r) {
+            (Value::Null, Value::Null) => bool_val(true),
+            (Value::Null, _) | (_, Value::Null) => bool_val(false),
+            _ => bool_val(compare(&l, &r) == Some(Ordering::Equal)),
+        },
+        _ => return arithmetic(op, &l, &r),
+    })
+}
+
+fn eval_unary(op: &UnaryOp, v: Value) -> Result<Value> {
+    match op {
+        UnaryOp::Not => Ok(not3(&v)),
+        UnaryOp::Plus => Ok(v),
+        UnaryOp::Neg => match to_num(&v)? {
+            None => Ok(Value::Null),
+            Some(Num::I(i)) => i.checked_neg().map(Value::Int).ok_or_else(bigint_overflow),
+            Some(Num::F(f)) => Ok(Value::Double(-f)),
+        },
+    }
+}
+
+/// Evaluates `expr` against one row.
+pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
+    match expr {
+        Expr::Literal(l) => Ok(match l {
+            Literal::Null => Value::Null,
+            Literal::Int(i) => Value::Int(*i),
+            Literal::Double(d) => Value::Double(*d),
+            Literal::Str(s) => Value::Text(s.clone()),
+            Literal::Bool(b) => bool_val(*b),
+        }),
+        Expr::Column { table, name } => scope
+            .resolve(table.as_deref(), name)
+            .and_then(|i| row.get(i))
+            .cloned()
+            .ok_or_else(|| unknown_column(table.as_deref(), name, "field list")),
+        Expr::Unary { op, expr } => eval_unary(op, eval(expr, scope, row)?),
+        Expr::Binary { op, left, right } => eval_binary(op, left, right, scope, row),
+        Expr::IsNull { expr, negated } => {
+            let null = is_null(&eval(expr, scope, row)?);
+            Ok(bool_val(null != *negated))
+        }
+        Expr::IsBool {
+            expr,
+            value,
+            negated,
+        } => {
+            let v = eval(expr, scope, row)?;
+            let hit = !is_null(&v) && is_true(&v) == *value;
+            Ok(bool_val(hit != *negated))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let v = eval(expr, scope, row)?;
+            let p = eval(pattern, scope, row)?;
+            if is_null(&v) || is_null(&p) {
+                return Ok(Value::Null);
+            }
+            let hit = like(&v.to_string(), &p.to_string());
+            Ok(bool_val(hit != *negated))
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let v = eval(expr, scope, row)?;
+            let mut items = Vec::with_capacity(list.len());
+            for e in list {
+                items.push(eval(e, scope, row)?);
+            }
+            if is_null(&v) {
+                return Ok(Value::Null);
+            }
+            let mut saw_null = false;
+            for item in &items {
+                match compare(&v, item) {
+                    Some(Ordering::Equal) => return Ok(bool_val(!*negated)),
+                    Some(_) => {}
+                    None => saw_null = true,
+                }
+            }
+            Ok(if saw_null {
+                Value::Null
+            } else {
+                bool_val(*negated)
+            })
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let v = eval(expr, scope, row)?;
+            let lo = eval(low, scope, row)?;
+            let hi = eval(high, scope, row)?;
+            let ge = cmp_value(&v, &lo, |o| o != Ordering::Less);
+            let le = cmp_value(&v, &hi, |o| o != Ordering::Greater);
+            let res = and3(&ge, &le);
+            Ok(if *negated { not3(&res) } else { res })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int(i: i64) -> Expr {
+        Expr::Literal(Literal::Int(i))
+    }
+    fn txt(s: &str) -> Expr {
+        Expr::Literal(Literal::Str(s.to_string()))
+    }
+    fn null() -> Expr {
+        Expr::Literal(Literal::Null)
+    }
+    fn bin(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+        Expr::Binary {
+            op,
+            left: Box::new(l),
+            right: Box::new(r),
+        }
+    }
+    fn neg(e: Expr) -> Expr {
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(e),
+        }
+    }
+    fn col(name: &str) -> Expr {
+        Expr::Column {
+            table: None,
+            name: name.to_string(),
+        }
+    }
+    fn scope() -> Scope {
+        Scope {
+            table: Some("t".to_string()),
+            columns: vec!["a".to_string(), "B".to_string()],
+        }
+    }
+    fn ev(e: &Expr) -> Result<Value> {
+        eval(e, &scope(), &[])
+    }
+    fn evv(e: &Expr) -> Value {
+        ev(e).unwrap()
+    }
+    fn code(r: Result<Value>) -> u16 {
+        match r {
+            Err(Error::Sql { code, .. }) => code,
+            other => panic!("expected sql error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn three_valued_logic() {
+        let t = || Expr::Literal(Literal::Bool(true));
+        let f = || Expr::Literal(Literal::Bool(false));
+        let cases: Vec<(Expr, Expr, Value, Value)> = vec![
+            (t(), null(), Value::Null, Value::Int(1)),
+            (f(), null(), Value::Int(0), Value::Null),
+            (null(), null(), Value::Null, Value::Null),
+            (t(), f(), Value::Int(0), Value::Int(1)),
+        ];
+        for (l, r, and, or) in cases {
+            assert_eq!(evv(&bin(BinaryOp::And, l.clone(), r.clone())), and);
+            assert_eq!(evv(&bin(BinaryOp::And, r.clone(), l.clone())), and);
+            assert_eq!(evv(&bin(BinaryOp::Or, l.clone(), r.clone())), or);
+            assert_eq!(evv(&bin(BinaryOp::Or, r, l)), or);
+        }
+        let not = |e| Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(e),
+        };
+        assert_eq!(evv(&not(null())), Value::Null);
+        assert_eq!(evv(&not(t())), Value::Int(0));
+        assert_eq!(evv(&not(f())), Value::Int(1));
+    }
+
+    #[test]
+    fn null_comparisons() {
+        let nse = |l, r| evv(&bin(BinaryOp::NullSafeEq, l, r));
+        assert_eq!(evv(&bin(BinaryOp::Eq, null(), null())), Value::Null);
+        assert_eq!(nse(null(), null()), Value::Int(1));
+        assert_eq!(nse(null(), int(1)), Value::Int(0));
+        assert_eq!(nse(int(1), int(1)), Value::Int(1));
+        assert_eq!(evv(&bin(BinaryOp::Lt, int(1), null())), Value::Null);
+    }
+
+    #[test]
+    fn arithmetic() {
+        let b = |op, l, r| evv(&bin(op, l, r));
+        let d = Expr::Literal(Literal::Double(3.5));
+        assert_eq!(b(BinaryOp::Div, int(7), int(2)), Value::Double(3.5));
+        assert_eq!(b(BinaryOp::IntDiv, int(7), int(2)), Value::Int(3));
+        assert_eq!(b(BinaryOp::Mod, int(7), int(0)), Value::Null);
+        assert_eq!(b(BinaryOp::Div, int(7), int(0)), Value::Null);
+        assert_eq!(b(BinaryOp::IntDiv, int(7), int(0)), Value::Null);
+        assert_eq!(b(BinaryOp::Mod, neg(int(7)), int(3)), Value::Int(-1));
+        assert_eq!(b(BinaryOp::Add, int(1), d), Value::Double(4.5));
+        assert_eq!(b(BinaryOp::Add, txt("12abc"), int(1)), Value::Int(13));
+        assert_eq!(b(BinaryOp::Add, txt("1.5"), int(1)), Value::Double(2.5));
+        assert_eq!(b(BinaryOp::Add, txt("abc"), int(1)), Value::Int(1));
+        assert_eq!(b(BinaryOp::Mul, null(), int(1)), Value::Null);
+        assert_eq!(code(ev(&bin(BinaryOp::Add, col("a"), int(1)))), 1054);
+    }
+
+    #[test]
+    fn overflow_errors() {
+        let c = |op, l, r| code(ev(&bin(op, l, r)));
+        assert_eq!(c(BinaryOp::Add, int(i64::MAX), int(1)), 1690);
+        assert_eq!(c(BinaryOp::Mul, int(i64::MAX), int(2)), 1690);
+        assert_eq!(c(BinaryOp::Sub, int(i64::MIN), int(1)), 1690);
+        assert_eq!(c(BinaryOp::IntDiv, int(i64::MIN), int(-1)), 1690);
+        assert_eq!(
+            evv(&bin(BinaryOp::Mod, int(i64::MIN), int(-1))),
+            Value::Int(0)
+        );
+        assert_eq!(code(ev(&neg(int(i64::MIN)))), 1690);
+        let big = Expr::Literal(Literal::Double(1e308));
+        assert_eq!(c(BinaryOp::Mul, big, int(10)), 1690);
+    }
+
+    #[test]
+    fn text_number_compare() {
+        let b = |op, l, r| evv(&bin(op, l, r));
+        assert_eq!(b(BinaryOp::Gt, txt("10"), int(9)), Value::Int(1));
+        assert_eq!(b(BinaryOp::Eq, txt("abc"), int(0)), Value::Int(1));
+        let d = Expr::Literal(Literal::Double(1.5));
+        assert_eq!(b(BinaryOp::Eq, txt("1.5"), d), Value::Int(1));
+    }
+
+    #[test]
+    fn text_compare_is_binary() {
+        let b = |op, l, r| evv(&bin(op, l, r));
+        assert_eq!(b(BinaryOp::Lt, txt("a"), txt("b")), Value::Int(1));
+        assert_eq!(b(BinaryOp::Lt, txt("B"), txt("a")), Value::Int(1));
+        assert_eq!(b(BinaryOp::Eq, txt("a"), txt("A")), Value::Int(0));
+    }
+
+    #[test]
+    fn like_patterns() {
+        assert!(like("hello", "h%"));
+        assert!(like("hello", "%llo"));
+        assert!(like("hello", "h_llo"));
+        assert!(like("hello", "%"));
+        assert!(like("", "%"));
+        assert!(!like("hello", "h_lo"));
+        assert!(like("50%", "50\\%"));
+        assert!(!like("500", "50\\%"));
+        assert!(like("", ""));
+        assert!(!like("a", ""));
+        assert!(like("é", "_"));
+        assert!(!like("é", "__"));
+        assert!(like("abcabc", "%abc"));
+        assert!(like("a\\", "a\\"));
+        assert!(!like("Hello", "hello"));
+        assert!(like("axxbxxc", "a%b%c"));
+        assert!(!like("axxbxx", "a%b%c"));
+        let e = Expr::Like {
+            expr: Box::new(int(123)),
+            pattern: Box::new(txt("1_3")),
+            negated: false,
+        };
+        assert_eq!(evv(&e), Value::Int(1));
+        let e = Expr::Like {
+            expr: Box::new(null()),
+            pattern: Box::new(txt("%")),
+            negated: true,
+        };
+        assert_eq!(evv(&e), Value::Null);
+    }
+
+    #[test]
+    fn in_and_between() {
+        let inl = |x: Expr, list: Vec<Expr>, negated| {
+            evv(&Expr::InList {
+                expr: Box::new(x),
+                list,
+                negated,
+            })
+        };
+        assert_eq!(inl(int(1), vec![int(2), int(1)], false), Value::Int(1));
+        assert_eq!(inl(int(1), vec![int(2), null()], false), Value::Null);
+        assert_eq!(inl(int(1), vec![int(1), null()], false), Value::Int(1));
+        assert_eq!(inl(int(1), vec![int(2)], false), Value::Int(0));
+        assert_eq!(inl(int(1), vec![int(2)], true), Value::Int(1));
+        assert_eq!(inl(int(1), vec![int(2), null()], true), Value::Null);
+        assert_eq!(inl(null(), vec![int(1)], false), Value::Null);
+        let btw = |x: Expr, lo: Expr, hi: Expr, negated| {
+            evv(&Expr::Between {
+                expr: Box::new(x),
+                low: Box::new(lo),
+                high: Box::new(hi),
+                negated,
+            })
+        };
+        assert_eq!(btw(int(5), int(1), int(10), false), Value::Int(1));
+        assert_eq!(btw(int(5), int(1), int(10), true), Value::Int(0));
+        assert_eq!(btw(int(11), int(1), int(10), false), Value::Int(0));
+        assert_eq!(btw(int(5), null(), int(10), false), Value::Null);
+        // x >= NULL is NULL but x <= 3 is FALSE, so the AND is FALSE.
+        assert_eq!(btw(int(5), null(), int(3), false), Value::Int(0));
+        assert_eq!(btw(null(), int(1), int(3), false), Value::Null);
+    }
+
+    #[test]
+    fn is_checks() {
+        let isb = |e: Expr, value, negated| {
+            evv(&Expr::IsBool {
+                expr: Box::new(e),
+                value,
+                negated,
+            })
+        };
+        assert_eq!(isb(null(), true, false), Value::Int(0));
+        assert_eq!(isb(null(), true, true), Value::Int(1));
+        assert_eq!(isb(null(), false, false), Value::Int(0));
+        assert_eq!(isb(int(0), false, false), Value::Int(1));
+        let isn = Expr::IsNull {
+            expr: Box::new(null()),
+            negated: false,
+        };
+        assert_eq!(evv(&isn), Value::Int(1));
+    }
+
+    #[test]
+    fn date_vs_text() {
+        let d = Value::Date(parse_date("2020-01-02").unwrap());
+        let same = Value::Text("2020-01-02".into());
+        assert_eq!(compare(&d, &same), Some(Ordering::Equal));
+        let later = Value::Text("2020-01-03".into());
+        assert_eq!(compare(&later, &d), Some(Ordering::Greater));
+        assert_eq!(compare(&d, &Value::Text("junk".into())), None);
+        assert_eq!(compare(&d, &Value::Int(1)), None);
+        let sc = Scope {
+            table: None,
+            columns: vec!["d".into()],
+        };
+        let e = bin(BinaryOp::Eq, col("d"), txt("junk"));
+        assert_eq!(
+            eval(&e, &sc, std::slice::from_ref(&d)).unwrap(),
+            Value::Null
+        );
+        let plus = bin(BinaryOp::Add, col("d"), int(1));
+        assert_eq!(code(eval(&plus, &sc, &[d])), 1210);
+    }
+
+    #[test]
+    fn date_vs_datetime_midnight() {
+        let days = parse_date("2020-01-02").unwrap();
+        let secs = i64::from(days) * 86_400;
+        let d = Value::Date(days);
+        let midnight = Value::DateTime(secs);
+        assert_eq!(compare(&d, &midnight), Some(Ordering::Equal));
+        assert_eq!(compare(&midnight, &d), Some(Ordering::Equal));
+        assert_eq!(
+            compare(&d, &Value::DateTime(secs + 1)),
+            Some(Ordering::Less)
+        );
+        let dt = Value::DateTime(parse_datetime("2020-01-02 10:00:00").unwrap());
+        let day = Value::Text("2020-01-02".into());
+        assert_eq!(compare(&dt, &day), Some(Ordering::Greater));
+    }
+
+    #[test]
+    fn unknown_column_names_clause() {
+        let sc = scope();
+        let msg = |e: Result<()>| e.unwrap_err().to_string();
+        assert_eq!(
+            msg(check_columns(&col("x"), &sc, "where clause")),
+            "ERROR 1054: Unknown column 'x' in 'where clause'"
+        );
+        let q = Expr::Column {
+            table: Some("t".into()),
+            name: "zz".into(),
+        };
+        assert_eq!(
+            msg(check_columns(&q, &sc, "field list")),
+            "ERROR 1054: Unknown column 't.zz' in 'field list'"
+        );
+        let wrong = Expr::Column {
+            table: Some("u".into()),
+            name: "a".into(),
+        };
+        assert!(check_columns(&wrong, &sc, "field list").is_err());
+        let and = bin(BinaryOp::Eq, col("a"), int(1));
+        let nested = bin(BinaryOp::And, and, col("nope"));
+        assert!(check_columns(&nested, &sc, "where clause").is_err());
+        let ok = Expr::Column {
+            table: Some("T".into()),
+            name: "b".into(),
+        };
+        assert!(check_columns(&ok, &sc, "where clause").is_ok());
+        let row = [Value::Int(1), Value::Int(2)];
+        assert_eq!(eval(&ok, &sc, &row).unwrap(), Value::Int(2));
+        assert_eq!(code(eval(&ok, &sc, &[])), 1054);
+    }
+}

@@ -6,6 +6,7 @@ mod database;
 mod ddl;
 pub mod encoding;
 pub mod error;
+pub mod eval;
 #[cfg(test)]
 mod test_util;
 pub mod types;
