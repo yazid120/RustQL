@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rustql_sql::{Delete, Expr, Insert, Select, SelectItem, Update};
+use rustql_sql::{Delete, Expr, Insert, Literal, Select, SelectItem, Update};
 use rustql_storage::BTree;
 
 use crate::catalog::TableDef;
@@ -270,7 +270,7 @@ impl Database {
                 }
                 SelectItem::Expr { expr, alias, text } => {
                     check_columns(expr, &scope, FIELD_LIST)?;
-                    columns.push(alias.clone().unwrap_or_else(|| text.clone()));
+                    columns.push(header(expr, alias.as_deref(), text));
                     projs.push(Proj::Expr(expr));
                 }
             }
@@ -387,6 +387,16 @@ impl Database {
     }
 }
 
+/// The column header of a select item: its alias, else (as in MySQL) the
+/// value of a bare string literal, else the item's source text.
+fn header(expr: &Expr, alias: Option<&str>, text: &str) -> String {
+    match (alias, expr) {
+        (Some(a), _) => a.to_string(),
+        (None, Expr::Literal(Literal::Str(s))) => s.clone(),
+        (None, _) => text.to_string(),
+    }
+}
+
 /// SELECT without FROM: the items are evaluated once against an empty row.
 fn select_without_from(sel: &Select) -> Result<QueryResult> {
     let scope = empty_scope();
@@ -397,7 +407,7 @@ fn select_without_from(sel: &Select) -> Result<QueryResult> {
             SelectItem::Wildcard { .. } => return Err(Error::sql(1096, "No tables used")),
             SelectItem::Expr { expr, alias, text } => {
                 check_columns(expr, &scope, FIELD_LIST)?;
-                columns.push(alias.clone().unwrap_or_else(|| text.clone()));
+                columns.push(header(expr, alias.as_deref(), text));
                 exprs.push(expr);
             }
         }
@@ -505,6 +515,13 @@ mod tests {
         );
         assert_eq!(rows(&mut db, "SELECT T.* FROM t"), all);
         assert_eq!(
+            one(&mut db, "SELECT 'k', id FROM t WHERE id = 1"),
+            QueryResult::Rows {
+                columns: names(&["k", "id"]),
+                rows: vec![vec![t("k"), i(1)]],
+            }
+        );
+        assert_eq!(
             one(&mut db, "SELECT name, id * 2 AS d FROM T"),
             QueryResult::Rows {
                 columns: names(&["name", "d"]),
@@ -554,8 +571,16 @@ mod tests {
         assert_eq!(
             one(&mut db, "SELECT 1+1, 'a'"),
             QueryResult::Rows {
-                columns: names(&["1+1", "'a'"]),
+                columns: names(&["1+1", "a"]),
                 rows: vec![vec![i(2), t("a")]],
+            }
+        );
+        // Only a bare string literal shows its value; an alias still wins.
+        assert_eq!(
+            one(&mut db, "SELECT \"dq\", 'x' AS y, 'a' = 'a', ''"),
+            QueryResult::Rows {
+                columns: names(&["dq", "y", "'a' = 'a'", ""]),
+                rows: vec![vec![t("dq"), t("x"), i(1), t("")]],
             }
         );
         assert_eq!(err(&mut db, "SELECT *"), "ERROR 1096: No tables used");
