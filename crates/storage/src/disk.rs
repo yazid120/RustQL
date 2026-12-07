@@ -11,12 +11,15 @@ const FORMAT_VERSION: u32 = 1;
 /// Reads and writes fixed-size pages in a single file.
 ///
 /// Page 0 is a private header: magic (0..8), format version u32 (8..12),
-/// page_count u64 (12..20), free_list_head u64 (20..28), all little-endian.
-/// A free page stores the next free page id as u64 LE in bytes 0..8.
+/// page_count u64 (12..20), free_list_head u64 (20..28), root_pointer u64
+/// (28..36), all little-endian. The root pointer is an opaque value for the
+/// layers above (0 = unset). A free page stores the next free page id as u64
+/// LE in bytes 0..8.
 pub struct DiskManager {
     file: File,
     page_count: u64,
     free_list_head: u64,
+    root_pointer: u64,
 }
 
 impl DiskManager {
@@ -34,6 +37,7 @@ impl DiskManager {
                 file,
                 page_count: 1,
                 free_list_head: 0,
+                root_pointer: 0,
             };
             dm.write_header()?;
             return Ok(dm);
@@ -62,6 +66,7 @@ impl DiskManager {
         }
         let page_count = read_u64(&hdr, 12);
         let free_list_head = read_u64(&hdr, 20);
+        let root_pointer = read_u64(&hdr, 28);
         if page_count == 0 {
             return Err(Error::Corrupt("page count is zero".to_string()));
         }
@@ -80,6 +85,7 @@ impl DiskManager {
             file,
             page_count,
             free_list_head,
+            root_pointer,
         })
     }
 
@@ -108,7 +114,19 @@ impl DiskManager {
         hdr[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         hdr[12..20].copy_from_slice(&self.page_count.to_le_bytes());
         hdr[20..28].copy_from_slice(&self.free_list_head.to_le_bytes());
+        hdr[28..36].copy_from_slice(&self.root_pointer.to_le_bytes());
         self.raw_write(PageId::HEADER, &hdr)
+    }
+
+    /// The opaque root pointer stored in the header (0 if never set).
+    pub fn root_pointer(&self) -> u64 {
+        self.root_pointer
+    }
+
+    /// Sets the root pointer and writes the header immediately.
+    pub fn set_root_pointer(&mut self, v: u64) -> Result<()> {
+        self.root_pointer = v;
+        self.write_header()
     }
 
     /// Reads data page `id` into `buf`. The header page is not readable.
@@ -194,6 +212,24 @@ mod tests {
         let (_g, p) = tmp();
         let dm = DiskManager::open(&p).unwrap();
         assert_eq!(dm.page_count(), 1);
+    }
+
+    #[test]
+    fn root_pointer_defaults_to_zero() {
+        let (_g, p) = tmp();
+        let dm = DiskManager::open(&p).unwrap();
+        assert_eq!(dm.root_pointer(), 0);
+    }
+
+    #[test]
+    fn root_pointer_persists() {
+        let (_g, p) = tmp();
+        {
+            let mut dm = DiskManager::open(&p).unwrap();
+            dm.set_root_pointer(42).unwrap();
+        }
+        let dm = DiskManager::open(&p).unwrap();
+        assert_eq!(dm.root_pointer(), 42);
     }
 
     #[test]

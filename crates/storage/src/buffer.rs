@@ -242,6 +242,16 @@ impl BufferPool {
         self.lock_inner().disk.page_count()
     }
 
+    /// The opaque root pointer stored in the file header (0 if never set).
+    pub fn root_pointer(&self) -> u64 {
+        self.lock_inner().disk.root_pointer()
+    }
+
+    /// Sets the header's root pointer, written to disk immediately.
+    pub fn set_root_pointer(&self, v: u64) -> Result<()> {
+        self.lock_inner().disk.set_root_pointer(v)
+    }
+
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -1,0 +1,997 @@
+//! Recursive-descent statement parser with precedence climbing for expressions.
+
+use crate::ast::*;
+use crate::error::ParseError;
+use crate::lexer::{Tok, Token, tokenize};
+
+/// Words that cannot be used as unquoted identifiers or implicit aliases.
+const RESERVED: [&str; 31] = [
+    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
+    "DROP", "TABLE", "AND", "OR", "NOT", "NULL", "IS", "LIKE", "IN", "BETWEEN", "AS", "PRIMARY",
+    "KEY", "DEFAULT", "TRUE", "FALSE", "DIV", "MOD", "SHOW", "DESC", "DESCRIBE",
+];
+
+/// Maximum nesting of parentheses / prefix operators, to bound recursion.
+const MAX_DEPTH: u32 = 128;
+
+/// Parses one or more `;`-separated statements. Empty statements are skipped.
+pub fn parse(sql: &str) -> Result<Vec<Statement>, ParseError> {
+    let toks = tokenize(sql)?;
+    let mut p = Parser {
+        sql,
+        toks,
+        pos: 0,
+        depth: 0,
+    };
+    let mut out = Vec::new();
+    loop {
+        while p.accept_punct(";") {}
+        if matches!(p.peek(), Tok::Eof) {
+            return Ok(out);
+        }
+        out.push(p.statement()?);
+        if !p.is_punct(";") && !matches!(p.peek(), Tok::Eof) {
+            return Err(p.err());
+        }
+    }
+}
+
+struct Parser<'a> {
+    sql: &'a str,
+    toks: Vec<Token>,
+    pos: usize,
+    depth: u32,
+}
+
+fn is_reserved(w: &str) -> bool {
+    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(w))
+}
+
+fn bin(op: BinaryOp, left: Expr, right: Expr) -> Expr {
+    Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+impl Parser<'_> {
+    // ---- token helpers ----
+
+    fn peek(&self) -> &Tok {
+        self.peek_at(0)
+    }
+
+    fn peek_at(&self, n: usize) -> &Tok {
+        const EOF: Tok = Tok::Eof;
+        self.toks.get(self.pos + n).map_or(&EOF, |t| &t.tok)
+    }
+
+    fn advance(&mut self) {
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+    }
+
+    /// Error pointing at the current token.
+    fn err(&self) -> ParseError {
+        match self.toks.get(self.pos).or(self.toks.last()) {
+            Some(t) => ParseError::near(self.sql, t.offset, t.line, t.col),
+            None => ParseError::near(self.sql, self.sql.len(), 1, 1),
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.err());
+        }
+        Ok(())
+    }
+
+    fn is_kw_at(&self, n: usize, kw: &str) -> bool {
+        matches!(self.peek_at(n), Tok::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+
+    fn is_kw(&self, kw: &str) -> bool {
+        self.is_kw_at(0, kw)
+    }
+
+    fn accept_kw(&mut self, kw: &str) -> bool {
+        let hit = self.is_kw(kw);
+        if hit {
+            self.advance();
+        }
+        hit
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<(), ParseError> {
+        if self.accept_kw(kw) {
+            Ok(())
+        } else {
+            Err(self.err())
+        }
+    }
+
+    fn is_punct(&self, p: &str) -> bool {
+        matches!(self.peek(), Tok::Punct(q) if *q == p)
+    }
+
+    fn accept_punct(&mut self, p: &str) -> bool {
+        let hit = self.is_punct(p);
+        if hit {
+            self.advance();
+        }
+        hit
+    }
+
+    fn expect_punct(&mut self, p: &str) -> Result<(), ParseError> {
+        if self.accept_punct(p) {
+            Ok(())
+        } else {
+            Err(self.err())
+        }
+    }
+
+    /// True if the token at lookahead `n` can be an identifier.
+    fn is_ident_at(&self, n: usize) -> bool {
+        match self.peek_at(n) {
+            Tok::Word(w) => !is_reserved(w),
+            Tok::QuotedIdent(_) => true,
+            _ => false,
+        }
+    }
+
+    fn ident(&mut self) -> Result<String, ParseError> {
+        if !self.is_ident_at(0) {
+            return Err(self.err());
+        }
+        let name = match self.peek() {
+            Tok::Word(w) | Tok::QuotedIdent(w) => w.clone(),
+            _ => return Err(self.err()),
+        };
+        self.advance();
+        Ok(name)
+    }
+
+    /// Byte offset just past the end of token `i`. Words, numbers and punctuation
+    /// have a known source length; for strings and quoted identifiers the end is
+    /// taken from the next token's offset (callers trim trailing whitespace, so
+    /// only a comment directly after such a token could leak into the slice).
+    fn token_end(&self, i: usize) -> usize {
+        let Some(t) = self.toks.get(i) else {
+            return self.sql.len();
+        };
+        match &t.tok {
+            Tok::Word(s) | Tok::Number(s) => t.offset + s.len(),
+            Tok::Punct(p) => t.offset + p.len(),
+            _ => self.toks.get(i + 1).map_or(self.sql.len(), |n| n.offset),
+        }
+    }
+
+    // ---- statements ----
+
+    fn statement(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("SELECT") {
+            self.select().map(Statement::Select)
+        } else if self.accept_kw("INSERT") {
+            self.insert().map(Statement::Insert)
+        } else if self.accept_kw("UPDATE") {
+            self.update().map(Statement::Update)
+        } else if self.accept_kw("DELETE") {
+            self.delete().map(Statement::Delete)
+        } else if self.accept_kw("CREATE") {
+            self.create_table().map(Statement::CreateTable)
+        } else if self.accept_kw("DROP") {
+            self.drop_table()
+        } else if self.accept_kw("SHOW") {
+            self.expect_kw("TABLES")?;
+            Ok(Statement::ShowTables)
+        } else if self.accept_kw("DESCRIBE") || self.accept_kw("DESC") {
+            self.ident().map(Statement::Describe)
+        } else {
+            Err(self.err())
+        }
+    }
+
+    fn where_clause(&mut self) -> Result<Option<Expr>, ParseError> {
+        if self.accept_kw("WHERE") {
+            self.expr().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn select(&mut self) -> Result<Select, ParseError> {
+        let mut items = vec![self.select_item()?];
+        while self.accept_punct(",") {
+            items.push(self.select_item()?);
+        }
+        let (mut from, mut selection) = (None, None);
+        if self.accept_kw("FROM") {
+            from = Some(self.ident()?);
+            selection = self.where_clause()?;
+        }
+        Ok(Select {
+            items,
+            from,
+            selection,
+        })
+    }
+
+    fn select_item(&mut self) -> Result<SelectItem, ParseError> {
+        if self.accept_punct("*") {
+            return Ok(SelectItem::Wildcard { table: None });
+        }
+        if self.is_ident_at(0)
+            && matches!(self.peek_at(1), Tok::Punct("."))
+            && matches!(self.peek_at(2), Tok::Punct("*"))
+        {
+            let table = self.ident()?;
+            self.advance();
+            self.advance();
+            return Ok(SelectItem::Wildcard { table: Some(table) });
+        }
+        let start = self.toks.get(self.pos).map_or(self.sql.len(), |t| t.offset);
+        let expr = self.expr()?;
+        // Text runs from the first token to the end of the last consumed token.
+        let end = self.token_end(self.pos.saturating_sub(1)).max(start);
+        let text = self
+            .sql
+            .get(start..end)
+            .unwrap_or("")
+            .trim_end()
+            .to_string();
+        let alias = if self.accept_kw("AS") || self.is_ident_at(0) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        Ok(SelectItem::Expr { expr, alias, text })
+    }
+
+    fn insert(&mut self) -> Result<Insert, ParseError> {
+        self.expect_kw("INTO")?;
+        let table = self.ident()?;
+        let columns = if self.accept_punct("(") {
+            let cols = self.ident_list()?;
+            self.expect_punct(")")?;
+            Some(cols)
+        } else {
+            None
+        };
+        self.expect_kw("VALUES")?;
+        let mut rows = Vec::new();
+        loop {
+            self.expect_punct("(")?;
+            rows.push(self.expr_list()?);
+            self.expect_punct(")")?;
+            if !self.accept_punct(",") {
+                break;
+            }
+        }
+        Ok(Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    fn update(&mut self) -> Result<Update, ParseError> {
+        let table = self.ident()?;
+        self.expect_kw("SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.ident()?;
+            self.expect_punct("=")?;
+            assignments.push((col, self.expr()?));
+            if !self.accept_punct(",") {
+                break;
+            }
+        }
+        let selection = self.where_clause()?;
+        Ok(Update {
+            table,
+            assignments,
+            selection,
+        })
+    }
+
+    fn delete(&mut self) -> Result<Delete, ParseError> {
+        self.expect_kw("FROM")?;
+        let table = self.ident()?;
+        let selection = self.where_clause()?;
+        Ok(Delete { table, selection })
+    }
+
+    fn drop_table(&mut self) -> Result<Statement, ParseError> {
+        self.expect_kw("TABLE")?;
+        let if_exists = if self.accept_kw("IF") {
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let mut names = vec![self.ident()?];
+        while self.accept_punct(",") {
+            names.push(self.ident()?);
+        }
+        Ok(Statement::DropTable { names, if_exists })
+    }
+
+    fn create_table(&mut self) -> Result<CreateTable, ParseError> {
+        self.expect_kw("TABLE")?;
+        let if_not_exists = if self.accept_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let name = self.ident()?;
+        self.expect_punct("(")?;
+        let mut columns = Vec::new();
+        let mut primary_key = Vec::new();
+        loop {
+            if self.accept_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                self.expect_punct("(")?;
+                primary_key = self.ident_list()?;
+                self.expect_punct(")")?;
+            } else {
+                columns.push(self.column_def()?);
+            }
+            if !self.accept_punct(",") {
+                break;
+            }
+        }
+        self.expect_punct(")")?;
+        Ok(CreateTable {
+            name,
+            if_not_exists,
+            columns,
+            primary_key,
+        })
+    }
+
+    fn column_def(&mut self) -> Result<ColumnDef, ParseError> {
+        let name = self.ident()?;
+        let ty = self.data_type()?;
+        let mut def = ColumnDef {
+            name,
+            ty,
+            not_null: false,
+            default: None,
+            auto_increment: false,
+            primary_key: false,
+        };
+        loop {
+            if self.accept_kw("NOT") {
+                self.expect_kw("NULL")?;
+                def.not_null = true;
+            } else if self.accept_kw("NULL") {
+                def.not_null = false;
+            } else if self.accept_kw("DEFAULT") {
+                def.default = Some(self.additive()?);
+            } else if self.accept_kw("AUTO_INCREMENT") {
+                def.auto_increment = true;
+            } else if self.accept_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                def.primary_key = true;
+            } else {
+                return Ok(def);
+            }
+        }
+    }
+
+    /// Optional `(n)` display width; returns the number if present.
+    fn opt_width(&mut self) -> Result<Option<u32>, ParseError> {
+        if !self.accept_punct("(") {
+            return Ok(None);
+        }
+        let n = self.width()?;
+        self.expect_punct(")")?;
+        Ok(Some(n))
+    }
+
+    fn width(&mut self) -> Result<u32, ParseError> {
+        let n = match self.peek() {
+            Tok::Number(s) => s.parse::<u32>().map_err(|_| self.err())?,
+            _ => return Err(self.err()),
+        };
+        self.advance();
+        Ok(n)
+    }
+
+    fn data_type(&mut self) -> Result<DataType, ParseError> {
+        let word = match self.peek() {
+            Tok::Word(w) => w.to_ascii_uppercase(),
+            _ => return Err(self.err()),
+        };
+        let ty = match word.as_str() {
+            "TINYINT" => {
+                self.advance();
+                return Ok(if self.opt_width()? == Some(1) {
+                    DataType::Boolean
+                } else {
+                    DataType::TinyInt
+                });
+            }
+            "BOOLEAN" | "BOOL" => DataType::Boolean,
+            "INT" | "INTEGER" => {
+                self.advance();
+                self.opt_width()?;
+                return Ok(DataType::Int);
+            }
+            "BIGINT" => {
+                self.advance();
+                self.opt_width()?;
+                return Ok(DataType::BigInt);
+            }
+            "DOUBLE" | "REAL" | "FLOAT" => DataType::Double,
+            "VARCHAR" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let n = self.width()?;
+                self.expect_punct(")")?;
+                return Ok(DataType::Varchar(n));
+            }
+            "TEXT" => DataType::Text,
+            "DATE" => DataType::Date,
+            "DATETIME" => DataType::DateTime,
+            _ => return Err(self.err()),
+        };
+        self.advance();
+        Ok(ty)
+    }
+
+    fn ident_list(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut v = vec![self.ident()?];
+        while self.accept_punct(",") {
+            v.push(self.ident()?);
+        }
+        Ok(v)
+    }
+
+    fn expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
+        let mut v = vec![self.expr()?];
+        while self.accept_punct(",") {
+            v.push(self.expr()?);
+        }
+        Ok(v)
+    }
+
+    // ---- expressions (lowest to highest precedence) ----
+
+    fn expr(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.and_expr()?;
+        while self.accept_kw("OR") || self.accept_punct("||") {
+            left = bin(BinaryOp::Or, left, self.and_expr()?);
+        }
+        Ok(left)
+    }
+
+    fn and_expr(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.not_expr()?;
+        while self.accept_kw("AND") || self.accept_punct("&&") {
+            left = bin(BinaryOp::And, left, self.not_expr()?);
+        }
+        Ok(left)
+    }
+
+    fn not_expr(&mut self) -> Result<Expr, ParseError> {
+        if self.accept_kw("NOT") {
+            self.enter()?;
+            let inner = self.not_expr();
+            self.depth -= 1;
+            return Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(inner?),
+            });
+        }
+        self.comparison()
+    }
+
+    fn comparison(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.additive()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Punct("=") => Some(BinaryOp::Eq),
+                Tok::Punct("<=>") => Some(BinaryOp::NullSafeEq),
+                Tok::Punct("<>" | "!=") => Some(BinaryOp::NotEq),
+                Tok::Punct("<") => Some(BinaryOp::Lt),
+                Tok::Punct("<=") => Some(BinaryOp::LtEq),
+                Tok::Punct(">") => Some(BinaryOp::Gt),
+                Tok::Punct(">=") => Some(BinaryOp::GtEq),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.advance();
+                left = bin(op, left, self.additive()?);
+            } else if self.accept_kw("IS") {
+                let negated = self.accept_kw("NOT");
+                let expr = Box::new(left);
+                left = if self.accept_kw("NULL") {
+                    Expr::IsNull { expr, negated }
+                } else if self.accept_kw("TRUE") {
+                    Expr::IsBool {
+                        expr,
+                        value: true,
+                        negated,
+                    }
+                } else if self.accept_kw("FALSE") {
+                    Expr::IsBool {
+                        expr,
+                        value: false,
+                        negated,
+                    }
+                } else {
+                    return Err(self.err());
+                };
+            } else {
+                // `NOT` is only consumed here when followed by LIKE / IN / BETWEEN.
+                let negated = self.is_kw("NOT")
+                    && (self.is_kw_at(1, "LIKE")
+                        || self.is_kw_at(1, "IN")
+                        || self.is_kw_at(1, "BETWEEN"));
+                if negated {
+                    self.advance();
+                }
+                let expr = Box::new(left);
+                if self.accept_kw("LIKE") {
+                    let pattern = Box::new(self.additive()?);
+                    left = Expr::Like {
+                        expr,
+                        pattern,
+                        negated,
+                    };
+                } else if self.accept_kw("IN") {
+                    self.expect_punct("(")?;
+                    let list = self.expr_list()?;
+                    self.expect_punct(")")?;
+                    left = Expr::InList {
+                        expr,
+                        list,
+                        negated,
+                    };
+                } else if self.accept_kw("BETWEEN") {
+                    let low = Box::new(self.additive()?);
+                    self.expect_kw("AND")?;
+                    let high = Box::new(self.additive()?);
+                    left = Expr::Between {
+                        expr,
+                        low,
+                        high,
+                        negated,
+                    };
+                } else {
+                    return Ok(*expr);
+                }
+            }
+        }
+    }
+
+    fn additive(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.multiplicative()?;
+        loop {
+            let op = if self.is_punct("+") {
+                BinaryOp::Add
+            } else if self.is_punct("-") {
+                BinaryOp::Sub
+            } else {
+                return Ok(left);
+            };
+            self.advance();
+            left = bin(op, left, self.multiplicative()?);
+        }
+    }
+
+    fn multiplicative(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.unary()?;
+        loop {
+            let op = if self.is_punct("*") {
+                BinaryOp::Mul
+            } else if self.is_punct("/") {
+                BinaryOp::Div
+            } else if self.is_punct("%") || self.is_kw("MOD") {
+                BinaryOp::Mod
+            } else if self.is_kw("DIV") {
+                BinaryOp::IntDiv
+            } else {
+                return Ok(left);
+            };
+            self.advance();
+            left = bin(op, left, self.unary()?);
+        }
+    }
+
+    fn unary(&mut self) -> Result<Expr, ParseError> {
+        let op = if self.is_punct("-") {
+            UnaryOp::Neg
+        } else if self.is_punct("+") {
+            UnaryOp::Plus
+        } else {
+            return self.primary();
+        };
+        self.advance();
+        self.enter()?;
+        let inner = self.unary();
+        self.depth -= 1;
+        Ok(Expr::Unary {
+            op,
+            expr: Box::new(inner?),
+        })
+    }
+
+    fn primary(&mut self) -> Result<Expr, ParseError> {
+        match self.peek().clone() {
+            Tok::Number(s) => {
+                let lit = number_literal(&s).ok_or_else(|| self.err())?;
+                self.advance();
+                Ok(Expr::Literal(lit))
+            }
+            Tok::Str(s) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Str(s)))
+            }
+            Tok::Punct("(") => {
+                self.advance();
+                self.enter()?;
+                let inner = self.expr();
+                self.depth -= 1;
+                let inner = inner?;
+                self.expect_punct(")")?;
+                Ok(inner)
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("NULL") => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Null))
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("TRUE") => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Bool(true)))
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("FALSE") => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Bool(false)))
+            }
+            Tok::Word(_) | Tok::QuotedIdent(_) => {
+                let first = self.ident()?;
+                if self.accept_punct(".") {
+                    let name = self.ident()?;
+                    Ok(Expr::Column {
+                        table: Some(first),
+                        name,
+                    })
+                } else {
+                    Ok(Expr::Column {
+                        table: None,
+                        name: first,
+                    })
+                }
+            }
+            _ => Err(self.err()),
+        }
+    }
+}
+
+/// Numbers with `.` or an exponent are doubles; integers that overflow i64 become doubles.
+fn number_literal(s: &str) -> Option<Literal> {
+    if !s.contains(['.', 'e', 'E'])
+        && let Ok(i) = s.parse::<i64>()
+    {
+        return Some(Literal::Int(i));
+    }
+    s.parse::<f64>().ok().map(Literal::Double)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int(i: i64) -> Expr {
+        Expr::Literal(Literal::Int(i))
+    }
+    fn col(n: &str) -> Expr {
+        Expr::Column {
+            table: None,
+            name: n.into(),
+        }
+    }
+    fn s(v: &str) -> Expr {
+        Expr::Literal(Literal::Str(v.into()))
+    }
+    fn b(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+        bin(op, l, r)
+    }
+    fn un(op: UnaryOp, e: Expr) -> Expr {
+        Expr::Unary {
+            op,
+            expr: Box::new(e),
+        }
+    }
+
+    /// Parses `SELECT <expr>` and returns the single expression.
+    fn expr_of(sql: &str) -> Expr {
+        match parse(&format!("SELECT {sql}")).unwrap().remove(0) {
+            Statement::Select(mut sel) => match sel.items.remove(0) {
+                SelectItem::Expr { expr, .. } => expr,
+                other => panic!("not an expr item: {other:?}"),
+            },
+            other => panic!("not a select: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn precedence() {
+        use BinaryOp::*;
+        let expected = b(
+            Or,
+            b(
+                And,
+                b(Eq, b(Add, int(1), b(Mul, int(2), int(3))), int(7)),
+                un(UnaryOp::Not, col("a")),
+            ),
+            col("b"),
+        );
+        assert_eq!(expr_of("1 + 2 * 3 = 7 AND NOT a OR b"), expected);
+        assert_eq!(expr_of("1 + 2 * 3 = 7 && NOT a || b"), expected);
+    }
+
+    #[test]
+    fn not_is_below_comparison() {
+        assert_eq!(
+            expr_of("NOT a = b"),
+            un(UnaryOp::Not, b(BinaryOp::Eq, col("a"), col("b")))
+        );
+    }
+
+    #[test]
+    fn unary_minus_binds_tighter() {
+        assert_eq!(
+            expr_of("-2 * 3"),
+            b(BinaryOp::Mul, un(UnaryOp::Neg, int(2)), int(3))
+        );
+    }
+
+    #[test]
+    fn predicates() {
+        let a = || Box::new(col("a"));
+        assert_eq!(
+            expr_of("a IS NOT NULL"),
+            Expr::IsNull {
+                expr: a(),
+                negated: true
+            }
+        );
+        assert_eq!(
+            expr_of("a IS FALSE"),
+            Expr::IsBool {
+                expr: a(),
+                value: false,
+                negated: false
+            }
+        );
+        assert_eq!(
+            expr_of("a NOT LIKE 'x%'"),
+            Expr::Like {
+                expr: a(),
+                pattern: Box::new(s("x%")),
+                negated: true
+            }
+        );
+        assert_eq!(
+            expr_of("a NOT IN (1, 2)"),
+            Expr::InList {
+                expr: a(),
+                list: vec![int(1), int(2)],
+                negated: true
+            }
+        );
+        assert_eq!(
+            expr_of("a NOT BETWEEN 1 AND 5 AND b"),
+            b(
+                BinaryOp::And,
+                Expr::Between {
+                    expr: a(),
+                    low: Box::new(int(1)),
+                    high: Box::new(int(5)),
+                    negated: true
+                },
+                col("b")
+            )
+        );
+    }
+
+    #[test]
+    fn create_table_full() {
+        let got = parse(
+            "CREATE TABLE IF NOT EXISTS `Users` (id INT(11) NOT NULL AUTO_INCREMENT, \
+             name VARCHAR(20) DEFAULT 'x', ok BOOLEAN, PRIMARY KEY (id))",
+        )
+        .unwrap();
+        let def = |name: &str, ty| ColumnDef {
+            name: name.into(),
+            ty,
+            not_null: false,
+            default: None,
+            auto_increment: false,
+            primary_key: false,
+        };
+        let expected = Statement::CreateTable(CreateTable {
+            name: "Users".into(),
+            if_not_exists: true,
+            columns: vec![
+                ColumnDef {
+                    not_null: true,
+                    auto_increment: true,
+                    ..def("id", DataType::Int)
+                },
+                ColumnDef {
+                    default: Some(s("x")),
+                    ..def("name", DataType::Varchar(20))
+                },
+                def("ok", DataType::Boolean),
+            ],
+            primary_key: vec!["id".into()],
+        });
+        assert_eq!(got, vec![expected]);
+    }
+
+    #[test]
+    fn column_constraints_any_order() {
+        let got =
+            parse("CREATE TABLE t (a TINYINT(1) PRIMARY KEY NOT NULL DEFAULT -1 NULL)").unwrap();
+        let Statement::CreateTable(ct) = &got[0] else {
+            panic!()
+        };
+        let c = &ct.columns[0];
+        assert_eq!(c.ty, DataType::Boolean);
+        assert!(c.primary_key && !c.not_null);
+        assert_eq!(c.default, Some(un(UnaryOp::Neg, int(1))));
+    }
+
+    #[test]
+    fn insert_multi_row() {
+        let got = parse("INSERT INTO t (a, b) VALUES (1, 'x'), (2, NULL)").unwrap();
+        assert_eq!(
+            got,
+            vec![Statement::Insert(Insert {
+                table: "t".into(),
+                columns: Some(vec!["a".into(), "b".into()]),
+                rows: vec![
+                    vec![int(1), s("x")],
+                    vec![int(2), Expr::Literal(Literal::Null)]
+                ],
+            })]
+        );
+    }
+
+    #[test]
+    fn select_forms() {
+        let sel = |sql: &str| match parse(sql).unwrap().remove(0) {
+            Statement::Select(s) => s,
+            other => panic!("{other:?}"),
+        };
+        let st = sel("SELECT * FROM t");
+        assert_eq!(st.items, vec![SelectItem::Wildcard { table: None }]);
+        assert_eq!(st.from.as_deref(), Some("t"));
+
+        let st = sel("SELECT t.*, a AS x, b y FROM t WHERE a > 1");
+        assert_eq!(
+            st.items,
+            vec![
+                SelectItem::Wildcard {
+                    table: Some("t".into())
+                },
+                SelectItem::Expr {
+                    expr: col("a"),
+                    alias: Some("x".into()),
+                    text: "a".into()
+                },
+                SelectItem::Expr {
+                    expr: col("b"),
+                    alias: Some("y".into()),
+                    text: "b".into()
+                },
+            ]
+        );
+        assert_eq!(st.selection, Some(b(BinaryOp::Gt, col("a"), int(1))));
+
+        let st = sel("SELECT 1+1");
+        assert_eq!(st.from, None);
+        assert_eq!(
+            st.items,
+            vec![SelectItem::Expr {
+                expr: b(BinaryOp::Add, int(1), int(1)),
+                alias: None,
+                text: "1+1".into()
+            }]
+        );
+        // FROM is not mistaken for an alias; a trailing comment is not part of the text.
+        let st = sel("SELECT a /* c */ FROM t");
+        assert_eq!(st.from.as_deref(), Some("t"));
+        assert!(matches!(&st.items[0], SelectItem::Expr { alias: None, text, .. } if text == "a"));
+    }
+
+    #[test]
+    fn update_delete_show_describe() {
+        let got = parse(
+            "UPDATE t SET a = 1, b = a + 1 WHERE c; DELETE FROM t WHERE a = 1; DELETE FROM u; \
+             SHOW TABLES; DESCRIBE t; DESC u; DROP TABLE IF EXISTS a, b",
+        )
+        .unwrap();
+        assert_eq!(
+            got[0],
+            Statement::Update(Update {
+                table: "t".into(),
+                assignments: vec![
+                    ("a".into(), int(1)),
+                    ("b".into(), b(BinaryOp::Add, col("a"), int(1)))
+                ],
+                selection: Some(col("c")),
+            })
+        );
+        assert_eq!(
+            got[1],
+            Statement::Delete(Delete {
+                table: "t".into(),
+                selection: Some(b(BinaryOp::Eq, col("a"), int(1)))
+            })
+        );
+        assert_eq!(
+            got[2],
+            Statement::Delete(Delete {
+                table: "u".into(),
+                selection: None
+            })
+        );
+        assert_eq!(got[3], Statement::ShowTables);
+        assert_eq!(got[4], Statement::Describe("t".into()));
+        assert_eq!(got[5], Statement::Describe("u".into()));
+        assert_eq!(
+            got[6],
+            Statement::DropTable {
+                names: vec!["a".into(), "b".into()],
+                if_exists: true
+            }
+        );
+    }
+
+    #[test]
+    fn multiple_statements() {
+        assert_eq!(parse("SELECT 1; SELECT 2;").unwrap().len(), 2);
+        assert_eq!(parse(";; SELECT 1;;").unwrap().len(), 1);
+        assert!(parse("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn syntax_error_points_at_token() {
+        let e = parse("SELECT * FORM t").unwrap_err();
+        assert!(
+            e.message.contains("near 'FORM t' at line 1"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.col, 10);
+        let e = parse("SELECT 1 2").unwrap_err();
+        assert!(e.message.contains("near '2' at line 1"), "{}", e.message);
+    }
+
+    #[test]
+    fn big_integer_literal() {
+        assert_eq!(
+            expr_of("18446744073709551615"),
+            Expr::Literal(Literal::Double(18446744073709551615.0))
+        );
+        assert_eq!(expr_of("9223372036854775807"), int(i64::MAX));
+        assert_eq!(expr_of("1.5e3"), Expr::Literal(Literal::Double(1500.0)));
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_crash() {
+        let sql = format!("SELECT {}1{}", "(".repeat(500), ")".repeat(500));
+        assert!(parse(&sql).is_err());
+        assert!(parse(&format!("SELECT {}1", "-".repeat(500))).is_err());
+    }
+}
