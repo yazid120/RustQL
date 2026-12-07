@@ -210,13 +210,13 @@ CREATE TABLE nn (id INT PRIMARY KEY, a INT NOT NULL, b INT)
 statement error ERROR 1048: Column 'a' cannot be null
 INSERT INTO nn VALUES (1, NULL, 1)
 
-statement error ERROR 1048: Column 'a' cannot be null
+statement error ERROR 1364: Field 'a' doesn't have a default value
 INSERT INTO nn (id) VALUES (2)
 
 statement error ERROR 1048: Column 'id' cannot be null
 INSERT INTO nn VALUES (NULL, 1, 1)
 
-statement error ERROR 1048: Column 'id' cannot be null
+statement error ERROR 1364: Field 'id' doesn't have a default value
 INSERT INTO nn (a, b) VALUES (1, 1)
 
 statement ok

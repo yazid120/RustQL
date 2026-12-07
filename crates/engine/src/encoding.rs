@@ -30,6 +30,8 @@ pub fn encode_key(values: &[Value]) -> Vec<u8> {
             }
             Value::Double(d) => {
                 out.push(TAG_DOUBLE);
+                // -0.0 and 0.0 are equal, so they must share one key.
+                let d = if *d == 0.0 { 0.0 } else { *d };
                 let bits = d.to_bits();
                 let bits = if bits >> 63 == 1 {
                     !bits
@@ -189,6 +191,16 @@ mod tests {
         for w in xs.windows(2) {
             assert!(key(Value::Double(w[0])) < key(Value::Double(w[1])), "{w:?}");
         }
+    }
+
+    #[test]
+    fn negative_zero_key_equals_zero() {
+        assert_eq!(key(Value::Double(-0.0)), key(Value::Double(0.0)));
+        assert_eq!(
+            key(Value::Double(-0.0)),
+            [TAG_DOUBLE, 0x80, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(key(Value::Double(-1e-300)) < key(Value::Double(-0.0)));
     }
 
     #[test]

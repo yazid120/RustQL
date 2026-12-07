@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rustql_sql::{Delete, Expr, Insert, Select, SelectItem, Update};
+use rustql_sql::{Delete, Expr, Insert, Literal, Select, SelectItem, Update};
 use rustql_storage::BTree;
 
 use crate::catalog::TableDef;
@@ -36,7 +36,7 @@ fn cannot_be_null(column: &str) -> Error {
     Error::sql(1048, format!("Column '{column}' cannot be null"))
 }
 
-fn row_too_large() -> Error {
+pub(crate) fn row_too_large() -> Error {
     Error::sql(
         1118,
         format!(
@@ -199,9 +199,17 @@ impl Database {
                     _ => {}
                 }
             }
-            for (v, col) in row.iter().zip(&def.columns) {
+            for (i, (v, col)) in row.iter().zip(&def.columns).enumerate() {
                 if *v == Value::Null && !col.nullable {
-                    return Err(cannot_be_null(&col.name));
+                    // An omitted column got its default; NULL here means it
+                    // has none (MySQL strict mode: 1364, not 1048).
+                    if targets.contains(&i) {
+                        return Err(cannot_be_null(&col.name));
+                    }
+                    return Err(Error::sql(
+                        1364,
+                        format!("Field '{}' doesn't have a default value", col.name),
+                    ));
                 }
             }
             let key = if def.primary_key.is_empty() {
@@ -262,7 +270,7 @@ impl Database {
                 }
                 SelectItem::Expr { expr, alias, text } => {
                     check_columns(expr, &scope, FIELD_LIST)?;
-                    columns.push(alias.clone().unwrap_or_else(|| text.clone()));
+                    columns.push(header(expr, alias.as_deref(), text));
                     projs.push(Proj::Expr(expr));
                 }
             }
@@ -379,6 +387,16 @@ impl Database {
     }
 }
 
+/// The column header of a select item: its alias, else (as in MySQL) the
+/// value of a bare string literal, else the item's source text.
+fn header(expr: &Expr, alias: Option<&str>, text: &str) -> String {
+    match (alias, expr) {
+        (Some(a), _) => a.to_string(),
+        (None, Expr::Literal(Literal::Str(s))) => s.clone(),
+        (None, _) => text.to_string(),
+    }
+}
+
 /// SELECT without FROM: the items are evaluated once against an empty row.
 fn select_without_from(sel: &Select) -> Result<QueryResult> {
     let scope = empty_scope();
@@ -389,7 +407,7 @@ fn select_without_from(sel: &Select) -> Result<QueryResult> {
             SelectItem::Wildcard { .. } => return Err(Error::sql(1096, "No tables used")),
             SelectItem::Expr { expr, alias, text } => {
                 check_columns(expr, &scope, FIELD_LIST)?;
-                columns.push(alias.clone().unwrap_or_else(|| text.clone()));
+                columns.push(header(expr, alias.as_deref(), text));
                 exprs.push(expr);
             }
         }
@@ -497,6 +515,13 @@ mod tests {
         );
         assert_eq!(rows(&mut db, "SELECT T.* FROM t"), all);
         assert_eq!(
+            one(&mut db, "SELECT 'k', id FROM t WHERE id = 1"),
+            QueryResult::Rows {
+                columns: names(&["k", "id"]),
+                rows: vec![vec![t("k"), i(1)]],
+            }
+        );
+        assert_eq!(
             one(&mut db, "SELECT name, id * 2 AS d FROM T"),
             QueryResult::Rows {
                 columns: names(&["name", "d"]),
@@ -546,8 +571,16 @@ mod tests {
         assert_eq!(
             one(&mut db, "SELECT 1+1, 'a'"),
             QueryResult::Rows {
-                columns: names(&["1+1", "'a'"]),
+                columns: names(&["1+1", "a"]),
                 rows: vec![vec![i(2), t("a")]],
+            }
+        );
+        // Only a bare string literal shows its value; an alias still wins.
+        assert_eq!(
+            one(&mut db, "SELECT \"dq\", 'x' AS y, 'a' = 'a', ''"),
+            QueryResult::Rows {
+                columns: names(&["dq", "y", "'a' = 'a'", ""]),
+                rows: vec![vec![t("dq"), t("x"), i(1), t("")]],
             }
         );
         assert_eq!(err(&mut db, "SELECT *"), "ERROR 1096: No tables used");
@@ -639,6 +672,20 @@ mod tests {
             ids(&mut db, "SELECT id FROM t WHERE v BETWEEN 20 AND 40"),
             vec![i(3), i(4)]
         );
+    }
+
+    #[test]
+    fn long_operator_chains() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO t VALUES (1), (250), (500), (501)")
+            .unwrap();
+        let terms: Vec<String> = (1..=500).map(|n| format!("id={n}")).collect();
+        let sql = format!("SELECT id FROM t WHERE {}", terms.join(" OR "));
+        assert_eq!(ids(&mut db, &sql), vec![i(1), i(250), i(500)]);
+        let e = err(&mut db, &format!("SELECT 1{}", "+1".repeat(5000)));
+        assert!(e.starts_with("ERROR 1064: "), "{e}");
     }
 
     #[test]
@@ -748,6 +795,10 @@ mod tests {
         );
         assert_eq!(
             err(&mut db, "INSERT INTO n (id) VALUES (2)"),
+            "ERROR 1364: Field 'd' doesn't have a default value"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO n (id, d) VALUES (2, NULL)"),
             "ERROR 1048: Column 'd' cannot be null"
         );
         assert_eq!(

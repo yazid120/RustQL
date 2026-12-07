@@ -180,9 +180,13 @@ INSERT INTO e (id) VALUES (9, 9)
 statement error ERROR 1136: Column count doesn't match value count at row 2
 INSERT INTO e (id, v) VALUES (9, 9), (10)
 
-# ---------------------------------------------------------------- 1048, 1062
+# ---------------------------------------------------------------- 1048, 1364, 1062
 
 statement error ERROR 1048: Column 'id' cannot be null
+INSERT INTO e (id, v) VALUES (NULL, 5)
+
+# An omitted NOT NULL column without a default.
+statement error ERROR 1364: Field 'id' doesn't have a default value
 INSERT INTO e (v) VALUES (5)
 
 statement error ERROR 1062: Duplicate entry '1' for key 'PRIMARY'

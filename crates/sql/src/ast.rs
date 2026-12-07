@@ -107,8 +107,9 @@ pub struct CreateTable {
     pub name: String,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
-    /// Columns of a table-level `PRIMARY KEY (...)` clause.
-    pub primary_key: Vec<String>,
+    /// Columns of each table-level `PRIMARY KEY (...)` clause, in order.
+    /// More than one clause is kept so the engine can reject it (1068).
+    pub primary_keys: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
