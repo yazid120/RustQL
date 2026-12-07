@@ -20,6 +20,8 @@ use crate::value::Value;
 
 /// The B+tree's limit on key length plus value length.
 const MAX_ENTRY: usize = 4000;
+/// The B+tree's key length limit.
+const MAX_KEY: usize = 1024;
 /// Hidden row ids are stored in 6 bytes.
 const ROW_ID_LIMIT: u64 = 1 << 48;
 
@@ -86,7 +88,14 @@ fn pk_key(def: &TableDef, row: &[Value]) -> Vec<u8> {
 }
 
 /// Encodes `row` and checks that it fits in one B+tree entry under `key`.
+/// CREATE TABLE already bounds key length; the key check is defense in depth.
 fn encode_checked(key: &[u8], row: &[Value]) -> Result<Vec<u8>> {
+    if key.len() > MAX_KEY {
+        return Err(Error::sql(
+            1071,
+            format!("Specified key was too long; max key length is {MAX_KEY} bytes"),
+        ));
+    }
     let bytes = encode_row(row);
     if key.len() + bytes.len() > MAX_ENTRY {
         return Err(row_too_large());
@@ -406,9 +415,21 @@ fn select_without_from(sel: &Select) -> Result<QueryResult> {
 
 #[cfg(test)]
 mod tests {
+    use super::encode_checked;
     use crate::database::{Database, QueryResult};
     use crate::test_util::tmp;
     use crate::value::Value;
+
+    #[test]
+    fn key_too_long_rejected_before_write() {
+        let row = [Value::Int(1)];
+        // A 1024-byte key with a small row fits the B+tree.
+        assert!(encode_checked(&[0u8; 1024], &row).is_ok());
+        assert_eq!(
+            encode_checked(&[0u8; 1025], &row).unwrap_err().to_string(),
+            "ERROR 1071: Specified key was too long; max key length is 1024 bytes"
+        );
+    }
 
     fn t(s: &str) -> Value {
         Value::Text(s.to_string())

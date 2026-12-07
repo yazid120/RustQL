@@ -374,7 +374,19 @@ mod tests {
             err(&mut db, "DESCRIBE Missing"),
             "ERROR 1146: Table 'Missing' doesn't exist"
         );
-        // A composite key of two VARCHAR(100) (804 bytes) fits under the limit.
+        // Tag + 4n + terminator per VARCHAR column: 511 + 515 = 1026 > 1024.
+        assert_eq!(
+            err(
+                &mut db,
+                "CREATE TABLE t (a VARCHAR(127), b VARCHAR(128), PRIMARY KEY (a, b))"
+            ),
+            "ERROR 1071: Specified key was too long; max key length is 1024 bytes"
+        );
+        // A single VARCHAR(255) key is 1 + 1020 + 2 = 1023 bytes.
+        db.execute("CREATE TABLE ok2 (a VARCHAR(255) PRIMARY KEY)")
+            .unwrap();
+        db.execute("DROP TABLE ok2").unwrap();
+        // A composite key of two VARCHAR(100) (806 bytes) fits under the limit.
         db.execute("CREATE TABLE ok (a VARCHAR(100), b VARCHAR(100), PRIMARY KEY (a, b))")
             .unwrap();
         // Nothing above created a table besides `ok`.

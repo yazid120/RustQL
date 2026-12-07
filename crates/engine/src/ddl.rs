@@ -56,10 +56,10 @@ fn default_value(expr: &Expr) -> Option<Value> {
     }
 }
 
-/// Worst-case encoded key length of one primary-key column.
+/// Worst-case encoded key length of one primary-key column, tag byte included.
 fn key_size(ty: &DataType) -> u64 {
     match ty {
-        DataType::Varchar(n) => 4 * u64::from(*n) + 2,
+        DataType::Varchar(n) => 1 + 4 * u64::from(*n) + 2,
         _ => 9,
     }
 }
