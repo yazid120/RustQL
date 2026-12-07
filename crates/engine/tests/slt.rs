@@ -1,0 +1,280 @@
+//! End-to-end SQL tests: runs every `tests/slt/*.slt` file against a fresh database.
+//!
+//! A file is a list of records separated by blank lines. Lines starting with `#`
+//! outside a record are comments. Records:
+//!
+//! ```text
+//! statement ok
+//! <sql>
+//!
+//! statement error <substring of the error's Display>
+//! <sql>
+//!
+//! query
+//! <sql>
+//! ----
+//! <one line per row, values joined with `|`>
+//! ```
+//!
+//! NULL prints as `NULL` and the empty string as `(empty)`; every other value uses its
+//! `Display`. Rows are compared in the order the engine returns them. A query with no
+//! expected lines expects an empty result.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustql_engine::{Database, QueryResult, Value};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A unique temp database path, removed on drop (also when a test panics).
+struct TempDb(PathBuf);
+
+impl TempDb {
+    fn new(tag: &str) -> TempDb {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("rustql-slt-{}-{n}-{tag}.rql", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        TempDb(path)
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Debug)]
+enum Kind {
+    StatementOk,
+    StatementError(String),
+    Query,
+}
+
+#[derive(Debug)]
+struct Record {
+    /// 1-based line of the record's header.
+    line: usize,
+    kind: Kind,
+    sql: String,
+    expected: Vec<String>,
+}
+
+fn parse_records(text: &str) -> Result<Vec<Record>, String> {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let mut records = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let header = lines[i];
+        if header.trim().is_empty() || header.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let line = i + 1;
+        let kind = if header.trim_end() == "statement ok" {
+            Kind::StatementOk
+        } else if let Some(rest) = header.strip_prefix("statement error") {
+            Kind::StatementError(rest.trim().to_string())
+        } else if header.trim_end() == "query" {
+            Kind::Query
+        } else {
+            return Err(format!("line {line}: unknown record header `{header}`"));
+        };
+        i += 1;
+        let mut sql_lines = Vec::new();
+        while i < lines.len() && !lines[i].trim().is_empty() && lines[i] != "----" {
+            sql_lines.push(lines[i]);
+            i += 1;
+        }
+        if sql_lines.is_empty() {
+            return Err(format!("line {line}: record has no SQL"));
+        }
+        let mut expected = Vec::new();
+        if i < lines.len() && lines[i] == "----" {
+            if !matches!(kind, Kind::Query) {
+                return Err(format!("line {}: `----` after a statement", i + 1));
+            }
+            i += 1;
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                expected.push(lines[i].to_string());
+                i += 1;
+            }
+        } else if matches!(kind, Kind::Query) {
+            return Err(format!("line {line}: query without `----`"));
+        }
+        records.push(Record {
+            line,
+            kind,
+            sql: sql_lines.join("\n"),
+            expected,
+        });
+    }
+    Ok(records)
+}
+
+fn format_value(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Text(s) if s.is_empty() => "(empty)".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_rows(rows: &[Vec<Value>]) -> Vec<String> {
+    rows.iter()
+        .map(|row| row.iter().map(format_value).collect::<Vec<_>>().join("|"))
+        .collect()
+}
+
+/// Runs one record; `Err` carries the expected-versus-actual description.
+fn run_record(db: &mut Database, rec: &Record) -> Result<(), String> {
+    let outcome = db.execute(&rec.sql);
+    match &rec.kind {
+        Kind::StatementOk => match outcome {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("expected success\n    actual: {e}")),
+        },
+        Kind::StatementError(sub) => match outcome {
+            Ok(_) => Err(format!(
+                "expected an error containing `{sub}`\n    actual: success"
+            )),
+            Err(e) => {
+                let text = e.to_string();
+                if text.contains(sub.as_str()) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected an error containing `{sub}`\n    actual: {text}"
+                    ))
+                }
+            }
+        },
+        Kind::Query => match outcome {
+            Err(e) => Err(format!("expected rows\n    actual: {e}")),
+            Ok(mut results) => match results.pop() {
+                Some(QueryResult::Rows { rows, .. }) => {
+                    let actual = format_rows(&rows);
+                    if actual == rec.expected {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "rows differ\n    expected: {:?}\n    actual:   {:?}",
+                            rec.expected, actual
+                        ))
+                    }
+                }
+                Some(QueryResult::Affected { rows }) => Err(format!(
+                    "expected rows\n    actual: {rows} rows affected (not a result set)"
+                )),
+                None => Err("expected rows\n    actual: no result".to_string()),
+            },
+        },
+    }
+}
+
+/// Runs a whole file against a fresh database; returns one message per failure.
+fn run_file(path: &Path) -> Vec<String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("{name}: cannot read: {e}")],
+    };
+    let records = match parse_records(&text) {
+        Ok(r) => r,
+        Err(e) => return vec![format!("{name}: {e}")],
+    };
+    // Declared first, so it is dropped last: the database closes before the file goes.
+    let temp = TempDb::new(&name);
+    let mut db = match Database::open(&temp.0) {
+        Ok(db) => db,
+        Err(e) => return vec![format!("{name}: cannot open database: {e}")],
+    };
+    let mut failures = Vec::new();
+    for rec in &records {
+        if let Err(why) = run_record(&mut db, rec) {
+            failures.push(format!(
+                "{name}:{}: {}\n    sql: {}",
+                rec.line,
+                why,
+                rec.sql.replace('\n', "\n         ")
+            ));
+        }
+    }
+    failures
+}
+
+#[test]
+fn slt_files() {
+    let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/slt"));
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "slt"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no .slt files in {}", dir.display());
+
+    let mut failures = Vec::new();
+    for file in &files {
+        failures.extend(run_file(file));
+    }
+    assert!(
+        failures.is_empty(),
+        "{} slt failure(s):\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+fn rows_of(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    match db.execute(sql).unwrap().pop() {
+        Some(QueryResult::Rows { rows, .. }) => rows,
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+#[test]
+fn persistence_across_reopen() {
+    let temp = TempDb::new("persistence");
+    let t = |s: &str| Value::Text(s.to_string());
+
+    let mut db = Database::open(&temp.0).unwrap();
+    db.execute(
+        "CREATE TABLE p (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10), score DOUBLE)",
+    )
+    .unwrap();
+    db.execute("INSERT INTO p (name, score) VALUES ('a', 1.5), ('b', NULL), ('c', 3)")
+        .unwrap();
+    db.execute("UPDATE p SET name = 'bb' WHERE id = 2").unwrap();
+    db.execute("DELETE FROM p WHERE id = 3").unwrap();
+    db.execute("CREATE TABLE gone (x INT)").unwrap();
+    db.execute("DROP TABLE gone").unwrap();
+    db.close().unwrap();
+
+    let mut db = Database::open(&temp.0).unwrap();
+    assert_eq!(
+        rows_of(&mut db, "SELECT * FROM p"),
+        vec![
+            vec![Value::Int(1), t("a"), Value::Double(1.5)],
+            vec![Value::Int(2), t("bb"), Value::Null],
+        ]
+    );
+    assert_eq!(rows_of(&mut db, "SHOW TABLES"), vec![vec![t("p")]]);
+    // The AUTO_INCREMENT counter survives the reopen (3 was used, then deleted).
+    db.execute("INSERT INTO p (name) VALUES ('d')").unwrap();
+    assert_eq!(
+        rows_of(&mut db, "SELECT id, name FROM p WHERE id > 2"),
+        vec![vec![Value::Int(4), t("d")]]
+    );
+    db.close().unwrap();
+
+    // A second reopen sees the row written after the first one.
+    let mut db = Database::open(&temp.0).unwrap();
+    assert_eq!(rows_of(&mut db, "SELECT id FROM p").len(), 3);
+    db.close().unwrap();
+}

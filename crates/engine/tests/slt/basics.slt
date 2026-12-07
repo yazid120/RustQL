@@ -1,0 +1,291 @@
+# Every statement form, end to end: CREATE, INSERT, SELECT, UPDATE, DELETE, DROP.
+
+statement ok
+CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(20), age INT)
+
+# Rows come back in primary-key order, whatever the insert order.
+statement ok
+INSERT INTO users VALUES (3, 'carol', 41), (1, 'alice', 30), (2, 'bob', NULL)
+
+query
+SELECT * FROM users
+----
+1|alice|30
+2|bob|NULL
+3|carol|41
+
+query
+SELECT name, age FROM users WHERE id >= 2
+----
+bob|NULL
+carol|41
+
+query
+SELECT id, age + 1 AS next_age FROM users
+----
+1|31
+2|NULL
+3|42
+
+# Qualified names, qualified wildcard, case-insensitive names and keywords.
+query
+SELECT users.name FROM users WHERE users.id = 1
+----
+alice
+
+query
+SELECT USERS.* FROM Users WHERE ID = 3
+----
+3|carol|41
+
+query
+select NAME from USERS where Id = 2
+----
+bob
+
+# INSERT with a column list: omitted columns become NULL.
+statement ok
+INSERT INTO users (name, id) VALUES ('dave', 4)
+
+statement ok
+insert into USERS (ID, NAME) values (5, 'eve')
+
+query
+SELECT * FROM users WHERE id > 3
+----
+4|dave|NULL
+5|eve|NULL
+
+# SQL may span lines and contain comments; a trailing semicolon is fine.
+statement ok
+INSERT INTO users
+  VALUES (10, 'x', 1), -- trailing comment
+         (11, 'y', 2) /* block comment */ ;
+
+query
+SELECT id FROM users WHERE id >= 10
+----
+10
+11
+
+statement ok
+DELETE FROM users WHERE id >= 10
+
+# UPDATE: expressions see the old row; several assignments; no WHERE touches all rows.
+statement ok
+UPDATE users SET age = age + 1 WHERE age IS NOT NULL
+
+query
+SELECT id, age FROM users
+----
+1|31
+2|NULL
+3|42
+4|NULL
+5|NULL
+
+statement ok
+UPDATE users SET name = 'Robert', age = 25 WHERE id = 2
+
+query
+SELECT id, name, age FROM users WHERE id = 2
+----
+2|Robert|25
+
+statement ok
+UPDATE users SET age = 0
+
+query
+SELECT age FROM users
+----
+0
+0
+0
+0
+0
+
+# UPDATE of the primary key moves the row.
+statement ok
+UPDATE users SET id = id + 100 WHERE id = 5
+
+query
+SELECT id, name FROM users
+----
+1|alice
+2|Robert
+3|carol
+4|dave
+105|eve
+
+statement ok
+UPDATE users SET id = 0 WHERE id = 105
+
+query
+SELECT id, name FROM users
+----
+0|eve
+1|alice
+2|Robert
+3|carol
+4|dave
+
+# DELETE: with a condition that matches nothing, with one that matches, and without WHERE.
+statement ok
+DELETE FROM users WHERE id = 99
+
+query
+SELECT id FROM users
+----
+0
+1
+2
+3
+4
+
+statement ok
+DELETE FROM users WHERE id % 2 = 0
+
+query
+SELECT id FROM users
+----
+1
+3
+
+statement ok
+DELETE FROM users
+
+query
+SELECT * FROM users
+----
+
+# SELECT without FROM evaluates once.
+query
+SELECT 1, 'two', 3.5, NULL
+----
+1|two|3.5|NULL
+
+query
+SELECT 1 + 1;
+----
+2
+
+# A table without a primary key keeps insertion order (hidden row id).
+statement ok
+CREATE TABLE log (msg VARCHAR(10))
+
+statement ok
+INSERT INTO log VALUES ('b'), ('a'), ('b')
+
+query
+SELECT msg FROM log
+----
+b
+a
+b
+
+statement ok
+UPDATE log SET msg = 'z' WHERE msg = 'a'
+
+statement ok
+DELETE FROM log WHERE msg = 'b'
+
+statement ok
+INSERT INTO log VALUES ('c')
+
+query
+SELECT msg FROM log
+----
+z
+c
+
+# AUTO_INCREMENT: NULL, 0 and omitted use the counter; explicit values move it forward.
+statement ok
+CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(10))
+
+statement ok
+INSERT INTO items (label) VALUES ('a'), ('b')
+
+statement ok
+INSERT INTO items VALUES (NULL, 'c')
+
+statement ok
+INSERT INTO items VALUES (10, 'd')
+
+statement ok
+INSERT INTO items (label) VALUES ('e')
+
+statement ok
+INSERT INTO items VALUES (0, 'f')
+
+statement ok
+INSERT INTO items VALUES (5, 'g')
+
+statement ok
+INSERT INTO items (label) VALUES ('h')
+
+query
+SELECT id, label FROM items
+----
+1|a
+2|b
+3|c
+5|g
+10|d
+11|e
+12|f
+13|h
+
+# Composite primary key: ordered by the columns left to right.
+statement ok
+CREATE TABLE enroll (student INT, course VARCHAR(10), grade INT, PRIMARY KEY (student, course))
+
+statement ok
+INSERT INTO enroll VALUES (2, 'math', 90), (1, 'physics', 80), (1, 'art', 70), (2, 'art', 60)
+
+query
+SELECT * FROM enroll
+----
+1|art|70
+1|physics|80
+2|art|60
+2|math|90
+
+statement error Duplicate entry '1-art' for key 'PRIMARY'
+INSERT INTO enroll VALUES (1, 'art', 1)
+
+statement ok
+UPDATE enroll SET course = 'zzz' WHERE student = 2 AND course = 'art'
+
+query
+SELECT student, course FROM enroll WHERE student = 2
+----
+2|math
+2|zzz
+
+# Backtick-quoted identifiers allow odd names.
+statement ok
+CREATE TABLE `order` (`select` INT PRIMARY KEY, `my col` VARCHAR(5))
+
+statement ok
+INSERT INTO `order` VALUES (1, 'a')
+
+query
+SELECT `my col`, `select` FROM `order`
+----
+a|1
+
+# DROP TABLE, with IF EXISTS and with several names.
+statement ok
+DROP TABLE `order`
+
+statement ok
+DROP TABLE IF EXISTS `order`
+
+statement ok
+DROP TABLE log, items
+
+statement error ERROR 1146: Table 'log' doesn't exist
+SELECT * FROM log
+
+statement error ERROR 1146: Table 'items' doesn't exist
+SELECT * FROM items

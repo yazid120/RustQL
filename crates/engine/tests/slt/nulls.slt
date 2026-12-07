@@ -1,0 +1,249 @@
+# NULL semantics (three-valued logic) in WHERE and in expressions.
+
+statement ok
+CREATE TABLE n (id INT PRIMARY KEY, v INT, s VARCHAR(5))
+
+statement ok
+INSERT INTO n VALUES (1, 10, 'a'), (2, NULL, 'b'), (3, 30, NULL), (4, NULL, NULL), (5, 0, '')
+
+query
+SELECT * FROM n
+----
+1|10|a
+2|NULL|b
+3|30|NULL
+4|NULL|NULL
+5|0|(empty)
+
+# Comparing with NULL is never true, not even NULL = NULL.
+query
+SELECT id FROM n WHERE v = NULL
+----
+
+query
+SELECT id FROM n WHERE v <> NULL
+----
+
+query
+SELECT id FROM n WHERE NULL = NULL
+----
+
+# Rows where the comparison is NULL are dropped by WHERE, and by its negation too.
+query
+SELECT id FROM n WHERE v <> 10
+----
+3
+5
+
+query
+SELECT id FROM n WHERE v > 5
+----
+1
+3
+
+query
+SELECT id FROM n WHERE NOT (v > 5)
+----
+5
+
+query
+SELECT id FROM n WHERE v IS NULL
+----
+2
+4
+
+query
+SELECT id FROM n WHERE v IS NOT NULL
+----
+1
+3
+5
+
+query
+SELECT id FROM n WHERE v <=> NULL
+----
+2
+4
+
+query
+SELECT id FROM n WHERE v <=> 10
+----
+1
+
+query
+SELECT id FROM n WHERE NOT (v <=> 10)
+----
+2
+3
+4
+5
+
+# OR and AND with NULL operands.
+query
+SELECT id FROM n WHERE v = 10 OR v IS NULL
+----
+1
+2
+4
+
+query
+SELECT id FROM n WHERE v = 10 OR v = NULL
+----
+1
+
+query
+SELECT id FROM n WHERE v = 10 AND s IS NULL
+----
+
+query
+SELECT id FROM n WHERE v IS NULL AND s IS NULL
+----
+4
+
+query
+SELECT id FROM n WHERE NOT (v = 10 OR v = NULL)
+----
+
+# A bare column is true when nonzero; NULL and 0 are not true.
+query
+SELECT id FROM n WHERE v
+----
+1
+3
+
+query
+SELECT id FROM n WHERE NOT v
+----
+5
+
+query
+SELECT id FROM n WHERE v IS NOT TRUE
+----
+2
+4
+5
+
+query
+SELECT id FROM n WHERE v IS FALSE
+----
+5
+
+# IN, NOT IN and BETWEEN with NULLs.
+query
+SELECT id FROM n WHERE v IN (10, NULL)
+----
+1
+
+query
+SELECT id FROM n WHERE v NOT IN (10)
+----
+3
+5
+
+query
+SELECT id FROM n WHERE v NOT IN (10, NULL)
+----
+
+query
+SELECT id FROM n WHERE v BETWEEN 0 AND 20
+----
+1
+5
+
+query
+SELECT id FROM n WHERE v NOT BETWEEN 0 AND 20
+----
+3
+
+# LIKE with NULL operands and the empty string.
+query
+SELECT id FROM n WHERE s LIKE 'a%'
+----
+1
+
+query
+SELECT id FROM n WHERE s NOT LIKE 'a%'
+----
+2
+5
+
+query
+SELECT id FROM n WHERE s = ''
+----
+5
+
+query
+SELECT id FROM n WHERE s IS NULL
+----
+3
+4
+
+# Expressions propagate NULL.
+query
+SELECT id, v + 1, v * 0, -v, v = v, v IS NULL FROM n
+----
+1|11|0|-10|1|0
+2|NULL|NULL|NULL|NULL|1
+3|31|0|-30|1|0
+4|NULL|NULL|NULL|NULL|1
+5|1|0|0|1|0
+
+statement ok
+UPDATE n SET v = NULL WHERE id = 1
+
+statement ok
+UPDATE n SET s = 'z' WHERE s IS NULL
+
+query
+SELECT id, v, s FROM n
+----
+1|NULL|a
+2|NULL|b
+3|30|z
+4|NULL|z
+5|0|(empty)
+
+# Assigning NULL needs a nullable column; NULL in a NOT NULL column is an error.
+statement ok
+CREATE TABLE nn (id INT PRIMARY KEY, a INT NOT NULL, b INT)
+
+statement error ERROR 1048: Column 'a' cannot be null
+INSERT INTO nn VALUES (1, NULL, 1)
+
+statement error ERROR 1048: Column 'a' cannot be null
+INSERT INTO nn (id) VALUES (2)
+
+statement error ERROR 1048: Column 'id' cannot be null
+INSERT INTO nn VALUES (NULL, 1, 1)
+
+statement error ERROR 1048: Column 'id' cannot be null
+INSERT INTO nn (a, b) VALUES (1, 1)
+
+statement ok
+INSERT INTO nn VALUES (1, 1, NULL)
+
+statement error ERROR 1048: Column 'a' cannot be null
+UPDATE nn SET a = NULL
+
+statement error ERROR 1048: Column 'id' cannot be null
+UPDATE nn SET id = NULL
+
+statement ok
+UPDATE nn SET b = 5, a = a + 1
+
+query
+SELECT * FROM nn
+----
+1|2|5
+
+# A NULL default and an explicit DEFAULT NULL behave the same.
+statement ok
+CREATE TABLE nd (id INT PRIMARY KEY, x INT DEFAULT NULL, y INT NULL)
+
+statement ok
+INSERT INTO nd (id) VALUES (1)
+
+query
+SELECT * FROM nd
+----
+1|NULL|NULL

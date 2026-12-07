@@ -51,3 +51,32 @@ The integration tests in `crates/storage/tests/btree_props.rs` are seeded random
 **Test status: implemented; test suite pending first run on Linux/WSL.** Milestone 1 was developed on Windows with Smart App Control enabled, so the tests have been compiled, linted and desk-checked but not yet executed.
 
 Note for Windows: with Smart App Control enabled, Windows blocks cargo-built executables, so tests and the bench example compile but will not run. Use Linux or WSL (install `build-essential`) to run them.
+
+## Using the SQL shell
+
+The `rustql` binary (crate `crates/cli`) is an interactive shell for the SQL engine:
+
+```sh
+cargo run -p rustql-cli -- [DB_FILE] [-e "SQL"]
+```
+
+`DB_FILE` defaults to `rustql.db`. With `-e` the given SQL is run and the shell exits; piped input (`rustql db < script.sql`) also works. Statements end with `;` (semicolons inside quotes and comments are ignored) and may span lines. `exit`, `quit` or `\q` leave. The `rustql> ` prompt is printed only when stdin is a terminal. When the shell is interactive, errors are printed to stdout and the session continues; with `-e` or piped input, the first error is printed to stderr and the process exits with code 1. Unknown options print a usage message and exit with code 2.
+
+```
+rustql> CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(10));
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> INSERT INTO t VALUES (1, 'alice'), (2, NULL);
+Query OK, 2 rows affected (0.00 sec)
+
+rustql> SELECT id, name FROM t;
++----+-------+
+| id | name  |
++----+-------+
+|  1 | alice |
+|  2 | NULL  |
++----+-------+
+2 rows in set (0.00 sec)
+```
+
+Note for Windows: on a machine with Smart App Control enabled the `rustql` binary is blocked like the test executables; run it under Linux or WSL.

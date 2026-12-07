@@ -1,0 +1,11 @@
+[package]
+name = "rustql-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "rustql"
+path = "src/main.rs"
+
+[dependencies]
+rustql-engine = { path = "../engine" }

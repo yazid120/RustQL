@@ -1,0 +1,277 @@
+//! The persistent catalog: table definitions stored in one B+tree.
+
+use std::sync::Arc;
+
+use rustql_sql::DataType;
+use rustql_storage::{BTree, BufferPool, PageId};
+
+use crate::encoding::{decode_row, encode_row};
+use crate::error::{Error, Result};
+use crate::value::Value;
+
+const FORMAT_VERSION: u8 = 1;
+
+const FLAG_NULLABLE: u8 = 1;
+const FLAG_AUTO_INC: u8 = 2;
+const FLAG_DEFAULT: u8 = 4;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Column {
+    pub name: String,
+    pub ty: DataType,
+    pub nullable: bool,
+    pub default: Option<Value>,
+    pub auto_increment: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableDef {
+    /// Lowercased.
+    pub name: String,
+    pub columns: Vec<Column>,
+    /// Indexes into `columns`, in key order. Empty means a hidden row id.
+    pub primary_key: Vec<usize>,
+    pub tree_meta: PageId,
+    pub next_auto_inc: u64,
+    pub next_row_id: u64,
+}
+
+fn corrupt(msg: &str) -> Error {
+    Error::Storage(rustql_storage::Error::Corrupt(format!(
+        "catalog entry: {msg}"
+    )))
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn put_type(out: &mut Vec<u8>, ty: &DataType) {
+    match ty {
+        DataType::TinyInt => out.push(0),
+        DataType::Boolean => out.push(1),
+        DataType::Int => out.push(2),
+        DataType::BigInt => out.push(3),
+        DataType::Double => out.push(4),
+        DataType::Varchar(n) => {
+            out.push(5);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        DataType::Text => out.push(6),
+        DataType::Date => out.push(7),
+        DataType::DateTime => out.push(8),
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.bytes.len() < n {
+            return Err(corrupt("truncated"));
+        }
+        let (head, tail) = self.bytes.split_at(n);
+        self.bytes = tail;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        <[u8; N]>::try_from(self.take(N)?).map_err(|_| corrupt("truncated"))
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(u8::from_le_bytes(self.array::<1>()?))
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.array::<2>()?))
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array::<4>()?))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array::<8>()?))
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+
+    fn string(&mut self) -> Result<String> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| corrupt("invalid UTF-8"))
+    }
+
+    fn data_type(&mut self) -> Result<DataType> {
+        Ok(match self.u8()? {
+            0 => DataType::TinyInt,
+            1 => DataType::Boolean,
+            2 => DataType::Int,
+            3 => DataType::BigInt,
+            4 => DataType::Double,
+            5 => DataType::Varchar(self.u32()?),
+            6 => DataType::Text,
+            7 => DataType::Date,
+            8 => DataType::DateTime,
+            _ => return Err(corrupt("unknown column type")),
+        })
+    }
+}
+
+impl TableDef {
+    /// Layout: version byte, name, u16 column count, per column (name, type,
+    /// flags, optional default as a length-prefixed one-value row), u16 key
+    /// count and u16 indexes, then tree meta page, next auto-increment value
+    /// and next row id (u64 LE). Strings are u32 length-prefixed.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![FORMAT_VERSION];
+        put_str(&mut out, &self.name);
+        out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
+        for c in &self.columns {
+            put_str(&mut out, &c.name);
+            put_type(&mut out, &c.ty);
+            let mut flags = 0;
+            if c.nullable {
+                flags |= FLAG_NULLABLE;
+            }
+            if c.auto_increment {
+                flags |= FLAG_AUTO_INC;
+            }
+            if c.default.is_some() {
+                flags |= FLAG_DEFAULT;
+            }
+            out.push(flags);
+            if let Some(d) = &c.default {
+                let row = encode_row(std::slice::from_ref(d));
+                out.extend_from_slice(&(row.len() as u32).to_le_bytes());
+                out.extend_from_slice(&row);
+            }
+        }
+        out.extend_from_slice(&(self.primary_key.len() as u16).to_le_bytes());
+        for &i in &self.primary_key {
+            out.extend_from_slice(&(i as u16).to_le_bytes());
+        }
+        out.extend_from_slice(&self.tree_meta.0.to_le_bytes());
+        out.extend_from_slice(&self.next_auto_inc.to_le_bytes());
+        out.extend_from_slice(&self.next_row_id.to_le_bytes());
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> Result<TableDef> {
+        let mut r = Reader { bytes: b };
+        if r.u8()? != FORMAT_VERSION {
+            return Err(corrupt("unsupported format version"));
+        }
+        let name = r.string()?;
+        let ncols = usize::from(r.u16()?);
+        let mut columns = Vec::new();
+        for _ in 0..ncols {
+            let cname = r.string()?;
+            let ty = r.data_type()?;
+            let flags = r.u8()?;
+            let default = if flags & FLAG_DEFAULT != 0 {
+                let row = r.bytes()?;
+                let mut vals = decode_row(row, std::slice::from_ref(&ty))?;
+                match (vals.pop(), vals.is_empty()) {
+                    (Some(v), true) => Some(v),
+                    _ => return Err(corrupt("bad default value")),
+                }
+            } else {
+                None
+            };
+            columns.push(Column {
+                name: cname,
+                ty,
+                nullable: flags & FLAG_NULLABLE != 0,
+                default,
+                auto_increment: flags & FLAG_AUTO_INC != 0,
+            });
+        }
+        let nkeys = usize::from(r.u16()?);
+        let mut primary_key = Vec::new();
+        for _ in 0..nkeys {
+            let i = usize::from(r.u16()?);
+            if i >= columns.len() {
+                return Err(corrupt("primary key column out of range"));
+            }
+            primary_key.push(i);
+        }
+        let tree_meta = PageId(r.u64()?);
+        let next_auto_inc = r.u64()?;
+        let next_row_id = r.u64()?;
+        if !r.bytes.is_empty() {
+            return Err(corrupt("trailing bytes"));
+        }
+        Ok(TableDef {
+            name,
+            columns,
+            primary_key,
+            tree_meta,
+            next_auto_inc,
+            next_row_id,
+        })
+    }
+
+    /// Index of the column called `name`, ASCII case-insensitively.
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Table definitions keyed by lowercased table name.
+pub struct Catalog {
+    tree: BTree,
+}
+
+impl Catalog {
+    pub fn create(pool: Arc<BufferPool>) -> Result<Catalog> {
+        Ok(Catalog {
+            tree: BTree::create(pool)?,
+        })
+    }
+
+    pub fn open(pool: Arc<BufferPool>, meta: PageId) -> Result<Catalog> {
+        Ok(Catalog {
+            tree: BTree::open(pool, meta)?,
+        })
+    }
+
+    pub fn meta_page(&self) -> PageId {
+        self.tree.meta_page()
+    }
+
+    pub fn get(&self, name: &str) -> Result<Option<TableDef>> {
+        match self.tree.get(name.to_ascii_lowercase().as_bytes())? {
+            Some(bytes) => Ok(Some(TableDef::decode(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn put(&mut self, def: &TableDef) -> Result<()> {
+        self.tree
+            .insert(def.name.to_ascii_lowercase().as_bytes(), &def.encode())?;
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<()> {
+        self.tree.delete(name.to_ascii_lowercase().as_bytes())?;
+        Ok(())
+    }
+
+    /// Lowercased table names in sorted order.
+    pub fn list(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in self.tree.iter()? {
+            let (key, _) = entry?;
+            names.push(String::from_utf8(key).map_err(|_| corrupt("table name is not UTF-8"))?);
+        }
+        Ok(names)
+    }
+}

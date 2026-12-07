@@ -1,0 +1,52 @@
+use std::fmt;
+
+/// An engine error, worded after MySQL's `ERROR <code>: <message>`.
+#[derive(Debug)]
+pub enum Error {
+    Storage(rustql_storage::Error),
+    Parse(rustql_sql::ParseError),
+    Sql { code: u16, message: String },
+}
+
+impl Error {
+    pub fn sql(code: u16, message: impl Into<String>) -> Error {
+        Error::Sql {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Sql { code, message } => write!(f, "ERROR {code}: {message}"),
+            Error::Parse(e) => write!(f, "ERROR 1064: {e}"),
+            Error::Storage(e) => write!(f, "ERROR 1030: Got error from storage engine: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Storage(e) => Some(e),
+            Error::Parse(e) => Some(e),
+            Error::Sql { .. } => None,
+        }
+    }
+}
+
+impl From<rustql_storage::Error> for Error {
+    fn from(e: rustql_storage::Error) -> Error {
+        Error::Storage(e)
+    }
+}
+
+impl From<rustql_sql::ParseError> for Error {
+    fn from(e: rustql_sql::ParseError) -> Error {
+        Error::Parse(e)
+    }
+}

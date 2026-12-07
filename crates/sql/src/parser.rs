@@ -547,7 +547,10 @@ impl Parser<'_> {
                     };
                 } else if self.accept_kw("IN") {
                     self.expect_punct("(")?;
-                    let list = self.expr_list()?;
+                    self.enter()?;
+                    let list = self.expr_list();
+                    self.depth -= 1;
+                    let list = list?;
                     self.expect_punct(")")?;
                     left = Expr::InList {
                         expr,
@@ -993,5 +996,7 @@ mod tests {
         let sql = format!("SELECT {}1{}", "(".repeat(500), ")".repeat(500));
         assert!(parse(&sql).is_err());
         assert!(parse(&format!("SELECT {}1", "-".repeat(500))).is_err());
+        let nested_in = format!("SELECT {}1{}", "1 IN (".repeat(500), ")".repeat(500));
+        assert!(parse(&nested_in).is_err());
     }
 }

@@ -1,0 +1,813 @@
+//! DML statements: INSERT, SELECT, UPDATE and DELETE.
+//!
+//! Writes happen in two phases: every row is built and checked first (types,
+//! NOT NULL, row size, duplicate keys), and only then is the tree touched, so a
+//! constraint error changes nothing.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use rustql_sql::{Delete, Expr, Insert, Select, SelectItem, Update};
+use rustql_storage::BTree;
+
+use crate::catalog::TableDef;
+use crate::database::{Database, QueryResult};
+use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
+use crate::error::{Error, Result};
+use crate::eval::{Scope, check_columns, eval, is_true};
+use crate::types::coerce;
+use crate::value::Value;
+
+/// The B+tree's limit on key length plus value length.
+const MAX_ENTRY: usize = 4000;
+/// The B+tree's key length limit.
+const MAX_KEY: usize = 1024;
+/// Hidden row ids are stored in 6 bytes.
+const ROW_ID_LIMIT: u64 = 1 << 48;
+
+const FIELD_LIST: &str = "field list";
+const WHERE_CLAUSE: &str = "where clause";
+
+fn unknown_column(name: &str, clause: &str) -> Error {
+    Error::sql(1054, format!("Unknown column '{name}' in '{clause}'"))
+}
+
+fn cannot_be_null(column: &str) -> Error {
+    Error::sql(1048, format!("Column '{column}' cannot be null"))
+}
+
+fn row_too_large() -> Error {
+    Error::sql(
+        1118,
+        format!(
+            "Row size too large. The maximum row size for the used table type is {MAX_ENTRY} bytes"
+        ),
+    )
+}
+
+fn out_of_range(column: &str, row: usize) -> Error {
+    Error::sql(
+        1264,
+        format!("Out of range value for column '{column}' at row {row}"),
+    )
+}
+
+/// ERROR 1062 naming the row's primary-key values joined with `-`.
+fn duplicate(def: &TableDef, row: &[Value]) -> Error {
+    let entry = def
+        .primary_key
+        .iter()
+        .map(|&i| row.get(i).map(Value::to_string).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("-");
+    Error::sql(1062, format!("Duplicate entry '{entry}' for key 'PRIMARY'"))
+}
+
+fn table_scope(def: &TableDef) -> Scope {
+    Scope {
+        table: Some(def.name.clone()),
+        columns: def.columns.iter().map(|c| c.name.clone()).collect(),
+    }
+}
+
+fn empty_scope() -> Scope {
+    Scope {
+        table: None,
+        columns: Vec::new(),
+    }
+}
+
+/// The clustered key of a row in a table with a primary key.
+fn pk_key(def: &TableDef, row: &[Value]) -> Vec<u8> {
+    let values: Vec<Value> = def
+        .primary_key
+        .iter()
+        .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
+        .collect();
+    encode_key(&values)
+}
+
+/// Encodes `row` and checks that it fits in one B+tree entry under `key`.
+/// CREATE TABLE already bounds key length; the key check is defense in depth.
+fn encode_checked(key: &[u8], row: &[Value]) -> Result<Vec<u8>> {
+    if key.len() > MAX_KEY {
+        return Err(Error::sql(
+            1071,
+            format!("Specified key was too long; max key length is {MAX_KEY} bytes"),
+        ));
+    }
+    let bytes = encode_row(row);
+    if key.len() + bytes.len() > MAX_ENTRY {
+        return Err(row_too_large());
+    }
+    Ok(bytes)
+}
+
+/// Rows (key and decoded values) for which `selection` is TRUE, in key order.
+fn matching(
+    tree: &BTree,
+    def: &TableDef,
+    scope: &Scope,
+    selection: Option<&Expr>,
+) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+    let mut out = Vec::new();
+    for entry in tree.iter()? {
+        let (key, bytes) = entry?;
+        let row = decode_row(&bytes, &types)?;
+        let keep = match selection {
+            Some(cond) => is_true(&eval(cond, scope, &row)?),
+            None => true,
+        };
+        if keep {
+            out.push((key, row));
+        }
+    }
+    Ok(out)
+}
+
+/// One output column of a SELECT over a table.
+enum Proj<'a> {
+    Column(usize),
+    Expr(&'a Expr),
+}
+
+impl Database {
+    fn tree(&self, def: &TableDef) -> Result<BTree> {
+        Ok(BTree::open(Arc::clone(&self.pool), def.tree_meta)?)
+    }
+
+    pub(crate) fn insert(&mut self, ins: &Insert) -> Result<QueryResult> {
+        let mut def = self.lookup(&ins.table)?;
+        let targets: Vec<usize> = match &ins.columns {
+            None => (0..def.columns.len()).collect(),
+            Some(names) => {
+                let mut targets = Vec::with_capacity(names.len());
+                for name in names {
+                    let i = def
+                        .column_index(name)
+                        .ok_or_else(|| unknown_column(name, FIELD_LIST))?;
+                    if targets.contains(&i) {
+                        return Err(Error::sql(1110, format!("Column '{name}' specified twice")));
+                    }
+                    targets.push(i);
+                }
+                targets
+            }
+        };
+        let auto = def.columns.iter().position(|c| c.auto_increment);
+        let (start_auto, start_row_id) = (def.next_auto_inc, def.next_row_id);
+        let scope = empty_scope();
+        let mut tree = self.tree(&def)?;
+
+        // Phase 1: build and check every row.
+        let mut prepared: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ins.rows.len());
+        let mut batch_keys: HashSet<Vec<u8>> = HashSet::new();
+        for (r, exprs) in ins.rows.iter().enumerate() {
+            let rownum = r + 1;
+            if exprs.len() != targets.len() {
+                return Err(Error::sql(
+                    1136,
+                    format!("Column count doesn't match value count at row {rownum}"),
+                ));
+            }
+            let mut row: Vec<Value> = def
+                .columns
+                .iter()
+                .map(|c| c.default.clone().unwrap_or(Value::Null))
+                .collect();
+            for (expr, &i) in exprs.iter().zip(&targets) {
+                let v = eval(expr, &scope, &[])?;
+                if let (Some(slot), Some(col)) = (row.get_mut(i), def.columns.get(i)) {
+                    *slot = coerce(v, &col.ty, &col.name, rownum)?;
+                }
+            }
+            if let Some(a) = auto
+                && let (Some(slot), Some(col)) = (row.get_mut(a), def.columns.get(a))
+            {
+                match slot {
+                    Value::Null | Value::Int(0) => {
+                        let n = i64::try_from(def.next_auto_inc)
+                            .map_err(|_| out_of_range(&col.name, rownum))?;
+                        *slot = coerce(Value::Int(n), &col.ty, &col.name, rownum)?;
+                        def.next_auto_inc = def.next_auto_inc.saturating_add(1);
+                    }
+                    Value::Int(v) if *v > 0 => {
+                        let next = (*v as u64) + 1;
+                        def.next_auto_inc = def.next_auto_inc.max(next);
+                    }
+                    _ => {}
+                }
+            }
+            for (v, col) in row.iter().zip(&def.columns) {
+                if *v == Value::Null && !col.nullable {
+                    return Err(cannot_be_null(&col.name));
+                }
+            }
+            let key = if def.primary_key.is_empty() {
+                if def.next_row_id >= ROW_ID_LIMIT {
+                    return Err(Error::sql(
+                        1467,
+                        "Failed to read auto-increment value from storage engine",
+                    ));
+                }
+                let key = row_id_key(def.next_row_id);
+                def.next_row_id += 1;
+                key
+            } else {
+                pk_key(&def, &row)
+            };
+            let bytes = encode_checked(&key, &row)?;
+            if !def.primary_key.is_empty()
+                && (batch_keys.contains(&key) || tree.get(&key)?.is_some())
+            {
+                return Err(duplicate(&def, &row));
+            }
+            batch_keys.insert(key.clone());
+            prepared.push((key, bytes));
+        }
+
+        // Phase 2: write.
+        for (key, bytes) in &prepared {
+            tree.insert(key, bytes)?;
+        }
+        if def.next_auto_inc != start_auto || def.next_row_id != start_row_id {
+            self.catalog.put(&def)?;
+        }
+        Ok(QueryResult::Affected {
+            rows: prepared.len() as u64,
+        })
+    }
+
+    pub(crate) fn select(&self, sel: &Select) -> Result<QueryResult> {
+        let Some(table) = &sel.from else {
+            return select_without_from(sel);
+        };
+        let def = self.lookup(table)?;
+        let scope = table_scope(&def);
+        let mut columns = Vec::new();
+        let mut projs = Vec::new();
+        for item in &sel.items {
+            match item {
+                SelectItem::Wildcard { table } => {
+                    if let Some(t) = table
+                        && !t.eq_ignore_ascii_case(&def.name)
+                    {
+                        return Err(Error::sql(1051, format!("Unknown table '{t}'")));
+                    }
+                    for (i, c) in def.columns.iter().enumerate() {
+                        columns.push(c.name.clone());
+                        projs.push(Proj::Column(i));
+                    }
+                }
+                SelectItem::Expr { expr, alias, text } => {
+                    check_columns(expr, &scope, FIELD_LIST)?;
+                    columns.push(alias.clone().unwrap_or_else(|| text.clone()));
+                    projs.push(Proj::Expr(expr));
+                }
+            }
+        }
+        if let Some(cond) = &sel.selection {
+            check_columns(cond, &scope, WHERE_CLAUSE)?;
+        }
+        let tree = self.tree(&def)?;
+        let mut rows = Vec::new();
+        for (_, row) in matching(&tree, &def, &scope, sel.selection.as_ref())? {
+            let mut out = Vec::with_capacity(projs.len());
+            for p in &projs {
+                out.push(match p {
+                    Proj::Column(i) => row.get(*i).cloned().unwrap_or(Value::Null),
+                    Proj::Expr(expr) => eval(expr, &scope, &row)?,
+                });
+            }
+            rows.push(out);
+        }
+        Ok(QueryResult::Rows { columns, rows })
+    }
+
+    pub(crate) fn update(&mut self, upd: &Update) -> Result<QueryResult> {
+        let def = self.lookup(&upd.table)?;
+        let scope = table_scope(&def);
+        let mut sets = Vec::with_capacity(upd.assignments.len());
+        for (name, expr) in &upd.assignments {
+            let i = def
+                .column_index(name)
+                .ok_or_else(|| unknown_column(name, FIELD_LIST))?;
+            check_columns(expr, &scope, FIELD_LIST)?;
+            sets.push((i, expr));
+        }
+        if let Some(cond) = &upd.selection {
+            check_columns(cond, &scope, WHERE_CLAUSE)?;
+        }
+        let mut tree = self.tree(&def)?;
+
+        // Phase 1: compute every changed row; expressions see the old row.
+        // Each change is (old key, new key, encoded new row, new row).
+        let mut changes = Vec::new();
+        let matches = matching(&tree, &def, &scope, upd.selection.as_ref())?;
+        for (r, (key, old)) in matches.into_iter().enumerate() {
+            let rownum = r + 1;
+            let mut new = old.clone();
+            for &(i, expr) in &sets {
+                let v = eval(expr, &scope, &old)?;
+                if let (Some(slot), Some(col)) = (new.get_mut(i), def.columns.get(i)) {
+                    let v = coerce(v, &col.ty, &col.name, rownum)?;
+                    if v == Value::Null && !col.nullable {
+                        return Err(cannot_be_null(&col.name));
+                    }
+                    *slot = v;
+                }
+            }
+            if new == old {
+                continue;
+            }
+            let new_key = if def.primary_key.is_empty() {
+                key.clone()
+            } else {
+                pk_key(&def, &new)
+            };
+            let bytes = encode_checked(&new_key, &new)?;
+            changes.push((key, new_key, bytes, new));
+        }
+
+        // Validate new keys before writing anything.
+        let removed: HashSet<&[u8]> = changes.iter().map(|c| c.0.as_slice()).collect();
+        let mut seen: HashSet<&[u8]> = HashSet::new();
+        for (old_key, new_key, _, new) in &changes {
+            if !seen.insert(new_key.as_slice()) {
+                return Err(duplicate(&def, new));
+            }
+            if new_key != old_key
+                && !removed.contains(new_key.as_slice())
+                && tree.get(new_key)?.is_some()
+            {
+                return Err(duplicate(&def, new));
+            }
+        }
+
+        // Phase 2: remove moved rows' old keys, then write every new row.
+        for (old_key, new_key, _, _) in &changes {
+            if new_key != old_key {
+                tree.delete(old_key)?;
+            }
+        }
+        for (_, new_key, bytes, _) in &changes {
+            tree.insert(new_key, bytes)?;
+        }
+        Ok(QueryResult::Affected {
+            rows: changes.len() as u64,
+        })
+    }
+
+    pub(crate) fn delete(&mut self, del: &Delete) -> Result<QueryResult> {
+        let def = self.lookup(&del.table)?;
+        let scope = table_scope(&def);
+        if let Some(cond) = &del.selection {
+            check_columns(cond, &scope, WHERE_CLAUSE)?;
+        }
+        let mut tree = self.tree(&def)?;
+        let keys: Vec<Vec<u8>> = matching(&tree, &def, &scope, del.selection.as_ref())?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        for key in &keys {
+            tree.delete(key)?;
+        }
+        Ok(QueryResult::Affected {
+            rows: keys.len() as u64,
+        })
+    }
+}
+
+/// SELECT without FROM: the items are evaluated once against an empty row.
+fn select_without_from(sel: &Select) -> Result<QueryResult> {
+    let scope = empty_scope();
+    let mut columns = Vec::with_capacity(sel.items.len());
+    let mut exprs = Vec::with_capacity(sel.items.len());
+    for item in &sel.items {
+        match item {
+            SelectItem::Wildcard { .. } => return Err(Error::sql(1096, "No tables used")),
+            SelectItem::Expr { expr, alias, text } => {
+                check_columns(expr, &scope, FIELD_LIST)?;
+                columns.push(alias.clone().unwrap_or_else(|| text.clone()));
+                exprs.push(expr);
+            }
+        }
+    }
+    if let Some(cond) = &sel.selection {
+        check_columns(cond, &scope, WHERE_CLAUSE)?;
+        if !is_true(&eval(cond, &scope, &[])?) {
+            return Ok(QueryResult::Rows {
+                columns,
+                rows: Vec::new(),
+            });
+        }
+    }
+    let mut row = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        row.push(eval(expr, &scope, &[])?);
+    }
+    Ok(QueryResult::Rows {
+        columns,
+        rows: vec![row],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_checked;
+    use crate::database::{Database, QueryResult};
+    use crate::test_util::tmp;
+    use crate::value::Value;
+
+    #[test]
+    fn key_too_long_rejected_before_write() {
+        let row = [Value::Int(1)];
+        // A 1024-byte key with a small row fits the B+tree.
+        assert!(encode_checked(&[0u8; 1024], &row).is_ok());
+        assert_eq!(
+            encode_checked(&[0u8; 1025], &row).unwrap_err().to_string(),
+            "ERROR 1071: Specified key was too long; max key length is 1024 bytes"
+        );
+    }
+
+    fn t(s: &str) -> Value {
+        Value::Text(s.to_string())
+    }
+
+    fn i(n: i64) -> Value {
+        Value::Int(n)
+    }
+
+    fn one(db: &mut Database, sql: &str) -> QueryResult {
+        let mut r = db.execute(sql).unwrap();
+        assert_eq!(r.len(), 1);
+        r.pop().unwrap()
+    }
+
+    fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+        match one(db, sql) {
+            QueryResult::Rows { rows, .. } => rows,
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    fn affected(db: &mut Database, sql: &str) -> u64 {
+        match one(db, sql) {
+            QueryResult::Affected { rows } => rows,
+            other => panic!("expected affected, got {other:?}"),
+        }
+    }
+
+    fn err(db: &mut Database, sql: &str) -> String {
+        db.execute(sql).unwrap_err().to_string()
+    }
+
+    fn ids(db: &mut Database, sql: &str) -> Vec<Value> {
+        rows(db, sql).into_iter().map(|r| r[0].clone()).collect()
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn insert_select_roundtrip() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(10), score DOUBLE)")
+            .unwrap();
+        assert_eq!(
+            affected(
+                &mut db,
+                "INSERT INTO t VALUES (2, 'b', 1.5), (1, 'a', NULL)"
+            ),
+            2
+        );
+        let all = vec![
+            vec![i(1), t("a"), Value::Null],
+            vec![i(2), t("b"), Value::Double(1.5)],
+        ];
+        assert_eq!(
+            one(&mut db, "SELECT * FROM t"),
+            QueryResult::Rows {
+                columns: names(&["id", "name", "score"]),
+                rows: all.clone(),
+            }
+        );
+        assert_eq!(rows(&mut db, "SELECT T.* FROM t"), all);
+        assert_eq!(
+            one(&mut db, "SELECT name, id * 2 AS d FROM T"),
+            QueryResult::Rows {
+                columns: names(&["name", "d"]),
+                rows: vec![vec![t("a"), i(2)], vec![t("b"), i(4)]],
+            }
+        );
+        assert_eq!(
+            err(&mut db, "SELECT x FROM t"),
+            "ERROR 1054: Unknown column 'x' in 'field list'"
+        );
+        assert_eq!(
+            err(&mut db, "SELECT * FROM t WHERE y = 1"),
+            "ERROR 1054: Unknown column 'y' in 'where clause'"
+        );
+        assert_eq!(
+            err(&mut db, "SELECT u.* FROM t"),
+            "ERROR 1051: Unknown table 'u'"
+        );
+        assert_eq!(
+            err(&mut db, "SELECT * FROM nope"),
+            "ERROR 1146: Table 'nope' doesn't exist"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO t VALUES (1, 'z', 0)"),
+            "ERROR 1062: Duplicate entry '1' for key 'PRIMARY'"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO t VALUES (5, 'x', 0), (5, 'y', 0)"),
+            "ERROR 1062: Duplicate entry '5' for key 'PRIMARY'"
+        );
+        assert_eq!(rows(&mut db, "SELECT * FROM t"), all);
+
+        // Composite keys name every key value.
+        db.execute("CREATE TABLE c (a INT, b VARCHAR(5), PRIMARY KEY (a, b))")
+            .unwrap();
+        db.execute("INSERT INTO c VALUES (1, 'a')").unwrap();
+        assert_eq!(
+            err(&mut db, "INSERT INTO c VALUES (1, 'a')"),
+            "ERROR 1062: Duplicate entry '1-a' for key 'PRIMARY'"
+        );
+    }
+
+    #[test]
+    fn select_without_from() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(
+            one(&mut db, "SELECT 1+1, 'a'"),
+            QueryResult::Rows {
+                columns: names(&["1+1", "'a'"]),
+                rows: vec![vec![i(2), t("a")]],
+            }
+        );
+        assert_eq!(err(&mut db, "SELECT *"), "ERROR 1096: No tables used");
+        assert_eq!(
+            err(&mut db, "SELECT x"),
+            "ERROR 1054: Unknown column 'x' in 'field list'"
+        );
+    }
+
+    #[test]
+    fn auto_increment() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO a (v) VALUES ('x')").unwrap();
+        db.execute("INSERT INTO a VALUES (NULL, 'y')").unwrap();
+        assert_eq!(ids(&mut db, "SELECT id FROM a"), vec![i(1), i(2)]);
+        db.execute("INSERT INTO a VALUES (10, 'z')").unwrap();
+        db.close().unwrap();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("INSERT INTO a (v) VALUES ('w')").unwrap();
+        db.execute("INSERT INTO a VALUES (0, 'q')").unwrap();
+        // An explicit value below the counter does not move it.
+        db.execute("INSERT INTO a VALUES (5, 'r')").unwrap();
+        db.execute("INSERT INTO a (v) VALUES ('s')").unwrap();
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM a"),
+            vec![i(1), i(2), i(5), i(10), i(11), i(12), i(13)]
+        );
+        // A failed statement does not consume counter values.
+        assert!(
+            db.execute("INSERT INTO a VALUES (NULL, 'k'), (1, 'dup')")
+                .is_err()
+        );
+        db.execute("INSERT INTO a (v) VALUES ('m')").unwrap();
+        assert_eq!(
+            rows(&mut db, "SELECT id FROM a WHERE v = 'm'"),
+            vec![vec![i(14)]]
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn hidden_row_id_table() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE h (x INT, y TEXT)").unwrap();
+        assert_eq!(
+            affected(&mut db, "INSERT INTO h VALUES (3, 'c'), (1, 'a'), (3, 'c')"),
+            3
+        );
+        assert_eq!(
+            rows(&mut db, "SELECT * FROM h"),
+            vec![vec![i(3), t("c")], vec![i(1), t("a")], vec![i(3), t("c")]]
+        );
+        // UPDATE keeps each row's key, so the order is unchanged.
+        assert_eq!(affected(&mut db, "UPDATE h SET y = 'z' WHERE x = 1"), 1);
+        db.close().unwrap();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("INSERT INTO h VALUES (0, 'd')").unwrap();
+        assert_eq!(
+            rows(&mut db, "SELECT * FROM h"),
+            vec![
+                vec![i(3), t("c")],
+                vec![i(1), t("z")],
+                vec![i(3), t("c")],
+                vec![i(0), t("d")]
+            ]
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn where_filters() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10), (2, NULL), (3, 30), (4, 40), (5, 50)")
+            .unwrap();
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t WHERE id > 2 AND id <> 4"),
+            vec![i(3), i(5)]
+        );
+        assert!(rows(&mut db, "SELECT id FROM t WHERE v = NULL").is_empty());
+        assert_eq!(ids(&mut db, "SELECT id FROM t WHERE v IS NULL"), vec![i(2)]);
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t WHERE v BETWEEN 20 AND 40"),
+            vec![i(3), i(4)]
+        );
+    }
+
+    #[test]
+    fn update_changes_pk() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+            .unwrap();
+        assert_eq!(affected(&mut db, "UPDATE t SET id = id + 10"), 3);
+        assert_eq!(
+            rows(&mut db, "SELECT * FROM t"),
+            vec![vec![i(11), i(10)], vec![i(12), i(20)], vec![i(13), i(30)]]
+        );
+        // Keys that collide only with keys being moved away are fine.
+        assert_eq!(affected(&mut db, "UPDATE t SET id = id + 1"), 3);
+        assert_eq!(ids(&mut db, "SELECT id FROM t"), vec![i(12), i(13), i(14)]);
+        // A moved row may take a key another changed row is vacating.
+        assert_eq!(affected(&mut db, "UPDATE t SET id = id - 1, v = v + 1"), 3);
+        assert_eq!(
+            rows(&mut db, "SELECT * FROM t"),
+            vec![vec![i(11), i(11)], vec![i(12), i(21)], vec![i(13), i(31)]]
+        );
+    }
+
+    #[test]
+    fn update_pk_conflict_changes_nothing() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+            .unwrap();
+        let before = rows(&mut db, "SELECT * FROM t");
+        assert_eq!(
+            err(&mut db, "UPDATE t SET id = 2, v = 0 WHERE id = 1"),
+            "ERROR 1062: Duplicate entry '2' for key 'PRIMARY'"
+        );
+        assert_eq!(
+            err(&mut db, "UPDATE t SET id = 5, v = 0"),
+            "ERROR 1062: Duplicate entry '5' for key 'PRIMARY'"
+        );
+        // Key 3 belongs to a row that is not changing.
+        assert_eq!(
+            err(&mut db, "UPDATE t SET id = 3 WHERE id = 1"),
+            "ERROR 1062: Duplicate entry '3' for key 'PRIMARY'"
+        );
+        assert_eq!(rows(&mut db, "SELECT * FROM t"), before);
+    }
+
+    #[test]
+    fn update_counts_changed_rows_only() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 10)")
+            .unwrap();
+        assert_eq!(affected(&mut db, "UPDATE t SET v = 10"), 1);
+        assert_eq!(affected(&mut db, "UPDATE t SET v = v WHERE id = 1"), 0);
+        assert_eq!(affected(&mut db, "UPDATE t SET v = 7 WHERE id >= 2"), 2);
+        assert_eq!(
+            rows(&mut db, "SELECT v FROM t"),
+            vec![vec![i(10)], vec![i(7)], vec![i(7)]]
+        );
+        assert_eq!(
+            err(&mut db, "UPDATE t SET zz = 1"),
+            "ERROR 1054: Unknown column 'zz' in 'field list'"
+        );
+        assert_eq!(
+            err(&mut db, "UPDATE t SET v = 1 WHERE zz = 1"),
+            "ERROR 1054: Unknown column 'zz' in 'where clause'"
+        );
+    }
+
+    #[test]
+    fn delete_where() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO t VALUES (1), (2), (3), (4)")
+            .unwrap();
+        assert_eq!(
+            err(&mut db, "DELETE FROM t WHERE nope = 1"),
+            "ERROR 1054: Unknown column 'nope' in 'where clause'"
+        );
+        assert_eq!(affected(&mut db, "DELETE FROM t WHERE id % 2 = 0"), 2);
+        assert_eq!(ids(&mut db, "SELECT id FROM t"), vec![i(1), i(3)]);
+        assert_eq!(affected(&mut db, "DELETE FROM t"), 2);
+        assert!(rows(&mut db, "SELECT * FROM t").is_empty());
+    }
+
+    #[test]
+    fn not_null_and_defaults() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(5) NOT NULL DEFAULT 'dflt', \
+             b INT DEFAULT 7, c INT, d INT NOT NULL)",
+        )
+        .unwrap();
+        db.execute("INSERT INTO n (id, d) VALUES (1, 0)").unwrap();
+        assert_eq!(
+            rows(&mut db, "SELECT * FROM n"),
+            vec![vec![i(1), t("dflt"), i(7), Value::Null, i(0)]]
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO n (id) VALUES (2)"),
+            "ERROR 1048: Column 'd' cannot be null"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO n (id, a, d) VALUES (3, NULL, 1)"),
+            "ERROR 1048: Column 'a' cannot be null"
+        );
+        assert_eq!(
+            err(&mut db, "UPDATE n SET a = NULL"),
+            "ERROR 1048: Column 'a' cannot be null"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO n (id, zz) VALUES (4, 1)"),
+            "ERROR 1054: Unknown column 'zz' in 'field list'"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO n (id, d) VALUES (5, id)"),
+            "ERROR 1054: Unknown column 'id' in 'field list'"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO n (id, d, D) VALUES (6, 1, 2)"),
+            "ERROR 1110: Column 'D' specified twice"
+        );
+        assert_eq!(rows(&mut db, "SELECT id FROM n"), vec![vec![i(1)]]);
+    }
+
+    #[test]
+    fn column_count_mismatch() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE c (a INT, b INT)").unwrap();
+        assert_eq!(
+            err(&mut db, "INSERT INTO c VALUES (1)"),
+            "ERROR 1136: Column count doesn't match value count at row 1"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO c (a) VALUES (1), (2, 3)"),
+            "ERROR 1136: Column count doesn't match value count at row 2"
+        );
+        assert!(rows(&mut db, "SELECT * FROM c").is_empty());
+    }
+
+    #[test]
+    fn row_too_large() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE r (a TEXT, b TEXT)").unwrap();
+        // Key 6 bytes + row (2 count + 1 bitmap + 4 length + n) = n + 13.
+        let fits = "x".repeat(3987);
+        let over = "x".repeat(3988);
+        db.execute(&format!("INSERT INTO r (a) VALUES ('{fits}')"))
+            .unwrap();
+        let e = err(
+            &mut db,
+            &format!("INSERT INTO r (a) VALUES ('ok'), ('{over}')"),
+        );
+        assert_eq!(
+            e,
+            "ERROR 1118: Row size too large. The maximum row size for the used table type is 4000 bytes"
+        );
+        assert_eq!(rows(&mut db, "SELECT * FROM r").len(), 1);
+        assert_eq!(err(&mut db, &format!("UPDATE r SET b = '{over}'")), e);
+    }
+}
