@@ -642,6 +642,20 @@ mod tests {
     }
 
     #[test]
+    fn long_operator_chains() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO t VALUES (1), (250), (500), (501)")
+            .unwrap();
+        let terms: Vec<String> = (1..=500).map(|n| format!("id={n}")).collect();
+        let sql = format!("SELECT id FROM t WHERE {}", terms.join(" OR "));
+        assert_eq!(ids(&mut db, &sql), vec![i(1), i(250), i(500)]);
+        let e = err(&mut db, &format!("SELECT 1{}", "+1".repeat(5000)));
+        assert!(e.starts_with("ERROR 1064: "), "{e}");
+    }
+
+    #[test]
     fn update_changes_pk() {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();

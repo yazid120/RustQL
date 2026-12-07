@@ -14,6 +14,11 @@ const RESERVED: [&str; 31] = [
 /// Maximum nesting of parentheses / prefix operators, to bound recursion.
 const MAX_DEPTH: u32 = 128;
 
+/// Maximum binary and postfix operators (`+`, `AND`, `IS NULL`, `LIKE`, ...)
+/// in one top-level expression. Operator chains build left-leaning trees
+/// that evaluation and drop walk recursively, so their size is bounded.
+const MAX_EXPR_NODES: u32 = 1000;
+
 /// Parses one or more `;`-separated statements. Empty statements are skipped.
 pub fn parse(sql: &str) -> Result<Vec<Statement>, ParseError> {
     let toks = tokenize(sql)?;
@@ -22,6 +27,7 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>, ParseError> {
         toks,
         pos: 0,
         depth: 0,
+        nodes: 0,
     };
     let mut out = Vec::new();
     loop {
@@ -41,6 +47,8 @@ struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     depth: u32,
+    /// Operator nodes built so far in the current top-level expression.
+    nodes: u32,
 }
 
 fn is_reserved(w: &str) -> bool {
@@ -84,6 +92,15 @@ impl Parser<'_> {
     fn enter(&mut self) -> Result<(), ParseError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
+            return Err(self.err());
+        }
+        Ok(())
+    }
+
+    /// Counts one operator node; the error points at the operator token.
+    fn grow(&mut self) -> Result<(), ParseError> {
+        self.nodes += 1;
+        if self.nodes > MAX_EXPR_NODES {
             return Err(self.err());
         }
         Ok(())
@@ -196,7 +213,7 @@ impl Parser<'_> {
 
     fn where_clause(&mut self) -> Result<Option<Expr>, ParseError> {
         if self.accept_kw("WHERE") {
-            self.expr().map(Some)
+            self.root_expr().map(Some)
         } else {
             Ok(None)
         }
@@ -233,7 +250,7 @@ impl Parser<'_> {
             return Ok(SelectItem::Wildcard { table: Some(table) });
         }
         let start = self.toks.get(self.pos).map_or(self.sql.len(), |t| t.offset);
-        let expr = self.expr()?;
+        let expr = self.root_expr()?;
         // Text runs from the first token to the end of the last consumed token.
         let end = self.token_end(self.pos.saturating_sub(1)).max(start);
         let text = self
@@ -264,7 +281,11 @@ impl Parser<'_> {
         let mut rows = Vec::new();
         loop {
             self.expect_punct("(")?;
-            rows.push(self.expr_list()?);
+            let mut row = vec![self.root_expr()?];
+            while self.accept_punct(",") {
+                row.push(self.root_expr()?);
+            }
+            rows.push(row);
             self.expect_punct(")")?;
             if !self.accept_punct(",") {
                 break;
@@ -284,7 +305,7 @@ impl Parser<'_> {
         loop {
             let col = self.ident()?;
             self.expect_punct("=")?;
-            assignments.push((col, self.expr()?));
+            assignments.push((col, self.root_expr()?));
             if !self.accept_punct(",") {
                 break;
             }
@@ -372,6 +393,7 @@ impl Parser<'_> {
             } else if self.accept_kw("NULL") {
                 def.not_null = false;
             } else if self.accept_kw("DEFAULT") {
+                self.nodes = 0;
                 def.default = Some(self.additive()?);
             } else if self.accept_kw("AUTO_INCREMENT") {
                 def.auto_increment = true;
@@ -463,9 +485,17 @@ impl Parser<'_> {
 
     // ---- expressions (lowest to highest precedence) ----
 
+    /// A top-level expression, with its own operator-node budget.
+    fn root_expr(&mut self) -> Result<Expr, ParseError> {
+        self.nodes = 0;
+        self.expr()
+    }
+
     fn expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.and_expr()?;
-        while self.accept_kw("OR") || self.accept_punct("||") {
+        while self.is_kw("OR") || self.is_punct("||") {
+            self.grow()?;
+            self.advance();
             left = bin(BinaryOp::Or, left, self.and_expr()?);
         }
         Ok(left)
@@ -473,7 +503,9 @@ impl Parser<'_> {
 
     fn and_expr(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.not_expr()?;
-        while self.accept_kw("AND") || self.accept_punct("&&") {
+        while self.is_kw("AND") || self.is_punct("&&") {
+            self.grow()?;
+            self.advance();
             left = bin(BinaryOp::And, left, self.not_expr()?);
         }
         Ok(left)
@@ -506,9 +538,12 @@ impl Parser<'_> {
                 _ => None,
             };
             if let Some(op) = op {
+                self.grow()?;
                 self.advance();
                 left = bin(op, left, self.additive()?);
-            } else if self.accept_kw("IS") {
+            } else if self.is_kw("IS") {
+                self.grow()?;
+                self.advance();
                 let negated = self.accept_kw("NOT");
                 let expr = Box::new(left);
                 left = if self.accept_kw("NULL") {
@@ -530,10 +565,15 @@ impl Parser<'_> {
                 };
             } else {
                 // `NOT` is only consumed here when followed by LIKE / IN / BETWEEN.
-                let negated = self.is_kw("NOT")
-                    && (self.is_kw_at(1, "LIKE")
-                        || self.is_kw_at(1, "IN")
-                        || self.is_kw_at(1, "BETWEEN"));
+                let negated = self.is_kw("NOT");
+                let k = usize::from(negated);
+                if !(self.is_kw_at(k, "LIKE")
+                    || self.is_kw_at(k, "IN")
+                    || self.is_kw_at(k, "BETWEEN"))
+                {
+                    return Ok(left);
+                }
+                self.grow()?;
                 if negated {
                     self.advance();
                 }
@@ -568,7 +608,7 @@ impl Parser<'_> {
                         negated,
                     };
                 } else {
-                    return Ok(*expr);
+                    return Err(self.err());
                 }
             }
         }
@@ -584,6 +624,7 @@ impl Parser<'_> {
             } else {
                 return Ok(left);
             };
+            self.grow()?;
             self.advance();
             left = bin(op, left, self.multiplicative()?);
         }
@@ -603,6 +644,7 @@ impl Parser<'_> {
             } else {
                 return Ok(left);
             };
+            self.grow()?;
             self.advance();
             left = bin(op, left, self.unary()?);
         }
@@ -998,5 +1040,27 @@ mod tests {
         assert!(parse(&format!("SELECT {}1", "-".repeat(500))).is_err());
         let nested_in = format!("SELECT {}1{}", "1 IN (".repeat(500), ")".repeat(500));
         assert!(parse(&nested_in).is_err());
+    }
+
+    #[test]
+    fn long_operator_chains_are_bounded() {
+        let plus = |n: usize| format!("1{}", "+1".repeat(n));
+        assert!(parse(&format!("SELECT {}", plus(5000))).is_err());
+        assert!(parse(&format!("SELECT {}", plus(1000))).is_ok());
+        // The error points at the operator that exceeds the limit.
+        let e = parse(&format!("SELECT {}", plus(1001))).unwrap_err();
+        assert!(e.message.contains("near '+1' at line 1"), "{}", e.message);
+        assert_eq!(e.col, 2009);
+        // 500 comparisons joined by 499 ORs: 999 operators.
+        let terms: Vec<String> = (1..=500).map(|i| format!("id={i}")).collect();
+        let sql = format!("SELECT * FROM t WHERE {}", terms.join(" OR "));
+        assert!(parse(&sql).is_ok());
+        // Postfix operators count too.
+        assert!(parse(&format!("SELECT 1{}", " IS NULL".repeat(1001))).is_err());
+        // The budget is per top-level expression.
+        let p = plus(1000);
+        assert!(parse(&format!("SELECT {p}, {p} FROM t WHERE {p}")).is_ok());
+        assert!(parse(&format!("INSERT INTO t VALUES ({p}, {p}), ({p})")).is_ok());
+        assert!(parse(&format!("UPDATE t SET a = {p}, b = {p} WHERE {p}")).is_ok());
     }
 }
