@@ -3,7 +3,7 @@
 mod format;
 mod splitter;
 
-use rustql_engine::{Database, QueryResult};
+use rustql_engine::Database;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -46,10 +46,7 @@ fn run_statement(db: &mut Database, sql: &str, interactive: bool) -> bool {
         Ok(results) => {
             let secs = start.elapsed().as_secs_f64();
             for result in &results {
-                if let QueryResult::Rows { columns, rows } = result {
-                    println!("{}", format::render_table(columns, rows));
-                }
-                println!("{}\n", format::status_line(result, secs));
+                println!("{}\n", format::render_result(result, secs));
             }
             true
         }
@@ -95,7 +92,6 @@ fn run_sql_arg(db: &mut Database, sql: &str) -> bool {
 fn run_stdin(db: &mut Database) -> bool {
     let interactive = io::stdin().is_terminal();
     let mut splitter = StatementSplitter::new();
-    let mut ok = true;
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
@@ -115,14 +111,11 @@ fn run_stdin(db: &mut Database) -> bool {
             None => break,
         };
         if splitter.is_empty() && is_exit_command(&line) {
-            return ok;
+            return true;
         }
         for stmt in splitter.push_line(&line) {
-            if !run_statement(db, &stmt, interactive) {
-                ok = false;
-                if !interactive {
-                    return false;
-                }
+            if !run_statement(db, &stmt, interactive) && !interactive {
+                return false;
             }
         }
     }
@@ -130,9 +123,10 @@ fn run_stdin(db: &mut Database) -> bool {
         println!();
     }
     if let Some(stmt) = splitter.finish() {
-        ok &= run_statement(db, &stmt, interactive);
+        // Interactive sessions always exit 0; piped input stops at the first error.
+        return run_statement(db, &stmt, interactive) || interactive;
     }
-    ok
+    true
 }
 
 fn main() -> ExitCode {

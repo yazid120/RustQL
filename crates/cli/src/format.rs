@@ -6,11 +6,16 @@ fn right_aligned(v: &Value) -> bool {
     matches!(v, Value::Int(_) | Value::Double(_))
 }
 
+/// Keeps a cell on one line, as the mysql client does.
+fn escape_cell(text: &str) -> String {
+    text.replace('\n', "\\n").replace('\t', "\\t")
+}
+
 /// Renders a result set as a bordered box table (no trailing newline).
 pub fn render_table(columns: &[String], rows: &[Vec<Value>]) -> String {
     let cells: Vec<Vec<String>> = rows
         .iter()
-        .map(|r| r.iter().map(|v| v.to_string()).collect())
+        .map(|r| r.iter().map(|v| escape_cell(&v.to_string())).collect())
         .collect();
     let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
     for row in &cells {
@@ -75,6 +80,22 @@ pub fn status_line(result: &QueryResult, secs: f64) -> String {
     }
 }
 
+/// The full output for one result: table (only when it has rows) plus the
+/// status line, without a trailing newline.
+pub fn render_result(result: &QueryResult, secs: f64) -> String {
+    match result {
+        QueryResult::Rows { columns, rows } if !rows.is_empty() => {
+            format!(
+                "{}
+{}",
+                render_table(columns, rows),
+                status_line(result, secs)
+            )
+        }
+        _ => status_line(result, secs),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +139,40 @@ mod tests {
             status_line(&aff(0), 0.0),
             "Query OK, 0 rows affected (0.00 sec)"
         );
+    }
+
+    #[test]
+    fn render_result_forms() {
+        let cols = vec!["a".to_string()];
+        let empty = QueryResult::Rows {
+            columns: cols.clone(),
+            rows: vec![],
+        };
+        assert_eq!(render_result(&empty, 0.0), "Empty set (0.00 sec)");
+        let one = QueryResult::Rows {
+            columns: cols,
+            rows: vec![vec![Value::Int(7)]],
+        };
+        assert_eq!(
+            render_result(&one, 0.0),
+            "+---+
+| a |
++---+
+| 7 |
++---+
+1 row in set (0.00 sec)"
+        );
+        assert_eq!(
+            render_result(&QueryResult::Affected { rows: 2 }, 0.0),
+            "Query OK, 2 rows affected (0.00 sec)"
+        );
+    }
+
+    #[test]
+    fn render_escapes_newline_and_tab() {
+        let cols = vec!["t".to_string()];
+        let rows = vec![vec![Value::Text("a\nb\tc".into())]];
+        let expected = "+---------+\n| t       |\n+---------+\n| a\\nb\\tc |\n+---------+";
+        assert_eq!(render_table(&cols, &rows), expected);
     }
 }
