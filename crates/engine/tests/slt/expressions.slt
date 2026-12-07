@@ -1,0 +1,303 @@
+# Expression evaluation, run through SELECT without FROM.
+
+# ---------------------------------------------------------------- arithmetic
+
+query
+SELECT 1 + 2 * 3, (1 + 2) * 3, 10 - 4 - 3, 2 * 3 + 4
+----
+7|9|3|10
+
+query
+SELECT 7 / 2, 6 / 3, 1 / 4, 10 / 4
+----
+3.5|2|0.25|2.5
+
+query
+SELECT 1 / 3
+----
+0.3333333333333333
+
+query
+SELECT 7 DIV 2, -7 DIV 2, 7 DIV -2, 7.9 DIV 2
+----
+3|-3|-3|3
+
+query
+SELECT 7 % 3, -7 % 3, 7 % -3, 7 MOD 3, 5.5 % 2
+----
+1|-1|1|1|1.5
+
+# Division by zero gives NULL.
+query
+SELECT 1 / 0, 1 DIV 0, 1 % 0, 1.5 / 0
+----
+NULL|NULL|NULL|NULL
+
+query
+SELECT 0.1 + 0.2, 1.5 + 1, 2 * 3.5, 1.5 - 0.5
+----
+0.30000000000000004|2.5|7|1
+
+query
+SELECT -(-3), - -3, +4, -(2 + 3)
+----
+3|3|4|-5
+
+query
+SELECT -9223372036854775807 - 1, 9223372036854775807
+----
+-9223372036854775808|9223372036854775807
+
+# Text in a numeric context uses its numeric prefix, like MySQL.
+query
+SELECT '3' + 4, '3.5' + 1, 'abc' + 1, '12abc' * 2, ' 7' + 1, '' + 5
+----
+7|4.5|1|24|8|5
+
+# Integer literals beyond BIGINT become doubles.
+query
+SELECT 9223372036854775808
+----
+9223372036854775808
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT 9223372036854775807 + 1
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT -9223372036854775807 - 2
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT 9223372036854775807 * 2
+
+statement error ERROR 1690: DOUBLE value is out of range
+SELECT 1e308 * 10
+
+# ---------------------------------------------------------------- comparisons
+
+query
+SELECT 1 = 1, 1 = 2, 1 <> 2, 1 != 1, 1 < 2, 2 <= 2, 3 > 4, 3 >= 3
+----
+1|0|1|0|1|1|0|1
+
+query
+SELECT 1 = 1.0, 2 < 2.5, '10' = 10, '10' < '9', 'a' < 'b', 'a' = 'a'
+----
+1|1|1|1|1|1
+
+# String comparison is bytewise: case-sensitive.
+query
+SELECT 'a' = 'A', 'B' < 'a', '' < 'a', 'abc' < 'abd'
+----
+0|1|1|1
+
+query
+SELECT NULL = NULL, 1 = NULL, NULL <> 1, NULL < 1
+----
+NULL|NULL|NULL|NULL
+
+query
+SELECT NULL <=> NULL, 1 <=> NULL, NULL <=> 1, 1 <=> 1, 1 <=> 2
+----
+1|0|0|1|0
+
+query
+SELECT TRUE, FALSE, TRUE = 1, FALSE = 0, TRUE + TRUE
+----
+1|0|1|1|2
+
+# ---------------------------------------------------------------- logic
+
+query
+SELECT 1 AND 1, 1 AND 0, 0 OR 0, 0 OR 1, NOT 0, NOT 1, NOT 5
+----
+1|0|0|1|1|0|0
+
+query
+SELECT NULL AND 0, NULL AND 1, 0 AND NULL, 1 AND NULL, NULL AND NULL
+----
+0|NULL|0|NULL|NULL
+
+query
+SELECT NULL OR 1, NULL OR 0, 1 OR NULL, 0 OR NULL, NULL OR NULL
+----
+1|NULL|1|NULL|NULL
+
+query
+SELECT NOT NULL, NOT NOT 1, NOT (1 = 2)
+----
+NULL|1|1
+
+query
+SELECT 1 OR 0 AND 0, (1 OR 0) AND 0, 2 * 3 > 5 AND 1
+----
+1|0|1
+
+query
+SELECT 1 && 1, 0 || 1, 1 && 0
+----
+1|1|0
+
+# IS [NOT] NULL / TRUE / FALSE never return NULL.
+query
+SELECT NULL IS NULL, 1 IS NULL, 1 IS NOT NULL, NULL IS NOT NULL
+----
+1|0|1|0
+
+query
+SELECT 1 IS TRUE, 0 IS TRUE, NULL IS TRUE, 5 IS TRUE, 0 IS FALSE, 1 IS FALSE, NULL IS FALSE
+----
+1|0|0|1|1|0|0
+
+query
+SELECT NULL IS NOT TRUE, 1 IS NOT TRUE, NULL IS NOT FALSE, 0 IS NOT FALSE
+----
+1|0|1|0
+
+# ---------------------------------------------------------------- LIKE
+
+query
+SELECT 'abc' LIKE 'a%', 'abc' LIKE '%c', 'abc' LIKE '%b%', 'abc' LIKE 'abc', 'abc' LIKE '%'
+----
+1|1|1|1|1
+
+query
+SELECT 'abc' LIKE 'a_c', 'abc' LIKE 'a_', 'abc' LIKE '___', 'abc' LIKE '____', '' LIKE '', '' LIKE '%', '' LIKE '_'
+----
+1|0|1|0|1|1|0
+
+query
+SELECT 'abc' LIKE 'ABC', 'abc' NOT LIKE 'x%', 'abc' NOT LIKE 'a%', NULL LIKE 'a', 'a' LIKE NULL
+----
+0|1|0|NULL|NULL
+
+query
+SELECT 123 LIKE '1%', 1.5 LIKE '1.%'
+----
+1|1
+
+# `\\` in the SQL text is one backslash for LIKE, which then escapes the wildcard.
+query
+SELECT 'a%b' LIKE 'a\\%b', 'axb' LIKE 'a\\%b', 'a_b' LIKE 'a\\_b', 'axb' LIKE 'a\\_b'
+----
+1|0|1|0
+
+# ---------------------------------------------------------------- IN and BETWEEN
+
+query
+SELECT 2 IN (1, 2, 3), 4 IN (1, 2, 3), 4 NOT IN (1, 2, 3), 2 NOT IN (1, 2, 3), 'b' IN ('a', 'b')
+----
+1|0|1|0|1
+
+query
+SELECT 4 IN (1, NULL), 1 IN (1, NULL), 4 NOT IN (1, NULL), 1 NOT IN (1, NULL), NULL IN (1), NULL NOT IN (1)
+----
+NULL|1|NULL|0|NULL|NULL
+
+query
+SELECT 5 BETWEEN 1 AND 10, 11 BETWEEN 1 AND 10, 1 BETWEEN 1 AND 10, 10 BETWEEN 1 AND 10, 5 NOT BETWEEN 1 AND 10, 11 NOT BETWEEN 1 AND 10
+----
+1|0|1|1|0|1
+
+query
+SELECT NULL BETWEEN 1 AND 2, 5 BETWEEN NULL AND 3, 5 BETWEEN NULL AND 10, 5 BETWEEN 1 AND NULL, 5 BETWEEN 6 AND NULL
+----
+NULL|0|NULL|NULL|0
+
+query
+SELECT 'b' BETWEEN 'a' AND 'c', 'd' BETWEEN 'a' AND 'c'
+----
+1|0
+
+# ---------------------------------------------------------------- strings and literals
+
+query
+SELECT 'it''s', "dq", 'a' = "a", ''
+----
+it's|dq|1|(empty)
+
+query
+SELECT 'héllo', '日本語'
+----
+héllo|日本語
+
+# Comments inside a statement.
+query
+SELECT 1 /* inline */ + 2 -- trailing
+----
+3
+
+# ---------------------------------------------------------------- date arithmetic is unsupported
+
+statement ok
+CREATE TABLE d (id INT PRIMARY KEY, day DATE, ts DATETIME)
+
+statement ok
+INSERT INTO d VALUES (1, '2024-03-15', '2024-03-15 10:30:00'), (2, NULL, NULL)
+
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT day + 1 FROM d WHERE id = 1
+
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT 1 + day FROM d WHERE id = 1
+
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT day - 1 FROM d WHERE id = 1
+
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT day * 2 FROM d WHERE id = 1
+
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT ts / 2 FROM d WHERE id = 1
+
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT -day FROM d WHERE id = 1
+
+# Even NULL on the other side does not hide a date operand.
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT day + NULL FROM d WHERE id = 1
+
+# A NULL date is just NULL.
+query
+SELECT id, day + 1 FROM d WHERE id = 2
+----
+2|NULL
+
+# Dates compare with each other and with text.
+query
+SELECT day = '2024-03-15', day < '2024-03-16', day > ts, ts >= '2024-03-15 10:30:00' FROM d WHERE id = 1
+----
+1|1|0|1
+
+# ---------------------------------------------------------------- expressions over columns
+
+statement ok
+CREATE TABLE m (id INT PRIMARY KEY, x INT, y DOUBLE, s VARCHAR(10))
+
+statement ok
+INSERT INTO m VALUES (1, 6, 1.5, 'abc'), (2, -7, 2.0, '42'), (3, 0, 0.25, 'x')
+
+query
+SELECT id, x * 2, x + y, x DIV 4, x % 4, y * y FROM m
+----
+1|12|7.5|1|2|2.25
+2|-14|-5|-1|-3|4
+3|0|0.25|0|0|0.0625
+
+query
+SELECT id, s + 1, s LIKE '4%', x BETWEEN -10 AND 0, x IN (0, 6) FROM m
+----
+1|1|0|0|1
+2|43|1|1|0
+3|1|0|1|1
+
+query
+SELECT m.id, M.X + 1 AS inc FROM m WHERE m.s <> 'x' AND (x > 0 OR y > 1)
+----
+1|7
+2|-6
+
+# Aliases and unaliased expressions are fine in the select list.
+query
+SELECT x AS a, x a2, x + 1 FROM m WHERE id = 1
+----
+6|6|7

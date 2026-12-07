@@ -1,0 +1,166 @@
+# Statement atomicity: a statement that fails part-way changes nothing.
+
+statement ok
+CREATE TABLE a (id INT PRIMARY KEY, v INT)
+
+# A duplicate inside one INSERT: the rows before it are not left behind.
+statement error ERROR 1062: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO a VALUES (1, 10), (2, 20), (1, 30)
+
+query
+SELECT * FROM a
+----
+
+statement ok
+INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)
+
+# A duplicate against a row already in the table, on the last row of the batch.
+statement error ERROR 1062: Duplicate entry '2' for key 'PRIMARY'
+INSERT INTO a VALUES (4, 40), (5, 50), (2, 99)
+
+query
+SELECT * FROM a
+----
+1|10
+2|20
+3|30
+
+# Bad value on a later row of a multi-row INSERT.
+statement error ERROR 1366: Incorrect integer value: 'abc' for column 'v' at row 2
+INSERT INTO a VALUES (7, 1), (8, 'abc')
+
+statement error ERROR 1136: Column count doesn't match value count at row 3
+INSERT INTO a VALUES (7, 1), (8, 2), (9)
+
+statement error ERROR 1054: Unknown column 'nope' in 'field list'
+INSERT INTO a (id, nope) VALUES (7, 1)
+
+statement error ERROR 1264: Out of range value for column 'v' at row 2
+INSERT INTO a VALUES (7, 1), (8, 3000000000)
+
+query
+SELECT * FROM a
+----
+1|10
+2|20
+3|30
+
+# UPDATE whose new keys collide with each other.
+statement error ERROR 1062: Duplicate entry '2' for key 'PRIMARY'
+UPDATE a SET id = 2 WHERE id <> 2
+
+# UPDATE where the collision is only with the last moved row.
+statement error ERROR 1062: Duplicate entry '3' for key 'PRIMARY'
+UPDATE a SET id = id + 1 WHERE id <= 2
+
+# UPDATE that sets a key to a value held by a row that is not changing.
+statement error ERROR 1062: Duplicate entry '3' for key 'PRIMARY'
+UPDATE a SET id = 3, v = 0 WHERE id = 1
+
+query
+SELECT * FROM a
+----
+1|10
+2|20
+3|30
+
+# Rows that vacate each other's keys are fine: keys 1 and 3 swap, 2 stays.
+statement ok
+UPDATE a SET id = 4 - id WHERE id <= 3
+
+query
+SELECT * FROM a
+----
+1|30
+2|20
+3|10
+
+# UPDATE that fails on the third row after two rows were computed fine.
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, small TINYINT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 100)
+
+statement error ERROR 1264: Out of range value for column 'small' at row 3
+UPDATE t SET small = small + 30
+
+query
+SELECT * FROM t
+----
+1|10
+2|20
+3|100
+
+# UPDATE that produces NULL (division by zero) for the middle row of a NOT NULL column.
+statement ok
+CREATE TABLE z (id INT PRIMARY KEY, b INT NOT NULL)
+
+statement ok
+INSERT INTO z VALUES (1, 5), (2, 5), (3, 5)
+
+statement error ERROR 1048: Column 'b' cannot be null
+UPDATE z SET b = 10 / (id - 2)
+
+statement error ERROR 1048: Column 'b' cannot be null
+INSERT INTO z VALUES (10, 1), (11, NULL)
+
+query
+SELECT * FROM z
+----
+1|5
+2|5
+3|5
+
+# Unknown column in WHERE or SET: nothing changes.
+statement error ERROR 1054: Unknown column 'nope' in 'where clause'
+DELETE FROM z WHERE nope = 1
+
+statement error ERROR 1054: Unknown column 'nope' in 'field list'
+UPDATE z SET b = 1, nope = 2
+
+query
+SELECT * FROM z
+----
+1|5
+2|5
+3|5
+
+# A failed INSERT does not consume AUTO_INCREMENT values.
+statement ok
+CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO ai (v) VALUES (1), (2)
+
+statement error ERROR 1062: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO ai VALUES (NULL, 3), (1, 4)
+
+statement ok
+INSERT INTO ai (v) VALUES (5)
+
+# An explicit high id in a failed statement does not move the counter either.
+statement error ERROR 1062: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO ai VALUES (100, 6), (1, 7)
+
+statement ok
+INSERT INTO ai (v) VALUES (8)
+
+query
+SELECT * FROM ai
+----
+1|1
+2|2
+3|5
+4|8
+
+# DROP TABLE with an unknown name drops nothing.
+statement error ERROR 1051: Unknown table 'nope'
+DROP TABLE a, nope
+
+query
+SELECT * FROM a
+----
+1|30
+2|20
+3|10

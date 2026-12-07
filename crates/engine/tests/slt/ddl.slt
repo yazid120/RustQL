@@ -1,0 +1,292 @@
+# CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE.
+
+query
+SHOW TABLES
+----
+
+statement ok
+CREATE TABLE zeta (id INT PRIMARY KEY)
+
+# Table names are case-insensitive and stored lowercased.
+statement ok
+CREATE TABLE Alpha (id INT)
+
+statement ok
+CREATE TABLE mid_1 (x INT)
+
+query
+SHOW TABLES
+----
+alpha
+mid_1
+zeta
+
+statement ok
+INSERT INTO ALPHA VALUES (1)
+
+query
+SELECT * FROM aLpHa
+----
+1
+
+statement error ERROR 1050: Table 'zeta' already exists
+CREATE TABLE zeta (id INT PRIMARY KEY)
+
+statement error ERROR 1050: Table 'ZETA' already exists
+CREATE TABLE ZETA (other TEXT)
+
+# IF NOT EXISTS leaves the existing table untouched.
+statement ok
+CREATE TABLE IF NOT EXISTS zeta (other TEXT)
+
+query
+DESCRIBE zeta
+----
+id|int|NO|PRI|NULL|(empty)
+
+statement ok
+CREATE TABLE IF NOT EXISTS fresh (a INT)
+
+statement ok
+DROP TABLE fresh
+
+# DROP TABLE.
+statement ok
+DROP TABLE mid_1
+
+query
+SHOW TABLES
+----
+alpha
+zeta
+
+statement error ERROR 1051: Unknown table 'mid_1'
+DROP TABLE mid_1
+
+statement ok
+DROP TABLE IF EXISTS mid_1
+
+statement ok
+DROP TABLE IF EXISTS nope, alpha
+
+query
+SHOW TABLES
+----
+zeta
+
+statement error ERROR 1146: Table 'alpha' doesn't exist
+SELECT * FROM alpha
+
+# A dropped and recreated table starts empty, with the new definition.
+statement ok
+INSERT INTO zeta VALUES (1), (2)
+
+statement ok
+DROP TABLE zeta
+
+statement ok
+CREATE TABLE zeta (id INT PRIMARY KEY, name VARCHAR(5))
+
+query
+SELECT * FROM zeta
+----
+
+query
+DESCRIBE zeta
+----
+id|int|NO|PRI|NULL|(empty)
+name|varchar(5)|YES|(empty)|NULL|(empty)
+
+statement ok
+INSERT INTO zeta VALUES (1, 'one')
+
+query
+SELECT * FROM zeta
+----
+1|one
+
+# ---------------------------------------------------------------- DESCRIBE
+
+statement ok
+CREATE TABLE person (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(30) NOT NULL DEFAULT 'anon', age TINYINT, ok BOOLEAN DEFAULT FALSE, score DOUBLE DEFAULT -1.5, born DATE, seen DATETIME, bio TEXT)
+
+query
+DESCRIBE person
+----
+id|bigint|NO|PRI|NULL|auto_increment
+name|varchar(30)|NO|(empty)|anon|(empty)
+age|tinyint|YES|(empty)|NULL|(empty)
+ok|tinyint(1)|YES|(empty)|0|(empty)
+score|double|YES|(empty)|-1.5|(empty)
+born|date|YES|(empty)|NULL|(empty)
+seen|datetime|YES|(empty)|NULL|(empty)
+bio|text|YES|(empty)|NULL|(empty)
+
+query
+DESC person
+----
+id|bigint|NO|PRI|NULL|auto_increment
+name|varchar(30)|NO|(empty)|anon|(empty)
+age|tinyint|YES|(empty)|NULL|(empty)
+ok|tinyint(1)|YES|(empty)|0|(empty)
+score|double|YES|(empty)|-1.5|(empty)
+born|date|YES|(empty)|NULL|(empty)
+seen|datetime|YES|(empty)|NULL|(empty)
+bio|text|YES|(empty)|NULL|(empty)
+
+statement ok
+INSERT INTO person (name) VALUES ('x')
+
+query
+SELECT id, name, age, ok, score, born, seen, bio FROM person
+----
+1|x|NULL|0|-1.5|NULL|NULL|NULL
+
+# A table-level primary key: columns keep their declared order, key columns are NOT NULL.
+statement ok
+CREATE TABLE cp (a INT, b VARCHAR(5), c INT, PRIMARY KEY (b, a))
+
+query
+DESCRIBE cp
+----
+a|int|NO|PRI|NULL|(empty)
+b|varchar(5)|NO|PRI|NULL|(empty)
+c|int|YES|(empty)|NULL|(empty)
+
+statement ok
+CREATE TABLE nopk (MixedCase INT NOT NULL, y INT)
+
+query
+DESCRIBE nopk
+----
+MixedCase|int|NO|(empty)|NULL|(empty)
+y|int|YES|(empty)|NULL|(empty)
+
+# The PRIMARY KEY clause may come first.
+statement ok
+CREATE TABLE ordr (PRIMARY KEY (a), a INT, b INT)
+
+query
+DESCRIBE ordr
+----
+a|int|NO|PRI|NULL|(empty)
+b|int|YES|(empty)|NULL|(empty)
+
+statement error ERROR 1146: Table 'nope' doesn't exist
+DESCRIBE nope
+
+# ---------------------------------------------------------------- key size limit
+
+# A VARCHAR(255) key is 1 + 4 * 255 + 2 = 1023 bytes worst case: allowed.
+statement ok
+CREATE TABLE pk255 (s VARCHAR(255) PRIMARY KEY)
+
+statement ok
+INSERT INTO pk255 VALUES ('abc'), ('abd')
+
+query
+SELECT s FROM pk255
+----
+abc
+abd
+
+statement error ERROR 1071: Specified key was too long; max key length is 1024 bytes
+CREATE TABLE pk256 (s VARCHAR(256) PRIMARY KEY)
+
+# 1 + 4 * 250 + 2 + 9 = 1012: allowed; 1023 + 9 = 1032: too long.
+statement ok
+CREATE TABLE pkcomp (s VARCHAR(250), n INT, PRIMARY KEY (s, n))
+
+statement error ERROR 1071: Specified key was too long; max key length is 1024 bytes
+CREATE TABLE pkbig (s VARCHAR(255), n INT, PRIMARY KEY (s, n))
+
+statement error ERROR 1170: BLOB/TEXT column 't' used in key specification without a key length
+CREATE TABLE badtext (t TEXT PRIMARY KEY)
+
+statement error ERROR 1170: BLOB/TEXT column 't' used in key specification without a key length
+CREATE TABLE badtext (a INT, t TEXT, PRIMARY KEY (a, t))
+
+# ---------------------------------------------------------------- invalid definitions
+
+statement error ERROR 1060: Duplicate column name 'A'
+CREATE TABLE bad (a INT, A INT)
+
+statement error ERROR 1060: Duplicate column name 'a'
+CREATE TABLE bad (a INT, b INT, PRIMARY KEY (a, a))
+
+statement error ERROR 1068: Multiple primary key defined
+CREATE TABLE bad (a INT PRIMARY KEY, b INT PRIMARY KEY)
+
+statement error ERROR 1068: Multiple primary key defined
+CREATE TABLE bad (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))
+
+statement error ERROR 1072: Key column 'zz' doesn't exist in table
+CREATE TABLE bad (a INT, PRIMARY KEY (zz))
+
+statement error ERROR 1075: Incorrect table definition; there can be only one auto column and it must be defined as a key
+CREATE TABLE bad (id INT AUTO_INCREMENT)
+
+statement error ERROR 1075: Incorrect table definition
+CREATE TABLE bad (id VARCHAR(5) PRIMARY KEY AUTO_INCREMENT)
+
+statement error ERROR 1075: Incorrect table definition
+CREATE TABLE bad (id DOUBLE PRIMARY KEY AUTO_INCREMENT)
+
+statement error ERROR 1075: Incorrect table definition
+CREATE TABLE bad (a INT AUTO_INCREMENT PRIMARY KEY, b INT AUTO_INCREMENT)
+
+statement error ERROR 1075: Incorrect table definition
+CREATE TABLE bad (a INT PRIMARY KEY, b INT AUTO_INCREMENT)
+
+statement error ERROR 1067: Invalid default value for 'a'
+CREATE TABLE bad (a INT DEFAULT 'abc')
+
+statement error ERROR 1067: Invalid default value for 'a'
+CREATE TABLE bad (a TINYINT DEFAULT 300)
+
+statement error ERROR 1067: Invalid default value for 'a'
+CREATE TABLE bad (a INT NOT NULL DEFAULT NULL)
+
+statement error ERROR 1067: Invalid default value for 'a'
+CREATE TABLE bad (a VARCHAR(2) DEFAULT 'toolong')
+
+statement error ERROR 1067: Invalid default value for 'd'
+CREATE TABLE bad (d DATE DEFAULT '2024-02-30')
+
+statement error ERROR 1067: Invalid default value for 'a'
+CREATE TABLE bad (a INT DEFAULT 1 + 1)
+
+statement error ERROR 1067: Invalid default value for 'id'
+CREATE TABLE bad (id INT PRIMARY KEY DEFAULT NULL)
+
+statement error ERROR 1064
+CREATE TABLE bad ()
+
+statement error ERROR 1064
+CREATE TABLE 1bad (a INT)
+
+statement error ERROR 1064
+CREATE TABLE bad (a BLOB)
+
+# TINYINT AUTO_INCREMENT runs out of range at 128.
+statement ok
+CREATE TABLE tauto (id TINYINT AUTO_INCREMENT PRIMARY KEY)
+
+statement ok
+INSERT INTO tauto VALUES (127)
+
+statement error ERROR 1264: Out of range value for column 'id' at row 1
+INSERT INTO tauto VALUES (NULL)
+
+# None of the failed CREATE TABLE statements left a table behind.
+query
+SHOW TABLES
+----
+cp
+nopk
+ordr
+person
+pk255
+pkcomp
+tauto
+zeta
