@@ -98,12 +98,12 @@ impl Database {
             .filter(|(_, c)| c.primary_key)
             .map(|(i, _)| i)
             .collect();
+        if column_level.len() + ct.primary_keys.len() > 1 {
+            return Err(Error::sql(1068, "Multiple primary key defined"));
+        }
         let mut primary_key = Vec::new();
-        if !ct.primary_key.is_empty() {
-            if !column_level.is_empty() {
-                return Err(Error::sql(1068, "Multiple primary key defined"));
-            }
-            for name in &ct.primary_key {
+        if let Some(names) = ct.primary_keys.first() {
+            for name in names {
                 let i = index_of(name).ok_or_else(|| {
                     Error::sql(1072, format!("Key column '{name}' doesn't exist in table"))
                 })?;
@@ -112,8 +112,6 @@ impl Database {
                 }
                 primary_key.push(i);
             }
-        } else if column_level.len() > 1 {
-            return Err(Error::sql(1068, "Multiple primary key defined"));
         } else {
             primary_key = column_level;
         }

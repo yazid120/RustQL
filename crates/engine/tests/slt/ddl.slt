@@ -220,6 +220,9 @@ CREATE TABLE bad (a INT PRIMARY KEY, b INT PRIMARY KEY)
 statement error ERROR 1068: Multiple primary key defined
 CREATE TABLE bad (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))
 
+statement error ERROR 1068: Multiple primary key defined
+CREATE TABLE bad (a INT, b INT, PRIMARY KEY (a), PRIMARY KEY (b))
+
 statement error ERROR 1072: Key column 'zz' doesn't exist in table
 CREATE TABLE bad (a INT, PRIMARY KEY (zz))
 

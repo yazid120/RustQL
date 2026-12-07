@@ -338,6 +338,13 @@ mod tests {
             "ERROR 1068: Multiple primary key defined"
         );
         assert_eq!(
+            err(
+                &mut db,
+                "CREATE TABLE t (a INT, b INT, PRIMARY KEY (a), PRIMARY KEY (b))"
+            ),
+            "ERROR 1068: Multiple primary key defined"
+        );
+        assert_eq!(
             err(&mut db, "CREATE TABLE t (a INT, PRIMARY KEY (zz))"),
             "ERROR 1072: Key column 'zz' doesn't exist in table"
         );

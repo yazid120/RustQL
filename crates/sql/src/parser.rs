@@ -352,12 +352,12 @@ impl Parser<'_> {
         let name = self.ident()?;
         self.expect_punct("(")?;
         let mut columns = Vec::new();
-        let mut primary_key = Vec::new();
+        let mut primary_keys = Vec::new();
         loop {
             if self.accept_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 self.expect_punct("(")?;
-                primary_key = self.ident_list()?;
+                primary_keys.push(self.ident_list()?);
                 self.expect_punct(")")?;
             } else {
                 columns.push(self.column_def()?);
@@ -371,7 +371,7 @@ impl Parser<'_> {
             name,
             if_not_exists,
             columns,
-            primary_key,
+            primary_keys,
         })
     }
 
@@ -878,7 +878,7 @@ mod tests {
                 },
                 def("ok", DataType::Boolean),
             ],
-            primary_key: vec!["id".into()],
+            primary_keys: vec![vec!["id".into()]],
         });
         assert_eq!(got, vec![expected]);
     }
@@ -894,6 +894,22 @@ mod tests {
         assert_eq!(c.ty, DataType::Boolean);
         assert!(c.primary_key && !c.not_null);
         assert_eq!(c.default, Some(un(UnaryOp::Neg, int(1))));
+    }
+
+    #[test]
+    fn every_table_primary_key_clause_is_kept() {
+        let got =
+            parse("CREATE TABLE t (a INT, b INT, PRIMARY KEY (a), PRIMARY KEY (b, a))").unwrap();
+        let Statement::CreateTable(ct) = &got[0] else {
+            panic!()
+        };
+        assert_eq!(
+            ct.primary_keys,
+            vec![
+                vec!["a".to_string()],
+                vec!["b".to_string(), "a".to_string()]
+            ]
+        );
     }
 
     #[test]
