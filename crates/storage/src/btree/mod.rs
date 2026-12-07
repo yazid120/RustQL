@@ -133,6 +133,36 @@ impl BTree {
         self.meta
     }
 
+    /// Frees every page of the tree, the meta page included. All page ids
+    /// are collected first (one guard at a time), then deleted with no guard
+    /// held. Fails with `Corrupt` on a cycle or a page reached twice, before
+    /// anything is freed.
+    pub fn destroy(self) -> Result<()> {
+        let mut seen = HashSet::from([self.meta]);
+        let mut order = vec![self.meta];
+        let mut stack = vec![(self.root()?, 0usize)];
+        while let Some((page, depth)) = stack.pop() {
+            if depth >= MAX_DEPTH {
+                return Err(too_deep());
+            }
+            if !seen.insert(page) {
+                return Err(Error::Corrupt(format!("page {page:?} is reachable twice")));
+            }
+            order.push(page);
+            let g = self.pool.fetch_read(page)?;
+            node::validate(&g)?;
+            if node::kind(&g)? == NodeKind::Internal {
+                for pos in 0..=node::len(&g) {
+                    stack.push((child_at_pos(&g, pos)?, depth + 1));
+                }
+            }
+        }
+        for page in order {
+            self.pool.delete_page(page)?;
+        }
+        Ok(())
+    }
+
     /// Looks up `key`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut page = self.root()?;
@@ -1388,6 +1418,25 @@ mod tests {
         }
         assert_eq!(got, (0..5_000u32).map(a).collect::<Vec<_>>());
         t.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn destroy_frees_all_pages() {
+        let (_g, p) = tmp();
+        let pool = Arc::new(BufferPool::new(DiskManager::open(&p).unwrap(), 16));
+        let mut a = BTree::create(Arc::clone(&pool)).unwrap();
+        for i in 0..2_000u32 {
+            a.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+                .unwrap();
+        }
+        let before = pool.page_count();
+        a.destroy().unwrap();
+        let mut b = BTree::create(Arc::clone(&pool)).unwrap();
+        for i in 0..2_000u32 {
+            b.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+                .unwrap();
+        }
+        assert_eq!(pool.page_count(), before, "freed pages were not reused");
     }
 
     #[test]
