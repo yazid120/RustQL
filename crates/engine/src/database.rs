@@ -1,0 +1,427 @@
+//! The `Database` handle: opens a file, parses SQL and dispatches statements.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use rustql_sql::{Statement, parse};
+use rustql_storage::{BufferPool, DiskManager};
+
+use crate::catalog::Catalog;
+use crate::error::{Error, Result};
+use crate::value::Value;
+
+/// Buffer pool size in frames.
+const POOL_FRAMES: usize = 1024;
+
+/// The outcome of one statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryResult {
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+    },
+    Affected {
+        rows: u64,
+    },
+}
+
+pub struct Database {
+    pub(crate) pool: Arc<BufferPool>,
+    pub(crate) catalog: Catalog,
+    pub(crate) name: String,
+}
+
+fn unsupported(what: &str) -> Error {
+    Error::sql(
+        1235,
+        format!("This version of RustQL doesn't yet support '{what}'"),
+    )
+}
+
+impl Database {
+    /// Opens the database file, creating it (and its catalog) if needed.
+    pub fn open(path: &Path) -> Result<Database> {
+        let disk = DiskManager::open(path)?;
+        let pool = Arc::new(BufferPool::new(disk, POOL_FRAMES));
+        let root = pool.root_pointer();
+        let catalog = if root == 0 {
+            let catalog = Catalog::create(Arc::clone(&pool))?;
+            pool.set_root_pointer(catalog.meta_page().0)?;
+            catalog
+        } else {
+            Catalog::open(Arc::clone(&pool), rustql_storage::PageId(root))?
+        };
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "rustql".to_string());
+        Ok(Database {
+            pool,
+            catalog,
+            name,
+        })
+    }
+
+    /// Parses all statements first (a syntax error runs nothing), then runs
+    /// them in order, stopping at the first error.
+    pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+        let statements = parse(sql)?;
+        let mut results = Vec::with_capacity(statements.len());
+        for stmt in &statements {
+            results.push(self.run(stmt)?);
+        }
+        Ok(results)
+    }
+
+    fn run(&mut self, stmt: &Statement) -> Result<QueryResult> {
+        match stmt {
+            Statement::CreateTable(ct) => self.create_table(ct),
+            Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
+            Statement::ShowTables => self.show_tables(),
+            Statement::Describe(name) => self.describe(name),
+            Statement::Insert(_) => Err(unsupported("INSERT")),
+            Statement::Select(_) => Err(unsupported("SELECT")),
+            Statement::Update(_) => Err(unsupported("UPDATE")),
+            Statement::Delete(_) => Err(unsupported("DELETE")),
+        }
+    }
+
+    /// Flushes everything to disk and syncs the file.
+    pub fn close(self) -> Result<()> {
+        let Database { pool, catalog, .. } = self;
+        drop(catalog);
+        match Arc::try_unwrap(pool) {
+            Ok(pool) => Ok(pool.close()?),
+            Err(pool) => Ok(pool.flush_all()?),
+        }
+    }
+
+    /// The database name (the file stem), used by `SHOW TABLES`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Column, TableDef};
+    use crate::test_util::tmp;
+    use rustql_sql::DataType;
+    use rustql_storage::PageId;
+
+    fn t(s: &str) -> Value {
+        Value::Text(s.to_string())
+    }
+
+    fn rows(mut r: Vec<QueryResult>) -> Vec<Vec<Value>> {
+        match r.pop() {
+            Some(QueryResult::Rows { rows, .. }) => rows,
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    fn err(db: &mut Database, sql: &str) -> String {
+        db.execute(sql).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn tabledef_roundtrip() {
+        let col = |name: &str, ty, nullable, default| Column {
+            name: name.to_string(),
+            ty,
+            nullable,
+            default,
+            auto_increment: false,
+        };
+        let def = TableDef {
+            name: "things".to_string(),
+            columns: vec![
+                Column {
+                    auto_increment: true,
+                    ..col("Id", DataType::BigInt, false, None)
+                },
+                col("n", DataType::Varchar(20), true, Some(t("héllo"))),
+                col("x", DataType::Double, true, Some(Value::Double(-2.5))),
+                col("d", DataType::Date, true, Some(Value::Date(19000))),
+                col("dt", DataType::DateTime, false, Some(Value::DateTime(-5))),
+                col("i", DataType::Int, true, Some(Value::Int(i64::MIN))),
+                col("b", DataType::Boolean, true, None),
+                col("tx", DataType::Text, true, None),
+            ],
+            primary_key: vec![0, 2],
+            tree_meta: PageId(77),
+            next_auto_inc: 12,
+            next_row_id: 99,
+        };
+        let bytes = def.encode();
+        assert_eq!(TableDef::decode(&bytes).unwrap(), def);
+        assert_eq!(def.column_index("ID"), Some(0));
+        assert_eq!(def.column_index("nope"), None);
+        // Bad bytes are errors, never panics.
+        for cut in 0..bytes.len() {
+            assert!(TableDef::decode(&bytes[..cut]).is_err());
+        }
+        let mut bad = bytes.clone();
+        bad[0] = 9;
+        assert!(TableDef::decode(&bad).is_err());
+        let mut extra = bytes;
+        extra.push(0);
+        assert!(TableDef::decode(&extra).is_err());
+    }
+
+    #[test]
+    fn create_show_describe() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let r = db
+            .execute(
+                "CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, \
+                 name VARCHAR(10) NOT NULL DEFAULT 'x', ok BOOLEAN)",
+            )
+            .unwrap();
+        assert_eq!(r, vec![QueryResult::Affected { rows: 0 }]);
+
+        let r = db.execute("SHOW TABLES").unwrap();
+        assert_eq!(
+            r,
+            vec![QueryResult::Rows {
+                columns: vec![format!("Tables_in_{}", db.name())],
+                rows: vec![vec![t("users")]],
+            }]
+        );
+        assert!(db.name().starts_with("rustql-engine-test-"));
+
+        let r = db.execute("DESCRIBE users").unwrap();
+        assert_eq!(
+            r,
+            vec![QueryResult::Rows {
+                columns: ["Field", "Type", "Null", "Key", "Default", "Extra"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                rows: vec![
+                    vec![
+                        t("id"),
+                        t("int"),
+                        t("NO"),
+                        t("PRI"),
+                        Value::Null,
+                        t("auto_increment")
+                    ],
+                    vec![t("name"), t("varchar(10)"), t("NO"), t(""), t("x"), t("")],
+                    vec![
+                        t("ok"),
+                        t("tinyint(1)"),
+                        t("YES"),
+                        t(""),
+                        Value::Null,
+                        t("")
+                    ],
+                ],
+            }]
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn create_twice_errors_1050() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE a (x INT)").unwrap();
+        assert_eq!(
+            err(&mut db, "CREATE TABLE a (y INT)"),
+            "ERROR 1050: Table 'a' already exists"
+        );
+    }
+
+    #[test]
+    fn if_not_exists_ok() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE a (x INT)").unwrap();
+        let r = db.execute("CREATE TABLE IF NOT EXISTS a (y INT)").unwrap();
+        assert_eq!(r, vec![QueryResult::Affected { rows: 0 }]);
+        // The original definition is untouched.
+        assert_eq!(rows(db.execute("DESCRIBE a").unwrap())[0][0], t("x"));
+    }
+
+    #[test]
+    fn drop_then_recreate_reuses_pages() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE a (x INT PRIMARY KEY)").unwrap();
+        let before = db.pool.page_count();
+        db.execute("DROP TABLE a").unwrap();
+        db.execute("CREATE TABLE a (x INT PRIMARY KEY)").unwrap();
+        assert_eq!(db.pool.page_count(), before);
+        assert_eq!(rows(db.execute("SHOW TABLES").unwrap()), vec![vec![t("a")]]);
+    }
+
+    #[test]
+    fn drop_errors_and_if_exists() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(
+            err(&mut db, "DROP TABLE nope"),
+            "ERROR 1051: Unknown table 'nope'"
+        );
+        let r = db.execute("DROP TABLE IF EXISTS nope").unwrap();
+        assert_eq!(r, vec![QueryResult::Affected { rows: 0 }]);
+        db.execute("CREATE TABLE a (x INT)").unwrap();
+        // Nothing is dropped when any name is unknown.
+        assert!(db.execute("DROP TABLE a, nope").is_err());
+        assert_eq!(rows(db.execute("SHOW TABLES").unwrap()).len(), 1);
+        db.execute("DROP TABLE IF EXISTS a, nope").unwrap();
+        assert!(rows(db.execute("SHOW TABLES").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn catalog_survives_reopen() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE b (x INT); CREATE TABLE a (y TEXT DEFAULT 'q')")
+            .unwrap();
+        db.close().unwrap();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(
+            rows(db.execute("SHOW TABLES").unwrap()),
+            vec![vec![t("a")], vec![t("b")]]
+        );
+        assert_eq!(rows(db.execute("DESCRIBE a").unwrap())[0][4], t("q"));
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn table_names_case_insensitive() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE Foo (Bar INT)").unwrap();
+        let r = rows(db.execute("DESCRIBE foo").unwrap());
+        assert_eq!(r[0][0], t("Bar"));
+        assert_eq!(
+            rows(db.execute("SHOW TABLES").unwrap()),
+            vec![vec![t("foo")]]
+        );
+        assert_eq!(
+            err(&mut db, "CREATE TABLE FOO (x INT)"),
+            "ERROR 1050: Table 'FOO' already exists"
+        );
+        db.execute("DROP TABLE FOO").unwrap();
+    }
+
+    #[test]
+    fn ddl_error_codes() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(
+            err(&mut db, "CREATE TABLE t (a INT, A INT)"),
+            "ERROR 1060: Duplicate column name 'A'"
+        );
+        assert_eq!(
+            err(
+                &mut db,
+                "CREATE TABLE t (a INT PRIMARY KEY, PRIMARY KEY (a))"
+            ),
+            "ERROR 1068: Multiple primary key defined"
+        );
+        assert_eq!(
+            err(&mut db, "CREATE TABLE t (a INT, PRIMARY KEY (zz))"),
+            "ERROR 1072: Key column 'zz' doesn't exist in table"
+        );
+        let auto = "ERROR 1075: Incorrect table definition; there can be only one auto column and it must be defined as a key";
+        assert_eq!(
+            err(
+                &mut db,
+                "CREATE TABLE t (a INT AUTO_INCREMENT PRIMARY KEY, b INT AUTO_INCREMENT)"
+            ),
+            auto
+        );
+        assert_eq!(
+            err(
+                &mut db,
+                "CREATE TABLE t (a INT AUTO_INCREMENT, b INT PRIMARY KEY)"
+            ),
+            auto
+        );
+        assert_eq!(
+            err(
+                &mut db,
+                "CREATE TABLE t (a DOUBLE AUTO_INCREMENT PRIMARY KEY)"
+            ),
+            auto
+        );
+        assert_eq!(
+            err(&mut db, "CREATE TABLE t (a VARCHAR(300) PRIMARY KEY)"),
+            "ERROR 1071: Specified key was too long; max key length is 1024 bytes"
+        );
+        assert_eq!(
+            err(&mut db, "CREATE TABLE t (a TEXT PRIMARY KEY)"),
+            "ERROR 1170: BLOB/TEXT column 'a' used in key specification without a key length"
+        );
+        assert_eq!(
+            err(&mut db, "CREATE TABLE t (a INT DEFAULT 1 + 2)"),
+            "ERROR 1067: Invalid default value for 'a'"
+        );
+        assert_eq!(
+            err(&mut db, "CREATE TABLE t (a INT NOT NULL DEFAULT NULL)"),
+            "ERROR 1067: Invalid default value for 'a'"
+        );
+        assert_eq!(
+            err(&mut db, "CREATE TABLE t (a INT PRIMARY KEY DEFAULT NULL)"),
+            "ERROR 1067: Invalid default value for 'a'"
+        );
+        assert_eq!(
+            err(&mut db, "CREATE TABLE t (a INT DEFAULT 'abc')"),
+            "ERROR 1067: Invalid default value for 'a'"
+        );
+        assert_eq!(
+            err(&mut db, "DESCRIBE Missing"),
+            "ERROR 1146: Table 'Missing' doesn't exist"
+        );
+        // A composite key of two VARCHAR(100) (804 bytes) fits under the limit.
+        db.execute("CREATE TABLE ok (a VARCHAR(100), b VARCHAR(100), PRIMARY KEY (a, b))")
+            .unwrap();
+        // Nothing above created a table besides `ok`.
+        assert_eq!(
+            rows(db.execute("SHOW TABLES").unwrap()),
+            vec![vec![t("ok")]]
+        );
+    }
+
+    #[test]
+    fn defaults_and_key_nullability() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (a INT DEFAULT -5, b DOUBLE DEFAULT +1.5, c DATE DEFAULT '2024-02-29', \
+             d INT DEFAULT NULL, e BOOLEAN DEFAULT TRUE, f INT, PRIMARY KEY (f))",
+        )
+        .unwrap();
+        let r = rows(db.execute("DESCRIBE t").unwrap());
+        assert_eq!(r[0][4], t("-5"));
+        assert_eq!(r[1][4], t("1.5"));
+        assert_eq!(r[2][4], t("2024-02-29"));
+        assert_eq!(r[3][4], Value::Null);
+        assert_eq!(r[4][4], t("1"));
+        assert_eq!(r[5][2], t("NO"));
+        assert_eq!(r[5][3], t("PRI"));
+    }
+
+    #[test]
+    fn dml_not_yet_supported_and_syntax_error_runs_nothing() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(
+            err(&mut db, "SELECT 1"),
+            "ERROR 1235: This version of RustQL doesn't yet support 'SELECT'"
+        );
+        assert!(matches!(
+            db.execute("CREATE TABLE a (x INT); CREATE TABL b")
+                .unwrap_err(),
+            Error::Parse(_)
+        ));
+        assert!(rows(db.execute("SHOW TABLES").unwrap()).is_empty());
+    }
+}
