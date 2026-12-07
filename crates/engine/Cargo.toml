@@ -1,0 +1,11 @@
+[package]
+name = "rustql-engine"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "rustql_engine"
+
+[dependencies]
+rustql-storage = { path = "../storage" }
+rustql-sql = { path = "../sql" }
