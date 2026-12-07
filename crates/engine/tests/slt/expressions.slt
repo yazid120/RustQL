@@ -175,11 +175,22 @@ SELECT 123 LIKE '1%', 1.5 LIKE '1.%'
 ----
 1|1
 
-# `\\` in the SQL text is one backslash for LIKE, which then escapes the wildcard.
+# `\%` and `\_` keep their backslash in a string literal, so LIKE sees an escaped wildcard.
 query
-SELECT 'a%b' LIKE 'a\\%b', 'axb' LIKE 'a\\%b', 'a_b' LIKE 'a\\_b', 'axb' LIKE 'a\\_b'
+SELECT 'a%b' LIKE 'a\%b', 'axb' LIKE 'a\%b', 'a_b' LIKE 'a\_b', 'axb' LIKE 'a\_b'
 ----
 1|0|1|0
+
+# `\\` is one backslash, so `'50\\%'` is the same pattern as `'50\%'`.
+query
+SELECT '50%' LIKE '50\%', '500' LIKE '50\%', '50%' LIKE '50\\%', '500' LIKE '50\\%'
+----
+1|0|1|0
+
+query
+SELECT 'a\%b', 'a\_b', 'a\xb'
+----
+a\%b|a\_b|axb
 
 # ---------------------------------------------------------------- IN and BETWEEN
 

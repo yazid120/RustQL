@@ -169,6 +169,12 @@ impl Lexer<'_> {
                     Some('n') => out.push('\n'),
                     Some('t') => out.push('\t'),
                     Some('0') => out.push('\0'),
+                    // As in MySQL, `\%` and `\_` keep the backslash so LIKE
+                    // still sees an escaped wildcard.
+                    Some(c @ ('%' | '_')) => {
+                        out.push('\\');
+                        out.push(c);
+                    }
                     Some(c) => out.push(c),
                     None => return Err(self.error_at(start, line, col)),
                 },
@@ -276,6 +282,10 @@ mod tests {
         assert_eq!(toks("'it''s'"), vec![Tok::Str("it's".into()), Tok::Eof]);
         assert_eq!(toks(r#""a\nb""#), vec![Tok::Str("a\nb".into()), Tok::Eof]);
         assert_eq!(toks(r"'\\'"), vec![Tok::Str("\\".into()), Tok::Eof]);
+        // `\%` and `\_` keep their backslash; `\\%` is one backslash then `%`.
+        assert_eq!(toks(r"'\%\_'"), vec![Tok::Str(r"\%\_".into()), Tok::Eof]);
+        assert_eq!(toks(r"'\\%'"), vec![Tok::Str(r"\%".into()), Tok::Eof]);
+        assert_eq!(toks(r"'\x'"), vec![Tok::Str("x".into()), Tok::Eof]);
     }
 
     #[test]
