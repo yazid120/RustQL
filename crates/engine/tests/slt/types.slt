@@ -224,6 +224,21 @@ SELECT x FROM dpk
 2.5
 10
 
+# -0.0 equals 0.0, so it is the same primary key.
+statement ok
+CREATE TABLE dz (x DOUBLE PRIMARY KEY)
+
+statement ok
+INSERT INTO dz VALUES (0)
+
+statement error Duplicate entry
+INSERT INTO dz VALUES (-0.0)
+
+query
+SELECT x FROM dz WHERE x = -0.0
+----
+0
+
 # ---------------------------------------------------------------- VARCHAR and TEXT
 
 statement ok
