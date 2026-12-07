@@ -7,7 +7,7 @@ use rustql_sql::{Statement, parse};
 use rustql_storage::{BufferPool, DiskManager};
 
 use crate::catalog::Catalog;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::value::Value;
 
 /// Buffer pool size in frames.
@@ -29,13 +29,6 @@ pub struct Database {
     pub(crate) pool: Arc<BufferPool>,
     pub(crate) catalog: Catalog,
     pub(crate) name: String,
-}
-
-fn unsupported(what: &str) -> Error {
-    Error::sql(
-        1235,
-        format!("This version of RustQL doesn't yet support '{what}'"),
-    )
 }
 
 impl Database {
@@ -80,10 +73,10 @@ impl Database {
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
             Statement::ShowTables => self.show_tables(),
             Statement::Describe(name) => self.describe(name),
-            Statement::Insert(_) => Err(unsupported("INSERT")),
-            Statement::Select(_) => Err(unsupported("SELECT")),
-            Statement::Update(_) => Err(unsupported("UPDATE")),
-            Statement::Delete(_) => Err(unsupported("DELETE")),
+            Statement::Insert(ins) => self.insert(ins),
+            Statement::Select(sel) => self.select(sel),
+            Statement::Update(upd) => self.update(upd),
+            Statement::Delete(del) => self.delete(del),
         }
     }
 
@@ -107,6 +100,7 @@ impl Database {
 mod tests {
     use super::*;
     use crate::catalog::{Column, TableDef};
+    use crate::error::Error;
     use crate::test_util::tmp;
     use rustql_sql::DataType;
     use rustql_storage::PageId;
@@ -410,13 +404,9 @@ mod tests {
     }
 
     #[test]
-    fn dml_not_yet_supported_and_syntax_error_runs_nothing() {
+    fn syntax_error_runs_nothing() {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();
-        assert_eq!(
-            err(&mut db, "SELECT 1"),
-            "ERROR 1235: This version of RustQL doesn't yet support 'SELECT'"
-        );
         assert!(matches!(
             db.execute("CREATE TABLE a (x INT); CREATE TABL b")
                 .unwrap_err(),

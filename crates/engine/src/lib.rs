@@ -4,6 +4,7 @@
 pub mod catalog;
 mod database;
 mod ddl;
+mod dml;
 pub mod encoding;
 pub mod error;
 pub mod eval;
