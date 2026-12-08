@@ -4,6 +4,7 @@
 use rustql_sql::{BinaryOp, DataType, Expr, JoinKind};
 
 use crate::catalog::TableDef;
+use crate::error::{Error, Result};
 use crate::eval::{Scope, ScopeColumn};
 use crate::query::bind::{BoundFrom, BoundTable};
 
@@ -253,6 +254,14 @@ fn hash_key(e: &Expr, j: usize, tables: &[BoundTable]) -> Option<(Expr, Expr)> {
     same.then(|| ((**l).clone(), (**r).clone()))
 }
 
+/// An internal error for a broken binder invariant, so it can never go unnoticed.
+fn invariant(what: &str) -> Error {
+    Error::sql(
+        1105,
+        format!("Unknown error: planner invariant broken: {what}"),
+    )
+}
+
 /// AND-s conjuncts back together in order; `None` for an empty list.
 fn and_all(conjuncts: Vec<Expr>) -> Option<Expr> {
     conjuncts.into_iter().reduce(|acc, e| Expr::Binary {
@@ -281,8 +290,11 @@ fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
 /// tables (above it, as a `Filter`, when that join is a left join). A left join keeps
 /// its own `ON` conjuncts, except right-table-only ones, which go onto the right input.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Plan {
+pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan> {
     let BoundFrom { tables, joins, .. } = from;
+    if tables.len() != joins.len() + 1 && !(tables.is_empty() && joins.is_empty()) {
+        return Err(invariant("join count does not match table count"));
+    }
     let n = tables.len();
     // Conjuncts pushed onto each table's scan.
     let mut on_scan: Vec<Vec<Expr>> = vec![Vec::new(); n];
@@ -301,15 +313,19 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Plan {
         if join.kind == JoinKind::Left {
             for c in on {
                 let labels = tables_of(&c);
-                let right_only = match labels.as_slice() {
-                    [only] => index_of(only) == Some(j + 1),
-                    _ => false,
+                let indexes = labels
+                    .iter()
+                    .map(|l| index_of(l).filter(|&i| i <= j + 1))
+                    .collect::<Option<Vec<usize>>>()
+                    .ok_or_else(|| invariant("ON uses a table it cannot see"))?;
+                let right_only = indexes == [j + 1];
+                let slot = if right_only {
+                    on_scan.get_mut(j + 1)
+                } else {
+                    on_join.get_mut(j)
                 };
-                match (right_only, on_scan.get_mut(j + 1), on_join.get_mut(j)) {
-                    (true, Some(scan), _) => scan.push(c),
-                    (_, _, Some(cond)) => cond.push(c),
-                    _ => top.push(c),
-                }
+                slot.ok_or_else(|| invariant("left join slot missing"))?
+                    .push(c);
             }
         } else {
             pool.extend(on);
@@ -324,22 +340,21 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Plan {
     let is_left = |j: usize| join_kinds.get(j) == Some(&JoinKind::Left);
     for c in pool {
         let labels = tables_of(&c);
-        let indexes: Option<Vec<usize>> = labels.iter().map(|l| index_of(l)).collect();
-        let highest = match indexes {
-            Some(ix) => ix.into_iter().max(),
-            // A label outside FROM cannot happen after binding; keep it safe on top.
-            None => None,
-        };
-        let Some(k) = highest else {
+        let indexes = labels
+            .iter()
+            .map(|l| index_of(l))
+            .collect::<Option<Vec<usize>>>()
+            .ok_or_else(|| invariant("condition uses a table outside FROM"))?;
+        let Some(k) = indexes.into_iter().max() else {
             top.push(c);
             continue;
         };
         let single = labels.len() == 1;
         if k == 0 || (single && !is_left(k - 1)) {
-            match on_scan.get_mut(k) {
-                Some(scan) => scan.push(c),
-                None => top.push(c),
-            }
+            on_scan
+                .get_mut(k)
+                .ok_or_else(|| invariant("scan slot missing"))?
+                .push(c);
             continue;
         }
         // Lowest join that sees every table of the conjunct attaches table `k`.
@@ -349,10 +364,7 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Plan {
         } else {
             on_join.get_mut(j)
         };
-        match slot {
-            Some(s) => s.push(c),
-            None => top.push(c),
-        }
+        slot.ok_or_else(|| invariant("join slot missing"))?.push(c);
     }
 
     let mut scans = tables
@@ -375,7 +387,9 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Plan {
         .zip(above_join)
         .enumerate()
     {
-        let Some(right) = scans.next() else { break };
+        let right = scans
+            .next()
+            .ok_or_else(|| invariant("join without a right table"))?;
         let mut keys = Vec::new();
         let mut rest = Vec::new();
         for c in conds {
@@ -403,7 +417,7 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Plan {
         };
         plan = filtered(join, above);
     }
-    filtered(plan, top)
+    Ok(filtered(plan, top))
 }
 
 #[cfg(test)]
@@ -430,6 +444,7 @@ mod tests {
             .unwrap();
         db.execute("CREATE TABLE s (code VARCHAR(5) PRIMARY KEY)")
             .unwrap();
+        db.execute("CREATE TABLE d (g INT PRIMARY KEY)").unwrap();
         (g, db)
     }
 
@@ -439,7 +454,7 @@ mod tests {
         let cond = sel
             .selection
             .map(|e| qualify(&e, &from.scope, "where clause").unwrap());
-        plan_from(from, cond)
+        plan_from(from, cond).unwrap()
     }
 
     fn opt(e: &Option<Expr>) -> String {
@@ -559,6 +574,50 @@ mod tests {
     }
 
     #[test]
+    fn where_over_left_join_stays_directly_above_it() {
+        assert_eq!(
+            shape(
+                "SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id JOIN s ON s.code = u.name WHERE o.total > u.id"
+            ),
+            "HJ[u.name=s.code](F[(o.total > u.id)](HJleft[u.id=o.uid](S[u],S[o])),S[s])"
+        );
+    }
+
+    #[test]
+    fn inner_on_using_left_join_right_table_stays_above() {
+        assert_eq!(
+            shape("SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id JOIN d ON d.g = o.total"),
+            "HJ[o.total=d.g](HJleft[u.id=o.uid](S[u],S[o]),S[d])"
+        );
+    }
+
+    #[test]
+    fn left_join_constant_on_stays_in_condition() {
+        assert_eq!(
+            shape("SELECT 1 FROM u LEFT JOIN o ON 1 = 0"),
+            "NLleft[(1 = 0)](S[u],S[o])"
+        );
+    }
+
+    #[test]
+    fn broken_invariant_is_an_error() {
+        let (_g, db) = setup();
+        let mut from = db.bind_from(&select("SELECT 1 FROM u, o").from).unwrap();
+        from.joins.clear();
+        let err = plan_from(from, None).unwrap_err().to_string();
+        assert!(
+            err.starts_with("ERROR 1105: Unknown error: planner invariant"),
+            "{err}"
+        );
+        let from = db.bind_from(&select("SELECT 1 FROM u").from).unwrap();
+        let stray = Expr::Column {
+            table: Some("zz".to_string()),
+            name: "x".to_string(),
+        };
+        assert!(plan_from(from, Some(stray)).is_err());
+    }
+
+    #[test]
     fn constant_conjunct_on_top() {
         assert_eq!(
             shape("SELECT 1 FROM u WHERE 1 = 1 AND u.id > 2"),
@@ -578,10 +637,10 @@ mod tests {
     fn no_from_is_single_row() {
         let (_g, db) = setup();
         let none = db.bind_from(&[]).unwrap();
-        assert_eq!(plan_from(none, None), Plan::SingleRow);
+        assert_eq!(plan_from(none, None).unwrap(), Plan::SingleRow);
         let none = db.bind_from(&[]).unwrap();
         let cond = select("SELECT 1 FROM u WHERE 1 = 1").selection;
-        assert_eq!(render(&plan_from(none, cond)), "F[(1 = 1)](R)");
+        assert_eq!(render(&plan_from(none, cond).unwrap()), "F[(1 = 1)](R)");
     }
 
     #[test]
