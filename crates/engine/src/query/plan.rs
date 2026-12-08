@@ -652,7 +652,8 @@ fn not_in_distinct(
         return Some(Error::sql(
             3066,
             format!(
-                "Expression #{n} of ORDER BY clause is not in SELECT list, contains aggregate                  function; this is incompatible with DISTINCT"
+                "Expression #{n} of ORDER BY clause is not in SELECT list, contains aggregate \
+                 function; this is incompatible with DISTINCT"
             ),
         ));
     }
