@@ -1,0 +1,624 @@
+//! The planner: turns a bound `FROM` and `WHERE` into a tree of plan nodes, pushing
+//! filters down to the tables they use and choosing a join method per join.
+
+use rustql_sql::{BinaryOp, DataType, Expr, JoinKind};
+
+use crate::catalog::TableDef;
+use crate::eval::{Scope, ScopeColumn};
+use crate::query::bind::{BoundFrom, BoundTable};
+
+/// A node of a query plan. Plain data, so `EXPLAIN` can print it without running it.
+#[cfg_attr(not(test), allow(dead_code))] // built and run by the select path (next task)
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Plan {
+    /// One empty row, for `SELECT` without `FROM`.
+    SingleRow,
+    TableScan {
+        table: TableDef,
+        label: String,
+    },
+    Filter {
+        input: Box<Plan>,
+        cond: Expr,
+    },
+    NestedLoopJoin {
+        left: Box<Plan>,
+        right: Box<Plan>,
+        kind: JoinKind,
+        cond: Option<Expr>,
+    },
+    HashJoin {
+        left: Box<Plan>,
+        right: Box<Plan>,
+        kind: JoinKind,
+        /// `(left-input expr, right-input expr)` pairs.
+        keys: Vec<(Expr, Expr)>,
+        residual: Option<Expr>,
+    },
+    /// `aggs` are `Expr::Aggregate`.
+    Aggregate {
+        input: Box<Plan>,
+        group: Vec<Expr>,
+        aggs: Vec<Expr>,
+    },
+    Project {
+        input: Box<Plan>,
+        exprs: Vec<Expr>,
+    },
+    Distinct {
+        input: Box<Plan>,
+    },
+    /// `bool` is true for descending.
+    Sort {
+        input: Box<Plan>,
+        keys: Vec<(Expr, bool)>,
+    },
+    Limit {
+        input: Box<Plan>,
+        count: u64,
+        offset: u64,
+    },
+}
+
+/// Synthetic column names start with NUL so they never collide with user identifiers.
+fn synthetic(prefix: char, n: usize) -> ScopeColumn {
+    ScopeColumn {
+        table: None,
+        name: format!("\u{0}{prefix}{n}"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // used by the select path (next task)
+impl Plan {
+    /// The columns of this node's output rows, in order.
+    pub(crate) fn scope(&self) -> Scope {
+        match self {
+            Plan::SingleRow => Scope::default(),
+            Plan::TableScan { table, label } => {
+                let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+                Scope::single(Some(label), &names)
+            }
+            Plan::Filter { input, .. }
+            | Plan::Distinct { input }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. } => input.scope(),
+            Plan::NestedLoopJoin { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+                left.scope().concat(&right.scope())
+            }
+            Plan::Aggregate { group, aggs, .. } => Scope {
+                columns: (0..group.len())
+                    .map(|i| synthetic('g', i))
+                    .chain((0..aggs.len()).map(|i| synthetic('a', i)))
+                    .collect(),
+            },
+            Plan::Project { exprs, .. } => Scope {
+                columns: (0..exprs.len()).map(|i| synthetic('c', i)).collect(),
+            },
+        }
+    }
+}
+
+/// Splits an expression on top-level `AND`, keeping the order of the conjuncts.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn split_and(e: Expr) -> Vec<Expr> {
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+            } => {
+                // Right is pushed first so left comes off the stack first.
+                stack.push(*right);
+                stack.push(*left);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The distinct table labels an expression's columns refer to, in first-use order.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn tables_of(e: &Expr) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    collect_tables(e, &mut out);
+    out
+}
+
+fn collect_tables(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Literal(_) => {}
+        Expr::Column { table, .. } => {
+            if let Some(t) = table
+                && !out.contains(t)
+            {
+                out.push(t.clone());
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
+            collect_tables(expr, out)
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_tables(left, out);
+            collect_tables(right, out);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            collect_tables(expr, out);
+            collect_tables(pattern, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_tables(expr, out);
+            for x in list {
+                collect_tables(x, out);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_tables(expr, out);
+            collect_tables(low, out);
+            collect_tables(high, out);
+        }
+        Expr::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                collect_tables(a, out);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for x in args {
+                collect_tables(x, out);
+            }
+        }
+    }
+}
+
+/// Type classes within which hashing a value agrees with `compare`.
+#[derive(PartialEq)]
+enum Class {
+    Numeric,
+    Text,
+    Temporal,
+}
+
+fn class_of(ty: &DataType) -> Class {
+    match ty {
+        DataType::TinyInt
+        | DataType::Boolean
+        | DataType::Int
+        | DataType::BigInt
+        | DataType::Double => Class::Numeric,
+        DataType::Varchar(_) | DataType::Text => Class::Text,
+        DataType::Date | DataType::DateTime => Class::Temporal,
+    }
+}
+
+/// The class of a qualified column reference, if it names a column of a bound table.
+fn column_class(e: &Expr, tables: &[BoundTable]) -> Option<Class> {
+    let Expr::Column {
+        table: Some(label),
+        name,
+    } = e
+    else {
+        return None;
+    };
+    let t = tables.iter().find(|t| &t.label == label)?;
+    let c = t
+        .def
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))?;
+    Some(class_of(&c.ty))
+}
+
+/// The label of a qualified column reference.
+fn column_label(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Column {
+            table: Some(label), ..
+        } => Some(label),
+        _ => None,
+    }
+}
+
+/// If `e` is `l = r` with plain same-class columns, one from the left input (tables
+/// `0..=j`) and one from the right input (table `j + 1`), the `(left, right)` key.
+fn hash_key(e: &Expr, j: usize, tables: &[BoundTable]) -> Option<(Expr, Expr)> {
+    let Expr::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    } = e
+    else {
+        return None;
+    };
+    let index = |c: &Expr| {
+        let label = column_label(c)?;
+        tables.iter().position(|t| t.label == label)
+    };
+    let (li, ri) = (index(left)?, index(right)?);
+    let (l, r) = if li <= j && ri == j + 1 {
+        (left, right)
+    } else if ri <= j && li == j + 1 {
+        (right, left)
+    } else {
+        return None;
+    };
+    let same = match (column_class(l, tables), column_class(r, tables)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    same.then(|| ((**l).clone(), (**r).clone()))
+}
+
+/// AND-s conjuncts back together in order; `None` for an empty list.
+fn and_all(conjuncts: Vec<Expr>) -> Option<Expr> {
+    conjuncts.into_iter().reduce(|acc, e| Expr::Binary {
+        op: BinaryOp::And,
+        left: Box::new(acc),
+        right: Box::new(e),
+    })
+}
+
+/// Wraps `input` in one `Filter` holding all `conds`, or returns it unchanged.
+fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
+    match and_all(conds) {
+        Some(cond) => Plan::Filter {
+            input: Box::new(input),
+            cond,
+        },
+        None => input,
+    }
+}
+
+/// Builds the join and filter tree for `FROM` and an already-qualified `WHERE`.
+///
+/// Left-deep in `FROM` order. `WHERE` conjuncts and inner/cross `ON` conjuncts are
+/// pooled: one-table conjuncts go onto that table's scan (unless it is the right side of
+/// a left join), constant ones on top, the rest to the lowest join that sees all their
+/// tables (above it, as a `Filter`, when that join is a left join). A left join keeps
+/// its own `ON` conjuncts, except right-table-only ones, which go onto the right input.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Plan {
+    let BoundFrom { tables, joins, .. } = from;
+    let n = tables.len();
+    // Conjuncts pushed onto each table's scan.
+    let mut on_scan: Vec<Vec<Expr>> = vec![Vec::new(); n];
+    // Conjuncts attached to each join (its condition or hash keys + residual).
+    let mut on_join: Vec<Vec<Expr>> = vec![Vec::new(); joins.len()];
+    // Conjuncts in a `Filter` directly above each join.
+    let mut above_join: Vec<Vec<Expr>> = vec![Vec::new(); joins.len()];
+    let mut top: Vec<Expr> = Vec::new();
+
+    let index_of = |label: &str| tables.iter().position(|t| t.label == label);
+
+    let mut pool: Vec<Expr> = selection.map(split_and).unwrap_or_default();
+    let mut join_kinds: Vec<JoinKind> = Vec::with_capacity(joins.len());
+    for (j, join) in joins.into_iter().enumerate() {
+        let on = join.on.map(split_and).unwrap_or_default();
+        if join.kind == JoinKind::Left {
+            for c in on {
+                let labels = tables_of(&c);
+                let right_only = match labels.as_slice() {
+                    [only] => index_of(only) == Some(j + 1),
+                    _ => false,
+                };
+                match (right_only, on_scan.get_mut(j + 1), on_join.get_mut(j)) {
+                    (true, Some(scan), _) => scan.push(c),
+                    (_, _, Some(cond)) => cond.push(c),
+                    _ => top.push(c),
+                }
+            }
+        } else {
+            pool.extend(on);
+        }
+        join_kinds.push(if join.kind == JoinKind::Left {
+            JoinKind::Left
+        } else {
+            JoinKind::Inner
+        });
+    }
+
+    let is_left = |j: usize| join_kinds.get(j) == Some(&JoinKind::Left);
+    for c in pool {
+        let labels = tables_of(&c);
+        let indexes: Option<Vec<usize>> = labels.iter().map(|l| index_of(l)).collect();
+        let highest = match indexes {
+            Some(ix) => ix.into_iter().max(),
+            // A label outside FROM cannot happen after binding; keep it safe on top.
+            None => None,
+        };
+        let Some(k) = highest else {
+            top.push(c);
+            continue;
+        };
+        let single = labels.len() == 1;
+        if k == 0 || (single && !is_left(k - 1)) {
+            match on_scan.get_mut(k) {
+                Some(scan) => scan.push(c),
+                None => top.push(c),
+            }
+            continue;
+        }
+        // Lowest join that sees every table of the conjunct attaches table `k`.
+        let j = k - 1;
+        let slot = if is_left(j) {
+            above_join.get_mut(j)
+        } else {
+            on_join.get_mut(j)
+        };
+        match slot {
+            Some(s) => s.push(c),
+            None => top.push(c),
+        }
+    }
+
+    let mut scans = tables
+        .iter()
+        .zip(on_scan)
+        .map(|(t, conds)| {
+            let scan = Plan::TableScan {
+                table: t.def.clone(),
+                label: t.label.clone(),
+            };
+            filtered(scan, conds)
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+
+    let mut plan = scans.next().unwrap_or(Plan::SingleRow);
+    for (j, ((kind, conds), above)) in join_kinds
+        .into_iter()
+        .zip(on_join)
+        .zip(above_join)
+        .enumerate()
+    {
+        let Some(right) = scans.next() else { break };
+        let mut keys = Vec::new();
+        let mut rest = Vec::new();
+        for c in conds {
+            match hash_key(&c, j, &tables) {
+                Some(k) => keys.push(k),
+                None => rest.push(c),
+            }
+        }
+        let (left, right) = (Box::new(plan), Box::new(right));
+        let join = if keys.is_empty() {
+            Plan::NestedLoopJoin {
+                left,
+                right,
+                kind,
+                cond: and_all(rest),
+            }
+        } else {
+            Plan::HashJoin {
+                left,
+                right,
+                kind,
+                keys,
+                residual: and_all(rest),
+            }
+        };
+        plan = filtered(join, above);
+    }
+    filtered(plan, top)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::Database;
+    use crate::query::bind::qualify;
+    use crate::test_util::{TempPath, tmp};
+    use rustql_sql::{Select, Statement, parse};
+
+    fn select(sql: &str) -> Select {
+        match parse(sql).unwrap().pop() {
+            Some(Statement::Select(s)) => s,
+            other => panic!("expected select, got {other:?}"),
+        }
+    }
+
+    fn setup() -> (TempPath, Database) {
+        let (g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10))")
+            .unwrap();
+        db.execute("CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT)")
+            .unwrap();
+        db.execute("CREATE TABLE s (code VARCHAR(5) PRIMARY KEY)")
+            .unwrap();
+        (g, db)
+    }
+
+    fn plan(db: &Database, sql: &str) -> Plan {
+        let sel = select(sql);
+        let from = db.bind_from(&sel.from).unwrap();
+        let cond = sel
+            .selection
+            .map(|e| qualify(&e, &from.scope, "where clause").unwrap());
+        plan_from(from, cond)
+    }
+
+    fn opt(e: &Option<Expr>) -> String {
+        e.as_ref().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    fn kind_text(kind: JoinKind) -> &'static str {
+        match kind {
+            JoinKind::Inner => "",
+            JoinKind::Left => "left",
+            JoinKind::Cross => "cross",
+        }
+    }
+
+    /// Compact text of the join/filter part of a plan.
+    fn render(p: &Plan) -> String {
+        match p {
+            Plan::SingleRow => "R".to_string(),
+            Plan::TableScan { label, .. } => format!("S[{label}]"),
+            Plan::Filter { input, cond } => format!("F[{cond}]({})", render(input)),
+            Plan::NestedLoopJoin {
+                left,
+                right,
+                kind,
+                cond,
+            } => format!(
+                "NL{}[{}]({},{})",
+                kind_text(*kind),
+                opt(cond),
+                render(left),
+                render(right)
+            ),
+            Plan::HashJoin {
+                left,
+                right,
+                kind,
+                keys,
+                residual,
+            } => {
+                let keys: Vec<String> = keys.iter().map(|(l, r)| format!("{l}={r}")).collect();
+                let residual = residual
+                    .as_ref()
+                    .map(|e| format!("|{e}"))
+                    .unwrap_or_default();
+                format!(
+                    "HJ{}[{}{residual}]({},{})",
+                    kind_text(*kind),
+                    keys.join(","),
+                    render(left),
+                    render(right)
+                )
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn shape(sql: &str) -> String {
+        let (_g, db) = setup();
+        render(&plan(&db, sql))
+    }
+
+    #[test]
+    fn hash_join_from_on() {
+        assert_eq!(
+            shape("SELECT 1 FROM o JOIN u ON o.uid = u.id WHERE o.total > 100"),
+            "HJ[o.uid=u.id](F[(o.total > 100)](S[o]),S[u])"
+        );
+    }
+
+    #[test]
+    fn hash_join_from_where_commas() {
+        assert_eq!(
+            shape("SELECT 1 FROM o, u WHERE u.id = o.uid"),
+            "HJ[o.uid=u.id](S[o],S[u])"
+        );
+    }
+
+    #[test]
+    fn nested_loop_for_non_equality() {
+        assert_eq!(
+            shape("SELECT 1 FROM o JOIN u ON o.uid < u.id"),
+            "NL[(o.uid < u.id)](S[o],S[u])"
+        );
+        assert_eq!(shape("SELECT 1 FROM o CROSS JOIN u"), "NL[](S[o],S[u])");
+    }
+
+    #[test]
+    fn nested_loop_for_mixed_class() {
+        assert_eq!(
+            shape("SELECT 1 FROM u JOIN s ON u.id = s.code"),
+            "NL[(u.id = s.code)](S[u],S[s])"
+        );
+    }
+
+    #[test]
+    fn left_join_keeps_where_on_right_above() {
+        assert_eq!(
+            shape("SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id WHERE o.id IS NULL"),
+            "F[(o.id is null)](HJleft[u.id=o.uid](S[u],S[o]))"
+        );
+    }
+
+    #[test]
+    fn left_join_on_right_only_pushed_to_right() {
+        assert_eq!(
+            shape("SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id AND o.total > 5"),
+            "HJleft[u.id=o.uid](S[u],F[(o.total > 5)](S[o]))"
+        );
+    }
+
+    #[test]
+    fn left_join_on_left_only_stays() {
+        assert_eq!(
+            shape("SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id AND u.id > 5"),
+            "HJleft[u.id=o.uid|(u.id > 5)](S[u],S[o])"
+        );
+    }
+
+    #[test]
+    fn constant_conjunct_on_top() {
+        assert_eq!(
+            shape("SELECT 1 FROM u WHERE 1 = 1 AND u.id > 2"),
+            "F[(1 = 1)](F[(u.id > 2)](S[u]))"
+        );
+    }
+
+    #[test]
+    fn pushed_filters_combine_in_order() {
+        assert_eq!(
+            shape("SELECT 1 FROM o, u WHERE o.total > 1 AND u.id = o.uid AND o.id < 9"),
+            "HJ[o.uid=u.id](F[((o.total > 1) and (o.id < 9))](S[o]),S[u])"
+        );
+    }
+
+    #[test]
+    fn no_from_is_single_row() {
+        let (_g, db) = setup();
+        let none = db.bind_from(&[]).unwrap();
+        assert_eq!(plan_from(none, None), Plan::SingleRow);
+        let none = db.bind_from(&[]).unwrap();
+        let cond = select("SELECT 1 FROM u WHERE 1 = 1").selection;
+        assert_eq!(render(&plan_from(none, cond)), "F[(1 = 1)](R)");
+    }
+
+    #[test]
+    fn scopes() {
+        let (_g, db) = setup();
+        let p = plan(&db, "SELECT 1 FROM u JOIN o ON o.uid = u.id");
+        let cols: Vec<String> = p
+            .scope()
+            .columns
+            .iter()
+            .map(|c| format!("{}.{}", c.table.as_deref().unwrap_or(""), c.name))
+            .collect();
+        assert_eq!(cols, ["u.id", "u.name", "o.id", "o.uid", "o.total"]);
+        let agg = Plan::Aggregate {
+            input: Box::new(p),
+            group: vec![Expr::Literal(rustql_sql::Literal::Int(1))],
+            aggs: vec![],
+        };
+        let proj = Plan::Project {
+            input: Box::new(agg.clone()),
+            exprs: vec![Expr::Literal(rustql_sql::Literal::Int(1)); 2],
+        };
+        let names =
+            |p: &Plan| -> Vec<String> { p.scope().columns.into_iter().map(|c| c.name).collect() };
+        assert_eq!(names(&agg), ["\u{0}g0"]);
+        assert_eq!(names(&proj), ["\u{0}c0", "\u{0}c1"]);
+        // Distinct, Sort and Limit pass their input's columns through.
+        let top = Plan::Limit {
+            input: Box::new(Plan::Sort {
+                input: Box::new(Plan::Distinct {
+                    input: Box::new(proj.clone()),
+                }),
+                keys: vec![],
+            }),
+            count: 1,
+            offset: 0,
+        };
+        assert_eq!(top.scope(), proj.scope());
+    }
+}

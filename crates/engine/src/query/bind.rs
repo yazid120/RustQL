@@ -19,7 +19,6 @@ pub(crate) struct BoundTable {
 }
 
 /// How a table is attached to the tables before it.
-#[allow(dead_code)] // read by the planner (next task)
 pub(crate) struct BoundJoin {
     pub kind: JoinKind,
     /// Qualified against the scope of its own chain up to this table.
@@ -30,7 +29,6 @@ pub(crate) struct BoundFrom {
     /// FROM order, all join chains flattened.
     pub tables: Vec<BoundTable>,
     /// `joins[i]` attaches `tables[i + 1]`.
-    #[allow(dead_code)] // read by the planner (next task)
     pub joins: Vec<BoundJoin>,
     /// The columns of every table, labelled.
     pub scope: Scope,
