@@ -69,7 +69,15 @@ impl Display for Expr {
             } => write!(f, "{t}.{name}"),
             Expr::Column { table: None, name } => f.write_str(name),
             Expr::Unary { op, expr } => match op {
-                UnaryOp::Neg => write!(f, "-{expr}"),
+                UnaryOp::Neg => {
+                    // `--` would start a SQL comment: parenthesize a negative operand.
+                    let operand = expr.to_string();
+                    if operand.starts_with('-') {
+                        write!(f, "-({operand})")
+                    } else {
+                        write!(f, "-{operand}")
+                    }
+                }
                 UnaryOp::Plus => write!(f, "+{expr}"),
                 UnaryOp::Not => write!(f, "(not {expr})"),
             },
@@ -158,6 +166,30 @@ mod tests {
     fn aggregates() {
         assert_eq!(printed("COUNT(*)"), "count(*)");
         assert_eq!(printed("SUM(DISTINCT t.x)"), "sum(distinct t.x)");
+    }
+
+    #[test]
+    fn double_minus_is_not_a_comment() {
+        use crate::{Literal, UnaryOp};
+        assert_eq!(printed("- -a"), "-(-a)");
+        assert_eq!(printed("-(-(-a))"), "-(-(-a))");
+        assert_eq!(printed("-(1 - 2)"), "-(1 - 2)");
+        let neg = |e: Expr| Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(e),
+        };
+        assert_eq!(neg(Expr::Literal(Literal::Int(-5))).to_string(), "-(-5)");
+        assert_eq!(
+            neg(Expr::Literal(Literal::Double(-0.5))).to_string(),
+            "-(-0.5)"
+        );
+        assert_eq!(neg(Expr::Literal(Literal::Int(5))).to_string(), "-5");
+        // The printed text parses back to the same expression.
+        let e = neg(neg(Expr::Column {
+            table: None,
+            name: "a".into(),
+        }));
+        assert_eq!(printed(&e.to_string()), e.to_string());
     }
 
     #[test]
