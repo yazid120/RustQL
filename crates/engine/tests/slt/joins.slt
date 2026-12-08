@@ -197,3 +197,40 @@ SELECT x.* FROM u JOIN o ON o.uid = u.id
 
 statement error ERROR 1051: Unknown table 'u'
 SELECT u.* FROM u a
+
+# RIGHT, NATURAL and USING are reserved: valid MySQL joins that are not supported
+# yet report 1235 instead of running as an inner join with an alias.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'RIGHT JOIN'
+SELECT u.name FROM u RIGHT JOIN o ON o.uid = u.id
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'RIGHT JOIN'
+SELECT u.name FROM u RIGHT OUTER JOIN o ON o.uid = u.id
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'NATURAL JOIN'
+SELECT u.name FROM u NATURAL JOIN o
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'NATURAL JOIN'
+SELECT u.name FROM u NATURAL LEFT JOIN o
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'NATURAL JOIN'
+SELECT u.name FROM u NATURAL RIGHT OUTER JOIN o
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'JOIN ... USING'
+SELECT u.name FROM u JOIN o USING (id)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'JOIN ... USING'
+SELECT u.name FROM u LEFT JOIN o USING (id, uid)
+
+# Malformed forms stay syntax errors.
+statement error ERROR 1064
+SELECT u.name FROM u RIGHT o
+
+statement error ERROR 1064
+SELECT u.name FROM u JOIN o USING id
+
+# A bare RIGHT / NATURAL / USING is no longer taken as an alias.
+statement error ERROR 1064
+SELECT 1 FROM u right
+
+statement error ERROR 1064
+SELECT 1 FROM u natural

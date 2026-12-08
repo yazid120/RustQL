@@ -94,10 +94,15 @@ EXPLAIN select
   `Expr` gains an aggregate variant (function, `DISTINCT` flag, argument or `*`);
   `Statement::Explain(Select)`. Every select-list item keeps its source text (used for
   headers, as in Milestone 2).
-- New keywords (`JOIN`, `INNER`, `LEFT`, `OUTER`, `CROSS`, `ON`, `GROUP`, `BY`, `HAVING`,
-  `ORDER`, `ASC`, `DESC`, `LIMIT`, `OFFSET`, `DISTINCT`, `EXPLAIN`) must not stop working as
-  backtick-quoted identifiers. An unquoted alias that is one of these keywords is a syntax
-  error, as in MySQL.
+- New reserved keywords (`JOIN`, `INNER`, `LEFT`, `RIGHT`, `OUTER`, `CROSS`, `NATURAL`,
+  `ON`, `USING`, `GROUP`, `BY`, `HAVING`, `ORDER`, `ASC`, `DESC`, `LIMIT`, `DISTINCT`,
+  `EXPLAIN`) must not stop working as backtick-quoted identifiers. An unquoted alias that is
+  one of these keywords is a syntax error, as in MySQL. `OFFSET` and `FULL` are not reserved
+  (as in MySQL): `offset` stays a valid column name.
+- `RIGHT [OUTER] JOIN`, `NATURAL [INNER | LEFT [OUTER] | RIGHT [OUTER]] JOIN` and
+  `JOIN ... USING (cols)` are valid MySQL but not supported: `ERROR 1235: This version of
+  RustQL doesn't yet support 'RIGHT JOIN'` / `'NATURAL JOIN'` / `'JOIN ... USING'`.
+  Malformed variants stay 1064.
 
 ### Name resolution
 

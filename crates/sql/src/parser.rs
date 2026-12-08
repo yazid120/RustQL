@@ -5,12 +5,13 @@ use crate::error::ParseError;
 use crate::lexer::{Tok, Token, tokenize};
 
 /// Words that cannot be used as unquoted identifiers or implicit aliases.
-const RESERVED: [&str; 46] = [
+/// `OFFSET` and `FULL` are not reserved, as in MySQL.
+const RESERVED: [&str; 48] = [
     "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
     "DROP", "TABLE", "AND", "OR", "NOT", "NULL", "IS", "LIKE", "IN", "BETWEEN", "AS", "PRIMARY",
     "KEY", "DEFAULT", "TRUE", "FALSE", "DIV", "MOD", "SHOW", "DESC", "DESCRIBE", "JOIN", "INNER",
-    "LEFT", "OUTER", "CROSS", "ON", "GROUP", "BY", "HAVING", "ORDER", "ASC", "LIMIT", "OFFSET",
-    "DISTINCT", "EXPLAIN",
+    "LEFT", "RIGHT", "OUTER", "CROSS", "NATURAL", "ON", "USING", "GROUP", "BY", "HAVING", "ORDER",
+    "ASC", "LIMIT", "DISTINCT", "EXPLAIN",
 ];
 
 /// Maximum nesting of parentheses / prefix operators, to bound recursion.
@@ -81,6 +82,14 @@ impl Parser<'_> {
         if self.pos < self.toks.len() {
             self.pos += 1;
         }
+    }
+
+    /// 1-based line and column of the current token (or the last one at end of input).
+    fn here(&self) -> (u32, u32) {
+        self.toks
+            .get(self.pos)
+            .or(self.toks.last())
+            .map_or((1, 1), |t| (t.line, t.col))
     }
 
     /// Error pointing at the current token.
@@ -330,10 +339,39 @@ impl Parser<'_> {
             } else if self.accept_kw("CROSS") {
                 self.expect_kw("JOIN")?;
                 JoinKind::Cross
+            } else if self.is_kw("RIGHT") || self.is_kw("NATURAL") {
+                // Valid MySQL that is not supported yet: check the keywords,
+                // then report 1235 at the first one.
+                let (line, col) = self.here();
+                let feature = if self.accept_kw("RIGHT") {
+                    self.accept_kw("OUTER");
+                    "RIGHT JOIN"
+                } else {
+                    self.advance();
+                    if self.accept_kw("LEFT") || self.accept_kw("RIGHT") {
+                        self.accept_kw("OUTER");
+                    } else {
+                        self.accept_kw("INNER");
+                    }
+                    "NATURAL JOIN"
+                };
+                self.expect_kw("JOIN")?;
+                return Err(ParseError::unsupported(feature, line, col));
             } else {
                 return Ok(TableWithJoins { base, joins });
             };
             let table = self.table_ref()?;
+            if self.is_kw("USING") {
+                let (line, col) = self.here();
+                self.advance();
+                self.expect_punct("(")?;
+                self.ident()?;
+                while self.accept_punct(",") {
+                    self.ident()?;
+                }
+                self.expect_punct(")")?;
+                return Err(ParseError::unsupported("JOIN ... USING", line, col));
+            }
             let on = if kind == JoinKind::Cross {
                 None
             } else {
@@ -1026,6 +1064,53 @@ mod tests {
         ] {
             assert!(parse(sql).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn offset_is_not_reserved() {
+        let sel = select_of("SELECT offset FROM tz offset LIMIT 2 OFFSET 1");
+        assert_eq!(sel.from[0].base, tref("tz", Some("offset")));
+        assert_eq!((sel.limit, sel.offset), (Some(2), Some(1)));
+        assert!(parse("CREATE TABLE tz (name TEXT, offset INT)").is_ok());
+    }
+
+    #[test]
+    fn unsupported_joins() {
+        for (sql, feature) in [
+            ("SELECT * FROM a RIGHT JOIN b ON 1", "RIGHT JOIN"),
+            ("SELECT * FROM a right outer join b ON 1", "RIGHT JOIN"),
+            ("SELECT * FROM a NATURAL JOIN b", "NATURAL JOIN"),
+            ("SELECT * FROM a NATURAL INNER JOIN b", "NATURAL JOIN"),
+            ("SELECT * FROM a NATURAL LEFT OUTER JOIN b", "NATURAL JOIN"),
+            ("SELECT * FROM a NATURAL RIGHT JOIN b", "NATURAL JOIN"),
+            ("SELECT * FROM a JOIN b USING (x)", "JOIN ... USING"),
+            (
+                "SELECT * FROM a x LEFT JOIN b y USING (p, q)",
+                "JOIN ... USING",
+            ),
+        ] {
+            let e = parse(sql).unwrap_err();
+            assert_eq!(e.unsupported, Some(feature), "{sql}");
+            assert_eq!(
+                e.message,
+                format!("This version of RustQL doesn't yet support '{feature}'")
+            );
+        }
+        // Malformed forms and bare keywords as aliases stay syntax errors.
+        for sql in [
+            "SELECT * FROM a RIGHT b",
+            "SELECT * FROM a NATURAL OUTER JOIN b",
+            "SELECT * FROM a NATURAL INNER OUTER JOIN b",
+            "SELECT * FROM a JOIN b USING x",
+            "SELECT * FROM a JOIN b USING ()",
+            "SELECT * FROM a right",
+            "SELECT * FROM a natural",
+            "SELECT * FROM a using",
+        ] {
+            assert_eq!(parse(sql).unwrap_err().unsupported, None, "{sql}");
+        }
+        // FULL stays an ordinary identifier.
+        assert!(parse("SELECT * FROM a full").is_ok());
     }
 
     #[test]

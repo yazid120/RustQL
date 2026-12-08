@@ -47,6 +47,10 @@ impl From<rustql_storage::Error> for Error {
 
 impl From<rustql_sql::ParseError> for Error {
     fn from(e: rustql_sql::ParseError) -> Error {
-        Error::Parse(e)
+        if e.unsupported.is_some() {
+            Error::sql(1235, e.message)
+        } else {
+            Error::Parse(e)
+        }
     }
 }

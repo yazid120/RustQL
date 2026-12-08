@@ -150,6 +150,25 @@ query
 SELECT id FROM t LIMIT 5 OFFSET 10
 ----
 
+# OFFSET is not reserved (as in MySQL): it works as a column name and alias, and
+# LIMIT ... OFFSET still parses.
+statement ok
+CREATE TABLE tz (name TEXT, offset INT)
+
+statement ok
+INSERT INTO tz (name, offset) VALUES ('utc', 0), ('cet', 1), ('ist', 5)
+
+query
+SELECT name, offset FROM tz WHERE offset > 0 ORDER BY offset DESC LIMIT 1 OFFSET 1
+----
+cet|1
+
+query
+SELECT offset + 1 offset FROM tz ORDER BY name LIMIT 2 OFFSET 1
+----
+6
+1
+
 query
 SELECT id FROM t LIMIT 100
 ----

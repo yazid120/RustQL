@@ -11,6 +11,10 @@ pub struct ParseError {
     pub line: u32,
     /// 1-based column (in chars) of the offending token.
     pub col: u32,
+    /// Set when the input is valid MySQL that RustQL does not support yet
+    /// (e.g. `RIGHT JOIN`): the name of the feature, reported by the engine
+    /// as error 1235 instead of a syntax error.
+    pub unsupported: Option<&'static str>,
 }
 
 impl ParseError {
@@ -30,6 +34,18 @@ impl ParseError {
             ),
             line,
             col,
+            unsupported: None,
+        }
+    }
+
+    /// An error for valid but unsupported syntax: `feature` names it (e.g.
+    /// `RIGHT JOIN`). The message is the 1235 text without its code.
+    pub fn unsupported(feature: &'static str, line: u32, col: u32) -> ParseError {
+        ParseError {
+            message: format!("This version of RustQL doesn't yet support '{feature}'"),
+            line,
+            col,
+            unsupported: Some(feature),
         }
     }
 }
