@@ -79,4 +79,46 @@ rustql> SELECT id, name FROM t;
 2 rows in set (0.00 sec)
 ```
 
+Queries support `INNER`/`LEFT`/`CROSS` joins, `GROUP BY` with `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `HAVING`, `DISTINCT`, `ORDER BY` and `LIMIT`/`OFFSET`. `EXPLAIN` prints the plan as a tree:
+
+```
+rustql> CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10));
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> INSERT INTO u VALUES (1, 'alice'), (2, 'bob'), (3, 'carol');
+Query OK, 3 rows affected (0.00 sec)
+
+rustql> CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT);
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> INSERT INTO o VALUES (1, 1, 50), (2, 1, 120), (3, 2, 300), (4, 2, 150), (5, 3, 20);
+Query OK, 5 rows affected (0.00 sec)
+
+rustql> SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS spent FROM u JOIN o ON o.uid = u.id WHERE o.total > 40 GROUP BY u.name ORDER BY spent DESC LIMIT 2;
++-------+--------+-------+
+| name  | orders | spent |
++-------+--------+-------+
+| bob   |      2 |   450 |
+| alice |      2 |   170 |
++-------+--------+-------+
+2 rows in set (0.00 sec)
+
+rustql> EXPLAIN SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS spent FROM u JOIN o ON o.uid = u.id WHERE o.total > 40 GROUP BY u.name ORDER BY spent DESC LIMIT 2;
++----------------------------------------------------+
+| EXPLAIN                                            |
++----------------------------------------------------+
+| -> Limit: 2 row(s)                                 |
+|     -> Sort: sum(o.total) DESC                     |
+|         -> Group aggregate: count(*), sum(o.total) |
+|             -> Inner hash join (u.id = o.uid)      |
+|                 -> Table scan on u                 |
+|                 -> Hash                            |
+|                     -> Filter: (o.total > 40)      |
+|                         -> Table scan on o         |
++----------------------------------------------------+
+8 rows in set (0.00 sec)
+```
+
+Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, subqueries, `UNION`, and functions other than the five aggregates. There are no indexes beyond the primary key yet, so every plan is a table scan; secondary indexes come in Milestone 3b.
+
 Note for Windows: on a machine with Smart App Control enabled the `rustql` binary is blocked like the test executables; run it under Linux or WSL.

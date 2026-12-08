@@ -1,0 +1,249 @@
+# GROUP BY, aggregates (COUNT, SUM, AVG, MIN, MAX, DISTINCT) and HAVING.
+
+statement ok
+CREATE TABLE e (id INT PRIMARY KEY, v INT)
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10))
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'x'), (2, NULL, 'y'), (3, 10, 'y'), (4, NULL, 'x'), (5, 20, 'x')
+
+# Without GROUP BY an aggregate query returns one row, even on an empty table.
+query
+SELECT COUNT(*) FROM e
+----
+0
+
+query
+SELECT COUNT(*), COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v) FROM e
+----
+0|0|NULL|NULL|NULL|NULL
+
+query
+SELECT COUNT(*)
+----
+1
+
+# GROUP BY on an empty table: no groups.
+query
+SELECT v, COUNT(*) FROM e GROUP BY v
+----
+
+# NULLs form one group; groups come out in key order (NULL first).
+query
+SELECT a, COUNT(*), COUNT(a), SUM(id) FROM t GROUP BY a
+----
+NULL|2|0|6
+10|2|2|4
+20|1|1|5
+
+# An expression over a group key.
+query
+SELECT a * 2, COUNT(*) FROM t GROUP BY a
+----
+NULL|2
+20|2
+40|1
+
+# GROUP BY a select alias and a position.
+query
+SELECT b AS k, COUNT(*) FROM t GROUP BY k
+----
+x|3
+y|2
+
+query
+SELECT b, SUM(a), AVG(a), MIN(a), MAX(a) FROM t GROUP BY 1
+----
+x|30|15|10|20
+y|10|10|10|10
+
+# HAVING on an aggregate that is not in the select list.
+query
+SELECT b FROM t GROUP BY b HAVING SUM(id) > 7
+----
+x
+
+# HAVING with a select alias.
+query
+SELECT b, COUNT(*) AS n FROM t GROUP BY b HAVING n > 2
+----
+x|3
+
+# A HAVING name that is both a select alias and a FROM column used as a GROUP BY key
+# means the column, as in MySQL (a = 2 is the group of three rows, not COUNT(*) = 2).
+statement ok
+CREATE TABLE g (id INT PRIMARY KEY, a INT, b INT, x INT)
+
+statement ok
+INSERT INTO g VALUES (1, 2, 1, 5), (2, 2, 1, 6), (3, 2, 2, 7), (4, 5, 1, 1), (5, 5, 1, 2)
+
+query
+SELECT COUNT(*) AS a FROM g GROUP BY a HAVING a = 2
+----
+3
+
+query
+SELECT COUNT(*) AS a FROM g GROUP BY g.a HAVING a = 5
+----
+2
+
+# An alias that names a FROM column which is not a group key stays the alias.
+query
+SELECT b, COUNT(*) AS a FROM g GROUP BY b HAVING a = 4
+----
+1|4
+
+# DISTINCT with ORDER BY an aggregate that is not selected is 3066 (it would sort
+# duplicates apart), checked before the 3065 column check.
+statement error ERROR 3066: Expression #1 of ORDER BY clause is not in SELECT list, contains aggregate function; this is incompatible with DISTINCT
+SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY COUNT(*)
+
+statement error ERROR 3066: Expression #2 of ORDER BY clause is not in SELECT list, contains aggregate function; this is incompatible with DISTINCT
+SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY a, SUM(x)
+
+statement error ERROR 3066: Expression #1 of ORDER BY clause is not in SELECT list, contains aggregate function; this is incompatible with DISTINCT
+SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY SUM(x) + b
+
+# A selected aggregate may be ordered on.
+query
+SELECT DISTINCT a, COUNT(*) FROM g GROUP BY a, b ORDER BY COUNT(*), a
+----
+2|1
+2|2
+5|2
+
+# HAVING without grouping or aggregates filters rows, and may use aliases.
+query
+SELECT id AS x FROM t HAVING x > 3
+----
+4
+5
+
+# ORDER BY an aggregate, selected or not, and LIMIT on grouped rows.
+query
+SELECT b, COUNT(*) FROM t GROUP BY b ORDER BY COUNT(*)
+----
+y|2
+x|3
+
+query
+SELECT b FROM t GROUP BY b ORDER BY SUM(id) DESC
+----
+x
+y
+
+query
+SELECT b, COUNT(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 1
+----
+x|3
+
+# DISTINCT inside aggregates.
+query
+SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), SUM(DISTINCT a) FROM t
+----
+2|2|30
+
+# Aggregates over joins.
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10))
+
+statement ok
+CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT)
+
+statement ok
+INSERT INTO u VALUES (1, 'ann'), (2, 'bob'), (3, 'cy')
+
+statement ok
+INSERT INTO o VALUES (10, 1, 5), (11, 1, 7), (12, 2, 3)
+
+query
+SELECT u.name, SUM(o.total) FROM u JOIN o ON o.uid = u.id GROUP BY u.name
+----
+ann|12
+bob|3
+
+# A user without orders: COUNT(*) counts the NULL-filled row, COUNT(o.id) does not.
+query
+SELECT u.name, COUNT(*), COUNT(o.id) FROM u LEFT JOIN o ON o.uid = u.id GROUP BY u.name
+----
+ann|2|2
+bob|1|1
+cy|1|0
+
+# SUM overflow.
+statement ok
+CREATE TABLE big (id INT PRIMARY KEY, v BIGINT)
+
+statement ok
+INSERT INTO big VALUES (1, 9223372036854775807), (2, 1)
+
+statement error ERROR 1690: BIGINT value is out of range in 'sum(big.v)'
+SELECT SUM(v) FROM big
+
+# Dates: MIN/MAX work, SUM/AVG are errors.
+statement ok
+CREATE TABLE dt (id INT PRIMARY KEY, d DATE)
+
+statement ok
+INSERT INTO dt VALUES (1, '2024-03-01'), (2, '2023-12-31')
+
+query
+SELECT MIN(d), MAX(d) FROM dt
+----
+2023-12-31|2024-03-01
+
+statement error ERROR 1210: Incorrect arguments to sum
+SELECT SUM(d) FROM dt
+
+statement error ERROR 1210: Incorrect arguments to avg
+SELECT AVG(d) FROM dt
+
+# Placement errors.
+statement error ERROR 1111: Invalid use of group function
+SELECT id FROM t WHERE COUNT(*) > 1
+
+statement error ERROR 1111: Invalid use of group function
+SELECT SUM(COUNT(*)) FROM t
+
+statement error ERROR 1056: Can't group on 'count(*)'
+SELECT COUNT(*) FROM t GROUP BY COUNT(*)
+
+statement error ERROR 1054: Unknown column '5' in 'group statement'
+SELECT b FROM t GROUP BY 5
+
+statement error ERROR 1054: Unknown column 'nope' in 'group statement'
+SELECT b FROM t GROUP BY nope
+
+statement error ERROR 1305: FUNCTION foo does not exist
+SELECT foo(1)
+
+# ONLY_FULL_GROUP_BY.
+statement error ERROR 1055: Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column '
+SELECT b, a FROM t GROUP BY b
+
+statement error .t.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+SELECT b, a FROM t GROUP BY b
+
+# The first column that is not grouped is named; a table alias names the real table.
+statement error .t.id' which is not functionally dependent
+SELECT b, a + id FROM t GROUP BY b, a
+
+statement error .t.a' which is not functionally dependent
+SELECT x.b, x.a FROM t x GROUP BY x.b
+
+statement error ERROR 1140: In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column '
+SELECT id, COUNT(*) FROM t
+
+statement error .t.id'; this is incompatible with sql_mode=only_full_group_by
+SELECT id, COUNT(*) FROM t
+
+statement error ERROR 1055: Expression #1 of HAVING clause is not in GROUP BY clause and contains nonaggregated column '
+SELECT b FROM t GROUP BY b HAVING a > 1
+
+statement error ERROR 1055: Expression #2 of ORDER BY clause is not in GROUP BY clause and contains nonaggregated column '
+SELECT b FROM t GROUP BY b ORDER BY b, id
+
+statement error ERROR 1140: In aggregated query without GROUP BY, expression #1 of HAVING clause contains nonaggregated column '
+SELECT COUNT(*) FROM t HAVING a > 1

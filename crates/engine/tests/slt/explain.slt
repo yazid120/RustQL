@@ -1,0 +1,101 @@
+# EXPLAIN: the plan as a tree, one row per line.
+
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10))
+
+statement ok
+CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT)
+
+query
+EXPLAIN SELECT u.name, o.total FROM o JOIN u ON o.uid = u.id WHERE o.total > 100 ORDER BY u.name, o.total DESC LIMIT 10
+----
+-> Limit: 10 row(s)
+    -> Sort: u.name, o.total DESC
+        -> Inner hash join (o.uid = u.id)
+            -> Filter: (o.total > 100)
+                -> Table scan on o
+            -> Hash
+                -> Table scan on u
+
+query
+EXPLAIN SELECT u.name FROM u JOIN o ON o.uid < u.id
+----
+-> Nested loop inner join (o.uid < u.id)
+    -> Table scan on u
+    -> Table scan on o
+
+query
+EXPLAIN SELECT u.name FROM u CROSS JOIN o
+----
+-> Nested loop inner join
+    -> Table scan on u
+    -> Table scan on o
+
+query
+EXPLAIN SELECT u.name FROM u LEFT JOIN o ON o.uid = u.id
+----
+-> Left hash join (u.id = o.uid)
+    -> Table scan on u
+    -> Hash
+        -> Table scan on o
+
+query
+EXPLAIN SELECT u.name FROM u LEFT JOIN o ON o.uid = u.id AND u.id > 5
+----
+-> Left hash join (u.id = o.uid), extra conditions: (u.id > 5)
+    -> Table scan on u
+    -> Hash
+        -> Table scan on o
+
+query
+EXPLAIN SELECT o.uid, COUNT(*) FROM o GROUP BY o.uid
+----
+-> Group aggregate: count(*)
+    -> Table scan on o
+
+query
+EXPLAIN SELECT o.uid FROM o GROUP BY o.uid
+----
+-> Group (no aggregates)
+    -> Table scan on o
+
+query
+EXPLAIN SELECT u.id FROM u JOIN o ON o.uid < u.id AND o.total > u.id
+----
+-> Nested loop inner join ((o.uid < u.id) and (o.total > u.id))
+    -> Table scan on u
+    -> Table scan on o
+
+query
+EXPLAIN SELECT SUM(o.total) FROM o
+----
+-> Aggregate: sum(o.total)
+    -> Table scan on o
+
+query
+EXPLAIN SELECT o.uid FROM o GROUP BY o.uid HAVING SUM(o.total) > 5 ORDER BY COUNT(*) DESC
+----
+-> Sort: count(*) DESC
+    -> Filter: (sum(o.total) > 5)
+        -> Group aggregate: sum(o.total), count(*)
+            -> Table scan on o
+
+query
+EXPLAIN SELECT DISTINCT name FROM u
+----
+-> Remove duplicates
+    -> Table scan on u
+
+query
+EXPLAIN SELECT id FROM u LIMIT 2 OFFSET 1
+----
+-> Limit/Offset: 2/1 row(s)
+    -> Table scan on u
+
+query
+EXPLAIN SELECT 1
+----
+-> Rows fetched before execution
+
+statement error ERROR 1054: Unknown column 'nope' in 'field list'
+EXPLAIN SELECT nope FROM u

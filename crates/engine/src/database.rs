@@ -13,6 +13,9 @@ use crate::value::Value;
 /// Buffer pool size in frames.
 const POOL_FRAMES: usize = 1024;
 
+/// Stack size of the worker thread that runs statements (see `Database::execute`).
+const STATEMENT_STACK: usize = 64 * 1024 * 1024;
+
 /// The outcome of one statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryResult {
@@ -64,7 +67,28 @@ impl Database {
     /// them in order, stopping at the first error. Each successful write
     /// statement is flushed to disk before the next one runs, so a crash can
     /// only lose (or tear) the statement in progress.
+    ///
+    /// Parsing, binding and evaluation recurse over the expression tree, so a
+    /// long operator chain needs a deep stack. The work runs on a scoped worker
+    /// thread with a 64 MB stack so the caller's stack size (Rust test threads
+    /// default to 2 MiB) does not matter. A panic in the worker is resumed on the
+    /// caller's thread, as if the work had run there.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+        std::thread::scope(|s| {
+            let worker = std::thread::Builder::new()
+                .stack_size(STATEMENT_STACK)
+                .spawn_scoped(s, || self.execute_here(sql))
+                .map_err(|e| {
+                    crate::Error::sql(1105, format!("Unknown error: cannot start worker: {e}"))
+                })?;
+            match worker.join() {
+                Ok(r) => r,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        })
+    }
+
+    fn execute_here(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
         let statements = parse(sql)?;
         let mut results = Vec::with_capacity(statements.len());
         for stmt in &statements {
@@ -84,6 +108,7 @@ impl Database {
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
+            Statement::Explain(sel) => self.explain(sel),
             Statement::Update(upd) => self.update(upd),
             Statement::Delete(del) => self.delete(del),
         }
@@ -109,7 +134,10 @@ impl Database {
 fn is_write(stmt: &Statement) -> bool {
     !matches!(
         stmt,
-        Statement::Select(_) | Statement::ShowTables | Statement::Describe(_)
+        Statement::Select(_)
+            | Statement::Explain(_)
+            | Statement::ShowTables
+            | Statement::Describe(_)
     )
 }
 

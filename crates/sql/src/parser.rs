@@ -5,10 +5,13 @@ use crate::error::ParseError;
 use crate::lexer::{Tok, Token, tokenize};
 
 /// Words that cannot be used as unquoted identifiers or implicit aliases.
-const RESERVED: [&str; 31] = [
+/// `OFFSET` and `FULL` are not reserved, as in MySQL.
+const RESERVED: [&str; 48] = [
     "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
     "DROP", "TABLE", "AND", "OR", "NOT", "NULL", "IS", "LIKE", "IN", "BETWEEN", "AS", "PRIMARY",
-    "KEY", "DEFAULT", "TRUE", "FALSE", "DIV", "MOD", "SHOW", "DESC", "DESCRIBE",
+    "KEY", "DEFAULT", "TRUE", "FALSE", "DIV", "MOD", "SHOW", "DESC", "DESCRIBE", "JOIN", "INNER",
+    "LEFT", "RIGHT", "OUTER", "CROSS", "NATURAL", "ON", "USING", "GROUP", "BY", "HAVING", "ORDER",
+    "ASC", "LIMIT", "DISTINCT", "EXPLAIN",
 ];
 
 /// Maximum nesting of parentheses / prefix operators, to bound recursion.
@@ -79,6 +82,14 @@ impl Parser<'_> {
         if self.pos < self.toks.len() {
             self.pos += 1;
         }
+    }
+
+    /// 1-based line and column of the current token (or the last one at end of input).
+    fn here(&self) -> (u32, u32) {
+        self.toks
+            .get(self.pos)
+            .or(self.toks.last())
+            .map_or((1, 1), |t| (t.line, t.col))
     }
 
     /// Error pointing at the current token.
@@ -191,6 +202,9 @@ impl Parser<'_> {
     fn statement(&mut self) -> Result<Statement, ParseError> {
         if self.accept_kw("SELECT") {
             self.select().map(Statement::Select)
+        } else if self.accept_kw("EXPLAIN") {
+            self.expect_kw("SELECT")?;
+            self.select().map(Statement::Explain)
         } else if self.accept_kw("INSERT") {
             self.insert().map(Statement::Insert)
         } else if self.accept_kw("UPDATE") {
@@ -220,20 +234,152 @@ impl Parser<'_> {
     }
 
     fn select(&mut self) -> Result<Select, ParseError> {
+        let distinct = self.accept_kw("DISTINCT");
         let mut items = vec![self.select_item()?];
         while self.accept_punct(",") {
             items.push(self.select_item()?);
         }
-        let (mut from, mut selection) = (None, None);
+        let mut from = Vec::new();
         if self.accept_kw("FROM") {
-            from = Some(self.ident()?);
-            selection = self.where_clause()?;
+            from.push(self.join_chain()?);
+            while self.accept_punct(",") {
+                from.push(self.join_chain()?);
+            }
+        }
+        let selection = self.where_clause()?;
+        let mut group_by = Vec::new();
+        if self.accept_kw("GROUP") {
+            self.expect_kw("BY")?;
+            group_by.push(self.root_expr()?);
+            while self.accept_punct(",") {
+                group_by.push(self.root_expr()?);
+            }
+        }
+        let having = if self.accept_kw("HAVING") {
+            Some(self.root_expr()?)
+        } else {
+            None
+        };
+        let mut order_by = Vec::new();
+        if self.accept_kw("ORDER") {
+            self.expect_kw("BY")?;
+            loop {
+                let expr = self.root_expr()?;
+                let desc = if self.accept_kw("DESC") {
+                    true
+                } else {
+                    self.accept_kw("ASC");
+                    false
+                };
+                order_by.push(OrderItem { expr, desc });
+                if !self.accept_punct(",") {
+                    break;
+                }
+            }
+        }
+        let (mut limit, mut offset) = (None, None);
+        if self.accept_kw("LIMIT") {
+            let first = self.count()?;
+            if self.accept_punct(",") {
+                offset = Some(first);
+                limit = Some(self.count()?);
+            } else {
+                limit = Some(first);
+                if self.accept_kw("OFFSET") {
+                    offset = Some(self.count()?);
+                }
+            }
         }
         Ok(Select {
+            distinct,
             items,
             from,
             selection,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
         })
+    }
+
+    /// A non-negative integer literal (`LIMIT` / `OFFSET` values).
+    fn count(&mut self) -> Result<u64, ParseError> {
+        let n = match self.peek() {
+            Tok::Number(s) => s.parse::<u64>().map_err(|_| self.err())?,
+            _ => return Err(self.err()),
+        };
+        self.advance();
+        Ok(n)
+    }
+
+    fn table_ref(&mut self) -> Result<TableRef, ParseError> {
+        let name = self.ident()?;
+        let alias = if self.accept_kw("AS") || self.is_ident_at(0) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        Ok(TableRef { name, alias })
+    }
+
+    fn join_chain(&mut self) -> Result<TableWithJoins, ParseError> {
+        let base = self.table_ref()?;
+        let mut joins = Vec::new();
+        loop {
+            let kind = if self.accept_kw("INNER") {
+                self.expect_kw("JOIN")?;
+                JoinKind::Inner
+            } else if self.accept_kw("JOIN") {
+                JoinKind::Inner
+            } else if self.accept_kw("LEFT") {
+                self.accept_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                JoinKind::Left
+            } else if self.accept_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                JoinKind::Cross
+            } else if self.is_kw("RIGHT") || self.is_kw("NATURAL") {
+                // Valid MySQL that is not supported yet: check the keywords,
+                // then report 1235 at the first one.
+                let (line, col) = self.here();
+                let feature = if self.accept_kw("RIGHT") {
+                    self.accept_kw("OUTER");
+                    "RIGHT JOIN"
+                } else {
+                    self.advance();
+                    if self.accept_kw("LEFT") || self.accept_kw("RIGHT") {
+                        self.accept_kw("OUTER");
+                    } else {
+                        self.accept_kw("INNER");
+                    }
+                    "NATURAL JOIN"
+                };
+                self.expect_kw("JOIN")?;
+                return Err(ParseError::unsupported(feature, line, col));
+            } else {
+                return Ok(TableWithJoins { base, joins });
+            };
+            let table = self.table_ref()?;
+            if self.is_kw("USING") {
+                let (line, col) = self.here();
+                self.advance();
+                self.expect_punct("(")?;
+                self.ident()?;
+                while self.accept_punct(",") {
+                    self.ident()?;
+                }
+                self.expect_punct(")")?;
+                return Err(ParseError::unsupported("JOIN ... USING", line, col));
+            }
+            let on = if kind == JoinKind::Cross {
+                None
+            } else {
+                self.expect_kw("ON")?;
+                Some(self.root_expr()?)
+            };
+            joins.push(Join { kind, table, on });
+        }
     }
 
     fn select_item(&mut self) -> Result<SelectItem, ParseError> {
@@ -668,6 +814,60 @@ impl Parser<'_> {
         })
     }
 
+    /// `name(...)`: an aggregate, or any other function call. The current
+    /// token is the name; the next is `(`.
+    fn call(&mut self, name: &str) -> Result<Expr, ParseError> {
+        let func = match name.to_ascii_uppercase().as_str() {
+            "COUNT" => Some(AggFunc::Count),
+            "SUM" => Some(AggFunc::Sum),
+            "AVG" => Some(AggFunc::Avg),
+            "MIN" => Some(AggFunc::Min),
+            "MAX" => Some(AggFunc::Max),
+            _ => None,
+        };
+        self.advance();
+        self.advance();
+        self.enter()?;
+        let parsed = match func {
+            Some(func) => self.aggregate_args(func),
+            None => self.function_args(name),
+        };
+        self.depth -= 1;
+        let expr = parsed?;
+        self.expect_punct(")")?;
+        Ok(expr)
+    }
+
+    fn aggregate_args(&mut self, func: AggFunc) -> Result<Expr, ParseError> {
+        if func == AggFunc::Count && self.is_punct("*") {
+            self.advance();
+            return Ok(Expr::Aggregate {
+                func,
+                distinct: false,
+                arg: None,
+            });
+        }
+        let distinct = self.accept_kw("DISTINCT");
+        let arg = Box::new(self.expr()?);
+        Ok(Expr::Aggregate {
+            func,
+            distinct,
+            arg: Some(arg),
+        })
+    }
+
+    fn function_args(&mut self, name: &str) -> Result<Expr, ParseError> {
+        let args = if self.is_punct(")") {
+            Vec::new()
+        } else {
+            self.expr_list()?
+        };
+        Ok(Expr::Function {
+            name: name.to_string(),
+            args,
+        })
+    }
+
     fn primary(&mut self) -> Result<Expr, ParseError> {
         match self.peek().clone() {
             Tok::Number(s) => {
@@ -699,6 +899,9 @@ impl Parser<'_> {
             Tok::Word(w) if w.eq_ignore_ascii_case("FALSE") => {
                 self.advance();
                 Ok(Expr::Literal(Literal::Bool(false)))
+            }
+            Tok::Word(w) if !is_reserved(&w) && matches!(self.peek_at(1), Tok::Punct("(")) => {
+                self.call(&w)
             }
             Tok::Word(_) | Tok::QuotedIdent(_) => {
                 let first = self.ident()?;
@@ -765,6 +968,202 @@ mod tests {
             },
             other => panic!("not a select: {other:?}"),
         }
+    }
+
+    fn tref(name: &str, alias: Option<&str>) -> TableRef {
+        TableRef {
+            name: name.into(),
+            alias: alias.map(Into::into),
+        }
+    }
+
+    fn from_t() -> TableWithJoins {
+        TableWithJoins {
+            base: tref("t", None),
+            joins: vec![],
+        }
+    }
+
+    fn select_of(sql: &str) -> Select {
+        match parse(sql).unwrap().remove(0) {
+            Statement::Select(s) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn select_full_clauses() {
+        let sel = select_of(
+            "SELECT DISTINCT a, COUNT(*) AS n FROM t WHERE a > 1 GROUP BY a HAVING n > 2 \
+             ORDER BY n DESC, a LIMIT 5 OFFSET 2",
+        );
+        assert!(sel.distinct);
+        assert_eq!(sel.group_by, vec![col("a")]);
+        assert_eq!(sel.having, Some(b(BinaryOp::Gt, col("n"), int(2))));
+        assert_eq!(
+            sel.order_by,
+            vec![
+                OrderItem {
+                    expr: col("n"),
+                    desc: true
+                },
+                OrderItem {
+                    expr: col("a"),
+                    desc: false
+                }
+            ]
+        );
+        assert_eq!(sel.limit, Some(5));
+        assert_eq!(sel.offset, Some(2));
+    }
+
+    #[test]
+    fn limit_comma_form() {
+        let sel = select_of("SELECT a FROM t LIMIT 3, 10");
+        assert_eq!(sel.offset, Some(3));
+        assert_eq!(sel.limit, Some(10));
+    }
+
+    #[test]
+    fn joins_and_aliases() {
+        let sel = select_of(
+            "SELECT * FROM a x JOIN b AS y ON x.id = y.aid LEFT OUTER JOIN c ON c.k = y.k, d \
+             CROSS JOIN e",
+        );
+        assert_eq!(sel.from.len(), 2);
+        let c0 = &sel.from[0];
+        assert_eq!(c0.base, tref("a", Some("x")));
+        assert_eq!(c0.joins.len(), 2);
+        assert_eq!(c0.joins[0].kind, JoinKind::Inner);
+        assert_eq!(c0.joins[0].table, tref("b", Some("y")));
+        assert!(c0.joins[0].on.is_some());
+        assert_eq!(c0.joins[1].kind, JoinKind::Left);
+        assert_eq!(c0.joins[1].table, tref("c", None));
+        assert!(c0.joins[1].on.is_some());
+        let c1 = &sel.from[1];
+        assert_eq!(c1.base, tref("d", None));
+        assert_eq!(
+            c1.joins,
+            vec![Join {
+                kind: JoinKind::Cross,
+                table: tref("e", None),
+                on: None
+            }]
+        );
+    }
+
+    #[test]
+    fn join_errors() {
+        for sql in [
+            "SELECT * FROM a JOIN b",
+            "SELECT * FROM a CROSS JOIN b ON 1",
+            "SELECT a FROM t LIMIT -1",
+            "SELECT a FROM t LIMIT 1.5",
+            "SELECT SUM(*) FROM t",
+            "SELECT a FROM t order",
+        ] {
+            assert!(parse(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn offset_is_not_reserved() {
+        let sel = select_of("SELECT offset FROM tz offset LIMIT 2 OFFSET 1");
+        assert_eq!(sel.from[0].base, tref("tz", Some("offset")));
+        assert_eq!((sel.limit, sel.offset), (Some(2), Some(1)));
+        assert!(parse("CREATE TABLE tz (name TEXT, offset INT)").is_ok());
+    }
+
+    #[test]
+    fn unsupported_joins() {
+        for (sql, feature) in [
+            ("SELECT * FROM a RIGHT JOIN b ON 1", "RIGHT JOIN"),
+            ("SELECT * FROM a right outer join b ON 1", "RIGHT JOIN"),
+            ("SELECT * FROM a NATURAL JOIN b", "NATURAL JOIN"),
+            ("SELECT * FROM a NATURAL INNER JOIN b", "NATURAL JOIN"),
+            ("SELECT * FROM a NATURAL LEFT OUTER JOIN b", "NATURAL JOIN"),
+            ("SELECT * FROM a NATURAL RIGHT JOIN b", "NATURAL JOIN"),
+            ("SELECT * FROM a JOIN b USING (x)", "JOIN ... USING"),
+            (
+                "SELECT * FROM a x LEFT JOIN b y USING (p, q)",
+                "JOIN ... USING",
+            ),
+        ] {
+            let e = parse(sql).unwrap_err();
+            assert_eq!(e.unsupported, Some(feature), "{sql}");
+            assert_eq!(
+                e.message,
+                format!("This version of RustQL doesn't yet support '{feature}'")
+            );
+        }
+        // Malformed forms and bare keywords as aliases stay syntax errors.
+        for sql in [
+            "SELECT * FROM a RIGHT b",
+            "SELECT * FROM a NATURAL OUTER JOIN b",
+            "SELECT * FROM a NATURAL INNER OUTER JOIN b",
+            "SELECT * FROM a JOIN b USING x",
+            "SELECT * FROM a JOIN b USING ()",
+            "SELECT * FROM a right",
+            "SELECT * FROM a natural",
+            "SELECT * FROM a using",
+        ] {
+            assert_eq!(parse(sql).unwrap_err().unsupported, None, "{sql}");
+        }
+        // FULL stays an ordinary identifier.
+        assert!(parse("SELECT * FROM a full").is_ok());
+    }
+
+    #[test]
+    fn aggregates_and_functions() {
+        let agg = |func, distinct, arg: Option<Expr>| Expr::Aggregate {
+            func,
+            distinct,
+            arg: arg.map(Box::new),
+        };
+        assert_eq!(expr_of("COUNT(*)"), agg(AggFunc::Count, false, None));
+        assert_eq!(
+            expr_of("count(DISTINCT x)"),
+            agg(AggFunc::Count, true, Some(col("x")))
+        );
+        assert_eq!(
+            expr_of("max(a+1)"),
+            agg(
+                AggFunc::Max,
+                false,
+                Some(b(BinaryOp::Add, col("a"), int(1)))
+            )
+        );
+        assert_eq!(
+            expr_of("foo(1, b)"),
+            Expr::Function {
+                name: "foo".into(),
+                args: vec![int(1), col("b")]
+            }
+        );
+        assert!(parse("SELECT COUNT(DISTINCT *)").is_err());
+    }
+
+    #[test]
+    fn explain_select() {
+        assert!(matches!(
+            parse("EXPLAIN SELECT 1").unwrap().remove(0),
+            Statement::Explain(_)
+        ));
+        assert!(parse("EXPLAIN DELETE FROM t").is_err());
+    }
+
+    #[test]
+    fn keywords_quoted_still_identifiers() {
+        let sel = select_of("SELECT `order`, `limit` FROM `group`");
+        assert_eq!(sel.items.len(), 2);
+        assert_eq!(
+            sel.from,
+            vec![TableWithJoins {
+                base: tref("group", None),
+                joins: vec![]
+            }]
+        );
+        assert!(parse("SELECT a limit FROM t").is_err());
     }
 
     #[test]
@@ -936,7 +1335,7 @@ mod tests {
         };
         let st = sel("SELECT * FROM t");
         assert_eq!(st.items, vec![SelectItem::Wildcard { table: None }]);
-        assert_eq!(st.from.as_deref(), Some("t"));
+        assert_eq!(st.from, vec![from_t()]);
 
         let st = sel("SELECT t.*, a AS x, b y FROM t WHERE a > 1");
         assert_eq!(
@@ -960,7 +1359,7 @@ mod tests {
         assert_eq!(st.selection, Some(b(BinaryOp::Gt, col("a"), int(1))));
 
         let st = sel("SELECT 1+1");
-        assert_eq!(st.from, None);
+        assert!(st.from.is_empty());
         assert_eq!(
             st.items,
             vec![SelectItem::Expr {
@@ -971,7 +1370,7 @@ mod tests {
         );
         // FROM is not mistaken for an alias; a trailing comment is not part of the text.
         let st = sel("SELECT a /* c */ FROM t");
-        assert_eq!(st.from.as_deref(), Some("t"));
+        assert_eq!(st.from, vec![from_t()]);
         assert!(matches!(&st.items[0], SelectItem::Expr { alias: None, text, .. } if text == "a"));
     }
 

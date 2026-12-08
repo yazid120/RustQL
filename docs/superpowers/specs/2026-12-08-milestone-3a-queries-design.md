@@ -93,11 +93,16 @@ EXPLAIN select
   join tree), `group_by`, `having`, `order_by` (expr + descending flag), `limit`, `offset`;
   `Expr` gains an aggregate variant (function, `DISTINCT` flag, argument or `*`);
   `Statement::Explain(Select)`. Every select-list item keeps its source text (used for
-  headers, as in Milestone 2).
-- New keywords (`JOIN`, `INNER`, `LEFT`, `OUTER`, `CROSS`, `ON`, `GROUP`, `BY`, `HAVING`,
-  `ORDER`, `ASC`, `DESC`, `LIMIT`, `OFFSET`, `DISTINCT`, `EXPLAIN`) must not stop working as
-  backtick-quoted identifiers. An unquoted alias that is one of these keywords is a syntax
-  error, as in MySQL.
+  headers of expressions; see Name resolution).
+- New reserved keywords (`JOIN`, `INNER`, `LEFT`, `RIGHT`, `OUTER`, `CROSS`, `NATURAL`,
+  `ON`, `USING`, `GROUP`, `BY`, `HAVING`, `ORDER`, `ASC`, `DESC`, `LIMIT`, `DISTINCT`,
+  `EXPLAIN`) must not stop working as backtick-quoted identifiers. An unquoted alias that is
+  one of these keywords is a syntax error, as in MySQL. `OFFSET` and `FULL` are not reserved
+  (as in MySQL): `offset` stays a valid column name.
+- `RIGHT [OUTER] JOIN`, `NATURAL [INNER | LEFT [OUTER] | RIGHT [OUTER]] JOIN` and
+  `JOIN ... USING (cols)` are valid MySQL but not supported: `ERROR 1235: This version of
+  RustQL doesn't yet support 'RIGHT JOIN'` / `'NATURAL JOIN'` / `'JOIN ... USING'`.
+  Malformed variants stay 1064.
 
 ### Name resolution
 
@@ -115,6 +120,10 @@ EXPLAIN select
 - `*` expands to every column of every entry in `FROM` order; `t.*` to that entry's columns.
   `t.*` with an unknown `t` is `ERROR 1051: Unknown table 't'` (Milestone 2 behaviour).
   Headers are bare column names, so a join may produce duplicate headers, as in MySQL.
+- Headers of other select items, as in MySQL: the alias if there is one; else the value of
+  a bare string literal; else, for a plain (possibly qualified) column, the column name as
+  written without its qualifier (`SELECT u.name` -> `name`, `SELECT u.NaMe` -> `NaMe`);
+  else the item's source text (`u.id + 1`).
 
 ### Plan
 

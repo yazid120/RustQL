@@ -1,0 +1,903 @@
+//! The executor: pull-based operators built from a plan. Each `next` returns one row;
+//! only the hash-join build side, the nested-loop right side, `Aggregate`, `Sort` and
+//! `Distinct` hold rows in memory.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
+
+use rustql_sql::{DataType, Expr, JoinKind};
+use rustql_storage::RangeIter;
+
+use crate::database::Database;
+use crate::encoding::decode_row;
+use crate::error::Result;
+use crate::eval::{Scope, eval, is_true};
+use crate::query::aggregate::AggState;
+use crate::query::keys::{hash_key, sort_cmp};
+use crate::query::plan::Plan;
+use crate::value::Value;
+
+pub(crate) type Row = Vec<Value>;
+
+/// A source of rows, pulled one at a time.
+pub(crate) trait Operator {
+    /// The next row, or `None` once the input is exhausted.
+    fn next(&mut self) -> Result<Option<Row>>;
+}
+
+/// Turns a plan into a tree of operators.
+pub(crate) fn build(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
+    Ok(match plan {
+        Plan::SingleRow => Box::new(SingleRow { done: false }),
+        Plan::TableScan { table, .. } => Box::new(TableScan {
+            iter: db.tree(table)?.iter()?,
+            types: table.columns.iter().map(|c| c.ty.clone()).collect(),
+        }),
+        Plan::Filter { input, cond } => Box::new(Filter {
+            input: build(input, db)?,
+            cond: cond.clone(),
+            scope: input.scope(),
+        }),
+        Plan::NestedLoopJoin {
+            left,
+            right,
+            kind,
+            cond,
+        } => Box::new(NestedLoopJoin {
+            left: build(left, db)?,
+            right: Some(build(right, db)?),
+            right_rows: Vec::new(),
+            left_join: *kind == JoinKind::Left,
+            cond: cond.clone(),
+            scope: plan.scope(),
+            right_width: right.scope().columns.len(),
+            current: None,
+        }),
+        Plan::HashJoin {
+            left,
+            right,
+            kind,
+            keys,
+            residual,
+        } => Box::new(HashJoin {
+            left: build(left, db)?,
+            right: Some(build(right, db)?),
+            table: HashMap::new(),
+            left_join: *kind == JoinKind::Left,
+            left_keys: keys.iter().map(|(l, _)| l.clone()).collect(),
+            right_keys: keys.iter().map(|(_, r)| r.clone()).collect(),
+            residual: residual.clone(),
+            left_scope: left.scope(),
+            right_scope: right.scope(),
+            scope: plan.scope(),
+            right_width: right.scope().columns.len(),
+            current: None,
+        }),
+        Plan::Project { input, exprs } => Box::new(Project {
+            input: build(input, db)?,
+            exprs: exprs.clone(),
+            scope: input.scope(),
+        }),
+        Plan::Aggregate { input, group, aggs } => Box::new(Aggregate {
+            input: Some(build(input, db)?),
+            group: group.clone(),
+            aggs: aggs.clone(),
+            scope: input.scope(),
+            groups: BTreeMap::new().into_iter(),
+        }),
+        Plan::Distinct { input } => Box::new(Distinct {
+            input: build(input, db)?,
+            seen: HashSet::new(),
+        }),
+        Plan::Sort { input, keys } => Box::new(Sort {
+            input: Some(build(input, db)?),
+            keys: keys.clone(),
+            scope: input.scope(),
+            sorted: Vec::new().into_iter(),
+        }),
+        Plan::Limit {
+            input,
+            count,
+            offset,
+        } => Box::new(Limit {
+            input: build(input, db)?,
+            count: *count,
+            offset: *offset,
+            emitted: 0,
+        }),
+    })
+}
+
+/// `left` followed by `right`.
+fn joined(left: &[Value], right: &[Value]) -> Row {
+    let mut row = Vec::with_capacity(left.len() + right.len());
+    row.extend_from_slice(left);
+    row.extend_from_slice(right);
+    row
+}
+
+/// `left` followed by `width` NULLs: a left-join row without a match.
+fn null_extended(mut left: Row, width: usize) -> Row {
+    left.resize(left.len() + width, Value::Null);
+    left
+}
+
+/// True when `cond` is absent or evaluates to true on `row`.
+fn passes(cond: Option<&Expr>, scope: &Scope, row: &[Value]) -> Result<bool> {
+    match cond {
+        Some(c) => Ok(is_true(&eval(c, scope, row)?)),
+        None => Ok(true),
+    }
+}
+
+/// Every remaining row of `input`.
+fn drain(mut input: Box<dyn Operator>) -> Result<Vec<Row>> {
+    let mut rows = Vec::new();
+    while let Some(row) = input.next()? {
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// One empty row, once.
+struct SingleRow {
+    done: bool,
+}
+
+impl Operator for SingleRow {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+        self.done = true;
+        Ok(Some(Vec::new()))
+    }
+}
+
+/// Every row of a table in key order, decoded as it is pulled.
+struct TableScan {
+    iter: RangeIter,
+    types: Vec<DataType>,
+}
+
+impl Operator for TableScan {
+    fn next(&mut self) -> Result<Option<Row>> {
+        match self.iter.next() {
+            None => Ok(None),
+            Some(entry) => {
+                let (_, bytes) = entry?;
+                Ok(Some(decode_row(&bytes, &self.types)?))
+            }
+        }
+    }
+}
+
+struct Filter {
+    input: Box<dyn Operator>,
+    cond: Expr,
+    scope: Scope,
+}
+
+impl Operator for Filter {
+    fn next(&mut self) -> Result<Option<Row>> {
+        while let Some(row) = self.input.next()? {
+            if is_true(&eval(&self.cond, &self.scope, &row)?) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The left row being joined and how far its matches have got.
+struct Probe {
+    row: Row,
+    /// Next candidate index (right rows, or the matching bucket).
+    pos: usize,
+    matched: bool,
+    /// Hash join only: the probe key, `None` when a key value is NULL.
+    key: Option<Vec<u8>>,
+}
+
+/// Continues joining the left row in `current` against `candidates` (the right rows it
+/// may match). Returns the next joined row that passes `cond`. Once the candidates run
+/// out, clears `current` and returns the NULL-extended left row if this is a left join
+/// and nothing matched, else `None` (the caller then pulls the next left row).
+fn probe_next(
+    current: &mut Option<Probe>,
+    candidates: &[Row],
+    cond: Option<&Expr>,
+    scope: &Scope,
+    left_join: bool,
+    right_width: usize,
+) -> Result<Option<Row>> {
+    let Some(probe) = current.as_mut() else {
+        return Ok(None);
+    };
+    while let Some(r) = candidates.get(probe.pos) {
+        probe.pos += 1;
+        let row = joined(&probe.row, r);
+        if passes(cond, scope, &row)? {
+            probe.matched = true;
+            return Ok(Some(row));
+        }
+    }
+    match current.take() {
+        Some(done) if left_join && !done.matched => Ok(Some(null_extended(done.row, right_width))),
+        _ => Ok(None),
+    }
+}
+
+struct NestedLoopJoin {
+    left: Box<dyn Operator>,
+    /// The right input until it has been read into `right_rows`.
+    right: Option<Box<dyn Operator>>,
+    right_rows: Vec<Row>,
+    left_join: bool,
+    cond: Option<Expr>,
+    /// Scope of the concatenated row.
+    scope: Scope,
+    right_width: usize,
+    current: Option<Probe>,
+}
+
+impl Operator for NestedLoopJoin {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if let Some(right) = self.right.take() {
+            self.right_rows = drain(right)?;
+        }
+        loop {
+            if self.current.is_none() {
+                match self.left.next()? {
+                    None => return Ok(None),
+                    Some(row) => {
+                        self.current = Some(Probe {
+                            row,
+                            pos: 0,
+                            matched: false,
+                            key: None,
+                        })
+                    }
+                }
+            }
+            let out = probe_next(
+                &mut self.current,
+                &self.right_rows,
+                self.cond.as_ref(),
+                &self.scope,
+                self.left_join,
+                self.right_width,
+            )?;
+            if out.is_some() {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+struct HashJoin {
+    left: Box<dyn Operator>,
+    /// The right input until it has been read into `table`.
+    right: Option<Box<dyn Operator>>,
+    /// Right rows by key, in right-input order within a bucket.
+    table: HashMap<Vec<u8>, Vec<Row>>,
+    left_join: bool,
+    left_keys: Vec<Expr>,
+    right_keys: Vec<Expr>,
+    residual: Option<Expr>,
+    left_scope: Scope,
+    right_scope: Scope,
+    /// Scope of the concatenated row.
+    scope: Scope,
+    right_width: usize,
+    current: Option<Probe>,
+}
+
+/// The key of `row`, or `None` if any key value is NULL (a NULL key never matches).
+fn key_of(exprs: &[Expr], scope: &Scope, row: &[Value]) -> Result<Option<Vec<u8>>> {
+    let mut values = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        let v = eval(e, scope, row)?;
+        if v == Value::Null {
+            return Ok(None);
+        }
+        values.push(v);
+    }
+    Ok(Some(hash_key(&values)))
+}
+
+impl HashJoin {
+    fn build_table(&mut self, mut right: Box<dyn Operator>) -> Result<()> {
+        while let Some(row) = right.next()? {
+            if let Some(key) = key_of(&self.right_keys, &self.right_scope, &row)? {
+                self.table.entry(key).or_default().push(row);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Operator for HashJoin {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if let Some(right) = self.right.take() {
+            self.build_table(right)?;
+        }
+        loop {
+            if self.current.is_none() {
+                match self.left.next()? {
+                    None => return Ok(None),
+                    Some(row) => {
+                        let key = key_of(&self.left_keys, &self.left_scope, &row)?;
+                        self.current = Some(Probe {
+                            row,
+                            pos: 0,
+                            matched: false,
+                            key,
+                        })
+                    }
+                }
+            }
+            let bucket = self
+                .current
+                .as_ref()
+                .and_then(|p| p.key.as_ref())
+                .and_then(|k| self.table.get(k))
+                .map_or(&[][..], Vec::as_slice);
+            let out = probe_next(
+                &mut self.current,
+                bucket,
+                self.residual.as_ref(),
+                &self.scope,
+                self.left_join,
+                self.right_width,
+            )?;
+            if out.is_some() {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+struct Project {
+    input: Box<dyn Operator>,
+    exprs: Vec<Expr>,
+    scope: Scope,
+}
+
+impl Operator for Project {
+    fn next(&mut self) -> Result<Option<Row>> {
+        let Some(row) = self.input.next()? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(self.exprs.len());
+        for e in &self.exprs {
+            out.push(eval(e, &self.scope, &row)?);
+        }
+        Ok(Some(out))
+    }
+}
+
+/// Reads its whole input into groups keyed by `hash_key` of the group values (so NULLs
+/// group together and `1` meets `1.0`), then returns one row per group in key order:
+/// the group values (of the group's first row) followed by the finished aggregates.
+/// Without group expressions there is exactly one group, even for no input.
+struct Aggregate {
+    /// The input until it has been read into `groups`.
+    input: Option<Box<dyn Operator>>,
+    group: Vec<Expr>,
+    aggs: Vec<Expr>,
+    /// Scope of the input rows.
+    scope: Scope,
+    groups: btree_map::IntoIter<Vec<u8>, (Row, AggState)>,
+}
+
+impl Aggregate {
+    fn fill(&mut self, mut input: Box<dyn Operator>) -> Result<()> {
+        let mut groups: BTreeMap<Vec<u8>, (Row, AggState)> = BTreeMap::new();
+        if self.group.is_empty() {
+            groups.insert(Vec::new(), (Vec::new(), AggState::new(&self.aggs)));
+        }
+        while let Some(row) = input.next()? {
+            let mut values = Vec::with_capacity(self.group.len());
+            for e in &self.group {
+                values.push(eval(e, &self.scope, &row)?);
+            }
+            let key = if self.group.is_empty() {
+                Vec::new()
+            } else {
+                hash_key(&values)
+            };
+            let (_, state) = groups
+                .entry(key)
+                .or_insert_with(|| (values, AggState::new(&self.aggs)));
+            state.update(&self.aggs, &self.scope, &row)?;
+        }
+        self.groups = groups.into_iter();
+        Ok(())
+    }
+}
+
+impl Operator for Aggregate {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if let Some(input) = self.input.take() {
+            self.fill(input)?;
+        }
+        let Some((_, (mut row, state))) = self.groups.next() else {
+            return Ok(None);
+        };
+        row.extend(state.finish(&self.aggs)?);
+        Ok(Some(row))
+    }
+}
+
+/// Drops rows equal (by normalized key, so `1` meets `1.0` and NULL meets NULL) to an
+/// earlier row; the first occurrence wins.
+struct Distinct {
+    input: Box<dyn Operator>,
+    seen: HashSet<Vec<u8>>,
+}
+
+impl Operator for Distinct {
+    fn next(&mut self) -> Result<Option<Row>> {
+        while let Some(row) = self.input.next()? {
+            if self.seen.insert(hash_key(&row)) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Reads its whole input, then returns it stably sorted by `keys` (`true` = descending).
+struct Sort {
+    /// The input until it has been read and sorted.
+    input: Option<Box<dyn Operator>>,
+    keys: Vec<(Expr, bool)>,
+    scope: Scope,
+    sorted: std::vec::IntoIter<Row>,
+}
+
+/// Compares two rows' key values with `sort_cmp`, reversing descending keys (so NULL
+/// comes first ascending and last descending).
+fn compare_keys(a: &[Value], b: &[Value], desc: &[bool]) -> Ordering {
+    a.iter()
+        .zip(b)
+        .zip(desc)
+        .map(|((x, y), &d)| {
+            let o = sort_cmp(x, y);
+            if d { o.reverse() } else { o }
+        })
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+impl Sort {
+    fn sort(&mut self, mut input: Box<dyn Operator>) -> Result<()> {
+        let mut keyed: Vec<(Vec<Value>, Row)> = Vec::new();
+        while let Some(row) = input.next()? {
+            let mut key = Vec::with_capacity(self.keys.len());
+            for (e, _) in &self.keys {
+                key.push(eval(e, &self.scope, &row)?);
+            }
+            keyed.push((key, row));
+        }
+        let desc: Vec<bool> = self.keys.iter().map(|(_, d)| *d).collect();
+        // `sort_by` is stable: rows with equal keys keep their input order.
+        keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, &desc));
+        let rows: Vec<Row> = keyed.into_iter().map(|(_, row)| row).collect();
+        self.sorted = rows.into_iter();
+        Ok(())
+    }
+}
+
+impl Operator for Sort {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if let Some(input) = self.input.take() {
+            self.sort(input)?;
+        }
+        Ok(self.sorted.next())
+    }
+}
+
+/// Skips `offset` rows, then returns at most `count`, never pulling past the last one.
+struct Limit {
+    input: Box<dyn Operator>,
+    count: u64,
+    /// Rows still to skip.
+    offset: u64,
+    emitted: u64,
+}
+
+impl Operator for Limit {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if self.emitted >= self.count {
+            return Ok(None);
+        }
+        while self.offset > 0 {
+            if self.input.next()?.is_none() {
+                // Exhausted while skipping: stop for good.
+                self.count = 0;
+                return Ok(None);
+            }
+            self.offset -= 1;
+        }
+        let row = self.input.next()?;
+        match row {
+            Some(_) => self.emitted += 1,
+            None => self.count = 0,
+        }
+        Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustql_sql::{BinaryOp, Literal};
+
+    /// A fixed list of rows; counts how many times it was pulled.
+    struct Rows {
+        rows: std::vec::IntoIter<Row>,
+        pulls: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Operator for Rows {
+        fn next(&mut self) -> Result<Option<Row>> {
+            self.pulls.set(self.pulls.get() + 1);
+            Ok(self.rows.next())
+        }
+    }
+
+    fn rows(data: Vec<Row>) -> Box<dyn Operator> {
+        counted(data).0
+    }
+
+    fn counted(data: Vec<Row>) -> (Box<dyn Operator>, std::rc::Rc<std::cell::Cell<usize>>) {
+        let pulls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let op = Rows {
+            rows: data.into_iter(),
+            pulls: std::rc::Rc::clone(&pulls),
+        };
+        (Box::new(op), pulls)
+    }
+
+    fn i(n: i64) -> Value {
+        Value::Int(n)
+    }
+
+    fn col(t: &str, n: &str) -> Expr {
+        Expr::Column {
+            table: Some(t.to_string()),
+            name: n.to_string(),
+        }
+    }
+
+    fn bin(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+        Expr::Binary {
+            op,
+            left: Box::new(l),
+            right: Box::new(r),
+        }
+    }
+
+    fn scope(t: &str, names: &[&str]) -> Scope {
+        let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        Scope::single(Some(t), &names)
+    }
+
+    fn collect(mut op: Box<dyn Operator>) -> Vec<Row> {
+        let mut out = Vec::new();
+        while let Some(r) = op.next().unwrap() {
+            out.push(r);
+        }
+        // Exhausted operators stay exhausted.
+        assert_eq!(op.next().unwrap(), None);
+        out
+    }
+
+    #[test]
+    fn single_row_once() {
+        assert_eq!(
+            collect(Box::new(SingleRow { done: false })),
+            vec![Vec::<Value>::new()]
+        );
+    }
+
+    #[test]
+    fn filter_and_project() {
+        let s = scope("t", &["a"]);
+        let input = rows(vec![vec![i(1)], vec![Value::Null], vec![i(3)]]);
+        let filter = Filter {
+            input,
+            cond: bin(BinaryOp::Gt, col("t", "a"), Expr::Literal(Literal::Int(1))),
+            scope: s.clone(),
+        };
+        let project = Project {
+            input: Box::new(filter),
+            exprs: vec![
+                bin(BinaryOp::Mul, col("t", "a"), Expr::Literal(Literal::Int(2))),
+                Expr::Literal(Literal::Int(0)),
+            ],
+            scope: s,
+        };
+        assert_eq!(collect(Box::new(project)), vec![vec![i(6), i(0)]]);
+    }
+
+    fn nested(left: Vec<Row>, right: Vec<Row>, left_join: bool) -> NestedLoopJoin {
+        NestedLoopJoin {
+            left: rows(left),
+            right: Some(rows(right)),
+            right_rows: Vec::new(),
+            left_join,
+            cond: Some(bin(BinaryOp::Lt, col("l", "a"), col("r", "b"))),
+            scope: scope("l", &["a"]).concat(&scope("r", &["b"])),
+            right_width: 1,
+            current: None,
+        }
+    }
+
+    #[test]
+    fn nested_loop_inner_and_left() {
+        let left = vec![vec![i(1)], vec![i(5)], vec![i(2)]];
+        let right = vec![vec![i(3)], vec![i(2)], vec![Value::Null]];
+        assert_eq!(
+            collect(Box::new(nested(left.clone(), right.clone(), false))),
+            vec![vec![i(1), i(3)], vec![i(1), i(2)], vec![i(2), i(3)]]
+        );
+        assert_eq!(
+            collect(Box::new(nested(left, right, true))),
+            vec![
+                vec![i(1), i(3)],
+                vec![i(1), i(2)],
+                vec![i(5), Value::Null],
+                vec![i(2), i(3)]
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_loop_reads_right_once() {
+        let (right, pulls) = counted(vec![vec![i(9)], vec![i(8)]]);
+        let join = NestedLoopJoin {
+            left: rows(vec![vec![i(1)], vec![i(2)], vec![i(3)]]),
+            right: Some(right),
+            right_rows: Vec::new(),
+            left_join: false,
+            cond: None,
+            scope: scope("l", &["a"]).concat(&scope("r", &["b"])),
+            right_width: 1,
+            current: None,
+        };
+        assert_eq!(collect(Box::new(join)).len(), 6);
+        // Two rows plus the final `None`.
+        assert_eq!(pulls.get(), 3);
+    }
+
+    fn hash(left: Vec<Row>, right: Vec<Row>, left_join: bool, residual: Option<Expr>) -> HashJoin {
+        let (ls, rs) = (scope("l", &["a", "x"]), scope("r", &["b", "y"]));
+        HashJoin {
+            left: rows(left),
+            right: Some(rows(right)),
+            table: HashMap::new(),
+            left_join,
+            left_keys: vec![col("l", "a")],
+            right_keys: vec![col("r", "b")],
+            residual,
+            scope: ls.concat(&rs),
+            left_scope: ls,
+            right_scope: rs,
+            right_width: 2,
+            current: None,
+        }
+    }
+
+    #[test]
+    fn hash_join_order_duplicates_and_nulls() {
+        let left = vec![
+            vec![i(2), i(0)],
+            vec![Value::Null, i(1)],
+            vec![i(1), i(2)],
+            vec![i(7), i(3)],
+        ];
+        let right = vec![
+            vec![i(1), i(10)],
+            vec![Value::Double(2.0), i(20)],
+            vec![Value::Null, i(30)],
+            vec![i(1), i(40)],
+        ];
+        let n = Value::Null;
+        assert_eq!(
+            collect(Box::new(hash(left.clone(), right.clone(), false, None))),
+            vec![
+                vec![i(2), i(0), Value::Double(2.0), i(20)],
+                vec![i(1), i(2), i(1), i(10)],
+                vec![i(1), i(2), i(1), i(40)],
+            ]
+        );
+        assert_eq!(
+            collect(Box::new(hash(left, right, true, None))),
+            vec![
+                vec![i(2), i(0), Value::Double(2.0), i(20)],
+                vec![n.clone(), i(1), n.clone(), n.clone()],
+                vec![i(1), i(2), i(1), i(10)],
+                vec![i(1), i(2), i(1), i(40)],
+                vec![i(7), i(3), n.clone(), n],
+            ]
+        );
+    }
+
+    #[test]
+    fn hash_join_residual() {
+        // Keep only matches with y > 15; a left row whose matches all fail is NULL-filled.
+        let residual = bin(BinaryOp::Gt, col("r", "y"), Expr::Literal(Literal::Int(15)));
+        let left = vec![vec![i(1), i(0)], vec![i(2), i(0)]];
+        let right = vec![vec![i(1), i(10)], vec![i(1), i(20)], vec![i(2), i(5)]];
+        let n = Value::Null;
+        assert_eq!(
+            collect(Box::new(hash(left, right, true, Some(residual)))),
+            vec![
+                vec![i(1), i(0), i(1), i(20)],
+                vec![i(2), i(0), n.clone(), n],
+            ]
+        );
+    }
+
+    fn limit(input: Box<dyn Operator>, count: u64, offset: u64) -> Box<dyn Operator> {
+        Box::new(Limit {
+            input,
+            count,
+            offset,
+            emitted: 0,
+        })
+    }
+
+    #[test]
+    fn limit_stops_early() {
+        let (input, pulls) = counted((1..=5).map(|n| vec![i(n)]).collect());
+        assert_eq!(collect(limit(input, 2, 1)), vec![vec![i(2)], vec![i(3)]]);
+        // One skipped row and two returned; the fourth is never pulled.
+        assert_eq!(pulls.get(), 3);
+    }
+
+    #[test]
+    fn limit_zero_never_pulls() {
+        let (input, pulls) = counted(vec![vec![i(1)]]);
+        assert!(collect(limit(input, 0, 3)).is_empty());
+        assert_eq!(pulls.get(), 0);
+    }
+
+    #[test]
+    fn limit_past_the_end() {
+        let (input, pulls) = counted(vec![vec![i(1)], vec![i(2)]]);
+        assert_eq!(collect(limit(input, 10, 1)), vec![vec![i(2)]]);
+        // Two rows and one `None`; later calls do not pull again.
+        assert_eq!(pulls.get(), 3);
+        let (input, pulls) = counted(vec![vec![i(1)]]);
+        assert!(collect(limit(input, 10, 5)).is_empty());
+        assert_eq!(pulls.get(), 2);
+    }
+
+    #[test]
+    fn sort_stable_nulls_and_desc() {
+        let n = Value::Null;
+        let data = vec![
+            vec![i(2), i(1)],
+            vec![n, i(2)],
+            vec![i(1), i(3)],
+            vec![i(2), i(4)],
+            vec![Value::Double(1.0), i(5)],
+        ];
+        // The second column of each sorted row.
+        let order = |keys: Vec<(Expr, bool)>| -> Vec<Value> {
+            let sort = Sort {
+                input: Some(rows(data.clone())),
+                keys,
+                scope: scope("t", &["a", "b"]),
+                sorted: Vec::new().into_iter(),
+            };
+            collect(Box::new(sort))
+                .into_iter()
+                .filter_map(|r| r.get(1).cloned())
+                .collect()
+        };
+        // Ascending: NULL first; ties (2, 2) and (1, 1.0) keep input order.
+        assert_eq!(
+            order(vec![(col("t", "a"), false)]),
+            vec![i(2), i(3), i(5), i(1), i(4)]
+        );
+        // Descending: NULL last; ties still in input order.
+        assert_eq!(
+            order(vec![(col("t", "a"), true)]),
+            vec![i(1), i(4), i(3), i(5), i(2)]
+        );
+        // a ascending, then b descending.
+        assert_eq!(
+            order(vec![(col("t", "a"), false), (col("t", "b"), true)]),
+            vec![i(2), i(5), i(3), i(4), i(1)]
+        );
+    }
+
+    #[test]
+    fn distinct_first_wins() {
+        let n = Value::Null;
+        let data = vec![
+            vec![i(1), n.clone()],
+            vec![Value::Double(1.0), n.clone()],
+            vec![i(1), i(0)],
+            vec![n.clone(), n.clone()],
+            vec![n.clone(), n.clone()],
+        ];
+        let distinct = Distinct {
+            input: rows(data),
+            seen: HashSet::new(),
+        };
+        assert_eq!(
+            collect(Box::new(distinct)),
+            vec![vec![i(1), n.clone()], vec![i(1), i(0)], vec![n.clone(), n]]
+        );
+    }
+
+    fn aggregate(data: Vec<Row>, group: Vec<Expr>) -> Box<dyn Operator> {
+        let count = Expr::Aggregate {
+            func: rustql_sql::AggFunc::Count,
+            distinct: false,
+            arg: None,
+        };
+        let sum = Expr::Aggregate {
+            func: rustql_sql::AggFunc::Sum,
+            distinct: false,
+            arg: Some(Box::new(col("t", "b"))),
+        };
+        Box::new(Aggregate {
+            input: Some(rows(data)),
+            group,
+            aggs: vec![count, sum],
+            scope: scope("t", &["a", "b"]),
+            groups: BTreeMap::new().into_iter(),
+        })
+    }
+
+    #[test]
+    fn aggregate_groups_in_key_order() {
+        let n = Value::Null;
+        let data = vec![
+            vec![i(2), i(1)],
+            vec![n.clone(), i(2)],
+            vec![Value::Double(1.0), i(3)],
+            vec![i(1), n.clone()],
+            vec![n.clone(), i(4)],
+            vec![i(2), i(5)],
+        ];
+        // NULLs group together and come first; 1.0 and 1 share a group (first row's
+        // value is kept).
+        assert_eq!(
+            collect(aggregate(data.clone(), vec![col("t", "a")])),
+            vec![
+                vec![n.clone(), i(2), i(6)],
+                vec![Value::Double(1.0), i(2), i(3)],
+                vec![i(2), i(2), i(6)],
+            ]
+        );
+        // No group expressions: one row over everything.
+        assert_eq!(collect(aggregate(data, vec![])), vec![vec![i(6), i(15)]]);
+    }
+
+    #[test]
+    fn aggregate_without_groups_on_empty_input() {
+        assert_eq!(
+            collect(aggregate(vec![], vec![])),
+            vec![vec![i(0), Value::Null]]
+        );
+        assert!(collect(aggregate(vec![], vec![col("t", "a")])).is_empty());
+    }
+
+    #[test]
+    fn empty_right_side() {
+        let left = vec![vec![i(1), i(0)]];
+        assert!(collect(Box::new(hash(left.clone(), vec![], false, None))).is_empty());
+        assert_eq!(
+            collect(Box::new(hash(left, vec![], true, None))),
+            vec![vec![i(1), i(0), Value::Null, Value::Null]]
+        );
+    }
+}

@@ -1,0 +1,367 @@
+//! Name resolution: binds the FROM clause to table definitions and qualifies column
+//! references with the label of the table they come from.
+
+use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableWithJoins};
+
+use crate::catalog::TableDef;
+use crate::database::Database;
+use crate::error::{Error, Result};
+use crate::eval::{Scope, check_columns};
+
+const FIELD_LIST: &str = "field list";
+const ON_CLAUSE: &str = "on clause";
+
+/// A table in the FROM clause under the label its columns are qualified with.
+pub(crate) struct BoundTable {
+    pub def: TableDef,
+    /// Lowercased alias, else the table name.
+    pub label: String,
+}
+
+/// How a table is attached to the tables before it.
+pub(crate) struct BoundJoin {
+    pub kind: JoinKind,
+    /// Qualified against the scope of its own chain up to this table.
+    pub on: Option<Expr>,
+}
+
+pub(crate) struct BoundFrom {
+    /// FROM order, all join chains flattened.
+    pub tables: Vec<BoundTable>,
+    /// `joins[i]` attaches `tables[i + 1]`.
+    pub joins: Vec<BoundJoin>,
+    /// The columns of every table, labelled.
+    pub scope: Scope,
+}
+
+fn table_scope(t: &BoundTable) -> Scope {
+    let names: Vec<String> = t.def.columns.iter().map(|c| c.name.clone()).collect();
+    Scope::single(Some(&t.label), &names)
+}
+
+fn not_unique(label: &str) -> Error {
+    Error::sql(1066, format!("Not unique table/alias: '{label}'"))
+}
+
+impl Database {
+    /// Looks up every table, checks labels are unique and qualifies each `ON`.
+    pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
+        let mut tables: Vec<BoundTable> = Vec::new();
+        let mut joins: Vec<BoundJoin> = Vec::new();
+        let mut scope = Scope::default();
+        for chain in from {
+            let mut chain_scope = Scope::default();
+            let members = std::iter::once((JoinKind::Cross, &chain.base, None)).chain(
+                chain
+                    .joins
+                    .iter()
+                    .map(|j| (j.kind, &j.table, j.on.as_ref())),
+            );
+            for (kind, tref, on) in members {
+                let table = self.bind_table(tref, &tables)?;
+                let ts = table_scope(&table);
+                chain_scope = chain_scope.concat(&ts);
+                scope = scope.concat(&ts);
+                tables.push(table);
+                // The first table of the whole FROM has nothing to attach to.
+                if tables.len() > 1 {
+                    let on = on
+                        .map(|e| qualify(e, &chain_scope, ON_CLAUSE))
+                        .transpose()?;
+                    joins.push(BoundJoin { kind, on });
+                }
+            }
+        }
+        Ok(BoundFrom {
+            tables,
+            joins,
+            scope,
+        })
+    }
+
+    fn bind_table(&self, tref: &TableRef, bound: &[BoundTable]) -> Result<BoundTable> {
+        let def = self.lookup(&tref.name)?;
+        let label = match &tref.alias {
+            Some(a) => a.to_ascii_lowercase(),
+            None => def.name.to_ascii_lowercase(),
+        };
+        if bound.iter().any(|t| t.label == label) {
+            return Err(not_unique(&label));
+        }
+        Ok(BoundTable { def, label })
+    }
+}
+
+/// Checks the columns of `expr` (1052/1054) and returns a copy in which every column
+/// carries the label of the table it resolves to and the column's defined spelling.
+pub(crate) fn qualify(expr: &Expr, scope: &Scope, clause: &str) -> Result<Expr> {
+    check_columns(expr, scope, clause)?;
+    Ok(label_columns(expr, scope))
+}
+
+fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
+    let b = |e: &Expr| Box::new(label_columns(e, scope));
+    match expr {
+        Expr::Literal(_) => expr.clone(),
+        Expr::Column { table, name } => {
+            // The column's own spelling, so equal references compare equal whatever
+            // case they were written in.
+            let found = scope
+                .resolve(table.as_deref(), name)
+                .and_then(|i| scope.columns.get(i));
+            Expr::Column {
+                table: found
+                    .and_then(|c| c.table.clone())
+                    .or_else(|| table.clone()),
+                name: found.map_or_else(|| name.clone(), |c| c.name.clone()),
+            }
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: op.clone(),
+            expr: b(expr),
+        },
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: op.clone(),
+            left: b(left),
+            right: b(right),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: b(expr),
+            negated: *negated,
+        },
+        Expr::IsBool {
+            expr,
+            value,
+            negated,
+        } => Expr::IsBool {
+            expr: b(expr),
+            value: *value,
+            negated: *negated,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => Expr::Like {
+            expr: b(expr),
+            pattern: b(pattern),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: b(expr),
+            list: list.iter().map(|e| label_columns(e, scope)).collect(),
+            negated: *negated,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: b(expr),
+            low: b(low),
+            high: b(high),
+            negated: *negated,
+        },
+        Expr::Aggregate {
+            func,
+            distinct,
+            arg,
+        } => Expr::Aggregate {
+            func: *func,
+            distinct: *distinct,
+            arg: arg.as_deref().map(b),
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args.iter().map(|e| label_columns(e, scope)).collect(),
+        },
+    }
+}
+
+/// The column header of a select item, as in MySQL: its alias, else the value of
+/// a bare string literal, else the column name as written for a plain (possibly
+/// qualified) column (`u.NaMe` -> `NaMe`), else the item's source text.
+pub(crate) fn header(expr: &Expr, alias: Option<&str>, text: &str) -> String {
+    match (alias, expr) {
+        (Some(a), _) => a.to_string(),
+        (None, Expr::Literal(Literal::Str(s))) => s.clone(),
+        (None, Expr::Column { name, .. }) => name.clone(),
+        (None, _) => text.to_string(),
+    }
+}
+
+/// Expands the select list into qualified expressions and their headers. `*` and `t.*`
+/// become one column per table column, headed by the bare column name.
+pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<(Expr, String)>> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard { table } => {
+                if from.tables.is_empty() {
+                    return Err(Error::sql(1096, "No tables used"));
+                }
+                let mut matched = false;
+                for t in &from.tables {
+                    if let Some(q) = table
+                        && !t.label.eq_ignore_ascii_case(q)
+                    {
+                        continue;
+                    }
+                    matched = true;
+                    for c in &t.def.columns {
+                        let col = Expr::Column {
+                            table: Some(t.label.clone()),
+                            name: c.name.clone(),
+                        };
+                        out.push((col, c.name.clone()));
+                    }
+                }
+                if !matched && let Some(q) = table {
+                    return Err(Error::sql(1051, format!("Unknown table '{q}'")));
+                }
+            }
+            SelectItem::Expr { expr, alias, text } => {
+                let q = qualify(expr, &from.scope, FIELD_LIST)?;
+                out.push((q, header(expr, alias.as_deref(), text)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::tmp;
+    use rustql_sql::{Select, Statement, parse};
+
+    fn select(sql: &str) -> Select {
+        match parse(sql).unwrap().pop() {
+            Some(Statement::Select(s)) => s,
+            other => panic!("expected select, got {other:?}"),
+        }
+    }
+
+    fn setup() -> (crate::test_util::TempPath, Database) {
+        let (g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE a (id INT PRIMARY KEY, x INT)")
+            .unwrap();
+        db.execute("CREATE TABLE b (id INT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE c (x INT)").unwrap();
+        db.execute("CREATE TABLE users (id INT PRIMARY KEY)")
+            .unwrap();
+        (g, db)
+    }
+
+    fn bind(db: &Database, sql: &str) -> Result<BoundFrom> {
+        db.bind_from(&select(sql).from)
+    }
+
+    fn bind_err(db: &Database, sql: &str) -> String {
+        match bind(db, sql) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected error"),
+        }
+    }
+
+    #[test]
+    fn bind_self_join_needs_alias() {
+        let (_g, db) = setup();
+        assert_eq!(
+            bind_err(&db, "SELECT 1 FROM a, a"),
+            "ERROR 1066: Not unique table/alias: 'a'"
+        );
+        let ok = bind(&db, "SELECT 1 FROM a p, a q").unwrap();
+        let labels: Vec<&str> = ok.tables.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, ["p", "q"]);
+        assert_eq!(ok.joins.len(), 1);
+        assert_eq!(ok.joins[0].kind, JoinKind::Cross);
+        assert_eq!(ok.scope.columns.len(), 4);
+    }
+
+    #[test]
+    fn alias_hides_table_name() {
+        let (_g, db) = setup();
+        let from = bind(&db, "SELECT users.id FROM users u").unwrap();
+        let sel = select("SELECT users.id FROM users u");
+        assert_eq!(
+            expand_items(&sel.items, &from).unwrap_err().to_string(),
+            "ERROR 1054: Unknown column 'users.id' in 'field list'"
+        );
+        let sel = select("SELECT u.id FROM users u");
+        assert!(expand_items(&sel.items, &from).is_ok());
+    }
+
+    #[test]
+    fn on_sees_only_left_tables() {
+        let (_g, db) = setup();
+        assert_eq!(
+            bind_err(&db, "SELECT 1 FROM a JOIN b ON c.x = 1 JOIN c ON 1"),
+            "ERROR 1054: Unknown column 'c.x' in 'on clause'"
+        );
+        let ok = bind(
+            &db,
+            "SELECT 1 FROM a JOIN b ON a.id = b.id JOIN c ON c.x = a.x",
+        )
+        .unwrap();
+        assert_eq!(ok.tables.len(), 3);
+        assert_eq!(ok.joins.len(), 2);
+        assert!(ok.joins.iter().all(|j| j.kind == JoinKind::Inner));
+        assert_eq!(
+            bind_err(&db, "SELECT 1 FROM a JOIN b ON id = 1"),
+            "ERROR 1052: Column 'id' in on clause is ambiguous"
+        );
+        assert_eq!(
+            bind_err(&db, "SELECT 1 FROM nope"),
+            "ERROR 1146: Table 'nope' doesn't exist"
+        );
+    }
+
+    #[test]
+    fn star_expands_all_in_order() {
+        let (_g, db) = setup();
+        let sel = select("SELECT * FROM a, b");
+        let from = db.bind_from(&sel.from).unwrap();
+        let items = expand_items(&sel.items, &from).unwrap();
+        let headers: Vec<&str> = items.iter().map(|(_, h)| h.as_str()).collect();
+        assert_eq!(headers, ["id", "x", "id"]);
+        let printed: Vec<String> = items.iter().map(|(e, _)| e.to_string()).collect();
+        assert_eq!(printed, ["a.id", "a.x", "b.id"]);
+
+        let sel = select("SELECT b.* FROM a, b");
+        let items = expand_items(&sel.items, &from).unwrap();
+        assert_eq!(items.len(), 1);
+        let sel = select("SELECT z.* FROM a, b");
+        assert_eq!(
+            expand_items(&sel.items, &from).unwrap_err().to_string(),
+            "ERROR 1051: Unknown table 'z'"
+        );
+        let sel = select("SELECT id FROM a, b");
+        assert_eq!(
+            expand_items(&sel.items, &from).unwrap_err().to_string(),
+            "ERROR 1052: Column 'id' in field list is ambiguous"
+        );
+        let none = db.bind_from(&[]).unwrap();
+        let sel = select("SELECT *");
+        assert_eq!(
+            expand_items(&sel.items, &none).unwrap_err().to_string(),
+            "ERROR 1096: No tables used"
+        );
+    }
+
+    #[test]
+    fn qualify_adds_labels() {
+        let (_g, db) = setup();
+        let sel = select("SELECT 1 FROM a WHERE x > 1");
+        let from = db.bind_from(&sel.from).unwrap();
+        let cond = sel.selection.unwrap();
+        let q = qualify(&cond, &from.scope, "where clause").unwrap();
+        assert_eq!(q.to_string(), "(a.x > 1)");
+    }
+}

@@ -8,6 +8,7 @@ mod dml;
 pub mod encoding;
 pub mod error;
 pub mod eval;
+mod query;
 #[cfg(test)]
 mod test_util;
 pub mod types;

@@ -1,0 +1,276 @@
+//! `EXPLAIN`: prints a plan as an indented tree, one line per node.
+
+use rustql_sql::{Expr, JoinKind, Select};
+
+use crate::database::{Database, QueryResult};
+use crate::error::Result;
+use crate::query::aggregate::map_expr;
+use crate::query::plan::{Plan, plan_select};
+use crate::value::Value;
+
+impl Database {
+    /// Plans a `SELECT` without running it; one text row per line of the plan tree.
+    pub(crate) fn explain(&self, sel: &Select) -> Result<QueryResult> {
+        let planned = plan_select(self, sel)?;
+        Ok(QueryResult::Rows {
+            columns: vec!["EXPLAIN".to_string()],
+            rows: explain_lines(&planned.plan)
+                .into_iter()
+                .map(|l| vec![Value::Text(l)])
+                .collect(),
+        })
+    }
+}
+
+/// The lines of the plan tree, four spaces of indent per depth.
+pub(crate) fn explain_lines(plan: &Plan) -> Vec<String> {
+    let mut out = Vec::new();
+    walk(plan, 0, &mut out);
+    out
+}
+
+/// The expressions of the `Project` that produces `plan`'s rows, if any.
+fn find_project(plan: &Plan) -> Option<&[Expr]> {
+    match plan {
+        Plan::Project { exprs, .. } => Some(exprs),
+        Plan::Filter { input, .. }
+        | Plan::Distinct { input }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. } => find_project(input),
+        _ => None,
+    }
+}
+
+/// The `(group keys, aggregates)` of the `Aggregate` below `plan`, if any.
+fn find_agg(plan: &Plan) -> Option<(&[Expr], &[Expr])> {
+    match plan {
+        Plan::Aggregate { group, aggs, .. } => Some((group, aggs)),
+        Plan::Project { input, .. }
+        | Plan::Filter { input, .. }
+        | Plan::Distinct { input }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. } => find_agg(input),
+        _ => None,
+    }
+}
+
+/// Replaces each synthetic column `\0<prefix><i>` by `table[i]` (when it exists).
+fn substitute(e: &Expr, prefix: char, table: &[Expr]) -> Expr {
+    map_expr(e, &mut |x| {
+        if let Expr::Column { table: None, name } = x
+            && let Some(rest) = name
+                .strip_prefix('\u{0}')
+                .and_then(|r| r.strip_prefix(prefix))
+            && let Ok(i) = rest.parse::<usize>()
+        {
+            return Ok(table.get(i).cloned());
+        }
+        Ok(None)
+    })
+    .unwrap_or_else(|_| e.clone())
+}
+
+/// Prints `e` as seen by `node`: synthetic names are replaced by what they stand for,
+/// found by walking down to the `Project` and `Aggregate` that produce them.
+fn show(e: &Expr, node: &Plan) -> String {
+    let mut e = e.clone();
+    if let Some(exprs) = find_project(node) {
+        e = substitute(&e, 'c', exprs);
+    }
+    if let Some((group, aggs)) = find_agg(node) {
+        e = substitute(&e, 'g', group);
+        e = substitute(&e, 'a', aggs);
+    }
+    e.to_string()
+}
+
+/// `text` in one pair of parentheses; as is when it already is one parenthesized whole.
+fn parenthesized(text: &str) -> String {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut whole = text.starts_with('(');
+    for (i, c) in text.char_indices() {
+        // The printer doubles quotes and never escapes backslashes, so a doubled
+        // `''` just leaves the string and enters it again.
+        if quoted {
+            if c == '\'' {
+                quoted = false;
+            }
+            continue;
+        }
+        match c {
+            '\'' => quoted = true,
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 != text.len() {
+                    whole = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if whole && depth == 0 && !quoted {
+        text.to_string()
+    } else {
+        format!("({text})")
+    }
+}
+
+fn kind_text(kind: JoinKind) -> &'static str {
+    match kind {
+        JoinKind::Left => "left",
+        JoinKind::Inner | JoinKind::Cross => "inner",
+    }
+}
+
+fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
+    let pad = "    ".repeat(depth);
+    match plan {
+        Plan::Project { input, .. } => walk(input, depth, out),
+        Plan::SingleRow => out.push(format!("{pad}-> Rows fetched before execution")),
+        Plan::TableScan { label, .. } => out.push(format!("{pad}-> Table scan on {label}")),
+        Plan::Filter { input, cond } => {
+            out.push(format!("{pad}-> Filter: {}", show(cond, input)));
+            walk(input, depth + 1, out);
+        }
+        Plan::NestedLoopJoin {
+            left,
+            right,
+            kind,
+            cond,
+        } => {
+            let cond = cond
+                .as_ref()
+                .map(|c| format!(" {}", parenthesized(&show(c, plan))))
+                .unwrap_or_default();
+            out.push(format!(
+                "{pad}-> Nested loop {} join{cond}",
+                kind_text(*kind)
+            ));
+            walk(left, depth + 1, out);
+            walk(right, depth + 1, out);
+        }
+        Plan::HashJoin {
+            left,
+            right,
+            kind,
+            keys,
+            residual,
+        } => {
+            let mut conds: Vec<String> = keys.iter().map(|(l, r)| format!("({l} = {r})")).collect();
+            if let Some(r) = residual {
+                conds.push(format!("extra conditions: {r}"));
+            }
+            let kind = match kind {
+                JoinKind::Left => "Left",
+                JoinKind::Inner | JoinKind::Cross => "Inner",
+            };
+            out.push(format!("{pad}-> {kind} hash join {}", conds.join(", ")));
+            walk(left, depth + 1, out);
+            out.push(format!("{pad}    -> Hash"));
+            walk(right, depth + 2, out);
+        }
+        Plan::Aggregate { input, group, aggs } => {
+            let list = aggs
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let name = if group.is_empty() {
+                "Aggregate"
+            } else {
+                "Group aggregate"
+            };
+            if list.is_empty() {
+                out.push(format!("{pad}-> Group (no aggregates)"));
+            } else {
+                out.push(format!("{pad}-> {name}: {list}"));
+            }
+            walk(input, depth + 1, out);
+        }
+        Plan::Distinct { input } => {
+            out.push(format!("{pad}-> Remove duplicates"));
+            walk(input, depth + 1, out);
+        }
+        Plan::Sort { input, keys } => {
+            let list = keys
+                .iter()
+                .map(|(e, desc)| {
+                    let text = show(e, input);
+                    if *desc { format!("{text} DESC") } else { text }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(format!("{pad}-> Sort: {list}"));
+            walk(input, depth + 1, out);
+        }
+        Plan::Limit {
+            input,
+            count,
+            offset,
+        } => {
+            if *offset == 0 {
+                out.push(format!("{pad}-> Limit: {count} row(s)"));
+            } else {
+                out.push(format!("{pad}-> Limit/Offset: {count}/{offset} row(s)"));
+            }
+            walk(input, depth + 1, out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::tmp;
+    use rustql_sql::{Statement, parse};
+
+    fn lines(db: &Database, sql: &str) -> Vec<String> {
+        let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
+            panic!("expected select");
+        };
+        explain_lines(&plan_select(db, &sel).unwrap().plan)
+    }
+
+    #[test]
+    fn parenthesized_wraps_once() {
+        assert_eq!(parenthesized("(a < b)"), "(a < b)");
+        assert_eq!(parenthesized("a.x"), "(a.x)");
+        assert_eq!(parenthesized("1"), "(1)");
+        assert_eq!(parenthesized("(a < b) and (c)"), "((a < b) and (c))");
+        assert_eq!(parenthesized("(a = ')')"), "(a = ')')");
+        // A literal ending in a backslash closes at its quote.
+        assert_eq!(parenthesized(r"(a = '\')"), r"(a = '\')");
+        assert_eq!(parenthesized(r"(a = 'x\') or (b)"), r"((a = 'x\') or (b))");
+        // Parentheses and doubled quotes inside literals are ignored.
+        assert_eq!(parenthesized("(a = '(')"), "(a = '(')");
+        assert_eq!(parenthesized("(a = ')') or (b)"), "((a = ')') or (b))");
+        assert_eq!(parenthesized("(a = 'it''s (')"), "(a = 'it''s (')");
+    }
+
+    #[test]
+    fn explain_spec_example() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10))")
+            .unwrap();
+        db.execute("CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT)")
+            .unwrap();
+        let got = lines(
+            &db,
+            "SELECT u.name, o.total FROM o JOIN u ON o.uid = u.id WHERE o.total > 100 \
+             ORDER BY u.name, o.total DESC LIMIT 10",
+        );
+        assert_eq!(
+            got.join("\n"),
+            "-> Limit: 10 row(s)\n\
+             \x20   -> Sort: u.name, o.total DESC\n\
+             \x20       -> Inner hash join (o.uid = u.id)\n\
+             \x20           -> Filter: (o.total > 100)\n\
+             \x20               -> Table scan on o\n\
+             \x20           -> Hash\n\
+             \x20               -> Table scan on u"
+        );
+    }
+}

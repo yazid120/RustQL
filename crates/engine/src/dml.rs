@@ -1,4 +1,4 @@
-//! DML statements: INSERT, SELECT, UPDATE and DELETE.
+//! DML statements: INSERT, UPDATE and DELETE (SELECT lives in `query`).
 //!
 //! Writes happen in two phases: every row is built and checked first (types,
 //! NOT NULL, row size, duplicate keys), and only then is the tree touched, so a
@@ -7,14 +7,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rustql_sql::{Delete, Expr, Insert, Literal, Select, SelectItem, Update};
+use rustql_sql::{Delete, Expr, Insert, Update};
 use rustql_storage::BTree;
 
 use crate::catalog::TableDef;
 use crate::database::{Database, QueryResult};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
-use crate::eval::{Scope, check_columns, eval, is_true};
+use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
 use crate::types::coerce;
 use crate::value::Value;
 
@@ -26,7 +26,6 @@ const MAX_KEY: usize = 1024;
 const ROW_ID_LIMIT: u64 = 1 << 48;
 
 const FIELD_LIST: &str = "field list";
-const WHERE_CLAUSE: &str = "where clause";
 
 fn unknown_column(name: &str, clause: &str) -> Error {
     Error::sql(1054, format!("Unknown column '{name}' in '{clause}'"))
@@ -64,17 +63,12 @@ fn duplicate(def: &TableDef, row: &[Value]) -> Error {
 }
 
 fn table_scope(def: &TableDef) -> Scope {
-    Scope {
-        table: Some(def.name.clone()),
-        columns: def.columns.iter().map(|c| c.name.clone()).collect(),
-    }
+    let names: Vec<String> = def.columns.iter().map(|c| c.name.clone()).collect();
+    Scope::single(Some(&def.name), &names)
 }
 
 fn empty_scope() -> Scope {
-    Scope {
-        table: None,
-        columns: Vec::new(),
-    }
+    Scope::default()
 }
 
 /// The clustered key of a row in a table with a primary key.
@@ -126,14 +120,8 @@ fn matching(
     Ok(out)
 }
 
-/// One output column of a SELECT over a table.
-enum Proj<'a> {
-    Column(usize),
-    Expr(&'a Expr),
-}
-
 impl Database {
-    fn tree(&self, def: &TableDef) -> Result<BTree> {
+    pub(crate) fn tree(&self, def: &TableDef) -> Result<BTree> {
         Ok(BTree::open(Arc::clone(&self.pool), def.tree_meta)?)
     }
 
@@ -247,52 +235,6 @@ impl Database {
         })
     }
 
-    pub(crate) fn select(&self, sel: &Select) -> Result<QueryResult> {
-        let Some(table) = &sel.from else {
-            return select_without_from(sel);
-        };
-        let def = self.lookup(table)?;
-        let scope = table_scope(&def);
-        let mut columns = Vec::new();
-        let mut projs = Vec::new();
-        for item in &sel.items {
-            match item {
-                SelectItem::Wildcard { table } => {
-                    if let Some(t) = table
-                        && !t.eq_ignore_ascii_case(&def.name)
-                    {
-                        return Err(Error::sql(1051, format!("Unknown table '{t}'")));
-                    }
-                    for (i, c) in def.columns.iter().enumerate() {
-                        columns.push(c.name.clone());
-                        projs.push(Proj::Column(i));
-                    }
-                }
-                SelectItem::Expr { expr, alias, text } => {
-                    check_columns(expr, &scope, FIELD_LIST)?;
-                    columns.push(header(expr, alias.as_deref(), text));
-                    projs.push(Proj::Expr(expr));
-                }
-            }
-        }
-        if let Some(cond) = &sel.selection {
-            check_columns(cond, &scope, WHERE_CLAUSE)?;
-        }
-        let tree = self.tree(&def)?;
-        let mut rows = Vec::new();
-        for (_, row) in matching(&tree, &def, &scope, sel.selection.as_ref())? {
-            let mut out = Vec::with_capacity(projs.len());
-            for p in &projs {
-                out.push(match p {
-                    Proj::Column(i) => row.get(*i).cloned().unwrap_or(Value::Null),
-                    Proj::Expr(expr) => eval(expr, &scope, &row)?,
-                });
-            }
-            rows.push(out);
-        }
-        Ok(QueryResult::Rows { columns, rows })
-    }
-
     pub(crate) fn update(&mut self, upd: &Update) -> Result<QueryResult> {
         let def = self.lookup(&upd.table)?;
         let scope = table_scope(&def);
@@ -385,50 +327,6 @@ impl Database {
             rows: keys.len() as u64,
         })
     }
-}
-
-/// The column header of a select item: its alias, else (as in MySQL) the
-/// value of a bare string literal, else the item's source text.
-fn header(expr: &Expr, alias: Option<&str>, text: &str) -> String {
-    match (alias, expr) {
-        (Some(a), _) => a.to_string(),
-        (None, Expr::Literal(Literal::Str(s))) => s.clone(),
-        (None, _) => text.to_string(),
-    }
-}
-
-/// SELECT without FROM: the items are evaluated once against an empty row.
-fn select_without_from(sel: &Select) -> Result<QueryResult> {
-    let scope = empty_scope();
-    let mut columns = Vec::with_capacity(sel.items.len());
-    let mut exprs = Vec::with_capacity(sel.items.len());
-    for item in &sel.items {
-        match item {
-            SelectItem::Wildcard { .. } => return Err(Error::sql(1096, "No tables used")),
-            SelectItem::Expr { expr, alias, text } => {
-                check_columns(expr, &scope, FIELD_LIST)?;
-                columns.push(header(expr, alias.as_deref(), text));
-                exprs.push(expr);
-            }
-        }
-    }
-    if let Some(cond) = &sel.selection {
-        check_columns(cond, &scope, WHERE_CLAUSE)?;
-        if !is_true(&eval(cond, &scope, &[])?) {
-            return Ok(QueryResult::Rows {
-                columns,
-                rows: Vec::new(),
-            });
-        }
-    }
-    let mut row = Vec::with_capacity(exprs.len());
-    for expr in exprs {
-        row.push(eval(expr, &scope, &[])?);
-    }
-    Ok(QueryResult::Rows {
-        columns,
-        rows: vec![row],
-    })
 }
 
 #[cfg(test)]

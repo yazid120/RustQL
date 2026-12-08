@@ -90,6 +90,26 @@ pub enum Expr {
         high: Box<Expr>,
         negated: bool,
     },
+    /// `COUNT(*)` has `arg: None`.
+    Aggregate {
+        func: AggFunc,
+        distinct: bool,
+        arg: Option<Box<Expr>>,
+    },
+    /// Any call that is not an aggregate; the engine rejects it (1305).
+    Function {
+        name: String,
+        args: Vec<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AggFunc {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,10 +146,50 @@ pub enum SelectItem {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TableRef {
+    pub name: String,
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Cross,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: TableRef,
+    /// `None` only for `Cross`.
+    pub on: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableWithJoins {
+    pub base: TableRef,
+    pub joins: Vec<Join>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderItem {
+    pub expr: Expr,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    pub distinct: bool,
     pub items: Vec<SelectItem>,
-    pub from: Option<String>,
+    /// Comma-separated join chains; empty means no `FROM`.
+    pub from: Vec<TableWithJoins>,
     pub selection: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
+    pub order_by: Vec<OrderItem>,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +218,7 @@ pub enum Statement {
     DropTable { names: Vec<String>, if_exists: bool },
     Insert(Insert),
     Select(Select),
+    Explain(Select),
     Update(Update),
     Delete(Delete),
     ShowTables,

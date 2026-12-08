@@ -9,28 +9,83 @@ use crate::value::{Value, parse_date, parse_datetime};
 
 const SECS_PER_DAY: i64 = 86_400;
 
-/// The columns an expression can refer to: one table (or none) and its column names.
+/// Clause name in ERROR 1052/1054 messages for `WHERE`.
+pub(crate) const WHERE_CLAUSE: &str = "where clause";
+
+/// One column an expression can refer to.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Scope {
-    /// Lowercased table name, if any.
+pub struct ScopeColumn {
+    /// Lowercased alias or table name, if any.
     pub table: Option<String>,
-    /// Column names as written.
-    pub columns: Vec<String>,
+    /// Column name as written.
+    pub name: String,
+}
+
+/// The columns an expression can refer to: the columns of one or more tables, in row order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Scope {
+    pub columns: Vec<ScopeColumn>,
+}
+
+/// The result of looking a column name up in a scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    Found(usize),
+    Missing,
+    Ambiguous,
 }
 
 impl Scope {
-    /// Index of the column, matching names case-insensitively. A qualifier must match
-    /// the scope's table.
-    pub fn resolve(&self, table: Option<&str>, name: &str) -> Option<usize> {
-        if let Some(t) = table {
-            match &self.table {
-                Some(own) if own.eq_ignore_ascii_case(t) => {}
-                _ => return None,
-            }
+    /// A scope over one table (or none) with the given column names.
+    pub fn single(table: Option<&str>, names: &[String]) -> Scope {
+        let table = table.map(str::to_ascii_lowercase);
+        Scope {
+            columns: names
+                .iter()
+                .map(|n| ScopeColumn {
+                    table: table.clone(),
+                    name: n.clone(),
+                })
+                .collect(),
         }
-        self.columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(name))
+    }
+
+    /// This scope's columns followed by `other`'s.
+    pub fn concat(&self, other: &Scope) -> Scope {
+        let mut columns = self.columns.clone();
+        columns.extend(other.columns.iter().cloned());
+        Scope { columns }
+    }
+
+    /// Looks a column up, matching names and qualifiers case-insensitively.
+    pub fn lookup(&self, table: Option<&str>, name: &str) -> Lookup {
+        let mut found = None;
+        for (i, c) in self.columns.iter().enumerate() {
+            if !c.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if let Some(t) = table
+                && !c
+                    .table
+                    .as_deref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(t))
+            {
+                continue;
+            }
+            if found.is_some() {
+                return Lookup::Ambiguous;
+            }
+            found = Some(i);
+        }
+        found.map_or(Lookup::Missing, Lookup::Found)
+    }
+
+    /// Index of the column, or `None` unless it is found uniquely.
+    pub fn resolve(&self, table: Option<&str>, name: &str) -> Option<usize> {
+        match self.lookup(table, name) {
+            Lookup::Found(i) => Some(i),
+            _ => None,
+        }
     }
 }
 
@@ -42,17 +97,28 @@ fn unknown_column(table: Option<&str>, name: &str, clause: &str) -> Error {
     Error::sql(1054, format!("Unknown column '{full}' in '{clause}'"))
 }
 
-/// Fails with ERROR 1054 if any column in `expr` does not resolve in `scope`.
+fn ambiguous_column(name: &str, clause: &str) -> Error {
+    Error::sql(1052, format!("Column '{name}' in {clause} is ambiguous"))
+}
+
+fn group_function_misuse() -> Error {
+    Error::sql(1111, "Invalid use of group function")
+}
+
+fn no_such_function(name: &str) -> Error {
+    Error::sql(1305, format!("FUNCTION {name} does not exist"))
+}
+
+/// Fails with ERROR 1054 or 1052 if any column in `expr` does not resolve uniquely in
+/// `scope`, and with 1305 on a function call.
 pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
     match expr {
         Expr::Literal(_) => Ok(()),
-        Expr::Column { table, name } => {
-            if scope.resolve(table.as_deref(), name).is_some() {
-                Ok(())
-            } else {
-                Err(unknown_column(table.as_deref(), name, clause))
-            }
-        }
+        Expr::Column { table, name } => match scope.lookup(table.as_deref(), name) {
+            Lookup::Found(_) => Ok(()),
+            Lookup::Missing => Err(unknown_column(table.as_deref(), name, clause)),
+            Lookup::Ambiguous => Err(ambiguous_column(name, clause)),
+        },
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
             check_columns(expr, scope, clause)
         }
@@ -76,6 +142,10 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
             check_columns(low, scope, clause)?;
             check_columns(high, scope, clause)
         }
+        Expr::Aggregate { arg, .. } => arg
+            .as_deref()
+            .map_or(Ok(()), |a| check_columns(a, scope, clause)),
+        Expr::Function { name, .. } => Err(no_such_function(name)),
     }
 }
 
@@ -176,6 +246,18 @@ fn to_num(v: &Value) -> Result<Option<Num>> {
         Value::Double(d) => Ok(Some(Num::F(*d))),
         Value::Text(s) => Ok(Some(text_to_num(s))),
         Value::Date(_) | Value::DateTime(_) => Err(date_arith_error()),
+    }
+}
+
+/// The number a text value means in arithmetic (its numeric prefix), as `Int` or
+/// `Double`; every other value is returned unchanged.
+pub(crate) fn numeric(v: &Value) -> Value {
+    match v {
+        Value::Text(s) => match text_to_num(s) {
+            Num::I(i) => Value::Int(i),
+            Num::F(f) => Value::Double(f),
+        },
+        other => other.clone(),
     }
 }
 
@@ -493,11 +575,14 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
             Literal::Str(s) => Value::Text(s.clone()),
             Literal::Bool(b) => bool_val(*b),
         }),
-        Expr::Column { table, name } => scope
-            .resolve(table.as_deref(), name)
-            .and_then(|i| row.get(i))
-            .cloned()
-            .ok_or_else(|| unknown_column(table.as_deref(), name, "field list")),
+        Expr::Column { table, name } => match scope.lookup(table.as_deref(), name) {
+            Lookup::Found(i) => row
+                .get(i)
+                .cloned()
+                .ok_or_else(|| unknown_column(table.as_deref(), name, "field list")),
+            Lookup::Missing => Err(unknown_column(table.as_deref(), name, "field list")),
+            Lookup::Ambiguous => Err(ambiguous_column(name, "field list")),
+        },
         Expr::Unary { op, expr } => eval_unary(op, eval(expr, scope, row)?),
         Expr::Binary { op, left, right } => eval_binary(op, left, right, scope, row),
         Expr::IsNull { expr, negated } => {
@@ -567,6 +652,8 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
             let res = and3(&ge, &le);
             Ok(if *negated { not3(&res) } else { res })
         }
+        Expr::Aggregate { .. } => Err(group_function_misuse()),
+        Expr::Function { name, .. } => Err(no_such_function(name)),
     }
 }
 
@@ -603,10 +690,7 @@ mod tests {
         }
     }
     fn scope() -> Scope {
-        Scope {
-            table: Some("t".to_string()),
-            columns: vec!["a".to_string(), "B".to_string()],
-        }
+        Scope::single(Some("t"), &["a".to_string(), "B".to_string()])
     }
     fn ev(e: &Expr) -> Result<Value> {
         eval(e, &scope(), &[])
@@ -802,10 +886,7 @@ mod tests {
         assert_eq!(compare(&later, &d), Some(Ordering::Greater));
         assert_eq!(compare(&d, &Value::Text("junk".into())), None);
         assert_eq!(compare(&d, &Value::Int(1)), None);
-        let sc = Scope {
-            table: None,
-            columns: vec!["d".into()],
-        };
+        let sc = Scope::single(None, &["d".to_string()]);
         let e = bin(BinaryOp::Eq, col("d"), txt("junk"));
         assert_eq!(
             eval(&e, &sc, std::slice::from_ref(&d)).unwrap(),
@@ -864,5 +945,66 @@ mod tests {
         let row = [Value::Int(1), Value::Int(2)];
         assert_eq!(eval(&ok, &sc, &row).unwrap(), Value::Int(2));
         assert_eq!(code(eval(&ok, &sc, &[])), 1054);
+    }
+
+    fn two_tables() -> Scope {
+        let a = Scope::single(Some("a"), &["id".to_string(), "x".to_string()]);
+        let b = Scope::single(Some("b"), &["id".to_string()]);
+        a.concat(&b)
+    }
+
+    #[test]
+    fn lookup_ambiguous() {
+        let sc = two_tables();
+        assert_eq!(sc.lookup(None, "id"), Lookup::Ambiguous);
+        assert_eq!(sc.lookup(Some("b"), "id"), Lookup::Found(2));
+        assert_eq!(sc.lookup(Some("A"), "ID"), Lookup::Found(0));
+        assert_eq!(sc.lookup(None, "x"), Lookup::Found(1));
+        assert_eq!(sc.lookup(Some("b"), "x"), Lookup::Missing);
+        assert_eq!(sc.resolve(None, "id"), None);
+        assert_eq!(sc.resolve(Some("b"), "id"), Some(2));
+    }
+
+    #[test]
+    fn check_columns_reports_1052() {
+        let sc = two_tables();
+        assert_eq!(
+            check_columns(&col("id"), &sc, "where clause")
+                .unwrap_err()
+                .to_string(),
+            "ERROR 1052: Column 'id' in where clause is ambiguous"
+        );
+        assert_eq!(code(eval(&col("id"), &sc, &[])), 1052);
+    }
+
+    #[test]
+    fn aggregate_eval_is_1111() {
+        let agg = Expr::Aggregate {
+            func: rustql_sql::ast::AggFunc::Count,
+            distinct: false,
+            arg: None,
+        };
+        assert_eq!(
+            ev(&agg).unwrap_err().to_string(),
+            "ERROR 1111: Invalid use of group function"
+        );
+    }
+
+    #[test]
+    fn function_is_1305() {
+        let f = Expr::Function {
+            name: "foo".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            ev(&f).unwrap_err().to_string(),
+            "ERROR 1305: FUNCTION foo does not exist"
+        );
+        assert_eq!(
+            check_columns(&f, &scope(), "field list")
+                .unwrap_err()
+                .to_string(),
+            "ERROR 1305: FUNCTION foo does not exist"
+        );
     }
 }

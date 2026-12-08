@@ -1,0 +1,245 @@
+# ORDER BY (expression, alias, position; ASC/DESC; NULLs), LIMIT/OFFSET and DISTINCT.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10))
+
+statement ok
+INSERT INTO t VALUES (1, 3, 'x'), (2, NULL, 'y'), (3, 1, 'x'), (4, 3, 'z'), (5, NULL, 'x')
+
+# NULL sorts first ascending; equal keys keep scan (primary-key) order.
+query
+SELECT id, a FROM t ORDER BY a
+----
+2|NULL
+5|NULL
+3|1
+1|3
+4|3
+
+query
+SELECT id, a FROM t ORDER BY a ASC
+----
+2|NULL
+5|NULL
+3|1
+1|3
+4|3
+
+# NULL sorts last descending.
+query
+SELECT id, a FROM t ORDER BY a DESC
+----
+1|3
+4|3
+3|1
+2|NULL
+5|NULL
+
+# Several keys, each with its own direction.
+query
+SELECT id, b, a FROM t ORDER BY b, a DESC
+----
+1|x|3
+3|x|1
+5|x|NULL
+2|y|NULL
+4|z|3
+
+# By alias.
+query
+SELECT id AS k, a FROM t ORDER BY k DESC
+----
+5|NULL
+4|3
+3|1
+2|NULL
+1|3
+
+# By position.
+query
+SELECT b, id FROM t ORDER BY 1 DESC, 2
+----
+z|4
+y|2
+x|1
+x|3
+x|5
+
+# Position after `*` expansion: the table's second column.
+query
+SELECT * FROM t ORDER BY 2
+----
+2|NULL|y
+5|NULL|x
+3|1|x
+1|3|x
+4|3|z
+
+# By an expression.
+query
+SELECT id FROM t ORDER BY a * -1, id DESC
+----
+5
+2
+4
+1
+3
+
+# By columns that are not selected: they are not in the output.
+query
+SELECT id FROM t ORDER BY b DESC, id DESC
+----
+4
+2
+5
+3
+1
+
+# A name that is ambiguous in FROM but selected once resolves to the select list.
+statement ok
+CREATE TABLE o (id INT PRIMARY KEY, uid INT)
+
+statement ok
+INSERT INTO o VALUES (10, 3), (11, 1)
+
+query
+SELECT t.id FROM t JOIN o ON o.uid = t.id ORDER BY id DESC
+----
+3
+1
+
+statement error ERROR 1054: Unknown column '0' in 'order clause'
+SELECT id FROM t ORDER BY 0
+
+statement error ERROR 1054: Unknown column '9' in 'order clause'
+SELECT id FROM t ORDER BY 9
+
+statement error ERROR 1054: Unknown column 'nope' in 'order clause'
+SELECT id FROM t ORDER BY nope
+
+# LIMIT
+query
+SELECT id FROM t ORDER BY id LIMIT 0
+----
+
+query
+SELECT id FROM t ORDER BY id LIMIT 2
+----
+1
+2
+
+query
+SELECT id FROM t ORDER BY id LIMIT 1, 2
+----
+2
+3
+
+query
+SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1
+----
+2
+3
+
+query
+SELECT id FROM t ORDER BY id DESC LIMIT 10 OFFSET 3
+----
+2
+1
+
+query
+SELECT id FROM t LIMIT 5 OFFSET 10
+----
+
+# OFFSET is not reserved (as in MySQL): it works as a column name and alias, and
+# LIMIT ... OFFSET still parses.
+statement ok
+CREATE TABLE tz (name TEXT, offset INT)
+
+statement ok
+INSERT INTO tz (name, offset) VALUES ('utc', 0), ('cet', 1), ('ist', 5)
+
+query
+SELECT name, offset FROM tz WHERE offset > 0 ORDER BY offset DESC LIMIT 1 OFFSET 1
+----
+cet|1
+
+query
+SELECT offset + 1 offset FROM tz ORDER BY name LIMIT 2 OFFSET 1
+----
+6
+1
+
+query
+SELECT id FROM t LIMIT 100
+----
+1
+2
+3
+4
+5
+
+# DISTINCT: NULLs form one row; the first occurrence wins.
+query
+SELECT DISTINCT a FROM t
+----
+3
+NULL
+1
+
+query
+SELECT DISTINCT a FROM t ORDER BY a DESC
+----
+3
+1
+NULL
+
+query
+SELECT DISTINCT b, a FROM t ORDER BY 1, 2
+----
+x|NULL
+x|1
+x|3
+y|NULL
+z|3
+
+# 1 and 1.0 are the same value.
+statement ok
+CREATE TABLE n (id INT PRIMARY KEY, s VARCHAR(5))
+
+statement ok
+INSERT INTO n VALUES (1, '1'), (2, '1.0'), (3, '2')
+
+query
+SELECT s + 0 FROM n
+----
+1
+1
+2
+
+query
+SELECT DISTINCT s + 0 FROM n
+----
+1
+2
+
+query
+SELECT DISTINCT a FROM t ORDER BY a LIMIT 1, 1
+----
+1
+
+# DISTINCT with ORDER BY on a column outside the select list.
+statement error ERROR 3065: Expression #2 of ORDER BY clause is not in SELECT list, references column '
+SELECT DISTINCT a FROM t ORDER BY a, b
+
+statement error .t.b' which is not in SELECT list; this is incompatible with DISTINCT
+SELECT DISTINCT a FROM t ORDER BY a, b
+
+statement error .t.id' which is not in SELECT list; this is incompatible with DISTINCT
+SELECT DISTINCT a + 1 FROM t ORDER BY id + a
+
+# The column named is the first one not in the select list, not the first one used.
+statement error ERROR 3065: Expression #1 of ORDER BY clause is not in SELECT list, references column '
+SELECT DISTINCT a FROM t ORDER BY a + id
+
+statement error .t.id' which is not in SELECT list; this is incompatible with DISTINCT
+SELECT DISTINCT a FROM t ORDER BY a + id

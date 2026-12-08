@@ -1,0 +1,236 @@
+# Joins: inner (comma, JOIN ... ON, CROSS JOIN), left, self-joins, both join methods,
+# and the name-resolution errors.
+
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10))
+
+statement ok
+INSERT INTO u VALUES (3, 'cy'), (1, 'ann'), (2, 'bob')
+
+statement ok
+CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT)
+
+statement ok
+INSERT INTO o VALUES (10, 1, 100), (11, 1, 50), (12, 2, 70), (13, 9, 5)
+
+statement ok
+CREATE TABLE e (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE s (code VARCHAR(5) PRIMARY KEY)
+
+statement ok
+INSERT INTO s VALUES ('x'), ('1')
+
+statement ok
+CREATE TABLE d (k INT PRIMARY KEY, g INT)
+
+statement ok
+INSERT INTO d VALUES (1, 7), (2, 7), (3, 8)
+
+# Inner join, comma form: a hash join; output follows the left table's key order,
+# matches in the right table's key order.
+query
+SELECT u.name, o.total FROM u, o WHERE u.id = o.uid
+----
+ann|100
+ann|50
+bob|70
+
+query
+SELECT u.name, o.total FROM u JOIN o ON o.uid = u.id
+----
+ann|100
+ann|50
+bob|70
+
+query
+SELECT u.name, o.total FROM u INNER JOIN o ON o.uid = u.id WHERE o.total > 60
+----
+ann|100
+bob|70
+
+# Left join: users without orders get NULLs.
+query
+SELECT u.id, u.name, o.id FROM u LEFT JOIN o ON o.uid = u.id
+----
+1|ann|10
+1|ann|11
+2|bob|12
+3|cy|NULL
+
+# The WHERE on the right side is applied after the join (anti-join).
+query
+SELECT u.name FROM u LEFT JOIN o ON o.uid = u.id WHERE o.id IS NULL
+----
+cy
+
+# A left join whose matches all fail the rest of the ON still keeps the left row.
+query
+SELECT u.id, o.id FROM u LEFT JOIN o ON o.uid = u.id AND u.id > 1
+----
+1|NULL
+2|12
+3|NULL
+
+# Self-join with aliases (nested loop on a non-equality).
+query
+SELECT a.id, b.id FROM u a JOIN u AS b ON a.id < b.id
+----
+1|2
+1|3
+2|3
+
+# Mixed-class join: nested loop, and '1' = 1 matches as in a WHERE.
+query
+SELECT u.id, u.name, s.code FROM u JOIN s ON u.id = s.code
+----
+1|ann|1
+
+query
+SELECT u.id, s.code FROM u LEFT JOIN s ON u.id = s.code
+----
+1|1
+2|NULL
+3|NULL
+
+# CROSS JOIN: every pair, 3 x 2 rows.
+query
+SELECT u.id, s.code FROM u CROSS JOIN s
+----
+1|1
+1|x
+2|1
+2|x
+3|1
+3|x
+
+# Three tables; the second join's key is an expression, so it is a nested loop.
+query
+SELECT a.name, o.id, b.name FROM u a JOIN o ON o.uid = a.id JOIN u b ON b.id = o.uid + 1
+----
+ann|10|bob
+ann|11|bob
+bob|12|cy
+
+# Empty build side.
+query
+SELECT u.id, e.id FROM u LEFT JOIN e ON e.id = u.id
+----
+1|NULL
+2|NULL
+3|NULL
+
+query
+SELECT u.id FROM u JOIN e ON e.id = u.id
+----
+
+# A NULL key never matches, on either side.
+statement ok
+INSERT INTO o VALUES (14, NULL, 1)
+
+query
+SELECT o.id, u.id FROM o LEFT JOIN u ON u.id = o.uid
+----
+10|1
+11|1
+12|2
+13|NULL
+14|NULL
+
+# Duplicate keys on both sides: 2 x 3 rows.
+statement ok
+INSERT INTO o VALUES (20, 7, 1), (21, 7, 2), (22, 7, 3)
+
+query rowsort
+SELECT d.k, o.id FROM d JOIN o ON o.uid = d.g
+----
+2|22
+1|20
+2|20
+1|21
+2|21
+1|22
+
+# SELECT * over a join: every column of every table, in FROM order.
+query
+SELECT * FROM u JOIN o ON o.uid = u.id WHERE o.total > 60
+----
+1|ann|10|1|100
+2|bob|12|2|70
+
+query
+SELECT o.*, u.name FROM o JOIN u ON u.id = o.uid WHERE o.id = 12
+----
+12|2|70|bob
+
+# A single table under an alias.
+query
+SELECT x.name FROM u x WHERE x.id = 2
+----
+bob
+
+# Errors.
+statement error ERROR 1066: Not unique table/alias: 'u'
+SELECT 1 FROM u, u
+
+statement error ERROR 1066: Not unique table/alias: 'x'
+SELECT 1 FROM u x JOIN o x ON 1 = 1
+
+statement error ERROR 1052: Column 'id' in field list is ambiguous
+SELECT id FROM u JOIN o ON o.uid = u.id
+
+statement error ERROR 1052: Column 'id' in where clause is ambiguous
+SELECT u.name FROM u, o WHERE id = 1
+
+statement error ERROR 1054: Unknown column 'o.nope' in 'on clause'
+SELECT 1 FROM u JOIN o ON o.nope = u.id
+
+statement error ERROR 1054: Unknown column 's.code' in 'on clause'
+SELECT 1 FROM u JOIN o ON s.code = o.uid JOIN s ON 1 = 1
+
+statement error ERROR 1054: Unknown column 'u.name' in 'field list'
+SELECT u.name FROM u x
+
+statement error ERROR 1051: Unknown table 'x'
+SELECT x.* FROM u JOIN o ON o.uid = u.id
+
+statement error ERROR 1051: Unknown table 'u'
+SELECT u.* FROM u a
+
+# RIGHT, NATURAL and USING are reserved: valid MySQL joins that are not supported
+# yet report 1235 instead of running as an inner join with an alias.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'RIGHT JOIN'
+SELECT u.name FROM u RIGHT JOIN o ON o.uid = u.id
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'RIGHT JOIN'
+SELECT u.name FROM u RIGHT OUTER JOIN o ON o.uid = u.id
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'NATURAL JOIN'
+SELECT u.name FROM u NATURAL JOIN o
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'NATURAL JOIN'
+SELECT u.name FROM u NATURAL LEFT JOIN o
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'NATURAL JOIN'
+SELECT u.name FROM u NATURAL RIGHT OUTER JOIN o
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'JOIN ... USING'
+SELECT u.name FROM u JOIN o USING (id)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'JOIN ... USING'
+SELECT u.name FROM u LEFT JOIN o USING (id, uid)
+
+# Malformed forms stay syntax errors.
+statement error ERROR 1064
+SELECT u.name FROM u RIGHT o
+
+statement error ERROR 1064
+SELECT u.name FROM u JOIN o USING id
+
+# A bare RIGHT / NATURAL / USING is no longer taken as an alias.
+statement error ERROR 1064
+SELECT 1 FROM u right
+
+statement error ERROR 1064
+SELECT 1 FROM u natural
