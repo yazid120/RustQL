@@ -1,4 +1,4 @@
-//! DML statements: INSERT, SELECT, UPDATE and DELETE.
+//! DML statements: INSERT, UPDATE and DELETE (SELECT lives in `query`).
 //!
 //! Writes happen in two phases: every row is built and checked first (types,
 //! NOT NULL, row size, duplicate keys), and only then is the tree touched, so a
@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rustql_sql::{Delete, Expr, Insert, Select, SelectItem, Update};
+use rustql_sql::{Delete, Expr, Insert, Update};
 use rustql_storage::BTree;
 
 use crate::catalog::TableDef;
@@ -15,7 +15,6 @@ use crate::database::{Database, QueryResult};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::eval::{Scope, check_columns, eval, is_true};
-use crate::query::bind::{expand_items, header, qualify};
 use crate::types::coerce;
 use crate::value::Value;
 
@@ -123,7 +122,7 @@ fn matching(
 }
 
 impl Database {
-    fn tree(&self, def: &TableDef) -> Result<BTree> {
+    pub(crate) fn tree(&self, def: &TableDef) -> Result<BTree> {
         Ok(BTree::open(Arc::clone(&self.pool), def.tree_meta)?)
     }
 
@@ -237,37 +236,6 @@ impl Database {
         })
     }
 
-    pub(crate) fn select(&self, sel: &Select) -> Result<QueryResult> {
-        if let Some(feature) = unsupported_feature(sel) {
-            return Err(Error::sql(1235, crate::database::unsupported(feature)));
-        }
-        let Some(first) = sel.from.first() else {
-            return select_without_from(sel);
-        };
-        let bound = self.bind_from(std::slice::from_ref(first))?;
-        let Some(table) = bound.tables.first() else {
-            return select_without_from(sel);
-        };
-        let def = &table.def;
-        let items = expand_items(&sel.items, &bound)?;
-        let selection = sel
-            .selection
-            .as_ref()
-            .map(|c| qualify(c, &bound.scope, WHERE_CLAUSE))
-            .transpose()?;
-        let tree = self.tree(def)?;
-        let mut rows = Vec::new();
-        for (_, row) in matching(&tree, def, &bound.scope, selection.as_ref())? {
-            let mut out = Vec::with_capacity(items.len());
-            for (expr, _) in &items {
-                out.push(eval(expr, &bound.scope, &row)?);
-            }
-            rows.push(out);
-        }
-        let columns = items.into_iter().map(|(_, h)| h).collect();
-        Ok(QueryResult::Rows { columns, rows })
-    }
-
     pub(crate) fn update(&mut self, upd: &Update) -> Result<QueryResult> {
         let def = self.lookup(&upd.table)?;
         let scope = table_scope(&def);
@@ -360,65 +328,6 @@ impl Database {
             rows: keys.len() as u64,
         })
     }
-}
-
-/// Temporary shim: the clause of `sel` that this version cannot run yet.
-fn unsupported_feature(sel: &Select) -> Option<&'static str> {
-    if sel.from.len() > 1 {
-        Some("multiple tables")
-    } else if sel
-        .from
-        .first()
-        .is_some_and(|f| !f.joins.is_empty() || f.base.alias.is_some())
-    {
-        Some("joins and table aliases")
-    } else if sel.distinct {
-        Some("DISTINCT")
-    } else if !sel.group_by.is_empty() {
-        Some("GROUP BY")
-    } else if sel.having.is_some() {
-        Some("HAVING")
-    } else if !sel.order_by.is_empty() {
-        Some("ORDER BY")
-    } else if sel.limit.is_some() || sel.offset.is_some() {
-        Some("LIMIT")
-    } else {
-        None
-    }
-}
-
-/// SELECT without FROM: the items are evaluated once against an empty row.
-fn select_without_from(sel: &Select) -> Result<QueryResult> {
-    let scope = empty_scope();
-    let mut columns = Vec::with_capacity(sel.items.len());
-    let mut exprs = Vec::with_capacity(sel.items.len());
-    for item in &sel.items {
-        match item {
-            SelectItem::Wildcard { .. } => return Err(Error::sql(1096, "No tables used")),
-            SelectItem::Expr { expr, alias, text } => {
-                check_columns(expr, &scope, FIELD_LIST)?;
-                columns.push(header(expr, alias.as_deref(), text));
-                exprs.push(expr);
-            }
-        }
-    }
-    if let Some(cond) = &sel.selection {
-        check_columns(cond, &scope, WHERE_CLAUSE)?;
-        if !is_true(&eval(cond, &scope, &[])?) {
-            return Ok(QueryResult::Rows {
-                columns,
-                rows: Vec::new(),
-            });
-        }
-    }
-    let mut row = Vec::with_capacity(exprs.len());
-    for expr in exprs {
-        row.push(eval(expr, &scope, &[])?);
-    }
-    Ok(QueryResult::Rows {
-        columns,
-        rows: vec![row],
-    })
 }
 
 #[cfg(test)]

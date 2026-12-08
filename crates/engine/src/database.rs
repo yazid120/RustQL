@@ -70,8 +70,8 @@ impl Database {
     ///
     /// Parsing, binding and evaluation recurse over the expression tree, so a
     /// long operator chain needs a deep stack. The work runs on a scoped worker
-    /// thread with a 64 MB stack so the caller's stack size (1 MB for Windows
-    /// test threads) does not matter. A panic in the worker is resumed on the
+    /// thread with a 64 MB stack so the caller's stack size (Rust test threads
+    /// default to 2 MiB) does not matter. A panic in the worker is resumed on the
     /// caller's thread, as if the work had run there.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
         std::thread::scope(|s| {

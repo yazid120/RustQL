@@ -1,15 +1,18 @@
 //! The planner: turns a bound `FROM` and `WHERE` into a tree of plan nodes, pushing
 //! filters down to the tables they use and choosing a join method per join.
 
-use rustql_sql::{BinaryOp, DataType, Expr, JoinKind};
+use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Select, SelectItem};
 
 use crate::catalog::TableDef;
+use crate::database::{Database, unsupported};
 use crate::error::{Error, Result};
 use crate::eval::{Scope, ScopeColumn};
-use crate::query::bind::{BoundFrom, BoundTable};
+use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
+
+const WHERE_CLAUSE: &str = "where clause";
 
 /// A node of a query plan. Plain data, so `EXPLAIN` can print it without running it.
-#[cfg_attr(not(test), allow(dead_code))] // built and run by the select path (next task)
+#[cfg_attr(not(test), allow(dead_code))] // Aggregate, Distinct, Sort, Limit: built from Task 5 on
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Plan {
     /// One empty row, for `SELECT` without `FROM`.
@@ -69,7 +72,6 @@ fn synthetic(prefix: char, n: usize) -> ScopeColumn {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // used by the select path (next task)
 impl Plan {
     /// The columns of this node's output rows, in order.
     pub(crate) fn scope(&self) -> Scope {
@@ -100,7 +102,6 @@ impl Plan {
 }
 
 /// Splits an expression on top-level `AND`, keeping the order of the conjuncts.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn split_and(e: Expr) -> Vec<Expr> {
     let mut out = Vec::new();
     let mut stack = vec![e];
@@ -122,7 +123,6 @@ pub(crate) fn split_and(e: Expr) -> Vec<Expr> {
 }
 
 /// The distinct table labels an expression's columns refer to, in first-use order.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tables_of(e: &Expr) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     collect_tables(e, &mut out);
@@ -289,7 +289,6 @@ fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
 /// a left join), constant ones on top, the rest to the lowest join that sees all their
 /// tables (above it, as a `Filter`, when that join is a left join). A left join keeps
 /// its own `ON` conjuncts, except right-table-only ones, which go onto the right input.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan> {
     let BoundFrom { tables, joins, .. } = from;
     if tables.len() != joins.len() + 1 && !(tables.is_empty() && joins.is_empty()) {
@@ -418,6 +417,81 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan
         plan = filtered(join, above);
     }
     Ok(filtered(plan, top))
+}
+
+/// A planned `SELECT`: the plan, the column headers, and how many leading columns of
+/// each output row are the select list (the rest are hidden helper columns).
+pub(crate) struct Planned {
+    pub plan: Plan,
+    pub headers: Vec<String>,
+    pub visible: usize,
+}
+
+/// True if `e` contains an aggregate anywhere.
+fn has_aggregate(e: &Expr) -> bool {
+    match e {
+        Expr::Aggregate { .. } => true,
+        Expr::Literal(_) | Expr::Column { .. } => false,
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
+            has_aggregate(expr)
+        }
+        Expr::Binary { left, right, .. } => has_aggregate(left) || has_aggregate(right),
+        Expr::Like { expr, pattern, .. } => has_aggregate(expr) || has_aggregate(pattern),
+        Expr::InList { expr, list, .. } => has_aggregate(expr) || list.iter().any(has_aggregate),
+        Expr::Between {
+            expr, low, high, ..
+        } => has_aggregate(expr) || has_aggregate(low) || has_aggregate(high),
+        Expr::Function { args, .. } => args.iter().any(has_aggregate),
+    }
+}
+
+/// Temporary shim: the clause of `sel` the planner cannot handle yet.
+fn unsupported_feature(sel: &Select) -> Option<&'static str> {
+    let aggregate_item = sel.items.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => has_aggregate(expr),
+        SelectItem::Wildcard { .. } => false,
+    });
+    if sel.distinct {
+        Some("DISTINCT")
+    } else if !sel.group_by.is_empty() {
+        Some("GROUP BY")
+    } else if sel.having.is_some() {
+        Some("HAVING")
+    } else if aggregate_item {
+        Some("aggregate functions")
+    } else if !sel.order_by.is_empty() {
+        Some("ORDER BY")
+    } else if sel.limit.is_some() || sel.offset.is_some() {
+        Some("LIMIT")
+    } else {
+        None
+    }
+}
+
+/// Plans a `SELECT`: binds `FROM`, qualifies the select list and `WHERE` (in that order,
+/// so errors come in Milestone 2's order), builds the join tree and projects.
+pub(crate) fn plan_select(db: &Database, sel: &Select) -> Result<Planned> {
+    if let Some(feature) = unsupported_feature(sel) {
+        return Err(Error::sql(1235, unsupported(feature)));
+    }
+    let from = db.bind_from(&sel.from)?;
+    let items = expand_items(&sel.items, &from)?;
+    let selection = sel
+        .selection
+        .as_ref()
+        .map(|c| qualify(c, &from.scope, WHERE_CLAUSE))
+        .transpose()?;
+    let (exprs, headers): (Vec<Expr>, Vec<String>) = items.into_iter().unzip();
+    let input = plan_from(from, selection)?;
+    let visible = exprs.len();
+    Ok(Planned {
+        plan: Plan::Project {
+            input: Box::new(input),
+            exprs,
+        },
+        headers,
+        visible,
+    })
 }
 
 #[cfg(test)]

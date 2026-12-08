@@ -14,11 +14,18 @@
 //! <sql>
 //! ----
 //! <one line per row, values joined with `|`>
+//!
+//! query rowsort
+//! <sql>
+//! ----
+//! <rows as for `query`, in any order>
 //! ```
 //!
 //! NULL prints as `NULL` and the empty string as `(empty)`; every other value uses its
-//! `Display`. Rows are compared in the order the engine returns them. A query with no
-//! expected lines expects an empty result.
+//! `Display`. Rows are compared in the order the engine returns them, except under
+//! `query rowsort`: there the actual and the expected lines are both sorted (as
+//! formatted text) before comparing, for results whose order SQL does not define. A
+//! query with no expected lines expects an empty result.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,7 +57,8 @@ impl Drop for TempDb {
 enum Kind {
     StatementOk,
     StatementError(String),
-    Query,
+    /// `true` for `query rowsort`.
+    Query(bool),
 }
 
 #[derive(Debug)]
@@ -78,7 +86,9 @@ fn parse_records(text: &str) -> Result<Vec<Record>, String> {
         } else if let Some(rest) = header.strip_prefix("statement error") {
             Kind::StatementError(rest.trim().to_string())
         } else if header.trim_end() == "query" {
-            Kind::Query
+            Kind::Query(false)
+        } else if header.trim_end() == "query rowsort" {
+            Kind::Query(true)
         } else {
             return Err(format!("line {line}: unknown record header `{header}`"));
         };
@@ -93,7 +103,7 @@ fn parse_records(text: &str) -> Result<Vec<Record>, String> {
         }
         let mut expected = Vec::new();
         if i < lines.len() && lines[i] == "----" {
-            if !matches!(kind, Kind::Query) {
+            if !matches!(kind, Kind::Query(_)) {
                 return Err(format!("line {}: `----` after a statement", i + 1));
             }
             i += 1;
@@ -101,7 +111,7 @@ fn parse_records(text: &str) -> Result<Vec<Record>, String> {
                 expected.push(lines[i].to_string());
                 i += 1;
             }
-        } else if matches!(kind, Kind::Query) {
+        } else if matches!(kind, Kind::Query(_)) {
             return Err(format!("line {line}: query without `----`"));
         }
         records.push(Record {
@@ -151,17 +161,21 @@ fn run_record(db: &mut Database, rec: &Record) -> Result<(), String> {
                 }
             }
         },
-        Kind::Query => match outcome {
+        Kind::Query(rowsort) => match outcome {
             Err(e) => Err(format!("expected rows\n    actual: {e}")),
             Ok(mut results) => match results.pop() {
                 Some(QueryResult::Rows { rows, .. }) => {
-                    let actual = format_rows(&rows);
-                    if actual == rec.expected {
+                    let mut actual = format_rows(&rows);
+                    let mut expected = rec.expected.clone();
+                    if *rowsort {
+                        actual.sort();
+                        expected.sort();
+                    }
+                    if actual == expected {
                         Ok(())
                     } else {
                         Err(format!(
-                            "rows differ\n    expected: {:?}\n    actual:   {:?}",
-                            rec.expected, actual
+                            "rows differ\n    expected: {expected:?}\n    actual:   {actual:?}"
                         ))
                     }
                 }
