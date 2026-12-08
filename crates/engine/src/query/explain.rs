@@ -88,15 +88,13 @@ fn show(e: &Expr, node: &Plan) -> String {
 fn parenthesized(text: &str) -> String {
     let mut depth = 0usize;
     let mut quoted = false;
-    let mut escaped = false;
     let mut whole = text.starts_with('(');
     for (i, c) in text.char_indices() {
+        // The printer doubles quotes and never escapes backslashes, so a doubled
+        // `''` just leaves the string and enters it again.
         if quoted {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '\'' => quoted = false,
-                _ => {}
+            if c == '\'' {
+                quoted = false;
             }
             continue;
         }
@@ -242,6 +240,13 @@ mod tests {
         assert_eq!(parenthesized("1"), "(1)");
         assert_eq!(parenthesized("(a < b) and (c)"), "((a < b) and (c))");
         assert_eq!(parenthesized("(a = ')')"), "(a = ')')");
+        // A literal ending in a backslash closes at its quote.
+        assert_eq!(parenthesized(r"(a = '\')"), r"(a = '\')");
+        assert_eq!(parenthesized(r"(a = 'x\') or (b)"), r"((a = 'x\') or (b))");
+        // Parentheses and doubled quotes inside literals are ignored.
+        assert_eq!(parenthesized("(a = '(')"), "(a = '(')");
+        assert_eq!(parenthesized("(a = ')') or (b)"), "((a = ')') or (b))");
+        assert_eq!(parenthesized("(a = 'it''s (')"), "(a = 'it''s (')");
     }
 
     #[test]
