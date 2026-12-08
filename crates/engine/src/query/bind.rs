@@ -183,12 +183,14 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
     }
 }
 
-/// The column header of a select item: its alias, else (as in MySQL) the
-/// value of a bare string literal, else the item's source text.
+/// The column header of a select item, as in MySQL: its alias, else the value of
+/// a bare string literal, else the column name as written for a plain (possibly
+/// qualified) column (`u.NaMe` -> `NaMe`), else the item's source text.
 pub(crate) fn header(expr: &Expr, alias: Option<&str>, text: &str) -> String {
     match (alias, expr) {
         (Some(a), _) => a.to_string(),
         (None, Expr::Literal(Literal::Str(s))) => s.clone(),
+        (None, Expr::Column { name, .. }) => name.clone(),
         (None, _) => text.to_string(),
     }
 }

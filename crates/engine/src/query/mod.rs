@@ -68,6 +68,28 @@ mod tests {
     }
 
     #[test]
+    fn column_headers_as_written() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO users VALUES (1, 'ann')").unwrap();
+        let columns = |r: QueryResult| match r {
+            QueryResult::Rows { columns, .. } => columns,
+            other => panic!("{other:?}"),
+        };
+        // A plain column is headed by its name as written, without the qualifier;
+        // other expressions keep their source text, aliases win.
+        assert_eq!(
+            columns(run(
+                &mut db,
+                "SELECT u.name, u.NaMe, NAME, `name`, u.id + 1, u.id AS k, 'lit' FROM users u"
+            )),
+            ["name", "NaMe", "NAME", "name", "u.id + 1", "k", "lit"]
+        );
+    }
+
+    #[test]
     fn without_from() {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();

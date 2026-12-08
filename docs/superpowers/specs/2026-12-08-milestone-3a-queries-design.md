@@ -93,7 +93,7 @@ EXPLAIN select
   join tree), `group_by`, `having`, `order_by` (expr + descending flag), `limit`, `offset`;
   `Expr` gains an aggregate variant (function, `DISTINCT` flag, argument or `*`);
   `Statement::Explain(Select)`. Every select-list item keeps its source text (used for
-  headers, as in Milestone 2).
+  headers of expressions; see Name resolution).
 - New reserved keywords (`JOIN`, `INNER`, `LEFT`, `RIGHT`, `OUTER`, `CROSS`, `NATURAL`,
   `ON`, `USING`, `GROUP`, `BY`, `HAVING`, `ORDER`, `ASC`, `DESC`, `LIMIT`, `DISTINCT`,
   `EXPLAIN`) must not stop working as backtick-quoted identifiers. An unquoted alias that is
@@ -120,6 +120,10 @@ EXPLAIN select
 - `*` expands to every column of every entry in `FROM` order; `t.*` to that entry's columns.
   `t.*` with an unknown `t` is `ERROR 1051: Unknown table 't'` (Milestone 2 behaviour).
   Headers are bare column names, so a join may produce duplicate headers, as in MySQL.
+- Headers of other select items, as in MySQL: the alias if there is one; else the value of
+  a bare string literal; else, for a plain (possibly qualified) column, the column name as
+  written without its qualifier (`SELECT u.name` -> `name`, `SELECT u.NaMe` -> `NaMe`);
+  else the item's source text (`u.id + 1`).
 
 ### Plan
 
