@@ -54,11 +54,11 @@ SELECT '3' + 4, '3.5' + 1, 'abc' + 1, '12abc' * 2, ' 7' + 1, '' + 5
 ----
 7|4.5|1|24|8|5
 
-# Integer literals beyond BIGINT become doubles.
+# Integer literals beyond BIGINT become doubles. MySQL would return DECIMAL 9223372036854775808; RustQL has no DECIMAL yet, so the double prints in Rust's shortest form.
 query
 SELECT 9223372036854775808
 ----
-9223372036854775808
+9223372036854776000
 
 statement error ERROR 1690: BIGINT value is out of range
 SELECT 9223372036854775807 + 1

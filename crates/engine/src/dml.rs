@@ -14,7 +14,7 @@ use crate::catalog::TableDef;
 use crate::database::{Database, QueryResult};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
-use crate::eval::{Scope, check_columns, eval, is_true};
+use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
 use crate::types::coerce;
 use crate::value::Value;
 
@@ -26,7 +26,6 @@ const MAX_KEY: usize = 1024;
 const ROW_ID_LIMIT: u64 = 1 << 48;
 
 const FIELD_LIST: &str = "field list";
-const WHERE_CLAUSE: &str = "where clause";
 
 fn unknown_column(name: &str, clause: &str) -> Error {
     Error::sql(1054, format!("Unknown column '{name}' in '{clause}'"))

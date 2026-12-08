@@ -178,6 +178,35 @@ struct Probe {
     key: Option<Vec<u8>>,
 }
 
+/// Continues joining the left row in `current` against `candidates` (the right rows it
+/// may match). Returns the next joined row that passes `cond`. Once the candidates run
+/// out, clears `current` and returns the NULL-extended left row if this is a left join
+/// and nothing matched, else `None` (the caller then pulls the next left row).
+fn probe_next(
+    current: &mut Option<Probe>,
+    candidates: &[Row],
+    cond: Option<&Expr>,
+    scope: &Scope,
+    left_join: bool,
+    right_width: usize,
+) -> Result<Option<Row>> {
+    let Some(probe) = current.as_mut() else {
+        return Ok(None);
+    };
+    while let Some(r) = candidates.get(probe.pos) {
+        probe.pos += 1;
+        let row = joined(&probe.row, r);
+        if passes(cond, scope, &row)? {
+            probe.matched = true;
+            return Ok(Some(row));
+        }
+    }
+    match current.take() {
+        Some(done) if left_join && !done.matched => Ok(Some(null_extended(done.row, right_width))),
+        _ => Ok(None),
+    }
+}
+
 struct NestedLoopJoin {
     left: Box<dyn Operator>,
     /// The right input until it has been read into `right_rows`.
@@ -197,31 +226,29 @@ impl Operator for NestedLoopJoin {
             self.right_rows = drain(right)?;
         }
         loop {
-            let probe = match &mut self.current {
-                Some(p) => p,
-                None => match self.left.next()? {
+            if self.current.is_none() {
+                match self.left.next()? {
                     None => return Ok(None),
-                    Some(row) => self.current.insert(Probe {
-                        row,
-                        pos: 0,
-                        matched: false,
-                        key: None,
-                    }),
-                },
-            };
-            while let Some(r) = self.right_rows.get(probe.pos) {
-                probe.pos += 1;
-                let row = joined(&probe.row, r);
-                if passes(self.cond.as_ref(), &self.scope, &row)? {
-                    probe.matched = true;
-                    return Ok(Some(row));
+                    Some(row) => {
+                        self.current = Some(Probe {
+                            row,
+                            pos: 0,
+                            matched: false,
+                            key: None,
+                        })
+                    }
                 }
             }
-            if let Some(done) = self.current.take()
-                && self.left_join
-                && !done.matched
-            {
-                return Ok(Some(null_extended(done.row, self.right_width)));
+            let out = probe_next(
+                &mut self.current,
+                &self.right_rows,
+                self.cond.as_ref(),
+                &self.scope,
+                self.left_join,
+                self.right_width,
+            )?;
+            if out.is_some() {
+                return Ok(out);
             }
         }
     }
@@ -275,35 +302,36 @@ impl Operator for HashJoin {
             self.build_table(right)?;
         }
         loop {
-            let probe = match &mut self.current {
-                Some(p) => p,
-                None => match self.left.next()? {
+            if self.current.is_none() {
+                match self.left.next()? {
                     None => return Ok(None),
                     Some(row) => {
                         let key = key_of(&self.left_keys, &self.left_scope, &row)?;
-                        self.current.insert(Probe {
+                        self.current = Some(Probe {
                             row,
                             pos: 0,
                             matched: false,
                             key,
                         })
                     }
-                },
-            };
-            let bucket = probe.key.as_ref().and_then(|k| self.table.get(k));
-            while let Some(r) = bucket.and_then(|b| b.get(probe.pos)) {
-                probe.pos += 1;
-                let row = joined(&probe.row, r);
-                if passes(self.residual.as_ref(), &self.scope, &row)? {
-                    probe.matched = true;
-                    return Ok(Some(row));
                 }
             }
-            if let Some(done) = self.current.take()
-                && self.left_join
-                && !done.matched
-            {
-                return Ok(Some(null_extended(done.row, self.right_width)));
+            let bucket = self
+                .current
+                .as_ref()
+                .and_then(|p| p.key.as_ref())
+                .and_then(|k| self.table.get(k))
+                .map_or(&[][..], Vec::as_slice);
+            let out = probe_next(
+                &mut self.current,
+                bucket,
+                self.residual.as_ref(),
+                &self.scope,
+                self.left_join,
+                self.right_width,
+            )?;
+            if out.is_some() {
+                return Ok(out);
             }
         }
     }

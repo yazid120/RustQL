@@ -6,10 +6,8 @@ use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Select, SelectItem};
 use crate::catalog::TableDef;
 use crate::database::{Database, unsupported};
 use crate::error::{Error, Result};
-use crate::eval::{Scope, ScopeColumn};
+use crate::eval::{Scope, ScopeColumn, WHERE_CLAUSE};
 use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
-
-const WHERE_CLAUSE: &str = "where clause";
 
 /// A node of a query plan. Plain data, so `EXPLAIN` can print it without running it.
 #[cfg_attr(not(test), allow(dead_code))] // Aggregate, Distinct, Sort, Limit: built from Task 5 on

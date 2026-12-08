@@ -9,6 +9,9 @@ use crate::value::{Value, parse_date, parse_datetime};
 
 const SECS_PER_DAY: i64 = 86_400;
 
+/// Clause name in ERROR 1052/1054 messages for `WHERE`.
+pub(crate) const WHERE_CLAUSE: &str = "where clause";
+
 /// One column an expression can refer to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeColumn {
