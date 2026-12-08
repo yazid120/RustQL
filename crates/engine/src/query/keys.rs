@@ -39,7 +39,6 @@ fn rank(v: &Value) -> u8 {
 }
 
 /// The sort order: NULL first, else `compare`, else by type rank.
-#[cfg_attr(not(test), allow(dead_code))] // used by Sort and MIN/MAX (later tasks)
 pub(crate) fn sort_cmp(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,

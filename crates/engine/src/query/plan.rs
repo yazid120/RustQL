@@ -1,7 +1,7 @@
 //! The planner: turns a bound `FROM` and `WHERE` into a tree of plan nodes, pushing
 //! filters down to the tables they use and choosing a join method per join.
 
-use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Select, SelectItem};
+use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Literal, Select, SelectItem};
 
 use crate::catalog::TableDef;
 use crate::database::{Database, unsupported};
@@ -10,7 +10,7 @@ use crate::eval::{Scope, ScopeColumn, WHERE_CLAUSE};
 use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
 
 /// A node of a query plan. Plain data, so `EXPLAIN` can print it without running it.
-#[cfg_attr(not(test), allow(dead_code))] // Aggregate, Distinct, Sort, Limit: built from Task 5 on
+#[cfg_attr(not(test), allow(dead_code))] // Aggregate: built from Task 6 on
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Plan {
     /// One empty row, for `SELECT` without `FROM`.
@@ -123,52 +123,59 @@ pub(crate) fn split_and(e: Expr) -> Vec<Expr> {
 /// The distinct table labels an expression's columns refer to, in first-use order.
 pub(crate) fn tables_of(e: &Expr) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    collect_tables(e, &mut out);
+    for (table, _) in columns_of(e) {
+        if let Some(t) = table
+            && !out.contains(t)
+        {
+            out.push(t.clone());
+        }
+    }
     out
 }
 
-fn collect_tables(e: &Expr, out: &mut Vec<String>) {
+/// Every column reference of an expression as `(qualifier, name)`, in textual order.
+fn columns_of(e: &Expr) -> Vec<(&Option<String>, &str)> {
+    let mut out = Vec::new();
+    collect_columns(e, &mut out);
+    out
+}
+
+fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>) {
     match e {
         Expr::Literal(_) => {}
-        Expr::Column { table, .. } => {
-            if let Some(t) = table
-                && !out.contains(t)
-            {
-                out.push(t.clone());
-            }
-        }
+        Expr::Column { table, name } => out.push((table, name)),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
-            collect_tables(expr, out)
+            collect_columns(expr, out)
         }
         Expr::Binary { left, right, .. } => {
-            collect_tables(left, out);
-            collect_tables(right, out);
+            collect_columns(left, out);
+            collect_columns(right, out);
         }
         Expr::Like { expr, pattern, .. } => {
-            collect_tables(expr, out);
-            collect_tables(pattern, out);
+            collect_columns(expr, out);
+            collect_columns(pattern, out);
         }
         Expr::InList { expr, list, .. } => {
-            collect_tables(expr, out);
+            collect_columns(expr, out);
             for x in list {
-                collect_tables(x, out);
+                collect_columns(x, out);
             }
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            collect_tables(expr, out);
-            collect_tables(low, out);
-            collect_tables(high, out);
+            collect_columns(expr, out);
+            collect_columns(low, out);
+            collect_columns(high, out);
         }
         Expr::Aggregate { arg, .. } => {
             if let Some(a) = arg {
-                collect_tables(a, out);
+                collect_columns(a, out);
             }
         }
         Expr::Function { args, .. } => {
             for x in args {
-                collect_tables(x, out);
+                collect_columns(x, out);
             }
         }
     }
@@ -449,44 +456,184 @@ fn unsupported_feature(sel: &Select) -> Option<&'static str> {
         SelectItem::Expr { expr, .. } => has_aggregate(expr),
         SelectItem::Wildcard { .. } => false,
     });
-    if sel.distinct {
-        Some("DISTINCT")
-    } else if !sel.group_by.is_empty() {
+    let aggregate_order = sel.order_by.iter().any(|o| has_aggregate(&o.expr));
+    if !sel.group_by.is_empty() {
         Some("GROUP BY")
     } else if sel.having.is_some() {
         Some("HAVING")
-    } else if aggregate_item {
+    } else if aggregate_item || aggregate_order {
         Some("aggregate functions")
-    } else if !sel.order_by.is_empty() {
-        Some("ORDER BY")
-    } else if sel.limit.is_some() || sel.offset.is_some() {
-        Some("LIMIT")
     } else {
         None
     }
 }
 
-/// Plans a `SELECT`: binds `FROM`, qualifies the select list and `WHERE` (in that order,
-/// so errors come in Milestone 2's order), builds the join tree and projects.
+const ORDER_CLAUSE: &str = "order clause";
+
+/// One output column of the select list.
+struct Output {
+    expr: Expr,
+    header: String,
+    /// The unqualified name an `ORDER BY` item may use for it: its alias, else the
+    /// column name of a plain column.
+    order_name: Option<String>,
+}
+
+/// Expands the select list item by item, remembering which name each output answers to.
+fn select_outputs(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<Output>> {
+    let mut out = Vec::new();
+    for item in items {
+        let alias = match item {
+            SelectItem::Expr { alias, .. } => alias.clone(),
+            SelectItem::Wildcard { .. } => None,
+        };
+        for (expr, header) in expand_items(std::slice::from_ref(item), from)? {
+            let order_name = alias.clone().or_else(|| match &expr {
+                Expr::Column { name, .. } => Some(name.clone()),
+                _ => None,
+            });
+            out.push(Output {
+                expr,
+                header,
+                order_name,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A reference to project output `i`.
+fn output_ref(i: usize) -> Expr {
+    Expr::Column {
+        table: None,
+        name: synthetic('c', i).name,
+    }
+}
+
+fn unknown_position(n: i64) -> Error {
+    Error::sql(1054, format!("Unknown column '{n}' in '{ORDER_CLAUSE}'"))
+}
+
+/// Resolves one `ORDER BY` item to the project output it sorts on, in this order: a
+/// 1-based select-list position; an unqualified name equal to a select alias or to a
+/// selected plain column's name; else an expression over the `FROM` scope, matched
+/// structurally against the project expressions and appended as a hidden output when
+/// absent. `exprs` is the select list followed by the hidden outputs so far. Returns the
+/// output index and whether it is hidden.
+fn order_target(
+    item: &Expr,
+    outputs: &[Output],
+    exprs: &mut Vec<Expr>,
+    scope: &Scope,
+) -> Result<(usize, bool)> {
+    if let Expr::Literal(Literal::Int(n)) = item {
+        let i = usize::try_from(*n)
+            .ok()
+            .and_then(|p| p.checked_sub(1))
+            .filter(|&i| i < outputs.len())
+            .ok_or_else(|| unknown_position(*n))?;
+        return Ok((i, false));
+    }
+    if let Expr::Column { table: None, name } = item {
+        let mut named = outputs.iter().enumerate().filter(|(_, o)| {
+            o.order_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        });
+        if let Some((first, chosen)) = named.next() {
+            // Two different selected expressions answering to the same name.
+            if named.any(|(_, o)| o.expr != chosen.expr) {
+                return Err(Error::sql(
+                    1052,
+                    format!("Column '{name}' in {ORDER_CLAUSE} is ambiguous"),
+                ));
+            }
+            return Ok((first, false));
+        }
+    }
+    let q = qualify(item, scope, ORDER_CLAUSE)?;
+    if let Some(i) = exprs.iter().position(|e| *e == q) {
+        return Ok((i, i >= outputs.len()));
+    }
+    exprs.push(q);
+    Ok((exprs.len() - 1, true))
+}
+
+/// MySQL's 3065 for `ORDER BY` item `n` (1-based) of a `DISTINCT` query, naming the first
+/// column `e` (qualified, so spelled as defined) uses; `None` when `e` uses no column.
+fn not_in_distinct(db: &Database, n: usize, e: &Expr, tables: &[BoundTable]) -> Option<Error> {
+    let (label, name) = columns_of(e).into_iter().next()?;
+    let t = tables.iter().find(|t| Some(&t.label) == label.as_ref());
+    let table = match t {
+        Some(t) => t.def.name.as_str(),
+        None => label.as_deref().unwrap_or_default(),
+    };
+    Some(Error::sql(
+        3065,
+        format!(
+            "Expression #{n} of ORDER BY clause is not in SELECT list, references column \
+             '{}.{table}.{name}' which is not in SELECT list; this is incompatible with DISTINCT",
+            db.name
+        ),
+    ))
+}
+
+/// Plans a `SELECT`: binds `FROM`, qualifies the select list, `WHERE` and `ORDER BY` (in
+/// that order, so errors come in Milestone 2's order), builds the join tree, then
+/// `Project` → `Distinct`? → `Sort`? → `Limit`?. Sort keys refer to project outputs;
+/// `ORDER BY` expressions not in the select list are hidden outputs after it.
 pub(crate) fn plan_select(db: &Database, sel: &Select) -> Result<Planned> {
     if let Some(feature) = unsupported_feature(sel) {
         return Err(Error::sql(1235, unsupported(feature)));
     }
     let from = db.bind_from(&sel.from)?;
-    let items = expand_items(&sel.items, &from)?;
+    let outputs = select_outputs(&sel.items, &from)?;
     let selection = sel
         .selection
         .as_ref()
         .map(|c| qualify(c, &from.scope, WHERE_CLAUSE))
         .transpose()?;
-    let (exprs, headers): (Vec<Expr>, Vec<String>) = items.into_iter().unzip();
-    let input = plan_from(from, selection)?;
-    let visible = exprs.len();
+    let visible = outputs.len();
+    let mut exprs: Vec<Expr> = outputs.iter().map(|o| o.expr.clone()).collect();
+    let mut keys = Vec::with_capacity(sel.order_by.len());
+    for (n, item) in sel.order_by.iter().enumerate() {
+        let (i, hidden) = order_target(&item.expr, &outputs, &mut exprs, &from.scope)?;
+        if hidden && sel.distinct {
+            let e = exprs
+                .get(i)
+                .ok_or_else(|| invariant("hidden key missing"))?;
+            if let Some(err) = not_in_distinct(db, n + 1, e, &from.tables) {
+                return Err(err);
+            }
+        }
+        keys.push((output_ref(i), item.desc));
+    }
+    let headers = outputs.into_iter().map(|o| o.header).collect();
+
+    let mut plan = Plan::Project {
+        input: Box::new(plan_from(from, selection)?),
+        exprs,
+    };
+    if sel.distinct {
+        plan = Plan::Distinct {
+            input: Box::new(plan),
+        };
+    }
+    if !keys.is_empty() {
+        plan = Plan::Sort {
+            input: Box::new(plan),
+            keys,
+        };
+    }
+    if sel.limit.is_some() || sel.offset.is_some() {
+        plan = Plan::Limit {
+            input: Box::new(plan),
+            count: sel.limit.unwrap_or(u64::MAX),
+            offset: sel.offset.unwrap_or(0),
+        };
+    }
     Ok(Planned {
-        plan: Plan::Project {
-            input: Box::new(input),
-            exprs,
-        },
+        plan,
         headers,
         visible,
     })
@@ -713,6 +860,129 @@ mod tests {
         let none = db.bind_from(&[]).unwrap();
         let cond = select("SELECT 1 FROM u WHERE 1 = 1").selection;
         assert_eq!(render(&plan_from(none, cond).unwrap()), "F[(1 = 1)](R)");
+    }
+
+    fn planned(db: &Database, sql: &str) -> Result<Planned> {
+        plan_select(db, &select(sql))
+    }
+
+    /// The sort keys of a planned select (as `output DESC?` text) and its project exprs.
+    fn sort_and_project(p: &Plan) -> (Vec<String>, Vec<String>) {
+        let mut node = p;
+        let mut keys = Vec::new();
+        loop {
+            match node {
+                Plan::Limit { input, .. } | Plan::Distinct { input } => node = input,
+                Plan::Sort { input, keys: k } => {
+                    keys = k
+                        .iter()
+                        .map(|(e, d)| {
+                            let name = e.to_string().replace('\u{0}', "");
+                            if *d { format!("{name} DESC") } else { name }
+                        })
+                        .collect();
+                    node = input;
+                }
+                Plan::Project { exprs, .. } => {
+                    return (keys, exprs.iter().map(|e| e.to_string()).collect());
+                }
+                other => panic!("unexpected node {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn order_by_name_prefers_select_list() {
+        let (_g, db) = setup();
+        // `id` is ambiguous in FROM (u.id, o.id) but names the selected u.id.
+        let p = planned(&db, "SELECT u.id FROM u JOIN o ON o.uid = u.id ORDER BY id").unwrap();
+        assert_eq!(p.visible, 1);
+        let (keys, exprs) = sort_and_project(&p.plan);
+        assert_eq!(keys, ["c0"]);
+        assert_eq!(exprs, ["u.id"]);
+    }
+
+    #[test]
+    fn order_by_resolution() {
+        let (_g, db) = setup();
+        let shape = |sql: &str| {
+            let p = planned(&db, sql).unwrap();
+            let (keys, exprs) = sort_and_project(&p.plan);
+            (keys, exprs, p.visible)
+        };
+        // Alias, position, a selected expression, and a hidden one (reused when repeated).
+        assert_eq!(
+            shape("SELECT name AS n, id FROM u ORDER BY n, 2 DESC, u.id + 1, id + 1, name"),
+            (
+                vec![
+                    "c0".into(),
+                    "c1 DESC".into(),
+                    "c2".into(),
+                    "c2".into(),
+                    "c0".into()
+                ],
+                vec!["u.name".into(), "u.id".into(), "(u.id + 1)".into()],
+                2
+            )
+        );
+        // Position after `*` expansion.
+        assert_eq!(
+            shape("SELECT * FROM o ORDER BY 2").0,
+            vec!["c1".to_string()]
+        );
+        let err = |sql: &str| planned(&db, sql).err().map(|e| e.to_string());
+        assert_eq!(
+            err("SELECT id FROM u ORDER BY 0").as_deref(),
+            Some("ERROR 1054: Unknown column '0' in 'order clause'")
+        );
+        assert_eq!(
+            err("SELECT id FROM u ORDER BY 2").as_deref(),
+            Some("ERROR 1054: Unknown column '2' in 'order clause'")
+        );
+        assert_eq!(
+            err("SELECT u.id FROM u JOIN o ON o.uid = u.id ORDER BY total + id").as_deref(),
+            Some("ERROR 1052: Column 'id' in order clause is ambiguous")
+        );
+        assert_eq!(
+            err("SELECT * FROM u, o ORDER BY id").as_deref(),
+            Some("ERROR 1052: Column 'id' in order clause is ambiguous")
+        );
+        assert_eq!(
+            err("SELECT id FROM u ORDER BY nope").as_deref(),
+            Some("ERROR 1054: Unknown column 'nope' in 'order clause'")
+        );
+        let stem = db.name.clone();
+        assert_eq!(
+            err("SELECT DISTINCT x.name FROM u x ORDER BY x.ID").unwrap_or_default(),
+            format!(
+                "ERROR 3065: Expression #1 of ORDER BY clause is not in SELECT list, references \
+                 column '{stem}.u.id' which is not in SELECT list; this is incompatible with DISTINCT"
+            )
+        );
+        // A selected expression is fine with DISTINCT, in any spelling.
+        assert!(planned(&db, "SELECT DISTINCT name FROM u ORDER BY u.name DESC").is_ok());
+        assert!(planned(&db, "SELECT DISTINCT NAME FROM u ORDER BY U.Name").is_ok());
+    }
+
+    #[test]
+    fn plan_shape_above_project() {
+        let (_g, db) = setup();
+        let p = planned(&db, "SELECT DISTINCT id FROM u ORDER BY 1 LIMIT 3, 2").unwrap();
+        let Plan::Limit {
+            input,
+            count,
+            offset,
+        } = p.plan
+        else {
+            panic!("expected Limit on top");
+        };
+        assert_eq!((count, offset), (2, 3));
+        let Plan::Sort { input, .. } = *input else {
+            panic!("expected Sort under Limit");
+        };
+        assert!(matches!(*input, Plan::Distinct { .. }));
+        let p = planned(&db, "SELECT id FROM u").unwrap();
+        assert!(matches!(p.plan, Plan::Project { .. }));
     }
 
     #[test]

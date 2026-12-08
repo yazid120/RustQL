@@ -93,7 +93,7 @@ impl Database {
 }
 
 /// Checks the columns of `expr` (1052/1054) and returns a copy in which every column
-/// carries the label of the table it resolves to.
+/// carries the label of the table it resolves to and the column's defined spelling.
 pub(crate) fn qualify(expr: &Expr, scope: &Scope, clause: &str) -> Result<Expr> {
     check_columns(expr, scope, clause)?;
     Ok(label_columns(expr, scope))
@@ -104,14 +104,16 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
     match expr {
         Expr::Literal(_) => expr.clone(),
         Expr::Column { table, name } => {
-            let label = scope
+            // The column's own spelling, so equal references compare equal whatever
+            // case they were written in.
+            let found = scope
                 .resolve(table.as_deref(), name)
-                .and_then(|i| scope.columns.get(i))
-                .and_then(|c| c.table.clone())
-                .or_else(|| table.clone());
+                .and_then(|i| scope.columns.get(i));
             Expr::Column {
-                table: label,
-                name: name.clone(),
+                table: found
+                    .and_then(|c| c.table.clone())
+                    .or_else(|| table.clone()),
+                name: found.map_or_else(|| name.clone(), |c| c.name.clone()),
             }
         }
         Expr::Unary { op, expr } => Expr::Unary {

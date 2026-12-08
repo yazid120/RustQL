@@ -1,7 +1,9 @@
 //! The executor: pull-based operators built from a plan. Each `next` returns one row;
-//! only the hash-join build side and the nested-loop right side are held in memory.
+//! only the hash-join build side, the nested-loop right side, `Sort` and `Distinct` hold
+//! rows in memory.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use rustql_sql::{DataType, Expr, JoinKind};
 use rustql_storage::RangeIter;
@@ -10,7 +12,7 @@ use crate::database::{Database, unsupported};
 use crate::encoding::decode_row;
 use crate::error::{Error, Result};
 use crate::eval::{Scope, eval, is_true};
-use crate::query::keys::hash_key;
+use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::Plan;
 use crate::value::Value;
 
@@ -76,9 +78,26 @@ pub(crate) fn build(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
             scope: input.scope(),
         }),
         Plan::Aggregate { .. } => return Err(not_yet("aggregate functions")),
-        Plan::Distinct { .. } => return Err(not_yet("DISTINCT")),
-        Plan::Sort { .. } => return Err(not_yet("ORDER BY")),
-        Plan::Limit { .. } => return Err(not_yet("LIMIT")),
+        Plan::Distinct { input } => Box::new(Distinct {
+            input: build(input, db)?,
+            seen: HashSet::new(),
+        }),
+        Plan::Sort { input, keys } => Box::new(Sort {
+            input: Some(build(input, db)?),
+            keys: keys.clone(),
+            scope: input.scope(),
+            sorted: Vec::new().into_iter(),
+        }),
+        Plan::Limit {
+            input,
+            count,
+            offset,
+        } => Box::new(Limit {
+            input: build(input, db)?,
+            count: *count,
+            offset: *offset,
+            emitted: 0,
+        }),
     })
 }
 
@@ -356,6 +375,106 @@ impl Operator for Project {
     }
 }
 
+/// Drops rows equal (by normalized key, so `1` meets `1.0` and NULL meets NULL) to an
+/// earlier row; the first occurrence wins.
+struct Distinct {
+    input: Box<dyn Operator>,
+    seen: HashSet<Vec<u8>>,
+}
+
+impl Operator for Distinct {
+    fn next(&mut self) -> Result<Option<Row>> {
+        while let Some(row) = self.input.next()? {
+            if self.seen.insert(hash_key(&row)) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Reads its whole input, then returns it stably sorted by `keys` (`true` = descending).
+struct Sort {
+    /// The input until it has been read and sorted.
+    input: Option<Box<dyn Operator>>,
+    keys: Vec<(Expr, bool)>,
+    scope: Scope,
+    sorted: std::vec::IntoIter<Row>,
+}
+
+/// Compares two rows' key values with `sort_cmp`, reversing descending keys (so NULL
+/// comes first ascending and last descending).
+fn compare_keys(a: &[Value], b: &[Value], desc: &[bool]) -> Ordering {
+    a.iter()
+        .zip(b)
+        .zip(desc)
+        .map(|((x, y), &d)| {
+            let o = sort_cmp(x, y);
+            if d { o.reverse() } else { o }
+        })
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+impl Sort {
+    fn sort(&mut self, mut input: Box<dyn Operator>) -> Result<()> {
+        let mut keyed: Vec<(Vec<Value>, Row)> = Vec::new();
+        while let Some(row) = input.next()? {
+            let mut key = Vec::with_capacity(self.keys.len());
+            for (e, _) in &self.keys {
+                key.push(eval(e, &self.scope, &row)?);
+            }
+            keyed.push((key, row));
+        }
+        let desc: Vec<bool> = self.keys.iter().map(|(_, d)| *d).collect();
+        // `sort_by` is stable: rows with equal keys keep their input order.
+        keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b, &desc));
+        let rows: Vec<Row> = keyed.into_iter().map(|(_, row)| row).collect();
+        self.sorted = rows.into_iter();
+        Ok(())
+    }
+}
+
+impl Operator for Sort {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if let Some(input) = self.input.take() {
+            self.sort(input)?;
+        }
+        Ok(self.sorted.next())
+    }
+}
+
+/// Skips `offset` rows, then returns at most `count`, never pulling past the last one.
+struct Limit {
+    input: Box<dyn Operator>,
+    count: u64,
+    /// Rows still to skip.
+    offset: u64,
+    emitted: u64,
+}
+
+impl Operator for Limit {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if self.emitted >= self.count {
+            return Ok(None);
+        }
+        while self.offset > 0 {
+            if self.input.next()?.is_none() {
+                // Exhausted while skipping: stop for good.
+                self.count = 0;
+                return Ok(None);
+            }
+            self.offset -= 1;
+        }
+        let row = self.input.next()?;
+        match row {
+            Some(_) => self.emitted += 1,
+            None => self.count = 0,
+        }
+        Ok(row)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +684,101 @@ mod tests {
                 vec![i(1), i(0), i(1), i(20)],
                 vec![i(2), i(0), n.clone(), n],
             ]
+        );
+    }
+
+    fn limit(input: Box<dyn Operator>, count: u64, offset: u64) -> Box<dyn Operator> {
+        Box::new(Limit {
+            input,
+            count,
+            offset,
+            emitted: 0,
+        })
+    }
+
+    #[test]
+    fn limit_stops_early() {
+        let (input, pulls) = counted((1..=5).map(|n| vec![i(n)]).collect());
+        assert_eq!(collect(limit(input, 2, 1)), vec![vec![i(2)], vec![i(3)]]);
+        // One skipped row and two returned; the fourth is never pulled.
+        assert_eq!(pulls.get(), 3);
+    }
+
+    #[test]
+    fn limit_zero_never_pulls() {
+        let (input, pulls) = counted(vec![vec![i(1)]]);
+        assert!(collect(limit(input, 0, 3)).is_empty());
+        assert_eq!(pulls.get(), 0);
+    }
+
+    #[test]
+    fn limit_past_the_end() {
+        let (input, pulls) = counted(vec![vec![i(1)], vec![i(2)]]);
+        assert_eq!(collect(limit(input, 10, 1)), vec![vec![i(2)]]);
+        // Two rows and one `None`; later calls do not pull again.
+        assert_eq!(pulls.get(), 3);
+        let (input, pulls) = counted(vec![vec![i(1)]]);
+        assert!(collect(limit(input, 10, 5)).is_empty());
+        assert_eq!(pulls.get(), 2);
+    }
+
+    #[test]
+    fn sort_stable_nulls_and_desc() {
+        let n = Value::Null;
+        let data = vec![
+            vec![i(2), i(1)],
+            vec![n, i(2)],
+            vec![i(1), i(3)],
+            vec![i(2), i(4)],
+            vec![Value::Double(1.0), i(5)],
+        ];
+        // The second column of each sorted row.
+        let order = |keys: Vec<(Expr, bool)>| -> Vec<Value> {
+            let sort = Sort {
+                input: Some(rows(data.clone())),
+                keys,
+                scope: scope("t", &["a", "b"]),
+                sorted: Vec::new().into_iter(),
+            };
+            collect(Box::new(sort))
+                .into_iter()
+                .filter_map(|r| r.get(1).cloned())
+                .collect()
+        };
+        // Ascending: NULL first; ties (2, 2) and (1, 1.0) keep input order.
+        assert_eq!(
+            order(vec![(col("t", "a"), false)]),
+            vec![i(2), i(3), i(5), i(1), i(4)]
+        );
+        // Descending: NULL last; ties still in input order.
+        assert_eq!(
+            order(vec![(col("t", "a"), true)]),
+            vec![i(1), i(4), i(3), i(5), i(2)]
+        );
+        // a ascending, then b descending.
+        assert_eq!(
+            order(vec![(col("t", "a"), false), (col("t", "b"), true)]),
+            vec![i(2), i(5), i(3), i(4), i(1)]
+        );
+    }
+
+    #[test]
+    fn distinct_first_wins() {
+        let n = Value::Null;
+        let data = vec![
+            vec![i(1), n.clone()],
+            vec![Value::Double(1.0), n.clone()],
+            vec![i(1), i(0)],
+            vec![n.clone(), n.clone()],
+            vec![n.clone(), n.clone()],
+        ];
+        let distinct = Distinct {
+            input: rows(data),
+            seen: HashSet::new(),
+        };
+        assert_eq!(
+            collect(Box::new(distinct)),
+            vec![vec![i(1), n.clone()], vec![i(1), i(0)], vec![n.clone(), n]]
         );
     }
 

@@ -95,11 +95,9 @@ mod tests {
         let mut db = Database::open(&p).unwrap();
         db.execute("CREATE TABLE a (id INT PRIMARY KEY)").unwrap();
         for sql in [
-            "SELECT id FROM a ORDER BY id",
-            "SELECT id FROM a LIMIT 1",
-            "SELECT DISTINCT id FROM a",
             "SELECT id FROM a GROUP BY id",
             "SELECT COUNT(*) FROM a",
+            "SELECT id FROM a ORDER BY COUNT(*)",
         ] {
             let e = db.execute(sql).unwrap_err().to_string();
             assert!(e.starts_with("ERROR 1235: "), "{sql}: {e}");
