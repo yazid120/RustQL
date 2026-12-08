@@ -71,6 +71,49 @@ SELECT b, COUNT(*) AS n FROM t GROUP BY b HAVING n > 2
 ----
 x|3
 
+# A HAVING name that is both a select alias and a FROM column used as a GROUP BY key
+# means the column, as in MySQL (a = 2 is the group of three rows, not COUNT(*) = 2).
+statement ok
+CREATE TABLE g (id INT PRIMARY KEY, a INT, b INT, x INT)
+
+statement ok
+INSERT INTO g VALUES (1, 2, 1, 5), (2, 2, 1, 6), (3, 2, 2, 7), (4, 5, 1, 1), (5, 5, 1, 2)
+
+query
+SELECT COUNT(*) AS a FROM g GROUP BY a HAVING a = 2
+----
+3
+
+query
+SELECT COUNT(*) AS a FROM g GROUP BY g.a HAVING a = 5
+----
+2
+
+# An alias that names a FROM column which is not a group key stays the alias.
+query
+SELECT b, COUNT(*) AS a FROM g GROUP BY b HAVING a = 4
+----
+1|4
+
+# DISTINCT with ORDER BY an aggregate that is not selected is 3066 (it would sort
+# duplicates apart), checked before the 3065 column check.
+statement error ERROR 3066: Expression #1 of ORDER BY clause is not in SELECT list, contains aggregate function; this is incompatible with DISTINCT
+SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY COUNT(*)
+
+statement error ERROR 3066: Expression #2 of ORDER BY clause is not in SELECT list, contains aggregate function; this is incompatible with DISTINCT
+SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY a, SUM(x)
+
+statement error ERROR 3066: Expression #1 of ORDER BY clause is not in SELECT list, contains aggregate function; this is incompatible with DISTINCT
+SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY SUM(x) + b
+
+# A selected aggregate may be ordered on.
+query
+SELECT DISTINCT a, COUNT(*) FROM g GROUP BY a, b ORDER BY COUNT(*), a
+----
+2|1
+2|2
+5|2
+
 # HAVING without grouping or aggregates filters rows, and may use aliases.
 query
 SELECT id AS x FROM t HAVING x > 3

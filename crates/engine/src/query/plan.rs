@@ -573,11 +573,21 @@ fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
 }
 
 /// Qualifies `HAVING` over the `FROM` scope, replacing each bare name that is a select
-/// alias by that item's (qualified) expression. Aggregate arguments see only `FROM`.
-fn resolve_having(e: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
+/// alias by that item's (qualified) expression. As in MySQL, a name that is both an
+/// alias and a `FROM` column used as a `GROUP BY` key (`group`, qualified) means the
+/// column. Aggregate arguments see only `FROM`.
+fn resolve_having(e: &Expr, outputs: &[Output], group: &[Expr], scope: &Scope) -> Result<Expr> {
     map_expr(e, &mut |x| match x {
         Expr::Column { table: None, name } => match outputs.iter().find(|o| o.has_alias(name)) {
-            Some(o) => Ok(Some(o.expr.clone())),
+            Some(o) => {
+                if matches!(scope.lookup(None, name), Lookup::Found(_)) {
+                    let column = qualify(x, scope, HAVING_CLAUSE)?;
+                    if group.contains(&column) {
+                        return Ok(Some(column));
+                    }
+                }
+                Ok(Some(o.expr.clone()))
+            }
             None => qualify(x, scope, HAVING_CLAUSE).map(Some),
         },
         Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Function { .. } => {
@@ -628,9 +638,9 @@ fn column_text(db: &Database, label: &Option<String>, name: &str, tables: &[Boun
     format!("{}.{table}.{name}", db.name)
 }
 
-/// MySQL's 3065 for `ORDER BY` item `n` (1-based) of a `DISTINCT` query, naming the first
-/// column of `e` that is not itself a selected expression (`selected`); `None` when there
-/// is none.
+/// MySQL's error for hidden `ORDER BY` item `n` (1-based) of a `DISTINCT` query: 3066 if
+/// `e` contains an aggregate, else 3065 naming the first column of `e` that is not itself
+/// a selected expression (`selected`); `None` when there is none.
 fn not_in_distinct(
     db: &Database,
     n: usize,
@@ -638,6 +648,14 @@ fn not_in_distinct(
     selected: &[Expr],
     tables: &[BoundTable],
 ) -> Option<Error> {
+    if contains_aggregate(e) {
+        return Some(Error::sql(
+            3066,
+            format!(
+                "Expression #{n} of ORDER BY clause is not in SELECT list, contains aggregate                  function; this is incompatible with DISTINCT"
+            ),
+        ));
+    }
     let (label, name) = columns_of(e).into_iter().find(|(label, name)| {
         !selected
             .iter()
@@ -772,7 +790,7 @@ pub(crate) fn plan_select(db: &Database, sel: &Select) -> Result<Planned> {
     let having = sel
         .having
         .as_ref()
-        .map(|h| resolve_having(h, &outputs, &from.scope))
+        .map(|h| resolve_having(h, &outputs, &group, &from.scope))
         .transpose()?;
     let visible = outputs.len();
     let mut exprs: Vec<Expr> = outputs.iter().map(|o| o.expr.clone()).collect();
