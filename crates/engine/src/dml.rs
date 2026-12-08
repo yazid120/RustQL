@@ -248,10 +248,13 @@ impl Database {
     }
 
     pub(crate) fn select(&self, sel: &Select) -> Result<QueryResult> {
-        let Some(table) = &sel.from else {
+        if let Some(feature) = unsupported_feature(sel) {
+            return Err(Error::sql(1235, crate::database::unsupported(feature)));
+        }
+        let Some(first) = sel.from.first() else {
             return select_without_from(sel);
         };
-        let def = self.lookup(table)?;
+        let def = self.lookup(&first.base.name)?;
         let scope = table_scope(&def);
         let mut columns = Vec::new();
         let mut projs = Vec::new();
@@ -394,6 +397,31 @@ fn header(expr: &Expr, alias: Option<&str>, text: &str) -> String {
         (Some(a), _) => a.to_string(),
         (None, Expr::Literal(Literal::Str(s))) => s.clone(),
         (None, _) => text.to_string(),
+    }
+}
+
+/// Temporary shim: the clause of `sel` that this version cannot run yet.
+fn unsupported_feature(sel: &Select) -> Option<&'static str> {
+    if sel.from.len() > 1 {
+        Some("multiple tables")
+    } else if sel
+        .from
+        .first()
+        .is_some_and(|f| !f.joins.is_empty() || f.base.alias.is_some())
+    {
+        Some("joins and table aliases")
+    } else if sel.distinct {
+        Some("DISTINCT")
+    } else if !sel.group_by.is_empty() {
+        Some("GROUP BY")
+    } else if sel.having.is_some() {
+        Some("HAVING")
+    } else if !sel.order_by.is_empty() {
+        Some("ORDER BY")
+    } else if sel.limit.is_some() || sel.offset.is_some() {
+        Some("LIMIT")
+    } else {
+        None
     }
 }
 

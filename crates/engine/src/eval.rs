@@ -42,6 +42,14 @@ fn unknown_column(table: Option<&str>, name: &str, clause: &str) -> Error {
     Error::sql(1054, format!("Unknown column '{full}' in '{clause}'"))
 }
 
+/// Temporary: aggregates and function calls arrive with the query planner.
+fn unsupported_expr() -> Error {
+    Error::sql(
+        1235,
+        "This version of RustQL doesn't yet support 'aggregate or function call'",
+    )
+}
+
 /// Fails with ERROR 1054 if any column in `expr` does not resolve in `scope`.
 pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
     match expr {
@@ -76,6 +84,7 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
             check_columns(low, scope, clause)?;
             check_columns(high, scope, clause)
         }
+        Expr::Aggregate { .. } | Expr::Function { .. } => Err(unsupported_expr()),
     }
 }
 
@@ -567,6 +576,7 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
             let res = and3(&ge, &le);
             Ok(if *negated { not3(&res) } else { res })
         }
+        Expr::Aggregate { .. } | Expr::Function { .. } => Err(unsupported_expr()),
     }
 }
 

@@ -1,6 +1,7 @@
 //! SQL front end for RustQL: lexer, AST and parser. No dependencies.
 
 pub mod ast;
+pub mod display;
 pub mod error;
 pub mod lexer;
 pub mod parser;
