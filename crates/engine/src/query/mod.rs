@@ -3,6 +3,7 @@
 pub(crate) mod aggregate;
 pub(crate) mod bind;
 pub(crate) mod exec;
+pub(crate) mod explain;
 pub(crate) mod keys;
 pub(crate) mod plan;
 

@@ -108,7 +108,7 @@ impl Database {
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
-            Statement::Explain(_) => Err(crate::Error::sql(1235, unsupported("EXPLAIN"))),
+            Statement::Explain(sel) => self.explain(sel),
             Statement::Update(upd) => self.update(upd),
             Statement::Delete(del) => self.delete(del),
         }
@@ -128,11 +128,6 @@ impl Database {
     pub fn name(&self) -> &str {
         &self.name
     }
-}
-
-/// Temporary message until the query planner lands.
-pub(crate) fn unsupported(feature: &str) -> String {
-    format!("This version of RustQL doesn't yet support '{feature}'")
 }
 
 /// True for statements that can change the file.
