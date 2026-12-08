@@ -20,7 +20,7 @@ EXPLAIN SELECT u.name, o.total FROM o JOIN u ON o.uid = u.id WHERE o.total > 100
 query
 EXPLAIN SELECT u.name FROM u JOIN o ON o.uid < u.id
 ----
--> Nested loop inner join ((o.uid < u.id))
+-> Nested loop inner join (o.uid < u.id)
     -> Table scan on u
     -> Table scan on o
 
@@ -51,6 +51,19 @@ query
 EXPLAIN SELECT o.uid, COUNT(*) FROM o GROUP BY o.uid
 ----
 -> Group aggregate: count(*)
+    -> Table scan on o
+
+query
+EXPLAIN SELECT o.uid FROM o GROUP BY o.uid
+----
+-> Group (no aggregates)
+    -> Table scan on o
+
+query
+EXPLAIN SELECT u.id FROM u JOIN o ON o.uid < u.id AND o.total > u.id
+----
+-> Nested loop inner join ((o.uid < u.id) and (o.total > u.id))
+    -> Table scan on u
     -> Table scan on o
 
 query

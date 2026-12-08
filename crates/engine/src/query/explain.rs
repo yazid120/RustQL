@@ -84,6 +84,41 @@ fn show(e: &Expr, node: &Plan) -> String {
     e.to_string()
 }
 
+/// `text` in one pair of parentheses; as is when it already is one parenthesized whole.
+fn parenthesized(text: &str) -> String {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut whole = text.starts_with('(');
+    for (i, c) in text.char_indices() {
+        if quoted {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '\'' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '\'' => quoted = true,
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 != text.len() {
+                    whole = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if whole && depth == 0 && !quoted {
+        text.to_string()
+    } else {
+        format!("({text})")
+    }
+}
+
 fn kind_text(kind: JoinKind) -> &'static str {
     match kind {
         JoinKind::Left => "left",
@@ -109,7 +144,7 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
         } => {
             let cond = cond
                 .as_ref()
-                .map(|c| format!(" ({})", show(c, plan)))
+                .map(|c| format!(" {}", parenthesized(&show(c, plan))))
                 .unwrap_or_default();
             out.push(format!(
                 "{pad}-> Nested loop {} join{cond}",
@@ -150,7 +185,7 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
                 "Group aggregate"
             };
             if list.is_empty() {
-                out.push(format!("{pad}-> {name}"));
+                out.push(format!("{pad}-> Group (no aggregates)"));
             } else {
                 out.push(format!("{pad}-> {name}: {list}"));
             }
@@ -198,6 +233,15 @@ mod tests {
             panic!("expected select");
         };
         explain_lines(&plan_select(db, &sel).unwrap().plan)
+    }
+
+    #[test]
+    fn parenthesized_wraps_once() {
+        assert_eq!(parenthesized("(a < b)"), "(a < b)");
+        assert_eq!(parenthesized("a.x"), "(a.x)");
+        assert_eq!(parenthesized("1"), "(1)");
+        assert_eq!(parenthesized("(a < b) and (c)"), "((a < b) and (c))");
+        assert_eq!(parenthesized("(a = ')')"), "(a = ')')");
     }
 
     #[test]
