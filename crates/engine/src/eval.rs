@@ -249,6 +249,18 @@ fn to_num(v: &Value) -> Result<Option<Num>> {
     }
 }
 
+/// The number a text value means in arithmetic (its numeric prefix), as `Int` or
+/// `Double`; every other value is returned unchanged.
+pub(crate) fn numeric(v: &Value) -> Value {
+    match v {
+        Value::Text(s) => match text_to_num(s) {
+            Num::I(i) => Value::Int(i),
+            Num::F(f) => Value::Double(f),
+        },
+        other => other.clone(),
+    }
+}
+
 /// Whether the value counts as TRUE in a condition.
 pub fn is_true(v: &Value) -> bool {
     match v {

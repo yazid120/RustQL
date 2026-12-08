@@ -1,5 +1,6 @@
 //! Query planning and execution: name resolution, plans and operators.
 
+pub(crate) mod aggregate;
 pub(crate) mod bind;
 pub(crate) mod exec;
 pub(crate) mod keys;
@@ -90,17 +91,39 @@ mod tests {
     }
 
     #[test]
-    fn unplanned_clauses_still_rejected() {
+    fn grouped_queries_run() {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();
-        db.execute("CREATE TABLE a (id INT PRIMARY KEY)").unwrap();
-        for sql in [
-            "SELECT id FROM a GROUP BY id",
-            "SELECT COUNT(*) FROM a",
-            "SELECT id FROM a ORDER BY COUNT(*)",
-        ] {
-            let e = db.execute(sql).unwrap_err().to_string();
-            assert!(e.starts_with("ERROR 1235: "), "{sql}: {e}");
-        }
+        db.execute("CREATE TABLE a (id INT PRIMARY KEY, g INT)")
+            .unwrap();
+        let rows = |db: &mut Database, sql: &str| match run(db, sql) {
+            QueryResult::Rows { rows, .. } => rows,
+            other => panic!("{sql}: {other:?}"),
+        };
+        assert_eq!(
+            rows(&mut db, "SELECT COUNT(*) FROM a"),
+            vec![vec![Value::Int(0)]]
+        );
+        assert!(rows(&mut db, "SELECT g FROM a GROUP BY g").is_empty());
+        db.execute("INSERT INTO a VALUES (1, 5), (2, NULL), (3, 5)")
+            .unwrap();
+        assert_eq!(
+            rows(&mut db, "SELECT g, COUNT(*) FROM a GROUP BY g"),
+            vec![
+                vec![Value::Null, Value::Int(1)],
+                vec![Value::Int(5), Value::Int(2)]
+            ]
+        );
+        assert_eq!(
+            rows(
+                &mut db,
+                "SELECT id FROM a GROUP BY id ORDER BY COUNT(*), id DESC"
+            ),
+            vec![
+                vec![Value::Int(3)],
+                vec![Value::Int(2)],
+                vec![Value::Int(1)]
+            ]
+        );
     }
 }

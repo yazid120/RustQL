@@ -1,17 +1,18 @@
 //! The executor: pull-based operators built from a plan. Each `next` returns one row;
-//! only the hash-join build side, the nested-loop right side, `Sort` and `Distinct` hold
-//! rows in memory.
+//! only the hash-join build side, the nested-loop right side, `Aggregate`, `Sort` and
+//! `Distinct` hold rows in memory.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 
 use rustql_sql::{DataType, Expr, JoinKind};
 use rustql_storage::RangeIter;
 
-use crate::database::{Database, unsupported};
+use crate::database::Database;
 use crate::encoding::decode_row;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::eval::{Scope, eval, is_true};
+use crate::query::aggregate::AggState;
 use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::Plan;
 use crate::value::Value;
@@ -77,7 +78,13 @@ pub(crate) fn build(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
             exprs: exprs.clone(),
             scope: input.scope(),
         }),
-        Plan::Aggregate { .. } => return Err(not_yet("aggregate functions")),
+        Plan::Aggregate { input, group, aggs } => Box::new(Aggregate {
+            input: Some(build(input, db)?),
+            group: group.clone(),
+            aggs: aggs.clone(),
+            scope: input.scope(),
+            groups: BTreeMap::new().into_iter(),
+        }),
         Plan::Distinct { input } => Box::new(Distinct {
             input: build(input, db)?,
             seen: HashSet::new(),
@@ -99,11 +106,6 @@ pub(crate) fn build(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
             emitted: 0,
         }),
     })
-}
-
-/// Plan nodes the executor cannot run yet (never produced by the planner yet).
-fn not_yet(feature: &str) -> Error {
-    Error::sql(1235, unsupported(feature))
 }
 
 /// `left` followed by `right`.
@@ -372,6 +374,59 @@ impl Operator for Project {
             out.push(eval(e, &self.scope, &row)?);
         }
         Ok(Some(out))
+    }
+}
+
+/// Reads its whole input into groups keyed by `hash_key` of the group values (so NULLs
+/// group together and `1` meets `1.0`), then returns one row per group in key order:
+/// the group values (of the group's first row) followed by the finished aggregates.
+/// Without group expressions there is exactly one group, even for no input.
+struct Aggregate {
+    /// The input until it has been read into `groups`.
+    input: Option<Box<dyn Operator>>,
+    group: Vec<Expr>,
+    aggs: Vec<Expr>,
+    /// Scope of the input rows.
+    scope: Scope,
+    groups: btree_map::IntoIter<Vec<u8>, (Row, AggState)>,
+}
+
+impl Aggregate {
+    fn fill(&mut self, mut input: Box<dyn Operator>) -> Result<()> {
+        let mut groups: BTreeMap<Vec<u8>, (Row, AggState)> = BTreeMap::new();
+        if self.group.is_empty() {
+            groups.insert(Vec::new(), (Vec::new(), AggState::new(&self.aggs)));
+        }
+        while let Some(row) = input.next()? {
+            let mut values = Vec::with_capacity(self.group.len());
+            for e in &self.group {
+                values.push(eval(e, &self.scope, &row)?);
+            }
+            let key = if self.group.is_empty() {
+                Vec::new()
+            } else {
+                hash_key(&values)
+            };
+            let (_, state) = groups
+                .entry(key)
+                .or_insert_with(|| (values, AggState::new(&self.aggs)));
+            state.update(&self.aggs, &self.scope, &row)?;
+        }
+        self.groups = groups.into_iter();
+        Ok(())
+    }
+}
+
+impl Operator for Aggregate {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if let Some(input) = self.input.take() {
+            self.fill(input)?;
+        }
+        let Some((_, (mut row, state))) = self.groups.next() else {
+            return Ok(None);
+        };
+        row.extend(state.finish(&self.aggs)?);
+        Ok(Some(row))
     }
 }
 
@@ -780,6 +835,60 @@ mod tests {
             collect(Box::new(distinct)),
             vec![vec![i(1), n.clone()], vec![i(1), i(0)], vec![n.clone(), n]]
         );
+    }
+
+    fn aggregate(data: Vec<Row>, group: Vec<Expr>) -> Box<dyn Operator> {
+        let count = Expr::Aggregate {
+            func: rustql_sql::AggFunc::Count,
+            distinct: false,
+            arg: None,
+        };
+        let sum = Expr::Aggregate {
+            func: rustql_sql::AggFunc::Sum,
+            distinct: false,
+            arg: Some(Box::new(col("t", "b"))),
+        };
+        Box::new(Aggregate {
+            input: Some(rows(data)),
+            group,
+            aggs: vec![count, sum],
+            scope: scope("t", &["a", "b"]),
+            groups: BTreeMap::new().into_iter(),
+        })
+    }
+
+    #[test]
+    fn aggregate_groups_in_key_order() {
+        let n = Value::Null;
+        let data = vec![
+            vec![i(2), i(1)],
+            vec![n.clone(), i(2)],
+            vec![Value::Double(1.0), i(3)],
+            vec![i(1), n.clone()],
+            vec![n.clone(), i(4)],
+            vec![i(2), i(5)],
+        ];
+        // NULLs group together and come first; 1.0 and 1 share a group (first row's
+        // value is kept).
+        assert_eq!(
+            collect(aggregate(data.clone(), vec![col("t", "a")])),
+            vec![
+                vec![n.clone(), i(2), i(6)],
+                vec![Value::Double(1.0), i(2), i(3)],
+                vec![i(2), i(2), i(6)],
+            ]
+        );
+        // No group expressions: one row over everything.
+        assert_eq!(collect(aggregate(data, vec![])), vec![vec![i(6), i(15)]]);
+    }
+
+    #[test]
+    fn aggregate_without_groups_on_empty_input() {
+        assert_eq!(
+            collect(aggregate(vec![], vec![])),
+            vec![vec![i(0), Value::Null]]
+        );
+        assert!(collect(aggregate(vec![], vec![col("t", "a")])).is_empty());
     }
 
     #[test]

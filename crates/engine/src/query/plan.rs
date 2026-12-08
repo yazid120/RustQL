@@ -1,16 +1,16 @@
-//! The planner: turns a bound `FROM` and `WHERE` into a tree of plan nodes, pushing
-//! filters down to the tables they use and choosing a join method per join.
+//! The planner: turns a bound `SELECT` into a tree of plan nodes, pushing filters down
+//! to the tables they use, choosing a join method per join, and placing aggregation.
 
 use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Literal, Select, SelectItem};
 
 use crate::catalog::TableDef;
-use crate::database::{Database, unsupported};
+use crate::database::Database;
 use crate::error::{Error, Result};
-use crate::eval::{Scope, ScopeColumn, WHERE_CLAUSE};
+use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
+use crate::query::aggregate::{contains_aggregate, map_expr};
 use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
 
 /// A node of a query plan. Plain data, so `EXPLAIN` can print it without running it.
-#[cfg_attr(not(test), allow(dead_code))] // Aggregate: built from Task 6 on
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Plan {
     /// One empty row, for `SELECT` without `FROM`.
@@ -432,51 +432,31 @@ pub(crate) struct Planned {
     pub visible: usize,
 }
 
-/// True if `e` contains an aggregate anywhere.
-fn has_aggregate(e: &Expr) -> bool {
-    match e {
-        Expr::Aggregate { .. } => true,
-        Expr::Literal(_) | Expr::Column { .. } => false,
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
-            has_aggregate(expr)
-        }
-        Expr::Binary { left, right, .. } => has_aggregate(left) || has_aggregate(right),
-        Expr::Like { expr, pattern, .. } => has_aggregate(expr) || has_aggregate(pattern),
-        Expr::InList { expr, list, .. } => has_aggregate(expr) || list.iter().any(has_aggregate),
-        Expr::Between {
-            expr, low, high, ..
-        } => has_aggregate(expr) || has_aggregate(low) || has_aggregate(high),
-        Expr::Function { args, .. } => args.iter().any(has_aggregate),
-    }
-}
-
-/// Temporary shim: the clause of `sel` the planner cannot handle yet.
-fn unsupported_feature(sel: &Select) -> Option<&'static str> {
-    let aggregate_item = sel.items.iter().any(|item| match item {
-        SelectItem::Expr { expr, .. } => has_aggregate(expr),
-        SelectItem::Wildcard { .. } => false,
-    });
-    let aggregate_order = sel.order_by.iter().any(|o| has_aggregate(&o.expr));
-    if !sel.group_by.is_empty() {
-        Some("GROUP BY")
-    } else if sel.having.is_some() {
-        Some("HAVING")
-    } else if aggregate_item || aggregate_order {
-        Some("aggregate functions")
-    } else {
-        None
-    }
-}
-
 const ORDER_CLAUSE: &str = "order clause";
+const GROUP_CLAUSE: &str = "group statement";
+const HAVING_CLAUSE: &str = "having clause";
+
+fn group_misuse() -> Error {
+    Error::sql(1111, "Invalid use of group function")
+}
 
 /// One output column of the select list.
 struct Output {
     expr: Expr,
     header: String,
+    /// The item's alias, if it has one.
+    alias: Option<String>,
     /// The unqualified name an `ORDER BY` item may use for it: its alias, else the
     /// column name of a plain column.
     order_name: Option<String>,
+}
+
+impl Output {
+    fn has_alias(&self, name: &str) -> bool {
+        self.alias
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(name))
+    }
 }
 
 /// Expands the select list item by item, remembering which name each output answers to.
@@ -495,6 +475,7 @@ fn select_outputs(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<Output>>
             out.push(Output {
                 expr,
                 header,
+                alias: alias.clone(),
                 order_name,
             });
         }
@@ -502,16 +483,26 @@ fn select_outputs(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<Output>>
     Ok(out)
 }
 
-/// A reference to project output `i`.
-fn output_ref(i: usize) -> Expr {
+/// A reference to synthetic column `<prefix><i>` (see `synthetic`).
+fn synthetic_ref(prefix: char, i: usize) -> Expr {
     Expr::Column {
         table: None,
-        name: synthetic('c', i).name,
+        name: synthetic(prefix, i).name,
     }
 }
 
-fn unknown_position(n: i64) -> Error {
-    Error::sql(1054, format!("Unknown column '{n}' in '{ORDER_CLAUSE}'"))
+/// A reference to project output `i`.
+fn output_ref(i: usize) -> Expr {
+    synthetic_ref('c', i)
+}
+
+/// The 0-based index of select-list position `n` (1-based), else 1054 in `clause`.
+fn position(n: i64, len: usize, clause: &str) -> Result<usize> {
+    usize::try_from(n)
+        .ok()
+        .and_then(|p| p.checked_sub(1))
+        .filter(|&i| i < len)
+        .ok_or_else(|| Error::sql(1054, format!("Unknown column '{n}' in '{clause}'")))
 }
 
 /// Resolves one `ORDER BY` item to the project output it sorts on, in this order: a
@@ -527,12 +518,7 @@ fn order_target(
     scope: &Scope,
 ) -> Result<(usize, bool)> {
     if let Expr::Literal(Literal::Int(n)) = item {
-        let i = usize::try_from(*n)
-            .ok()
-            .and_then(|p| p.checked_sub(1))
-            .filter(|&i| i < outputs.len())
-            .ok_or_else(|| unknown_position(*n))?;
-        return Ok((i, false));
+        return Ok((position(*n, outputs.len(), ORDER_CLAUSE)?, false));
     }
     if let Expr::Column { table: None, name } = item {
         let mut named = outputs.iter().enumerate().filter(|(_, o)| {
@@ -559,33 +545,214 @@ fn order_target(
     Ok((exprs.len() - 1, true))
 }
 
-/// MySQL's 3065 for `ORDER BY` item `n` (1-based) of a `DISTINCT` query, naming the first
-/// column `e` (qualified, so spelled as defined) uses; `None` when `e` uses no column.
-fn not_in_distinct(db: &Database, n: usize, e: &Expr, tables: &[BoundTable]) -> Option<Error> {
-    let (label, name) = columns_of(e).into_iter().next()?;
+/// Resolves one `GROUP BY` item: a 1-based select-list position; a bare name that is a
+/// `FROM` column, else a select alias; else an expression over the `FROM` scope. An
+/// aggregate in the result is 1056.
+fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
+    let alias = match item {
+        Expr::Column { table: None, name } if scope.lookup(None, name) == Lookup::Missing => {
+            outputs.iter().find(|o| o.has_alias(name))
+        }
+        _ => None,
+    };
+    let e = if let Expr::Literal(Literal::Int(n)) = item {
+        let i = position(*n, outputs.len(), GROUP_CLAUSE)?;
+        outputs
+            .get(i)
+            .map(|o| o.expr.clone())
+            .ok_or_else(|| invariant("group position out of range"))?
+    } else if let Some(o) = alias {
+        o.expr.clone()
+    } else {
+        qualify(item, scope, GROUP_CLAUSE)?
+    };
+    if contains_aggregate(&e) {
+        return Err(Error::sql(1056, format!("Can't group on '{e}'")));
+    }
+    Ok(e)
+}
+
+/// Qualifies `HAVING` over the `FROM` scope, replacing each bare name that is a select
+/// alias by that item's (qualified) expression. Aggregate arguments see only `FROM`.
+fn resolve_having(e: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
+    map_expr(e, &mut |x| match x {
+        Expr::Column { table: None, name } => match outputs.iter().find(|o| o.has_alias(name)) {
+            Some(o) => Ok(Some(o.expr.clone())),
+            None => qualify(x, scope, HAVING_CLAUSE).map(Some),
+        },
+        Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Function { .. } => {
+            qualify(x, scope, HAVING_CLAUSE).map(Some)
+        }
+        _ => Ok(None),
+    })
+}
+
+/// 1111 if an aggregate call in `e` has an aggregate inside its argument.
+fn check_nesting(e: &Expr) -> Result<()> {
+    map_expr(e, &mut |x| match x {
+        Expr::Aggregate { arg: Some(a), .. } if contains_aggregate(a) => Err(group_misuse()),
+        Expr::Aggregate { .. } => Ok(Some(x.clone())),
+        _ => Ok(None),
+    })
+    .map(drop)
+}
+
+/// Rewrites `e` over an `Aggregate` node's output: a subexpression equal to group key
+/// `i` becomes `\0g<i>`, an aggregate call `\0a<i>` (added to `aggs` when new).
+fn rewrite(e: &Expr, group: &[Expr], aggs: &mut Vec<Expr>) -> Result<Expr> {
+    map_expr(e, &mut |x| {
+        if let Some(i) = group.iter().position(|g| g == x) {
+            return Ok(Some(synthetic_ref('g', i)));
+        }
+        if matches!(x, Expr::Aggregate { .. }) {
+            let i = match aggs.iter().position(|a| a == x) {
+                Some(i) => i,
+                None => {
+                    aggs.push(x.clone());
+                    aggs.len() - 1
+                }
+            };
+            return Ok(Some(synthetic_ref('a', i)));
+        }
+        Ok(None)
+    })
+}
+
+/// `<db>.<table>.<col>` for a qualified column, `<table>` being the real table name.
+fn column_text(db: &Database, label: &Option<String>, name: &str, tables: &[BoundTable]) -> String {
     let t = tables.iter().find(|t| Some(&t.label) == label.as_ref());
     let table = match t {
         Some(t) => t.def.name.as_str(),
         None => label.as_deref().unwrap_or_default(),
     };
+    format!("{}.{table}.{name}", db.name)
+}
+
+/// MySQL's 3065 for `ORDER BY` item `n` (1-based) of a `DISTINCT` query, naming the first
+/// column of `e` that is not itself a selected expression (`selected`); `None` when there
+/// is none.
+fn not_in_distinct(
+    db: &Database,
+    n: usize,
+    e: &Expr,
+    selected: &[Expr],
+    tables: &[BoundTable],
+) -> Option<Error> {
+    let (label, name) = columns_of(e).into_iter().find(|(label, name)| {
+        !selected
+            .iter()
+            .any(|s| matches!(s, Expr::Column { table, name: sn } if table == *label && sn == name))
+    })?;
     Some(Error::sql(
         3065,
         format!(
             "Expression #{n} of ORDER BY clause is not in SELECT list, references column \
-             '{}.{table}.{name}' which is not in SELECT list; this is incompatible with DISTINCT",
-            db.name
+             '{}' which is not in SELECT list; this is incompatible with DISTINCT",
+            column_text(db, label, name, tables)
         ),
     ))
 }
 
-/// Plans a `SELECT`: binds `FROM`, qualifies the select list, `WHERE` and `ORDER BY` (in
-/// that order, so errors come in Milestone 2's order), builds the join tree, then
-/// `Project` → `Distinct`? → `Sort`? → `Limit`?. Sort keys refer to project outputs;
-/// `ORDER BY` expressions not in the select list are hidden outputs after it.
-pub(crate) fn plan_select(db: &Database, sel: &Select) -> Result<Planned> {
-    if let Some(feature) = unsupported_feature(sel) {
-        return Err(Error::sql(1235, unsupported(feature)));
+/// The `ONLY_FULL_GROUP_BY` check of an aggregate query's rewritten expressions.
+struct GroupCheck<'a> {
+    db: &'a Database,
+    tables: &'a [BoundTable],
+    grouped: bool,
+}
+
+impl GroupCheck<'_> {
+    /// Any column left in `e` (outside aggregates and group keys) is 1055 with `GROUP BY`,
+    /// else 1140, naming the first such column. `place` is `SELECT list`, `HAVING clause`
+    /// or `ORDER BY clause`; `n` is 1-based.
+    fn check(&self, e: &Expr, place: &str, n: usize) -> Result<()> {
+        let Some((label, name)) = columns_of(e)
+            .into_iter()
+            .find(|(_, name)| !name.starts_with('\u{0}'))
+        else {
+            return Ok(());
+        };
+        let col = column_text(self.db, label, name, self.tables);
+        Err(if self.grouped {
+            Error::sql(
+                1055,
+                format!(
+                    "Expression #{n} of {place} is not in GROUP BY clause and contains \
+                     nonaggregated column '{col}' which is not functionally dependent on \
+                     columns in GROUP BY clause; this is incompatible with \
+                     sql_mode=only_full_group_by"
+                ),
+            )
+        } else {
+            Error::sql(
+                1140,
+                format!(
+                    "In aggregated query without GROUP BY, expression #{n} of {place} \
+                     contains nonaggregated column '{col}'; this is incompatible with \
+                     sql_mode=only_full_group_by"
+                ),
+            )
+        })
     }
+}
+
+/// The parts of a `SELECT` above the `FROM` tree, rewritten over an `Aggregate` node.
+struct Grouped {
+    aggs: Vec<Expr>,
+    having: Option<Expr>,
+    exprs: Vec<Expr>,
+}
+
+/// Rewrites the project expressions (`visible` select-list outputs, then hidden `ORDER
+/// BY` outputs, `hidden_from[k]` being the 1-based `ORDER BY` item of hidden output `k`)
+/// and `HAVING` over the aggregate's output, collecting the aggregate calls in select
+/// list, `HAVING`, `ORDER BY` order, and checking each for `ONLY_FULL_GROUP_BY`.
+fn group_outputs(
+    check: &GroupCheck<'_>,
+    group: &[Expr],
+    exprs: &[Expr],
+    visible: usize,
+    hidden_from: &[usize],
+    having: Option<&Expr>,
+) -> Result<Grouped> {
+    for e in exprs.iter().chain(having) {
+        check_nesting(e)?;
+    }
+    let (shown, hidden) = exprs.split_at(visible.min(exprs.len()));
+    let mut aggs = Vec::new();
+    let mut out = Vec::with_capacity(exprs.len());
+    for (i, e) in shown.iter().enumerate() {
+        let r = rewrite(e, group, &mut aggs)?;
+        check.check(&r, "SELECT list", i + 1)?;
+        out.push(r);
+    }
+    let having = match having {
+        Some(h) => {
+            let r = rewrite(h, group, &mut aggs)?;
+            check.check(&r, "HAVING clause", 1)?;
+            Some(r)
+        }
+        None => None,
+    };
+    for (k, e) in hidden.iter().enumerate() {
+        let r = rewrite(e, group, &mut aggs)?;
+        let n = hidden_from.get(k).copied().unwrap_or_default();
+        check.check(&r, "ORDER BY clause", n)?;
+        out.push(r);
+    }
+    Ok(Grouped {
+        aggs,
+        having,
+        exprs: out,
+    })
+}
+
+/// Plans a `SELECT`: binds `FROM`, qualifies the select list, `WHERE`, `GROUP BY`,
+/// `HAVING` and `ORDER BY` (in that order, so errors come in Milestone 2's order), builds
+/// the join tree, then `Aggregate`? → `Filter` (HAVING)? → `Project` → `Distinct`? →
+/// `Sort`? → `Limit`?. Sort keys refer to project outputs; `ORDER BY` expressions not in
+/// the select list are hidden outputs after it. Without grouping or aggregates, `HAVING`
+/// is a `Filter` directly below `Project`.
+pub(crate) fn plan_select(db: &Database, sel: &Select) -> Result<Planned> {
     let from = db.bind_from(&sel.from)?;
     let outputs = select_outputs(&sel.items, &from)?;
     let selection = sel
@@ -593,16 +760,36 @@ pub(crate) fn plan_select(db: &Database, sel: &Select) -> Result<Planned> {
         .as_ref()
         .map(|c| qualify(c, &from.scope, WHERE_CLAUSE))
         .transpose()?;
+    let ons = from.joins.iter().filter_map(|j| j.on.as_ref());
+    if selection.iter().chain(ons).any(contains_aggregate) {
+        return Err(group_misuse());
+    }
+    let group = sel
+        .group_by
+        .iter()
+        .map(|g| group_key(g, &outputs, &from.scope))
+        .collect::<Result<Vec<_>>>()?;
+    let having = sel
+        .having
+        .as_ref()
+        .map(|h| resolve_having(h, &outputs, &from.scope))
+        .transpose()?;
     let visible = outputs.len();
     let mut exprs: Vec<Expr> = outputs.iter().map(|o| o.expr.clone()).collect();
     let mut keys = Vec::with_capacity(sel.order_by.len());
+    // The 1-based ORDER BY item that added each hidden output.
+    let mut hidden_from: Vec<usize> = Vec::new();
     for (n, item) in sel.order_by.iter().enumerate() {
         let (i, hidden) = order_target(&item.expr, &outputs, &mut exprs, &from.scope)?;
+        if hidden && i.checked_sub(visible) == Some(hidden_from.len()) {
+            hidden_from.push(n + 1);
+        }
         if hidden && sel.distinct {
             let e = exprs
                 .get(i)
                 .ok_or_else(|| invariant("hidden key missing"))?;
-            if let Some(err) = not_in_distinct(db, n + 1, e, &from.tables) {
+            let selected = exprs.get(..visible).unwrap_or_default();
+            if let Some(err) = not_in_distinct(db, n + 1, e, selected, &from.tables) {
                 return Err(err);
             }
         }
@@ -610,8 +797,41 @@ pub(crate) fn plan_select(db: &Database, sel: &Select) -> Result<Planned> {
     }
     let headers = outputs.into_iter().map(|o| o.header).collect();
 
+    let aggregate =
+        !group.is_empty() || exprs.iter().chain(having.as_ref()).any(contains_aggregate);
+    let (input, having, exprs) = if aggregate {
+        let check = GroupCheck {
+            db,
+            tables: &from.tables,
+            grouped: !group.is_empty(),
+        };
+        let g = group_outputs(
+            &check,
+            &group,
+            &exprs,
+            visible,
+            &hidden_from,
+            having.as_ref(),
+        )?;
+        let input = Plan::Aggregate {
+            input: Box::new(plan_from(from, selection)?),
+            group,
+            aggs: g.aggs,
+        };
+        (input, g.having, g.exprs)
+    } else {
+        (plan_from(from, selection)?, having, exprs)
+    };
+    let input = match having {
+        Some(cond) => Plan::Filter {
+            input: Box::new(input),
+            cond,
+        },
+        None => input,
+    };
+
     let mut plan = Plan::Project {
-        input: Box::new(plan_from(from, selection)?),
+        input: Box::new(input),
         exprs,
     };
     if sel.distinct {
@@ -983,6 +1203,136 @@ mod tests {
         assert!(matches!(*input, Plan::Distinct { .. }));
         let p = planned(&db, "SELECT id FROM u").unwrap();
         assert!(matches!(p.plan, Plan::Project { .. }));
+    }
+
+    fn text(e: &Expr) -> String {
+        e.to_string().replace('\u{0}', "")
+    }
+
+    #[test]
+    fn aggregate_plan_shape() {
+        let (_g, db) = setup();
+        let p = planned(
+            &db,
+            "SELECT uid, COUNT(*) AS c FROM o GROUP BY uid \
+             HAVING SUM(total) > 1 AND c > 0 ORDER BY MAX(id)",
+        )
+        .unwrap();
+        assert_eq!(p.visible, 2);
+        let Plan::Sort { input, keys } = p.plan else {
+            panic!("expected Sort on top");
+        };
+        assert_eq!(keys.len(), 1);
+        let Plan::Project { input, exprs } = *input else {
+            panic!("expected Project under Sort");
+        };
+        let printed: Vec<String> = exprs.iter().map(text).collect();
+        assert_eq!(printed, ["g0", "a0", "a2"]);
+        let Plan::Filter { input, cond } = *input else {
+            panic!("expected HAVING filter under Project");
+        };
+        // The alias `c` became count(*), already collected as a0.
+        assert_eq!(text(&cond), "((a1 > 1) and (a0 > 0))");
+        let Plan::Aggregate { group, aggs, .. } = *input else {
+            panic!("expected Aggregate under the filter");
+        };
+        assert_eq!(group.iter().map(text).collect::<Vec<_>>(), ["o.uid"]);
+        assert_eq!(
+            aggs.iter().map(text).collect::<Vec<_>>(),
+            ["count(*)", "sum(o.total)", "max(o.id)"]
+        );
+    }
+
+    #[test]
+    fn group_by_resolution() {
+        let (_g, db) = setup();
+        let group = |sql: &str| -> Vec<String> {
+            let mut node = planned(&db, sql).unwrap().plan;
+            loop {
+                node = match node {
+                    Plan::Aggregate { group, .. } => return group.iter().map(text).collect(),
+                    Plan::Project { input, .. }
+                    | Plan::Filter { input, .. }
+                    | Plan::Sort { input, .. } => *input,
+                    other => panic!("unexpected node {other:?}"),
+                }
+            }
+        };
+        // Position, alias, and a name that is both an alias and a column (the column).
+        assert_eq!(
+            group("SELECT total + 1 FROM o GROUP BY 1"),
+            ["(o.total + 1)"]
+        );
+        assert_eq!(group("SELECT uid AS k FROM o GROUP BY k"), ["o.uid"]);
+        assert_eq!(
+            group("SELECT total AS uid FROM o GROUP BY uid, total ORDER BY uid"),
+            ["o.uid", "o.total"]
+        );
+        // An expression equal to a group key may be selected.
+        assert!(planned(&db, "SELECT (total + 1) * 2 FROM o GROUP BY total + 1").is_ok());
+        let err = |sql: &str| planned(&db, sql).err().map(|e| e.to_string());
+        assert_eq!(
+            err("SELECT uid AS total, COUNT(*) FROM o GROUP BY total").as_deref(),
+            Some(
+                format!(
+                    "ERROR 1055: Expression #1 of SELECT list is not in GROUP BY clause and \
+                     contains nonaggregated column '{}.o.uid' which is not functionally \
+                     dependent on columns in GROUP BY clause; this is incompatible with \
+                     sql_mode=only_full_group_by",
+                    db.name
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            err("SELECT 1 FROM o GROUP BY 2").as_deref(),
+            Some("ERROR 1054: Unknown column '2' in 'group statement'")
+        );
+        assert_eq!(
+            err("SELECT COUNT(*) FROM o GROUP BY 1").as_deref(),
+            Some("ERROR 1056: Can't group on 'count(*)'")
+        );
+        assert_eq!(
+            err("SELECT 1 FROM o GROUP BY nope").as_deref(),
+            Some("ERROR 1054: Unknown column 'nope' in 'group statement'")
+        );
+        assert_eq!(
+            err("SELECT SUM(COUNT(*)) FROM o").as_deref(),
+            Some("ERROR 1111: Invalid use of group function")
+        );
+        assert_eq!(
+            err("SELECT 1 FROM o JOIN u ON COUNT(*) > 0").as_deref(),
+            Some("ERROR 1111: Invalid use of group function")
+        );
+    }
+
+    #[test]
+    fn having_without_grouping_filters_below_project() {
+        let (_g, db) = setup();
+        let p = planned(&db, "SELECT id AS x FROM u HAVING x > 1 AND name = 'a'").unwrap();
+        let Plan::Project { input, .. } = p.plan else {
+            panic!("expected Project on top");
+        };
+        assert_eq!(render(&input), "F[((u.id > 1) and (u.name = 'a'))](S[u])");
+        assert_eq!(
+            planned(&db, "SELECT id FROM u HAVING nope > 1")
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("ERROR 1054: Unknown column 'nope' in 'having clause'")
+        );
+    }
+
+    #[test]
+    fn distinct_order_names_first_unselected_column() {
+        let (_g, db) = setup();
+        let err = planned(&db, "SELECT DISTINCT name FROM u ORDER BY name + id")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains(&format!("'{}.u.id'", db.name)), "{err}");
+        // Every column selected: allowed, as in MySQL.
+        assert!(planned(&db, "SELECT DISTINCT name, id FROM u ORDER BY name + id").is_ok());
     }
 
     #[test]
