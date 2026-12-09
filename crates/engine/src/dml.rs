@@ -15,6 +15,9 @@ use crate::database::{Database, QueryResult};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
+use crate::index::{
+    delete_entries, has_null, index_values, insert_entries, unique_conflict, unique_violation,
+};
 use crate::types::coerce;
 use crate::value::Value;
 
@@ -158,8 +161,9 @@ impl Database {
         let mut tree = self.tree(&def)?;
 
         // Phase 1: build and check every row.
-        let mut prepared: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ins.rows.len());
+        let mut prepared: Vec<(Vec<u8>, Vec<u8>, Vec<Value>)> = Vec::with_capacity(ins.rows.len());
         let mut batch_keys: HashSet<Vec<u8>> = HashSet::new();
+        let mut batch_unique: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); def.indexes.len()];
         for (r, exprs) in ins.rows.iter().enumerate() {
             let rownum = r + 1;
             if exprs.len() != targets.len() {
@@ -228,13 +232,28 @@ impl Database {
             {
                 return Err(duplicate(&def, &row));
             }
+            for (idx, seen) in def.indexes.iter().zip(batch_unique.iter_mut()) {
+                if !idx.unique {
+                    continue;
+                }
+                let values = index_values(idx, &row);
+                if has_null(&values) {
+                    continue;
+                }
+                if !seen.insert(encode_key(&values))
+                    || unique_conflict(self, idx, &values, &|_| false)?
+                {
+                    return Err(unique_violation(idx, &row));
+                }
+            }
             batch_keys.insert(key.clone());
-            prepared.push((key, bytes));
+            prepared.push((key, bytes, row));
         }
 
         // Phase 2: write.
-        for (key, bytes) in &prepared {
+        for (key, bytes, row) in &prepared {
             tree.insert(key, bytes)?;
+            insert_entries(self, &def, row, key)?;
         }
         if def.next_auto_inc != start_auto || def.next_row_id != start_row_id {
             self.catalog.put(&def)?;
@@ -286,13 +305,13 @@ impl Database {
                 pk_key(&def, &new)
             };
             let bytes = encode_checked(&new_key, &new)?;
-            changes.push((key, new_key, bytes, new));
+            changes.push((key, new_key, bytes, new, old));
         }
 
         // Validate new keys before writing anything.
         let removed: HashSet<&[u8]> = changes.iter().map(|c| c.0.as_slice()).collect();
         let mut seen: HashSet<&[u8]> = HashSet::new();
-        for (old_key, new_key, _, new) in &changes {
+        for (old_key, new_key, _, new, _) in &changes {
             if !seen.insert(new_key.as_slice()) {
                 return Err(duplicate(&def, new));
             }
@@ -304,14 +323,39 @@ impl Database {
             }
         }
 
-        // Phase 2: remove moved rows' old keys, then write every new row.
-        for (old_key, new_key, _, _) in &changes {
+        // Unique indexes: new values must differ from each other and from
+        // every stored entry of a row that is not being rewritten.
+        let ignore = |ck: &[u8]| removed.contains(ck);
+        for idx in def.indexes.iter().filter(|i| i.unique) {
+            let mut seen_values: HashSet<Vec<u8>> = HashSet::new();
+            for (_, _, _, new, _) in &changes {
+                let values = index_values(idx, new);
+                if has_null(&values) {
+                    continue;
+                }
+                if !seen_values.insert(encode_key(&values))
+                    || unique_conflict(self, idx, &values, &ignore)?
+                {
+                    return Err(unique_violation(idx, new));
+                }
+            }
+        }
+
+        // Phase 2: drop old index entries, remove moved rows' old keys, write
+        // every new row, then add the new index entries.
+        for (old_key, _, _, _, old) in &changes {
+            delete_entries(self, &def, old, old_key)?;
+        }
+        for (old_key, new_key, _, _, _) in &changes {
             if new_key != old_key {
                 tree.delete(old_key)?;
             }
         }
-        for (_, new_key, bytes, _) in &changes {
+        for (_, new_key, bytes, _, _) in &changes {
             tree.insert(new_key, bytes)?;
+        }
+        for (_, new_key, _, new, _) in &changes {
+            insert_entries(self, &def, new, new_key)?;
         }
         Ok(QueryResult::Affected {
             rows: changes.len() as u64,
@@ -325,15 +369,13 @@ impl Database {
             check_columns(cond, &scope, WHERE_CLAUSE)?;
         }
         let mut tree = self.tree(&def)?;
-        let keys: Vec<Vec<u8>> = matching(&tree, &def, &scope, del.selection.as_ref())?
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        for key in &keys {
+        let doomed = matching(&tree, &def, &scope, del.selection.as_ref())?;
+        for (key, row) in &doomed {
+            delete_entries(self, &def, row, key)?;
             tree.delete(key)?;
         }
         Ok(QueryResult::Affected {
-            rows: keys.len() as u64,
+            rows: doomed.len() as u64,
         })
     }
 }
@@ -767,5 +809,174 @@ mod tests {
         );
         assert_eq!(rows(&mut db, "SELECT * FROM r").len(), 1);
         assert_eq!(err(&mut db, &format!("UPDATE r SET b = '{over}'")), e);
+    }
+
+    fn check(db: &Database, table: &str) {
+        crate::index::check_indexes(db, table).unwrap();
+    }
+
+    #[test]
+    fn insert_maintains_indexes() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(10), n INT, KEY (n))")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'a@x', 5), (2, 'b@x', 5), (3, NULL, 7)")
+            .unwrap();
+        check(&db, "t");
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t WHERE n = 5"),
+            vec![i(1), i(2)]
+        );
+    }
+
+    #[test]
+    fn unique_insert_conflict_changes_nothing() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(10), UNIQUE (email))")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'a@x')").unwrap();
+        assert_eq!(
+            err(
+                &mut db,
+                "INSERT INTO t VALUES (2, 'b@x'), (3, 'c@x'), (4, 'a@x')"
+            ),
+            "ERROR 1062: Duplicate entry 'a@x' for key 'email'"
+        );
+        assert_eq!(ids(&mut db, "SELECT id FROM t"), vec![i(1)]);
+        check(&db, "t");
+    }
+
+    #[test]
+    fn unique_within_statement() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(10) UNIQUE)")
+            .unwrap();
+        assert_eq!(
+            err(&mut db, "INSERT INTO t VALUES (1, 'a'), (2, 'a')"),
+            "ERROR 1062: Duplicate entry 'a' for key 'email'"
+        );
+        assert!(rows(&mut db, "SELECT * FROM t").is_empty());
+        check(&db, "t");
+    }
+
+    #[test]
+    fn nulls_do_not_conflict() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE)")
+            .unwrap();
+        assert_eq!(
+            affected(&mut db, "INSERT INTO t VALUES (1, NULL), (2, NULL)"),
+            2
+        );
+        check(&db, "t");
+    }
+
+    #[test]
+    fn multi_column_duplicate_text() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(5), UNIQUE KEY ab (a, b))",
+        )
+        .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 1, 'x'), (2, 1, 'y')")
+            .unwrap();
+        assert_eq!(
+            err(&mut db, "INSERT INTO t VALUES (3, 1, 'x')"),
+            "ERROR 1062: Duplicate entry '1-x' for key 'ab'"
+        );
+        check(&db, "t");
+    }
+
+    #[test]
+    fn update_swap_succeeds() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 1), (2, 2)").unwrap();
+        assert_eq!(affected(&mut db, "UPDATE t SET u = 3 - u"), 2);
+        assert_eq!(
+            rows(&mut db, "SELECT id, u FROM t"),
+            vec![vec![i(1), i(2)], vec![i(2), i(1)]]
+        );
+        check(&db, "t");
+    }
+
+    #[test]
+    fn update_conflict_changes_nothing() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)")
+            .unwrap();
+        let before = rows(&mut db, "SELECT * FROM t");
+        // Hits a row that is not being updated.
+        assert_eq!(
+            err(&mut db, "UPDATE t SET u = 3 WHERE id = 1"),
+            "ERROR 1062: Duplicate entry '3' for key 'u'"
+        );
+        // New values repeat each other.
+        assert_eq!(
+            err(&mut db, "UPDATE t SET u = 9 WHERE id < 3"),
+            "ERROR 1062: Duplicate entry '9' for key 'u'"
+        );
+        assert_eq!(rows(&mut db, "SELECT * FROM t"), before);
+        check(&db, "t");
+    }
+
+    #[test]
+    fn pk_change_moves_index_entries() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT, KEY (v))")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10), (2, 10), (3, 30)")
+            .unwrap();
+        assert_eq!(affected(&mut db, "UPDATE t SET id = id + 10"), 3);
+        check(&db, "t");
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t WHERE v = 10"),
+            vec![i(11), i(12)]
+        );
+    }
+
+    #[test]
+    fn delete_removes_entries() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT UNIQUE, w INT, KEY (w))")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 1, 1), (2, 2, 1), (3, 3, 2)")
+            .unwrap();
+        assert_eq!(affected(&mut db, "DELETE FROM t WHERE w = 1"), 2);
+        check(&db, "t");
+        // The unique value is free again.
+        db.execute("INSERT INTO t VALUES (4, 1, 9)").unwrap();
+        check(&db, "t");
+    }
+
+    #[test]
+    fn hidden_row_id_index() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE h (a INT, b INT, KEY (b))")
+            .unwrap();
+        db.execute("INSERT INTO h VALUES (1, 5), (2, 5), (3, 6)")
+            .unwrap();
+        check(&db, "h");
+        assert_eq!(affected(&mut db, "UPDATE h SET b = 6 WHERE a = 1"), 1);
+        check(&db, "h");
+        assert_eq!(affected(&mut db, "DELETE FROM h WHERE b = 5"), 1);
+        check(&db, "h");
+        assert_eq!(
+            ids(&mut db, "SELECT a FROM h WHERE b = 6"),
+            vec![i(1), i(3)]
+        );
     }
 }

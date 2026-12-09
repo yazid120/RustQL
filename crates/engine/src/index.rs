@@ -2,11 +2,12 @@
 //! conversion and byte ranges for index scans.
 
 use std::ops::Bound;
+use std::sync::Arc;
 
 use rustql_sql::DataType;
+use rustql_storage::BTree;
 
 use crate::catalog::{IndexDef, TableDef};
-#[cfg(test)]
 use crate::database::Database;
 use crate::ddl::{MAX_KEY, key_size};
 use crate::dml::duplicate_entry;
@@ -16,8 +17,6 @@ use crate::encoding::{TAG_NULL, encode_key};
 use crate::error::{Error, Result};
 use crate::types::coerce;
 use crate::value::{Value, parse_date, parse_datetime};
-#[cfg(test)]
-use rustql_storage::BTree;
 
 const SECS_PER_DAY: i64 = 86_400;
 /// 2^63 as f64: integral doubles strictly inside `(-2^63, 2^63)` convert to i64 exactly.
@@ -250,6 +249,63 @@ pub(crate) fn validate_index(
 /// ERROR 1062 for a row that repeats the indexed values of `idx`.
 pub(crate) fn unique_violation(idx: &IndexDef, row: &[Value]) -> Error {
     duplicate_entry(&index_values(idx, row), &idx.name)
+}
+
+fn open_tree(db: &Database, idx: &IndexDef) -> Result<BTree> {
+    Ok(BTree::open(Arc::clone(&db.pool), idx.tree_meta)?)
+}
+
+/// Adds the row's entry to every index of `def`; `ck` is the key the row is
+/// stored under in the table tree.
+pub(crate) fn insert_entries(
+    db: &Database,
+    def: &TableDef,
+    row: &[Value],
+    ck: &[u8],
+) -> Result<()> {
+    for idx in &def.indexes {
+        open_tree(db, idx)?.insert(&entry_key(idx, row, ck), ck)?;
+    }
+    Ok(())
+}
+
+/// Removes the row's entry from every index of `def`.
+pub(crate) fn delete_entries(
+    db: &Database,
+    def: &TableDef,
+    row: &[Value],
+    ck: &[u8],
+) -> Result<()> {
+    for idx in &def.indexes {
+        open_tree(db, idx)?.delete(&entry_key(idx, row, ck))?;
+    }
+    Ok(())
+}
+
+/// True if a stored entry with these (non-NULL) values exists whose clustered
+/// key is not ignored.
+pub(crate) fn unique_conflict(
+    db: &Database,
+    idx: &IndexDef,
+    values: &[Value],
+    ignore: &dyn Fn(&[u8]) -> bool,
+) -> Result<bool> {
+    let tree = open_tree(db, idx)?;
+    let p = encode_key(values);
+    let end = match prefix_successor(&p) {
+        Some(s) => Bound::Excluded(s),
+        None => Bound::Unbounded,
+    };
+    for entry in tree.range(
+        Bound::Included(p.as_slice()),
+        end.as_ref().map(Vec::as_slice),
+    )? {
+        let (_, ck) = entry?;
+        if !ignore(&ck) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Test helper: every row has exactly one entry per index (key = entry key,

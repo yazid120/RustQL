@@ -1,0 +1,58 @@
+# UNIQUE enforcement on writes.
+
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY, email VARCHAR(10) UNIQUE, n INT)
+
+statement ok
+INSERT INTO u VALUES (1, 'a@x', 1), (2, 'b@x', 2)
+
+statement error ERROR 1062: Duplicate entry 'a@x' for key 'email'
+INSERT INTO u VALUES (3, 'a@x', 3)
+
+# A failing multi-row INSERT leaves nothing behind.
+statement error ERROR 1062: Duplicate entry 'a@x' for key 'email'
+INSERT INTO u VALUES (4, 'c@x', 4), (5, 'a@x', 5)
+
+query
+SELECT COUNT(*) FROM u
+----
+2
+
+# NULLs never conflict.
+statement ok
+INSERT INTO u VALUES (6, NULL, 6), (7, NULL, 7)
+
+# UPDATE into a duplicate fails and changes nothing.
+statement error ERROR 1062: Duplicate entry 'b@x' for key 'email'
+UPDATE u SET email = 'b@x' WHERE id = 1
+
+query
+SELECT id, email FROM u WHERE id = 1
+----
+1|a@x
+
+# Swapping values in one statement succeeds.
+statement ok
+CREATE TABLE s (id INT PRIMARY KEY, v INT UNIQUE)
+
+statement ok
+INSERT INTO s VALUES (1, 1), (2, 2)
+
+statement ok
+UPDATE s SET v = 3 - v
+
+query
+SELECT id, v FROM s
+----
+1|2
+2|1
+
+# CREATE UNIQUE INDEX over existing duplicates fails.
+statement ok
+CREATE TABLE d (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO d VALUES (1, 5), (2, 5)
+
+statement error ERROR 1062: Duplicate entry '5' for key 'iv'
+CREATE UNIQUE INDEX iv ON d (v)
