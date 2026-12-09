@@ -1,6 +1,6 @@
 //! The executor: pull-based operators built from a plan. Each `next` returns one row;
-//! only the hash-join build side, the nested-loop right side, `Aggregate`, `Sort` and
-//! `Distinct` hold rows in memory.
+//! only the hash-join build side, the nested-loop right side, the rows one index
+//! lookup finds, `Aggregate`, `Sort` and `Distinct` hold rows in memory.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
@@ -8,14 +8,15 @@ use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use rustql_sql::{DataType, Expr, JoinKind};
 use rustql_storage::{BTree, RangeIter};
 
+use crate::catalog::TableDef;
 use crate::database::Database;
 use crate::encoding::decode_row;
 use crate::error::{Error, Result};
 use crate::eval::{Scope, eval, is_true};
-use crate::index::{key_range, open_tree};
+use crate::index::{KeyRange, exact, key_range, open_tree};
 use crate::query::aggregate::AggState;
 use crate::query::keys::{hash_key, sort_cmp};
-use crate::query::plan::{IndexChoice, Plan};
+use crate::query::plan::{IndexChoice, Plan, table_scope};
 use crate::value::Value;
 
 pub(crate) type Row = Vec<Value>;
@@ -48,23 +49,44 @@ pub(crate) fn build(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
                 lower.as_ref().map(|b| (&b.value, b.inclusive)),
                 upper.as_ref().map(|b| (&b.value, b.inclusive)),
             );
-            let table_tree = db.tree(table)?;
-            let (tree, fetch) = match index {
-                IndexChoice::Primary => (table_tree, None),
-                IndexChoice::Secondary(i) => {
-                    let idx = table.indexes.get(*i).ok_or_else(|| {
-                        Error::sql(1105, "Unknown error: index scan on a missing index")
-                    })?;
-                    (open_tree(db, idx)?, Some(table_tree))
-                }
-            };
+            let reader = IndexReader::open(db, table, *index)?;
             Box::new(IndexScan {
-                iter: tree.range(
-                    range.lower.as_ref().map(Vec::as_slice),
-                    range.upper.as_ref().map(Vec::as_slice),
-                )?,
-                fetch,
-                types: table.columns.iter().map(|c| c.ty.clone()).collect(),
+                iter: reader.range(&range)?,
+                reader,
+            })
+        }
+        Plan::IndexNestedLoopJoin {
+            left,
+            table,
+            label,
+            index,
+            keys,
+            right_filter,
+            kind,
+            cond,
+        } => {
+            let columns = index.columns(table).unwrap_or_default();
+            let key_types = columns
+                .iter()
+                .take(keys.len())
+                .map(|&c| table.columns.get(c).map(|c| c.ty.clone()))
+                .collect::<Option<Vec<_>>>()
+                .filter(|t| t.len() == keys.len())
+                .ok_or_else(|| Error::sql(1105, "Unknown error: lookup on a missing index"))?;
+            Box::new(IndexNestedLoopJoin {
+                left: build(left, db)?,
+                reader: IndexReader::open(db, table, *index)?,
+                keys: keys.clone(),
+                key_types,
+                left_scope: left.scope(),
+                right_filter: right_filter.clone(),
+                right_scope: table_scope(table, label),
+                left_join: *kind == JoinKind::Left,
+                cond: cond.clone(),
+                scope: plan.scope(),
+                right_width: table.columns.len(),
+                found: Vec::new(),
+                current: None,
             })
         }
         Plan::Filter { input, cond } => Box::new(Filter {
@@ -206,20 +228,44 @@ impl Operator for TableScan {
     }
 }
 
-/// The rows of a key range, in key order, decoded as they are pulled. Over the
-/// table tree (`fetch` is `None`) entries are rows; over a secondary index each
-/// entry's value is a clustered key whose row is fetched from `fetch`.
-struct IndexScan {
-    iter: RangeIter,
+/// Reads a table's rows through one of its indexes. Over the table tree (`fetch`
+/// is `None`) entries are rows; over a secondary index each entry's value is a
+/// clustered key whose row is fetched from `fetch`.
+struct IndexReader {
+    tree: BTree,
     fetch: Option<BTree>,
     types: Vec<DataType>,
 }
 
-impl Operator for IndexScan {
-    fn next(&mut self) -> Result<Option<Row>> {
-        let Some(entry) = self.iter.next() else {
-            return Ok(None);
+impl IndexReader {
+    fn open(db: &Database, table: &TableDef, index: IndexChoice) -> Result<IndexReader> {
+        let table_tree = db.tree(table)?;
+        let (tree, fetch) = match index {
+            IndexChoice::Primary => (table_tree, None),
+            IndexChoice::Secondary(i) => {
+                let idx = table.indexes.get(i).ok_or_else(|| {
+                    Error::sql(1105, "Unknown error: index scan on a missing index")
+                })?;
+                (open_tree(db, idx)?, Some(table_tree))
+            }
         };
+        Ok(IndexReader {
+            tree,
+            fetch,
+            types: table.columns.iter().map(|c| c.ty.clone()).collect(),
+        })
+    }
+
+    /// The entries of a key range, in key order; `row` turns each into its row.
+    fn range(&self, range: &KeyRange) -> Result<RangeIter> {
+        Ok(self.tree.range(
+            range.lower.as_ref().map(Vec::as_slice),
+            range.upper.as_ref().map(Vec::as_slice),
+        )?)
+    }
+
+    /// The row of one entry of `range`.
+    fn row(&self, entry: rustql_storage::Result<(Vec<u8>, Vec<u8>)>) -> Result<Row> {
         let (_, value) = entry?;
         let bytes = match &self.fetch {
             None => value,
@@ -227,7 +273,22 @@ impl Operator for IndexScan {
                 .get(&value)?
                 .ok_or_else(|| Error::sql(1105, "Unknown error: index entry without row"))?,
         };
-        Ok(Some(decode_row(&bytes, &self.types)?))
+        decode_row(&bytes, &self.types)
+    }
+}
+
+/// The rows of a key range, in key order, decoded as they are pulled.
+struct IndexScan {
+    reader: IndexReader,
+    iter: RangeIter,
+}
+
+impl Operator for IndexScan {
+    fn next(&mut self) -> Result<Option<Row>> {
+        match self.iter.next() {
+            None => Ok(None),
+            Some(entry) => self.reader.row(entry).map(Some),
+        }
     }
 }
 
@@ -406,6 +467,83 @@ impl Operator for HashJoin {
                 &mut self.current,
                 bucket,
                 self.residual.as_ref(),
+                &self.scope,
+                self.left_join,
+                self.right_width,
+            )?;
+            if out.is_some() {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+/// For each left row, looks the right table up through an index on the left row's
+/// `keys` (converted exactly to the index column types), keeps the found rows that
+/// pass `right_filter`, then joins them like a nested loop over those rows.
+struct IndexNestedLoopJoin {
+    left: Box<dyn Operator>,
+    reader: IndexReader,
+    /// Left-input exprs, one per leading index column.
+    keys: Vec<Expr>,
+    /// The types of the leading index columns `keys` probe.
+    key_types: Vec<DataType>,
+    left_scope: Scope,
+    right_filter: Option<Expr>,
+    right_scope: Scope,
+    left_join: bool,
+    cond: Option<Expr>,
+    /// Scope of the concatenated row.
+    scope: Scope,
+    right_width: usize,
+    /// The right rows found for the current left row.
+    found: Vec<Row>,
+    current: Option<Probe>,
+}
+
+impl IndexNestedLoopJoin {
+    /// The right rows for `left` that pass `right_filter`. A key that is NULL or does
+    /// not convert exactly to its column type finds nothing.
+    fn lookup(&self, left: &[Value]) -> Result<Vec<Row>> {
+        let mut values = Vec::with_capacity(self.keys.len());
+        for (e, ty) in self.keys.iter().zip(&self.key_types) {
+            match exact(&eval(e, &self.left_scope, left)?, ty) {
+                Some(Value::Null) | None => return Ok(Vec::new()),
+                Some(v) => values.push(v),
+            }
+        }
+        let mut rows = Vec::new();
+        for entry in self.reader.range(&key_range(&values, None, None))? {
+            let row = self.reader.row(entry)?;
+            if passes(self.right_filter.as_ref(), &self.right_scope, &row)? {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+}
+
+impl Operator for IndexNestedLoopJoin {
+    fn next(&mut self) -> Result<Option<Row>> {
+        loop {
+            if self.current.is_none() {
+                match self.left.next()? {
+                    None => return Ok(None),
+                    Some(row) => {
+                        self.found = self.lookup(&row)?;
+                        self.current = Some(Probe {
+                            row,
+                            pos: 0,
+                            matched: false,
+                            key: None,
+                        });
+                    }
+                }
+            }
+            let out = probe_next(
+                &mut self.current,
+                &self.found,
+                self.cond.as_ref(),
                 &self.scope,
                 self.left_join,
                 self.right_width,
@@ -948,6 +1086,57 @@ mod tests {
             vec![vec![i(0), Value::Null]]
         );
         assert!(collect(aggregate(vec![], vec![col("t", "a")])).is_empty());
+    }
+
+    /// The rows of the last statement of `sql`.
+    fn query(db: &mut crate::database::Database, sql: &str) -> Vec<Row> {
+        match db.execute(sql).unwrap().pop() {
+            Some(crate::database::QueryResult::Rows { rows, .. }) => rows,
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn left_inlj_null_fills() {
+        let (_g, p) = crate::test_util::tmp();
+        let mut db = crate::database::Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE u (id INT PRIMARY KEY, k DOUBLE); \
+             CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT, INDEX iu (uid)); \
+             INSERT INTO u VALUES (1, 1), (2, 2.5), (3, NULL), (4, 4), (5, 5); \
+             INSERT INTO o VALUES (10, 1, 7), (11, 1, 2), (12, 4, 1), (13, NULL, 9), (14, 5, 8)",
+        )
+        .unwrap();
+        let sql = "SELECT u.id, o.id FROM u LEFT JOIN o ON o.uid = u.k AND o.total > 3 \
+                   AND o.id <> u.id * 3 - 1";
+        let plan: Vec<String> = query(&mut db, &format!("EXPLAIN {sql}"))
+            .into_iter()
+            .flatten()
+            .map(|v| v.to_string())
+            .collect();
+        assert_eq!(
+            plan,
+            [
+                "-> Nested loop left join (o.id <> ((u.id * 3) - 1))",
+                "    -> Table scan on u",
+                "    -> Filter: (o.total > 3)",
+                "        -> Index lookup on o using iu (o.uid = u.k)",
+            ]
+        );
+        let n = Value::Null;
+        // 1 finds 10 (11 fails the right filter); 2.5 is no INT and 3 is NULL: no
+        // match; 4 finds 12, which fails the right filter; 5 finds 14, which fails
+        // the join condition (14 = 5 * 3 - 1).
+        assert_eq!(
+            query(&mut db, sql),
+            vec![
+                vec![i(1), i(10)],
+                vec![i(2), n.clone()],
+                vec![i(3), n.clone()],
+                vec![i(4), n.clone()],
+                vec![i(5), n],
+            ]
+        );
     }
 
     #[test]

@@ -6,16 +6,30 @@ CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10))
 statement ok
 CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT)
 
+# Joining on the primary key `u.id`: an index nested-loop join (MySQL's eq_ref).
+
 query
 EXPLAIN SELECT u.name, o.total FROM o JOIN u ON o.uid = u.id WHERE o.total > 100 ORDER BY u.name, o.total DESC LIMIT 10
 ----
 -> Limit: 10 row(s)
     -> Sort: u.name, o.total DESC
-        -> Inner hash join (o.uid = u.id)
+        -> Nested loop inner join
             -> Filter: (o.total > 100)
                 -> Table scan on o
+            -> Single-row index lookup on u using PRIMARY (u.id = o.uid)
+
+# Joining on `o.uid`, which has no index: a hash join, its build side filtered.
+
+query
+EXPLAIN SELECT u.name, o.total FROM u JOIN o ON o.uid = u.id WHERE o.total > 100 ORDER BY u.name, o.total DESC LIMIT 10
+----
+-> Limit: 10 row(s)
+    -> Sort: u.name, o.total DESC
+        -> Inner hash join (u.id = o.uid)
+            -> Table scan on u
             -> Hash
-                -> Table scan on u
+                -> Filter: (o.total > 100)
+                    -> Table scan on o
 
 query
 EXPLAIN SELECT u.name FROM u JOIN o ON o.uid < u.id

@@ -175,11 +175,49 @@ pub(crate) fn index_scan_text(
     )
 }
 
+/// The `EXPLAIN` text of an index nested-loop join's lookup (without the arrow):
+/// `<label>.<col> = <left expr>` per key, a single-row lookup when the keys cover
+/// a whole primary key or unique index.
+pub(crate) fn index_join_text(
+    table: &TableDef,
+    label: &str,
+    index: IndexChoice,
+    keys: &[Expr],
+) -> String {
+    let name = index.name(table).unwrap_or("?");
+    let cols = index.columns(table).unwrap_or_default();
+    let parts: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let col = cols
+                .get(i)
+                .and_then(|&c| table.columns.get(c))
+                .map_or("?", |c| c.name.as_str());
+            format!("{label}.{col} = {k}")
+        })
+        .collect();
+    let what = if keys.len() == cols.len() && index.unique(table) {
+        "Single-row index lookup"
+    } else {
+        "Index lookup"
+    };
+    format!("{what} on {label} using {name} ({})", parts.join(", "))
+}
+
 fn kind_text(kind: JoinKind) -> &'static str {
     match kind {
         JoinKind::Left => "left",
         JoinKind::Inner | JoinKind::Cross => "inner",
     }
+}
+
+/// `Nested loop <kind> join`, then ` (<cond>)` in one pair of parentheses.
+fn nested_loop_text(kind: JoinKind, cond: Option<&Expr>, node: &Plan) -> String {
+    let cond = cond
+        .map(|c| format!(" {}", parenthesized(&show(c, node))))
+        .unwrap_or_default();
+    format!("Nested loop {} join{cond}", kind_text(kind))
 }
 
 fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
@@ -218,16 +256,37 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
             kind,
             cond,
         } => {
-            let cond = cond
-                .as_ref()
-                .map(|c| format!(" {}", parenthesized(&show(c, plan))))
-                .unwrap_or_default();
             out.push(format!(
-                "{pad}-> Nested loop {} join{cond}",
-                kind_text(*kind)
+                "{pad}-> {}",
+                nested_loop_text(*kind, cond.as_ref(), plan)
             ));
             walk(left, depth + 1, out);
             walk(right, depth + 1, out);
+        }
+        Plan::IndexNestedLoopJoin {
+            left,
+            table,
+            label,
+            index,
+            keys,
+            right_filter,
+            kind,
+            cond,
+        } => {
+            out.push(format!(
+                "{pad}-> {}",
+                nested_loop_text(*kind, cond.as_ref(), plan)
+            ));
+            walk(left, depth + 1, out);
+            let mut inner = format!("{pad}    ");
+            if let Some(f) = right_filter {
+                out.push(format!("{inner}-> Filter: {f}"));
+                inner.push_str("    ");
+            }
+            out.push(format!(
+                "{inner}-> {}",
+                index_join_text(table, label, *index, keys)
+            ));
         }
         Plan::HashJoin {
             left,
@@ -340,15 +399,59 @@ mod tests {
             "SELECT u.name, o.total FROM o JOIN u ON o.uid = u.id WHERE o.total > 100 \
              ORDER BY u.name, o.total DESC LIMIT 10",
         );
+        // `u.id` is the primary key: an index nested-loop join (MySQL's eq_ref).
         assert_eq!(
             got.join("\n"),
             "-> Limit: 10 row(s)\n\
              \x20   -> Sort: u.name, o.total DESC\n\
-             \x20       -> Inner hash join (o.uid = u.id)\n\
+             \x20       -> Nested loop inner join\n\
              \x20           -> Filter: (o.total > 100)\n\
              \x20               -> Table scan on o\n\
+             \x20           -> Single-row index lookup on u using PRIMARY (u.id = o.uid)"
+        );
+        // Joined on `o.uid`, which has no index: a hash join.
+        let got = lines(
+            &db,
+            "SELECT u.name, o.total FROM u JOIN o ON o.uid = u.id WHERE o.total > 100 \
+             ORDER BY u.name, o.total DESC LIMIT 10",
+        );
+        assert_eq!(
+            got.join("\n"),
+            "-> Limit: 10 row(s)\n\
+             \x20   -> Sort: u.name, o.total DESC\n\
+             \x20       -> Inner hash join (u.id = o.uid)\n\
+             \x20           -> Table scan on u\n\
              \x20           -> Hash\n\
-             \x20               -> Table scan on u"
+             \x20               -> Filter: (o.total > 100)\n\
+             \x20                   -> Table scan on o"
+        );
+    }
+
+    #[test]
+    fn explain_index_nested_loop() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(10))")
+            .unwrap();
+        db.execute("CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT, INDEX iu (uid))")
+            .unwrap();
+        let one = |sql: &str| lines(&db, sql).join("\n");
+        assert_eq!(
+            one("SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id AND o.total > 5 AND u.id < o.total"),
+            "-> Nested loop left join (u.id < o.total)\n\
+             \x20   -> Table scan on u\n\
+             \x20   -> Filter: (o.total > 5)\n\
+             \x20       -> Index lookup on o using iu (o.uid = u.id)"
+        );
+        // A key that is not a plain column is no lookup key; the outer join's
+        // key is, with the left input's column.
+        assert_eq!(
+            one("SELECT 1 FROM u JOIN o ON o.uid = u.id + 0 JOIN u v ON v.id = o.uid"),
+            "-> Nested loop inner join\n\
+             \x20   -> Nested loop inner join (o.uid = (u.id + 0))\n\
+             \x20       -> Table scan on u\n\
+             \x20       -> Table scan on o\n\
+             \x20   -> Single-row index lookup on v using PRIMARY (v.id = o.uid)"
         );
     }
 

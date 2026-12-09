@@ -7,6 +7,7 @@
 
 use rustql_sql::{BinaryOp, Expr, Literal, UnaryOp};
 
+use crate::catalog::TableDef;
 use crate::eval::{Scope, eval};
 use crate::index::exact;
 use crate::query::bind::BoundTable;
@@ -148,6 +149,78 @@ struct Candidate<'a> {
     unique: bool,
 }
 
+/// The primary key (when the table has one), then each index in creation order.
+fn candidates(def: &TableDef) -> Vec<Candidate<'_>> {
+    let mut cands: Vec<Candidate> = Vec::new();
+    if !def.primary_key.is_empty() {
+        cands.push(Candidate {
+            choice: IndexChoice::Primary,
+            columns: &def.primary_key,
+            unique: true,
+        });
+    }
+    for (i, idx) in def.indexes.iter().enumerate() {
+        cands.push(Candidate {
+            choice: IndexChoice::Secondary(i),
+            columns: &idx.columns,
+            unique: idx.unique,
+        });
+    }
+    cands
+}
+
+/// Preference among candidates: primary key, then unique, then the rest.
+fn rank(c: &Candidate) -> u8 {
+    match (c.choice, c.unique) {
+        (IndexChoice::Primary, _) => 0,
+        (_, true) => 1,
+        (_, false) => 2,
+    }
+}
+
+/// The index an index nested-loop join looks the right table up through.
+pub(crate) struct JoinLookup {
+    pub index: IndexChoice,
+    /// Positions in the `rights` given to `join_lookup`, one per leading index
+    /// column, in index-column order.
+    pub keys: Vec<usize>,
+}
+
+/// The index of `t` that join keys can look rows up through: `rights[i]` is the
+/// right-side expression of join key `i` (`None` for a conjunct that is no key).
+/// Keys whose right side is a plain column of `t` covering a leading prefix of at
+/// least one column qualify; the primary key is preferred, then a unique index,
+/// then the longest prefix, then creation order. On a repeated column the first
+/// key wins.
+pub(crate) fn join_lookup(t: &BoundTable, rights: &[Option<&Expr>]) -> Option<JoinLookup> {
+    let key_on = |col: usize| {
+        rights
+            .iter()
+            .position(|r| r.and_then(|e| column_of(e, t)) == Some(col))
+    };
+    let mut best: Option<(&Candidate, Vec<usize>)> = None;
+    let cands = candidates(&t.def);
+    for c in &cands {
+        let keys: Vec<usize> = c.columns.iter().map_while(|&col| key_on(col)).collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((b, bk)) => {
+                (rank(c), std::cmp::Reverse(keys.len())) < (rank(b), std::cmp::Reverse(bk.len()))
+            }
+        };
+        if better {
+            best = Some((c, keys));
+        }
+    }
+    best.map(|(c, keys)| JoinLookup {
+        index: c.choice,
+        keys,
+    })
+}
+
 /// The analysed conjuncts of one table.
 struct Conjuncts {
     preds: Vec<Option<Usable>>,
@@ -186,21 +259,7 @@ pub(crate) fn choose_access(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr
         preds: conds.iter().map(|c| usable(c, t)).collect(),
     };
     let def = &t.def;
-    let mut cands: Vec<Candidate> = Vec::new();
-    if !def.primary_key.is_empty() {
-        cands.push(Candidate {
-            choice: IndexChoice::Primary,
-            columns: &def.primary_key,
-            unique: true,
-        });
-    }
-    for (i, idx) in def.indexes.iter().enumerate() {
-        cands.push(Candidate {
-            choice: IndexChoice::Secondary(i),
-            columns: &idx.columns,
-            unique: idx.unique,
-        });
-    }
+    let cands = candidates(def);
     let full = |c: &Candidate| !c.columns.is_empty() && cj.prefix(c.columns) == c.columns.len();
 
     // Rule 1: equality on every primary-key column.
@@ -219,11 +278,6 @@ pub(crate) fn choose_access(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr
 
     // Rule 3: longest equality prefix; ties: a usable range on the next column,
     // then primary key, unique, creation order.
-    let rank = |c: &Candidate| match (c.choice, c.unique) {
-        (IndexChoice::Primary, _) => 0,
-        (_, true) => 1,
-        (_, false) => 2,
-    };
     let ranged =
         |c: &Candidate, n: usize| c.columns.get(n).is_some_and(|&col| cj.has_range_on(col));
     let mut best: Option<(&Candidate, usize)> = None;

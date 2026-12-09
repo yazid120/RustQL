@@ -7,7 +7,7 @@ use crate::catalog::TableDef;
 use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
-use crate::query::access::choose_access;
+use crate::query::access::{choose_access, join_lookup};
 use crate::query::aggregate::{contains_aggregate, map_expr};
 use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
 use crate::value::Value;
@@ -35,6 +35,14 @@ impl IndexChoice {
         match self {
             IndexChoice::Primary => Some("PRIMARY"),
             IndexChoice::Secondary(i) => table.indexes.get(i).map(|x| x.name.as_str()),
+        }
+    }
+
+    /// Whether equal values on all of the index's columns find at most one row.
+    pub(crate) fn unique(self, table: &TableDef) -> bool {
+        match self {
+            IndexChoice::Primary => true,
+            IndexChoice::Secondary(i) => table.indexes.get(i).is_some_and(|x| x.unique),
         }
     }
 }
@@ -86,6 +94,20 @@ pub(crate) enum Plan {
         keys: Vec<(Expr, Expr)>,
         residual: Option<Expr>,
     },
+    /// For each left row, the rows of `table` whose leading `index` columns equal
+    /// `keys` (left-input exprs, one per leading index column) evaluated on it, kept
+    /// when they pass `right_filter` (over the table's row) and `cond` (over the
+    /// joined row).
+    IndexNestedLoopJoin {
+        left: Box<Plan>,
+        table: TableDef,
+        label: String,
+        index: IndexChoice,
+        keys: Vec<Expr>,
+        right_filter: Option<Expr>,
+        kind: JoinKind,
+        cond: Option<Expr>,
+    },
     /// `aggs` are `Expr::Aggregate`.
     Aggregate {
         input: Box<Plan>,
@@ -119,14 +141,19 @@ fn synthetic(prefix: char, n: usize) -> ScopeColumn {
     }
 }
 
+/// The columns of a row of `table` read under `label`.
+pub(crate) fn table_scope(table: &TableDef, label: &str) -> Scope {
+    let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+    Scope::single(Some(label), &names)
+}
+
 impl Plan {
     /// The columns of this node's output rows, in order.
     pub(crate) fn scope(&self) -> Scope {
         match self {
             Plan::SingleRow => Scope::default(),
             Plan::TableScan { table, label } | Plan::IndexScan { table, label, .. } => {
-                let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-                Scope::single(Some(label), &names)
+                table_scope(table, label)
             }
             Plan::Filter { input, .. }
             | Plan::Distinct { input }
@@ -135,6 +162,9 @@ impl Plan {
             Plan::NestedLoopJoin { left, right, .. } | Plan::HashJoin { left, right, .. } => {
                 left.scope().concat(&right.scope())
             }
+            Plan::IndexNestedLoopJoin {
+                left, table, label, ..
+            } => left.scope().concat(&table_scope(table, label)),
             Plan::Aggregate { group, aggs, .. } => Scope {
                 columns: (0..group.len())
                     .map(|i| synthetic('g', i))
@@ -336,6 +366,90 @@ fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
     }
 }
 
+/// The scan of table `t` with its pushed conjuncts: the chosen access path under a
+/// `Filter` of the conjuncts it does not enforce.
+fn access(t: &BoundTable, conds: Vec<Expr>) -> Plan {
+    let (scan, rest) = choose_access(t, conds);
+    filtered(scan, rest)
+}
+
+/// The join of `left` with table `t` (`pushed` being `t`'s own conjuncts), given the
+/// join's conjuncts each with its hash key, if any. An index nested-loop join when
+/// hash keys cover a leading prefix of an index of `t`, unless `t`'s own conjuncts
+/// already give it a single-row lookup; else 3a's choice over `t`'s access path: a
+/// hash join when there are hash keys, else a nested-loop join.
+fn join_plan(
+    left: Plan,
+    t: &BoundTable,
+    pushed: Vec<Expr>,
+    kind: JoinKind,
+    classified: Vec<(Expr, Option<(Expr, Expr)>)>,
+) -> Plan {
+    let (scan, rest) = choose_access(t, pushed.clone());
+    let single = matches!(
+        scan,
+        Plan::IndexScan {
+            single_row: true,
+            ..
+        }
+    );
+    let rights: Vec<Option<&Expr>> = classified
+        .iter()
+        .map(|(_, k)| k.as_ref().map(|(_, r)| r))
+        .collect();
+    if let (false, Some(lookup)) = (single, join_lookup(t, &rights)) {
+        // `lookup.keys` index `classified`, one per leading index column.
+        let keys = lookup
+            .keys
+            .iter()
+            .filter_map(|&i| match classified.get(i) {
+                Some((_, Some((l, _)))) => Some(l.clone()),
+                _ => None,
+            })
+            .collect();
+        let cond = classified
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (c, _))| (!lookup.keys.contains(&i)).then_some(c))
+            .collect();
+        return Plan::IndexNestedLoopJoin {
+            left: Box::new(left),
+            table: t.def.clone(),
+            label: t.label.clone(),
+            index: lookup.index,
+            keys,
+            right_filter: and_all(pushed),
+            kind,
+            cond: and_all(cond),
+        };
+    }
+    let (left, right) = (Box::new(left), Box::new(filtered(scan, rest)));
+    let mut keys = Vec::new();
+    let mut residual = Vec::new();
+    for (c, k) in classified {
+        match k {
+            Some(k) => keys.push(k),
+            None => residual.push(c),
+        }
+    }
+    if keys.is_empty() {
+        Plan::NestedLoopJoin {
+            left,
+            right,
+            kind,
+            cond: and_all(residual),
+        }
+    } else {
+        Plan::HashJoin {
+            left,
+            right,
+            kind,
+            keys,
+            residual: and_all(residual),
+        }
+    }
+}
+
 /// Builds the join and filter tree for `FROM` and an already-qualified `WHERE`.
 ///
 /// Left-deep in `FROM` order. `WHERE` conjuncts and inner/cross `ON` conjuncts are
@@ -420,51 +534,29 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan
         slot.ok_or_else(|| invariant("join slot missing"))?.push(c);
     }
 
-    let mut scans = tables
-        .iter()
-        .zip(on_scan)
-        .map(|(t, conds)| {
-            let (scan, rest) = choose_access(t, conds);
-            filtered(scan, rest)
-        })
-        .collect::<Vec<_>>()
-        .into_iter();
-
-    let mut plan = scans.next().unwrap_or(Plan::SingleRow);
+    let mut inputs = tables.iter().zip(on_scan);
+    let mut plan = match inputs.next() {
+        Some((t, conds)) => access(t, conds),
+        None => Plan::SingleRow,
+    };
     for (j, ((kind, conds), above)) in join_kinds
         .into_iter()
         .zip(on_join)
         .zip(above_join)
         .enumerate()
     {
-        let right = scans
+        let (t, pushed) = inputs
             .next()
             .ok_or_else(|| invariant("join without a right table"))?;
-        let mut keys = Vec::new();
-        let mut rest = Vec::new();
-        for c in conds {
-            match hash_key(&c, j, &tables) {
-                Some(k) => keys.push(k),
-                None => rest.push(c),
-            }
-        }
-        let (left, right) = (Box::new(plan), Box::new(right));
-        let join = if keys.is_empty() {
-            Plan::NestedLoopJoin {
-                left,
-                right,
-                kind,
-                cond: and_all(rest),
-            }
-        } else {
-            Plan::HashJoin {
-                left,
-                right,
-                kind,
-                keys,
-                residual: and_all(rest),
-            }
-        };
+        // Each conjunct with its hash key, if it is one.
+        let classified: Vec<(Expr, Option<(Expr, Expr)>)> = conds
+            .into_iter()
+            .map(|c| {
+                let k = hash_key(&c, j, &tables);
+                (c, k)
+            })
+            .collect();
+        let join = join_plan(plan, t, pushed, kind, classified);
         plan = filtered(join, above);
     }
     Ok(filtered(plan, top))
@@ -1031,6 +1123,28 @@ mod tests {
                     render(right)
                 )
             }
+            Plan::IndexNestedLoopJoin {
+                left,
+                table,
+                label,
+                index,
+                keys,
+                right_filter,
+                kind,
+                cond,
+            } => {
+                let lookup = crate::query::explain::index_join_text(table, label, *index, keys);
+                let filter = right_filter
+                    .as_ref()
+                    .map(|f| format!(",F[{f}]"))
+                    .unwrap_or_default();
+                format!(
+                    "INL{}[{lookup}|{}]({}{filter})",
+                    kind_text(*kind),
+                    opt(cond),
+                    render(left)
+                )
+            }
             other => format!("{other:?}"),
         }
     }
@@ -1040,19 +1154,151 @@ mod tests {
         render(&plan(&db, sql))
     }
 
+    /// `shape` over the standard tables after the statements `extra`.
+    fn shape_with(extra: &[&str], sql: &str) -> String {
+        let (_g, mut db) = setup();
+        for e in extra {
+            db.execute(e).unwrap();
+        }
+        render(&plan(&db, sql))
+    }
+
     #[test]
     fn hash_join_from_on() {
+        // `o.uid` has no index, so the join on it stays a hash join.
         assert_eq!(
-            shape("SELECT 1 FROM o JOIN u ON o.uid = u.id WHERE o.total > 100"),
-            "HJ[o.uid=u.id](F[(o.total > 100)](S[o]),S[u])"
+            shape("SELECT 1 FROM u JOIN o ON o.uid = u.id WHERE o.total > 100"),
+            "HJ[u.id=o.uid](S[u],F[(o.total > 100)](S[o]))"
         );
     }
 
     #[test]
     fn hash_join_from_where_commas() {
         assert_eq!(
+            shape("SELECT 1 FROM u, o WHERE o.uid = u.id"),
+            "HJ[u.id=o.uid](S[u],S[o])"
+        );
+    }
+
+    #[test]
+    fn inlj_on_primary_key() {
+        assert_eq!(
+            shape("SELECT 1 FROM o JOIN u ON o.uid = u.id WHERE o.total > 100"),
+            "INL[Single-row index lookup on u using PRIMARY (u.id = o.uid)|](F[(o.total > 100)](S[o]))"
+        );
+        // From WHERE with commas too, either operand order.
+        assert_eq!(
             shape("SELECT 1 FROM o, u WHERE u.id = o.uid"),
-            "HJ[o.uid=u.id](S[o],S[u])"
+            "INL[Single-row index lookup on u using PRIMARY (u.id = o.uid)|](S[o])"
+        );
+    }
+
+    #[test]
+    fn inlj_on_secondary() {
+        let idx = ["CREATE INDEX iu ON o (uid)"];
+        assert_eq!(
+            shape_with(&idx, "SELECT 1 FROM u JOIN o ON o.uid = u.id"),
+            "INL[Index lookup on o using iu (o.uid = u.id)|](S[u])"
+        );
+        // Right-only conjuncts filter the found rows (none drives the access);
+        // other join conjuncts are the join condition.
+        assert_eq!(
+            shape_with(
+                &idx,
+                "SELECT 1 FROM u JOIN o ON o.uid = u.id AND o.total > u.id WHERE o.total > 5 AND o.id > 2"
+            ),
+            "INL[Index lookup on o using iu (o.uid = u.id)|(o.total > u.id)](S[u],F[((o.total > 5) and (o.id > 2))])"
+        );
+        // Left join: right-only ON conjuncts filter the found rows.
+        assert_eq!(
+            shape_with(
+                &idx,
+                "SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id AND o.total > 5 AND u.id > 1"
+            ),
+            "INLleft[Index lookup on o using iu (o.uid = u.id)|(u.id > 1)](S[u],F[(o.total > 5)])"
+        );
+    }
+
+    #[test]
+    fn inlj_index_preference() {
+        // Several keys on consecutive leading columns are all used; a key on a
+        // later column alone does not drive the index.
+        let idx = ["CREATE INDEX iut ON o (uid, total)"];
+        assert_eq!(
+            shape_with(
+                &idx,
+                "SELECT 1 FROM u JOIN o ON o.total = u.id AND o.uid = u.id"
+            ),
+            "INL[Index lookup on o using iut (o.uid = u.id, o.total = u.id)|](S[u])"
+        );
+        assert_eq!(
+            shape_with(&idx, "SELECT 1 FROM u JOIN o ON o.total = u.id"),
+            "HJ[u.id=o.total](S[u],S[o])"
+        );
+        // Unique before non-unique even with a shorter prefix; a whole unique
+        // index is a single-row lookup.
+        let idx = [
+            "CREATE INDEX iut ON o (uid, total)",
+            "CREATE UNIQUE INDEX uu ON o (uid)",
+        ];
+        assert_eq!(
+            shape_with(
+                &idx,
+                "SELECT 1 FROM u JOIN o ON o.uid = u.id AND o.total = u.id"
+            ),
+            "INL[Single-row index lookup on o using uu (o.uid = u.id)|(o.total = u.id)](S[u])"
+        );
+        // The primary key first.
+        assert_eq!(
+            shape_with(
+                &["CREATE INDEX iu ON o (uid)"],
+                "SELECT 1 FROM u JOIN o ON o.uid = u.id AND o.id = u.id"
+            ),
+            "INL[Single-row index lookup on o using PRIMARY (o.id = u.id)|(o.uid = u.id)](S[u])"
+        );
+        // Between non-unique indexes, the longer prefix, then creation order.
+        let idx = [
+            "CREATE INDEX iu ON o (uid)",
+            "CREATE INDEX iut ON o (uid, total)",
+            "CREATE INDEX iu2 ON o (uid)",
+        ];
+        assert_eq!(
+            shape_with(
+                &idx,
+                "SELECT 1 FROM u JOIN o ON o.uid = u.id AND o.total = u.id"
+            ),
+            "INL[Index lookup on o using iut (o.uid = u.id, o.total = u.id)|](S[u])"
+        );
+        assert_eq!(
+            shape_with(&idx, "SELECT 1 FROM u JOIN o ON o.uid = u.id"),
+            "INL[Index lookup on o using iu (o.uid = u.id)|](S[u])"
+        );
+    }
+
+    #[test]
+    fn hash_join_without_index() {
+        assert_eq!(
+            shape("SELECT 1 FROM u JOIN o ON o.uid = u.id"),
+            "HJ[u.id=o.uid](S[u],S[o])"
+        );
+        // Mixed classes are no join key at all.
+        assert_eq!(
+            shape("SELECT 1 FROM o JOIN s ON s.code = o.uid"),
+            "NL[(s.code = o.uid)](S[o],S[s])"
+        );
+    }
+
+    #[test]
+    fn single_row_right_keeps_hash() {
+        assert_eq!(
+            shape("SELECT 1 FROM o JOIN u ON o.uid = u.id WHERE u.id = 5"),
+            "HJ[o.uid=u.id](S[o],I[Single-row index lookup on u using PRIMARY (u.id = 5)])"
+        );
+        // A right access path that is not single-row does not stop the lookup join;
+        // its conjuncts filter the found rows instead.
+        assert_eq!(
+            shape("SELECT 1 FROM o JOIN u ON o.uid = u.id WHERE u.id > 5"),
+            "INL[Single-row index lookup on u using PRIMARY (u.id = o.uid)|](S[o],F[(u.id > 5)])"
         );
     }
 
@@ -1103,7 +1349,7 @@ mod tests {
             shape(
                 "SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id JOIN s ON s.code = u.name WHERE o.total > u.id"
             ),
-            "HJ[u.name=s.code](F[(o.total > u.id)](HJleft[u.id=o.uid](S[u],S[o])),S[s])"
+            "INL[Single-row index lookup on s using PRIMARY (s.code = u.name)|](F[(o.total > u.id)](HJleft[u.id=o.uid](S[u],S[o])))"
         );
     }
 
@@ -1111,7 +1357,7 @@ mod tests {
     fn inner_on_using_left_join_right_table_stays_above() {
         assert_eq!(
             shape("SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id JOIN d ON d.g = o.total"),
-            "HJ[o.total=d.g](HJleft[u.id=o.uid](S[u],S[o]),S[d])"
+            "INL[Single-row index lookup on d using PRIMARY (d.g = o.total)|](HJleft[u.id=o.uid](S[u],S[o]))"
         );
     }
 
@@ -1158,14 +1404,14 @@ mod tests {
     fn pushed_filters_combine_in_order() {
         assert_eq!(
             shape("SELECT 1 FROM o, u WHERE o.total > 1 AND u.id = o.uid AND o.uid < 9"),
-            "HJ[o.uid=u.id](F[((o.total > 1) and (o.uid < 9))](S[o]),S[u])"
+            "INL[Single-row index lookup on u using PRIMARY (u.id = o.uid)|](F[((o.total > 1) and (o.uid < 9))](S[o]))"
         );
         // Conjuncts the access path consumes leave the filter; the rest keep their order.
         assert_eq!(
             shape(
                 "SELECT 1 FROM o, u WHERE o.total > 1 AND u.id = o.uid AND o.id < 9 AND o.uid > 0"
             ),
-            "HJ[o.uid=u.id](F[((o.total > 1) and (o.uid > 0))](I[Index range scan on o using PRIMARY over (o.id < 9)]),S[u])"
+            "INL[Single-row index lookup on u using PRIMARY (u.id = o.uid)|](F[((o.total > 1) and (o.uid > 0))](I[Index range scan on o using PRIMARY over (o.id < 9)]))"
         );
     }
 
@@ -1456,6 +1702,16 @@ mod tests {
             .map(|c| format!("{}.{}", c.table.as_deref().unwrap_or(""), c.name))
             .collect();
         assert_eq!(cols, ["u.id", "u.name", "o.id", "o.uid", "o.total"]);
+        // An index nested-loop join: the left scope, then the looked-up table's.
+        let inl = plan(&db, "SELECT 1 FROM o x JOIN u ON x.uid = u.id");
+        assert!(matches!(inl, Plan::IndexNestedLoopJoin { .. }), "{inl:?}");
+        let cols: Vec<String> = inl
+            .scope()
+            .columns
+            .iter()
+            .map(|c| format!("{}.{}", c.table.as_deref().unwrap_or(""), c.name))
+            .collect();
+        assert_eq!(cols, ["x.id", "x.uid", "x.total", "u.id", "u.name"]);
         let agg = Plan::Aggregate {
             input: Box::new(p),
             group: vec![Expr::Literal(rustql_sql::Literal::Int(1))],
