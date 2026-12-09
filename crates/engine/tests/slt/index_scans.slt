@@ -135,6 +135,23 @@ EXPLAIN SELECT id FROM t WHERE d = '2024-01-03' AND a = 10
 ----
 -> Index lookup on t using iad (t.a = 10, t.d = '2024-01-03')
 
+# On a tie, the index that can also use a range on its next column wins.
+
+query
+SELECT id FROM t WHERE a = 10 AND d > '2024-01-01'
+----
+3
+
+query rowsort
+SELECT id FROM n WHERE a = 10 AND d > '2024-01-01'
+----
+3
+
+query
+EXPLAIN SELECT id FROM t WHERE a = 10 AND d > '2024-01-01'
+----
+-> Index range scan on t using iad over (t.a = 10 AND '2024-01-01' < t.d)
+
 # Text range: 'a' <= name < 'b' holds 'a', 'ab' and 'az' but not 'b'.
 
 query

@@ -217,18 +217,26 @@ pub(crate) fn choose_access(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr
         return build(t, conds, &cj, c, c.columns.len(), true);
     }
 
-    // Rule 3: longest equality prefix; ties: primary key, unique, creation order.
+    // Rule 3: longest equality prefix; ties: a usable range on the next column,
+    // then primary key, unique, creation order.
     let rank = |c: &Candidate| match (c.choice, c.unique) {
         (IndexChoice::Primary, _) => 0,
         (_, true) => 1,
         (_, false) => 2,
     };
+    let ranged =
+        |c: &Candidate, n: usize| c.columns.get(n).is_some_and(|&col| cj.has_range_on(col));
     let mut best: Option<(&Candidate, usize)> = None;
     for c in &cands {
         let n = cj.prefix(c.columns);
         let better = match best {
             None => n > 0,
-            Some((b, bn)) => n > bn || (n == bn && rank(c) < rank(b)),
+            Some((b, bn)) => {
+                n > bn
+                    || (n == bn
+                        // A range only `c` can use wins; else the lower rank.
+                        && (ranged(c, n), rank(b)) > (ranged(b, bn), rank(c)))
+            }
         };
         if better {
             best = Some((c, n));
@@ -503,11 +511,23 @@ mod tests {
             )
         );
         assert_eq!(rest.len(), 1);
-        // On `t`, `ia` and `iad` tie on one equality and creation order picks `ia`,
-        // which has no next column: the range stays a filter.
+        // On `t`, `ia` and `iad` tie on one equality; `iad` can also use the range
+        // on its next column, so it wins over the earlier `ia`.
         let (p, rest) = choose(&db, "SELECT 1 FROM t WHERE a = 1 AND d > '2024-01-01'");
+        assert_eq!(
+            scan(&p),
+            (
+                IAD,
+                false,
+                vec![int(1)],
+                Some((date("2024-01-01"), false)),
+                None
+            )
+        );
+        assert!(rest.is_empty());
+        // Without a range the tie goes to creation order.
+        let (p, _) = choose(&db, "SELECT 1 FROM t WHERE a = 1 AND b > 'x'");
         assert_eq!(scan(&p), (IA, false, vec![int(1)], None, None));
-        assert_eq!(rest, ["(t.d > '2024-01-01')"]);
     }
 
     #[test]
