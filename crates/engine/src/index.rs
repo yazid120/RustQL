@@ -5,10 +5,19 @@ use std::ops::Bound;
 
 use rustql_sql::DataType;
 
-use crate::catalog::IndexDef;
+use crate::catalog::{IndexDef, TableDef};
+#[cfg(test)]
+use crate::database::Database;
+use crate::ddl::{MAX_KEY, key_size};
+use crate::dml::duplicate_entry;
+#[cfg(test)]
+use crate::encoding::decode_row;
 use crate::encoding::{TAG_NULL, encode_key};
+use crate::error::{Error, Result};
 use crate::types::coerce;
 use crate::value::{Value, parse_date, parse_datetime};
+#[cfg(test)]
+use rustql_storage::BTree;
 
 const SECS_PER_DAY: i64 = 86_400;
 /// 2^63 as f64: integral doubles strictly inside `(-2^63, 2^63)` convert to i64 exactly.
@@ -136,6 +145,161 @@ pub(crate) fn key_range(
         lower: lower_b,
         upper: upper_b,
     }
+}
+
+/// Most columns one index may have.
+const MAX_INDEX_COLUMNS: usize = 16;
+/// Most indexes one table may have.
+const MAX_INDEXES: usize = 64;
+/// Worst-case size of a hidden row-id key: one tag byte and six id bytes.
+const ROW_ID_KEY_SIZE: u64 = 7;
+
+/// Resolves the name and column positions of a new index on `def` and applies
+/// every rule of the index error table except duplicates in the data.
+/// `def.indexes` must hold the indexes that already exist (including earlier
+/// clauses of the same CREATE TABLE).
+pub(crate) fn validate_index(
+    def: &TableDef,
+    name: Option<&str>,
+    _unique: bool,
+    cols: &[String],
+) -> Result<(String, Vec<usize>)> {
+    if let Some(n) = name {
+        if n.eq_ignore_ascii_case("PRIMARY") {
+            return Err(Error::sql(1280, "Incorrect index name 'PRIMARY'"));
+        }
+        if def.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(n)) {
+            return Err(Error::sql(1061, format!("Duplicate key name '{n}'")));
+        }
+    }
+    if cols.len() > MAX_INDEX_COLUMNS {
+        return Err(Error::sql(
+            1070,
+            format!("Too many key parts specified; max {MAX_INDEX_COLUMNS} parts allowed"),
+        ));
+    }
+    let mut positions: Vec<usize> = Vec::with_capacity(cols.len());
+    let mut size = 0u64;
+    for c in cols {
+        let i = def
+            .column_index(c)
+            .ok_or_else(|| Error::sql(1072, format!("Key column '{c}' doesn't exist in table")))?;
+        if positions.contains(&i) {
+            return Err(Error::sql(1060, format!("Duplicate column name '{c}'")));
+        }
+        if let Some(col) = def.columns.get(i) {
+            if col.ty == DataType::Text {
+                return Err(Error::sql(
+                    1170,
+                    format!(
+                        "BLOB/TEXT column '{c}' used in key specification without a key length"
+                    ),
+                ));
+            }
+            size += key_size(&col.ty);
+        }
+        positions.push(i);
+    }
+    size += if def.primary_key.is_empty() {
+        ROW_ID_KEY_SIZE
+    } else {
+        def.primary_key
+            .iter()
+            .filter_map(|&i| def.columns.get(i))
+            .map(|c| key_size(&c.ty))
+            .sum()
+    };
+    if size > MAX_KEY {
+        return Err(Error::sql(
+            1071,
+            format!("Specified key was too long; max key length is {MAX_KEY} bytes"),
+        ));
+    }
+    if def.indexes.len() >= MAX_INDEXES {
+        return Err(Error::sql(
+            1069,
+            format!("Too many keys specified; max {MAX_INDEXES} keys allowed"),
+        ));
+    }
+    let resolved = match name {
+        Some(n) => n.to_string(),
+        None => {
+            // Named after the first column, as written in the clause.
+            let base = cols.first().cloned().unwrap_or_default();
+            let taken = |n: &str| def.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(n));
+            let mut candidate = base.clone();
+            let mut k = 2;
+            while taken(&candidate) {
+                candidate = format!("{base}_{k}");
+                k += 1;
+            }
+            candidate
+        }
+    };
+    Ok((resolved, positions))
+}
+
+/// ERROR 1062 for a row that repeats the indexed values of `idx`.
+pub(crate) fn unique_violation(idx: &IndexDef, row: &[Value]) -> Error {
+    duplicate_entry(&index_values(idx, row), &idx.name)
+}
+
+/// Test helper: every row has exactly one entry per index (key = entry key,
+/// value = clustered key), every entry's clustered key fetches a row whose
+/// values match, and unique indexes hold no repeated non-NULL values.
+#[cfg(test)]
+pub(crate) fn check_indexes(db: &Database, table: &str) -> Result<()> {
+    use std::collections::HashSet;
+
+    let bad = |msg: String| Error::sql(1105, format!("index check: {msg}"));
+    let def = db.lookup(table)?;
+    let tree = db.tree(&def)?;
+    let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+    let mut rows = Vec::new();
+    for entry in tree.iter()? {
+        let (ck, bytes) = entry?;
+        rows.push((ck, decode_row(&bytes, &types)?));
+    }
+    for idx in &def.indexes {
+        let itree = BTree::open(std::sync::Arc::clone(&db.pool), idx.tree_meta)?;
+        let mut entries = Vec::new();
+        for entry in itree.iter()? {
+            entries.push(entry?);
+        }
+        if entries.len() != rows.len() {
+            return Err(bad(format!(
+                "index '{}' has {} entries for {} rows",
+                idx.name,
+                entries.len(),
+                rows.len()
+            )));
+        }
+        let mut keys: HashSet<&[u8]> = HashSet::new();
+        for (key, ck) in &entries {
+            keys.insert(key.as_slice());
+            let Some(bytes) = tree.get(ck)? else {
+                return Err(bad(format!("index '{}' entry without row", idx.name)));
+            };
+            let row = decode_row(&bytes, &types)?;
+            if entry_key(idx, &row, ck) != *key {
+                return Err(bad(format!(
+                    "index '{}' entry does not match row",
+                    idx.name
+                )));
+            }
+        }
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        for (ck, row) in &rows {
+            if !keys.contains(entry_key(idx, row, ck).as_slice()) {
+                return Err(bad(format!("index '{}' misses a row", idx.name)));
+            }
+            let values = index_values(idx, row);
+            if idx.unique && !has_null(&values) && !seen.insert(encode_key(&values)) {
+                return Err(unique_violation(idx, row));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

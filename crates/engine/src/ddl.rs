@@ -1,21 +1,29 @@
 //! DDL statements: CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE.
 
-use rustql_sql::{CreateTable, DataType, Expr, Literal, UnaryOp};
-use rustql_storage::BTree;
+use std::ops::Bound;
 
-use crate::catalog::{Column, TableDef};
+use rustql_sql::{CreateIndex, CreateTable, DataType, Expr, Literal, UnaryOp};
+use rustql_storage::{BTree, PageId};
+
+use crate::catalog::{Column, IndexDef, TableDef};
 use crate::database::{Database, QueryResult};
 use crate::dml::row_too_large;
+use crate::encoding::{decode_row, encode_key};
 use crate::error::{Error, Result};
+use crate::index::{
+    entry_key, has_null, index_values, prefix_successor, unique_violation, validate_index,
+};
 use crate::types::{coerce, type_name};
 use crate::value::Value;
 
 /// The B+tree's key size limit.
-const MAX_KEY: u64 = 1024;
+pub(crate) const MAX_KEY: u64 = 1024;
 /// Column count limit (the catalog stores counts as u16).
 const MAX_COLUMNS: usize = 4096;
 /// Longest table or column name, in characters.
 const MAX_IDENTIFIER: usize = 64;
+/// The B+tree's limit on key length plus value length (a catalog entry).
+const MAX_CATALOG_ENTRY: usize = 4000;
 
 fn invalid_default(column: &str) -> Error {
     Error::sql(1067, format!("Invalid default value for '{column}'"))
@@ -71,11 +79,19 @@ fn default_value(expr: &Expr) -> Option<Value> {
 }
 
 /// Worst-case encoded key length of one primary-key column, tag byte included.
-fn key_size(ty: &DataType) -> u64 {
+pub(crate) fn key_size(ty: &DataType) -> u64 {
     match ty {
         DataType::Varchar(n) => 1 + 4 * u64::from(*n) + 2,
         _ => 9,
     }
+}
+
+/// ERROR 1118 if the encoded definition would not fit in one catalog entry.
+fn check_def_size(def: &TableDef) -> Result<()> {
+    if def.name.len() + def.encode().len() > MAX_CATALOG_ENTRY {
+        return Err(row_too_large());
+    }
+    Ok(())
 }
 
 impl Database {
@@ -220,25 +236,177 @@ impl Database {
             ));
         }
 
-        let tree = BTree::create(std::sync::Arc::clone(&self.pool))?;
-        let def = TableDef {
+        let mut def = TableDef {
             name: ct.name.to_ascii_lowercase(),
             columns,
             primary_key,
-            tree_meta: tree.meta_page(),
+            tree_meta: PageId(0),
             next_auto_inc: 1,
             next_row_id: 1,
             indexes: Vec::new(),
         };
-        if let Err(e) = self.catalog.put(&def) {
-            let _ = tree.destroy();
-            // The definition does not fit in one catalog entry.
-            if let Error::Storage(rustql_storage::Error::EntryTooLarge { .. }) = e {
-                return Err(row_too_large());
+        // Validate every index clause, in source order, before any tree exists.
+        for clause in &ct.indexes {
+            let (name, columns) =
+                validate_index(&def, clause.name.as_deref(), clause.unique, &clause.columns)?;
+            def.indexes.push(IndexDef {
+                name,
+                unique: clause.unique,
+                columns,
+                tree_meta: PageId(0),
+            });
+        }
+        check_def_size(&def)?;
+
+        let mut trees: Vec<BTree> = Vec::new();
+        let outcome = self.create_trees(&mut def, &mut trees);
+        if let Err(e) = outcome {
+            for t in trees {
+                let _ = t.destroy();
             }
             return Err(e);
         }
         Ok(QueryResult::Affected { rows: 0 })
+    }
+
+    /// Creates the table tree and one tree per index, recording each in
+    /// `trees` so the caller can destroy them on failure, then stores `def`.
+    fn create_trees(&mut self, def: &mut TableDef, trees: &mut Vec<BTree>) -> Result<()> {
+        let table_tree = BTree::create(std::sync::Arc::clone(&self.pool))?;
+        def.tree_meta = table_tree.meta_page();
+        trees.push(table_tree);
+        for i in 0..def.indexes.len() {
+            let t = BTree::create(std::sync::Arc::clone(&self.pool))?;
+            if let Some(idx) = def.indexes.get_mut(i) {
+                idx.tree_meta = t.meta_page();
+            }
+            trees.push(t);
+        }
+        match self.catalog.put(def) {
+            Err(Error::Storage(rustql_storage::Error::EntryTooLarge { .. })) => {
+                Err(row_too_large())
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn create_index(&mut self, ci: &CreateIndex) -> Result<QueryResult> {
+        let mut def = self.lookup(&ci.table)?;
+        let (name, columns) = validate_index(&def, Some(&ci.name), ci.unique, &ci.columns)?;
+        let mut idx = IndexDef {
+            name,
+            unique: ci.unique,
+            columns,
+            tree_meta: PageId(0),
+        };
+        def.indexes.push(idx.clone());
+        check_def_size(&def)?;
+        def.indexes.pop();
+
+        let mut tree = BTree::create(std::sync::Arc::clone(&self.pool))?;
+        idx.tree_meta = tree.meta_page();
+        if let Err(e) = self.fill_index(&def, &idx, &mut tree) {
+            let _ = tree.destroy();
+            return Err(e);
+        }
+        def.indexes.push(idx);
+        if let Err(e) = self.catalog.put(&def) {
+            let _ = tree.destroy();
+            return Err(e);
+        }
+        Ok(QueryResult::Affected { rows: 0 })
+    }
+
+    /// Writes one entry per existing row into the new index tree; a UNIQUE
+    /// index fails with 1062 on the second row sharing non-NULL values.
+    fn fill_index(&self, def: &TableDef, idx: &IndexDef, tree: &mut BTree) -> Result<()> {
+        let table = self.tree(def)?;
+        let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+        for entry in table.iter()? {
+            let (ck, bytes) = entry?;
+            let row = decode_row(&bytes, &types)?;
+            let values = index_values(idx, &row);
+            if idx.unique && !has_null(&values) {
+                let p = encode_key(&values);
+                let end = match prefix_successor(&p) {
+                    Some(s) => Bound::Excluded(s),
+                    None => Bound::Unbounded,
+                };
+                if let Some(hit) = tree
+                    .range(
+                        Bound::Included(p.as_slice()),
+                        end.as_ref().map(Vec::as_slice),
+                    )?
+                    .next()
+                {
+                    hit?;
+                    return Err(unique_violation(idx, &row));
+                }
+            }
+            tree.insert(&entry_key(idx, &row, &ck), &ck)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_index(&mut self, name: &str, table: &str) -> Result<QueryResult> {
+        let mut def = self.lookup(table)?;
+        let pos = def
+            .indexes
+            .iter()
+            .position(|i| i.name.eq_ignore_ascii_case(name));
+        let Some(pos) = pos.filter(|_| !name.eq_ignore_ascii_case("PRIMARY")) else {
+            return Err(Error::sql(
+                1091,
+                format!("Can't DROP '{name}'; check that column/key exists"),
+            ));
+        };
+        let idx = def.indexes.remove(pos);
+        let tree = BTree::open(std::sync::Arc::clone(&self.pool), idx.tree_meta)?;
+        // Catalog first, like DROP TABLE: a crash in between leaks pages
+        // instead of leaving them with two owners.
+        self.catalog.put(&def)?;
+        self.pool.flush_all()?;
+        tree.destroy()?;
+        Ok(QueryResult::Affected { rows: 0 })
+    }
+
+    pub(crate) fn show_index(&self, table: &str) -> Result<QueryResult> {
+        let def = self.lookup(table)?;
+        let text = |s: &str| Value::Text(s.to_string());
+        let mut rows = Vec::new();
+        let mut push = |non_unique: i64, key: &str, cols: &[usize]| {
+            for (seq, &c) in cols.iter().enumerate() {
+                let Some(col) = def.columns.get(c) else {
+                    continue;
+                };
+                rows.push(vec![
+                    text(&def.name),
+                    Value::Int(non_unique),
+                    text(key),
+                    Value::Int(seq as i64 + 1),
+                    text(&col.name),
+                    text(if col.nullable { "YES" } else { "" }),
+                    text("BTREE"),
+                ]);
+            }
+        };
+        push(0, "PRIMARY", &def.primary_key);
+        for idx in &def.indexes {
+            push(i64::from(!idx.unique), &idx.name, &idx.columns);
+        }
+        let columns = [
+            "Table",
+            "Non_unique",
+            "Key_name",
+            "Seq_in_index",
+            "Column_name",
+            "Null",
+            "Index_type",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        Ok(QueryResult::Rows { columns, rows })
     }
 
     pub(crate) fn drop_tables(&mut self, names: &[String], if_exists: bool) -> Result<QueryResult> {
@@ -260,6 +428,9 @@ impl Database {
             self.catalog.remove(name)?;
             self.pool.flush_all()?;
             tree.destroy()?;
+            for idx in &def.indexes {
+                BTree::open(std::sync::Arc::clone(&self.pool), idx.tree_meta)?.destroy()?;
+            }
         }
         Ok(QueryResult::Affected { rows: 0 })
     }
@@ -291,6 +462,10 @@ impl Database {
                     text(if c.nullable { "YES" } else { "NO" }),
                     text(if def.primary_key.contains(&i) {
                         "PRI"
+                    } else if def.indexes.iter().any(|x| x.unique && x.columns == [i]) {
+                        "UNI"
+                    } else if def.indexes.iter().any(|x| x.columns.first() == Some(&i)) {
+                        "MUL"
                     } else {
                         ""
                     }),

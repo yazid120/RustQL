@@ -7,7 +7,7 @@ use rustql_sql::{Statement, parse};
 use rustql_storage::{BufferPool, DiskManager};
 
 use crate::catalog::Catalog;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::value::Value;
 
 /// Buffer pool size in frames.
@@ -102,11 +102,10 @@ impl Database {
 
     fn run(&mut self, stmt: &Statement) -> Result<QueryResult> {
         match stmt {
-            Statement::CreateTable(ct) if !ct.indexes.is_empty() => Err(indexes_unsupported()),
-            Statement::CreateIndex(_) | Statement::DropIndex { .. } | Statement::ShowIndex(_) => {
-                Err(indexes_unsupported())
-            }
             Statement::CreateTable(ct) => self.create_table(ct),
+            Statement::CreateIndex(ci) => self.create_index(ci),
+            Statement::DropIndex { name, table } => self.drop_index(name, table),
+            Statement::ShowIndex(table) => self.show_index(table),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
             Statement::ShowTables => self.show_tables(),
             Statement::Describe(name) => self.describe(name),
@@ -132,11 +131,6 @@ impl Database {
     pub fn name(&self) -> &str {
         &self.name
     }
-}
-
-/// Temporary until indexes are wired into the engine.
-fn indexes_unsupported() -> Error {
-    Error::sql(1235, "This version of RustQL doesn't yet support 'indexes'")
 }
 
 /// True for statements that can change the file.
@@ -561,5 +555,261 @@ mod tests {
             Error::Parse(_)
         ));
         assert!(rows(db.execute("SHOW TABLES").unwrap()).is_empty());
+    }
+
+    fn index_names(db: &Database, table: &str) -> Vec<String> {
+        db.lookup(table)
+            .unwrap()
+            .indexes
+            .iter()
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn auto_names() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (a INT UNIQUE, b INT, KEY (a), INDEX (a))")
+            .unwrap();
+        assert_eq!(index_names(&db, "t"), ["a", "a_2", "a_3"]);
+        // Names compare case-insensitively; the column's spelling is kept.
+        db.execute("CREATE TABLE u (B INT, INDEX (b), KEY (B))")
+            .unwrap();
+        assert_eq!(index_names(&db, "u"), ["b", "b_2"]);
+        crate::index::check_indexes(&db, "t").unwrap();
+    }
+
+    #[test]
+    fn index_errors() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (a INT, b INT, tx TEXT, INDEX named (a))")
+            .unwrap();
+        let cases = [
+            (
+                "CREATE INDEX named ON t (b)",
+                "ERROR 1061: Duplicate key name 'named'",
+            ),
+            (
+                "CREATE INDEX NAMED ON t (b)",
+                "ERROR 1061: Duplicate key name 'NAMED'",
+            ),
+            (
+                "CREATE INDEX `PRIMARY` ON t (b)",
+                "ERROR 1280: Incorrect index name 'PRIMARY'",
+            ),
+            (
+                "CREATE INDEX x ON t (zz)",
+                "ERROR 1072: Key column 'zz' doesn't exist in table",
+            ),
+            (
+                "CREATE INDEX x ON t (a, A)",
+                "ERROR 1060: Duplicate column name 'A'",
+            ),
+            (
+                "CREATE INDEX x ON t (tx)",
+                "ERROR 1170: BLOB/TEXT column 'tx' used in key specification without a key length",
+            ),
+            (
+                "CREATE INDEX x ON nope (a)",
+                "ERROR 1146: Table 'nope' doesn't exist",
+            ),
+            (
+                "DROP INDEX nope ON t",
+                "ERROR 1091: Can't DROP 'nope'; check that column/key exists",
+            ),
+            (
+                "DROP INDEX `PRIMARY` ON t",
+                "ERROR 1091: Can't DROP 'PRIMARY'; check that column/key exists",
+            ),
+            (
+                "DROP INDEX named ON nope",
+                "ERROR 1146: Table 'nope' doesn't exist",
+            ),
+            (
+                "CREATE TABLE d (a INT, INDEX i (a), KEY I (a))",
+                "ERROR 1061: Duplicate key name 'I'",
+            ),
+            ("CREATE TABLE d (a INT, INDEX (zz))", "ERROR 1072"),
+        ];
+        for (sql, want) in cases {
+            let e = err(&mut db, sql);
+            assert!(e.starts_with(want), "{sql}: got {e}");
+        }
+        // A failed CREATE TABLE leaves nothing behind.
+        assert_eq!(rows(db.execute("SHOW TABLES").unwrap()), vec![vec![t("t")]]);
+
+        // 1070: more than 16 columns.
+        let cols: Vec<String> = (0..17).map(|i| format!("c{i} INT")).collect();
+        let names: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+        db.execute(&format!("CREATE TABLE wide ({})", cols.join(", ")))
+            .unwrap();
+        let e = err(
+            &mut db,
+            &format!("CREATE INDEX w ON wide ({})", names.join(", ")),
+        );
+        assert_eq!(
+            e,
+            "ERROR 1070: Too many key parts specified; max 16 parts allowed"
+        );
+        db.execute(&format!(
+            "CREATE INDEX w ON wide ({})",
+            names[..16].join(", ")
+        ))
+        .unwrap();
+
+        // 1071: index columns plus the clustered key exceed 1024 bytes.
+        db.execute("CREATE TABLE big (p VARCHAR(255) PRIMARY KEY, a VARCHAR(255))")
+            .unwrap();
+        let e = err(&mut db, "CREATE INDEX i ON big (a)");
+        assert_eq!(
+            e,
+            "ERROR 1071: Specified key was too long; max key length is 1024 bytes"
+        );
+        let e = err(
+            &mut db,
+            "CREATE TABLE big2 (p VARCHAR(255) PRIMARY KEY, a VARCHAR(255), KEY (a))",
+        );
+        assert!(e.starts_with("ERROR 1071"), "{e}");
+        // A hidden row id costs 7 bytes: 1015 + 7 fits.
+        db.execute("CREATE TABLE ok (a VARCHAR(253), KEY (a))")
+            .unwrap();
+
+        // 1069: at most 64 indexes.
+        db.execute("CREATE TABLE many (a INT)").unwrap();
+        for i in 0..64 {
+            db.execute(&format!("CREATE INDEX i{i} ON many (a)"))
+                .unwrap();
+        }
+        assert_eq!(
+            err(&mut db, "CREATE INDEX i64 ON many (a)"),
+            "ERROR 1069: Too many keys specified; max 64 keys allowed"
+        );
+        db.execute("DROP INDEX i0 ON many").unwrap();
+        db.execute("CREATE INDEX i64 ON many (a)").unwrap();
+    }
+
+    #[test]
+    fn oversized_definition_is_1118_and_changes_nothing() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (a INT)").unwrap();
+        let mut failed = None;
+        for i in 0..64 {
+            let before = db.pool.page_count();
+            let name = format!("{}{i:02}", "n".repeat(60));
+            if let Err(e) = db.execute(&format!("CREATE INDEX {name} ON t (a)")) {
+                failed = Some((i, e.to_string(), before));
+                break;
+            }
+        }
+        let (i, e, before) = failed.expect("definition should outgrow the catalog entry");
+        assert!(e.starts_with("ERROR 1118"), "{e}");
+        assert_eq!(index_names(&db, "t").len(), i);
+        // The failed statement allocated nothing.
+        assert_eq!(db.pool.page_count(), before);
+        crate::index::check_indexes(&db, "t").unwrap();
+    }
+
+    #[test]
+    fn create_unique_index_on_duplicates_changes_nothing() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(5)); \
+             INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 1, 'x'), (4, NULL, 'z'), (5, NULL, 'z')",
+        )
+        .unwrap();
+        let before = rows(db.execute("SHOW INDEX FROM t").unwrap());
+        let def_before = db.lookup("t").unwrap();
+        assert_eq!(
+            err(&mut db, "CREATE UNIQUE INDEX ua ON t (a)"),
+            "ERROR 1062: Duplicate entry '1' for key 'ua'"
+        );
+        assert_eq!(
+            err(&mut db, "CREATE UNIQUE INDEX uab ON t (a, b)"),
+            "ERROR 1062: Duplicate entry '1-x' for key 'uab'"
+        );
+        assert_eq!(rows(db.execute("SHOW INDEX FROM t").unwrap()), before);
+        assert_eq!(db.lookup("t").unwrap(), def_before);
+        crate::index::check_indexes(&db, "t").unwrap();
+        // NULLs never collide, and a plain index is fine with repeats.
+        db.execute("CREATE UNIQUE INDEX ub ON t (a, id)").unwrap();
+        db.execute("CREATE INDEX ia ON t (a)").unwrap();
+        crate::index::check_indexes(&db, "t").unwrap();
+        let shown = rows(db.execute("SHOW INDEX FROM t").unwrap());
+        assert_eq!(shown.len(), 1 + 2 + 1);
+    }
+
+    #[test]
+    fn drop_index_frees_and_forgets() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (a INT, b INT)").unwrap();
+        for i in 0..300 {
+            db.execute(&format!("INSERT INTO t VALUES ({i}, {})", i % 7))
+                .unwrap();
+        }
+        db.execute("CREATE INDEX ia ON t (a); CREATE INDEX ib ON t (b)")
+            .unwrap();
+        crate::index::check_indexes(&db, "t").unwrap();
+        let grown = db.pool.page_count();
+        db.execute("DROP INDEX ia ON t").unwrap();
+        assert_eq!(index_names(&db, "t"), ["ib"]);
+        assert_eq!(rows(db.execute("SHOW INDEX FROM t").unwrap()).len(), 1);
+        // The freed pages are reused: re-creating does not grow the file.
+        db.execute("CREATE INDEX ia ON t (a)").unwrap();
+        assert_eq!(db.pool.page_count(), grown);
+        assert_eq!(index_names(&db, "t"), ["ib", "ia"]);
+        crate::index::check_indexes(&db, "t").unwrap();
+        // DROP TABLE frees the index trees too.
+        db.execute("DROP TABLE t").unwrap();
+        db.execute("CREATE TABLE t (a INT, b INT)").unwrap();
+        for i in 0..300 {
+            db.execute(&format!("INSERT INTO t VALUES ({i}, {})", i % 7))
+                .unwrap();
+        }
+        db.execute("CREATE INDEX ia ON t (a); CREATE INDEX ib ON t (b)")
+            .unwrap();
+        assert_eq!(db.pool.page_count(), grown);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn describe_and_show_index_shapes() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, u INT, m INT, n INT NOT NULL, w INT, \
+             UNIQUE (u), KEY (m, n), UNIQUE (n, w))",
+        )
+        .unwrap();
+        let keys: Vec<Value> = rows(db.execute("DESCRIBE t").unwrap())
+            .into_iter()
+            .map(|r| r[3].clone())
+            .collect();
+        assert_eq!(keys, [t("PRI"), t("UNI"), t("MUL"), t("MUL"), t("")]);
+        let r = rows(db.execute("SHOW INDEX FROM t").unwrap());
+        let got: Vec<String> = r
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "t|0|PRIMARY|1|id||BTREE",
+                "t|0|u|1|u|YES|BTREE",
+                "t|1|m|1|m|YES|BTREE",
+                "t|1|m|2|n||BTREE",
+                "t|0|n|1|n||BTREE",
+                "t|0|n|2|w|YES|BTREE",
+            ]
+        );
     }
 }

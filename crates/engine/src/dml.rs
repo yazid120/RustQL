@@ -51,15 +51,24 @@ fn out_of_range(column: &str, row: usize) -> Error {
     )
 }
 
-/// ERROR 1062 naming the row's primary-key values joined with `-`.
-fn duplicate(def: &TableDef, row: &[Value]) -> Error {
-    let entry = def
-        .primary_key
+/// ERROR 1062 for `values` (joined with `-`) in the key called `key`.
+pub(crate) fn duplicate_entry(values: &[Value], key: &str) -> Error {
+    let entry = values
         .iter()
-        .map(|&i| row.get(i).map(Value::to_string).unwrap_or_default())
+        .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("-");
-    Error::sql(1062, format!("Duplicate entry '{entry}' for key 'PRIMARY'"))
+    Error::sql(1062, format!("Duplicate entry '{entry}' for key '{key}'"))
+}
+
+/// ERROR 1062 naming the row's primary-key values joined with `-`.
+fn duplicate(def: &TableDef, row: &[Value]) -> Error {
+    let values: Vec<Value> = def
+        .primary_key
+        .iter()
+        .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
+        .collect();
+    duplicate_entry(&values, "PRIMARY")
 }
 
 fn table_scope(def: &TableDef) -> Scope {
