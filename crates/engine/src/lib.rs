@@ -8,6 +8,8 @@ mod dml;
 pub mod encoding;
 pub mod error;
 pub mod eval;
+#[allow(dead_code)] // consumed by later 3b tasks
+mod index;
 mod query;
 #[cfg(test)]
 mod test_util;

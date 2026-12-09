@@ -9,7 +9,7 @@ use crate::encoding::{decode_row, encode_row};
 use crate::error::{Error, Result};
 use crate::value::Value;
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 const FLAG_NULLABLE: u8 = 1;
 const FLAG_AUTO_INC: u8 = 2;
@@ -24,6 +24,17 @@ pub struct Column {
     pub auto_increment: bool,
 }
 
+/// A secondary (or UNIQUE) index: its own B+tree keyed by the indexed values
+/// followed by the row's clustered key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexDef {
+    pub name: String,
+    pub unique: bool,
+    /// Indexes into the table's `columns`, in key order.
+    pub columns: Vec<usize>,
+    pub tree_meta: PageId,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
     /// Lowercased.
@@ -34,6 +45,8 @@ pub struct TableDef {
     pub tree_meta: PageId,
     pub next_auto_inc: u64,
     pub next_row_id: u64,
+    /// In creation order.
+    pub indexes: Vec<IndexDef>,
 }
 
 fn corrupt(msg: &str) -> Error {
@@ -127,7 +140,9 @@ impl TableDef {
     /// Layout: version byte, name, u16 column count, per column (name, type,
     /// flags, optional default as a length-prefixed one-value row), u16 key
     /// count and u16 indexes, then tree meta page, next auto-increment value
-    /// and next row id (u64 LE). Strings are u32 length-prefixed.
+    /// and next row id (u64 LE), then (version 2) u16 index count and per
+    /// index: name, unique (u8), u16 column count, u16 positions, tree meta
+    /// (u64 LE). Strings are u32 length-prefixed.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = vec![FORMAT_VERSION];
         put_str(&mut out, &self.name);
@@ -159,12 +174,23 @@ impl TableDef {
         out.extend_from_slice(&self.tree_meta.0.to_le_bytes());
         out.extend_from_slice(&self.next_auto_inc.to_le_bytes());
         out.extend_from_slice(&self.next_row_id.to_le_bytes());
+        out.extend_from_slice(&(self.indexes.len() as u16).to_le_bytes());
+        for idx in &self.indexes {
+            put_str(&mut out, &idx.name);
+            out.push(u8::from(idx.unique));
+            out.extend_from_slice(&(idx.columns.len() as u16).to_le_bytes());
+            for &c in &idx.columns {
+                out.extend_from_slice(&(c as u16).to_le_bytes());
+            }
+            out.extend_from_slice(&idx.tree_meta.0.to_le_bytes());
+        }
         out
     }
 
     pub fn decode(b: &[u8]) -> Result<TableDef> {
         let mut r = Reader { bytes: b };
-        if r.u8()? != FORMAT_VERSION {
+        let version = r.u8()?;
+        if version != 1 && version != FORMAT_VERSION {
             return Err(corrupt("unsupported format version"));
         }
         let name = r.string()?;
@@ -204,6 +230,33 @@ impl TableDef {
         let tree_meta = PageId(r.u64()?);
         let next_auto_inc = r.u64()?;
         let next_row_id = r.u64()?;
+        let mut indexes = Vec::new();
+        if version >= 2 {
+            let nidx = usize::from(r.u16()?);
+            for _ in 0..nidx {
+                let iname = r.string()?;
+                let unique = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(corrupt("bad index unique flag")),
+                };
+                let ncols_idx = usize::from(r.u16()?);
+                let mut cols = Vec::new();
+                for _ in 0..ncols_idx {
+                    let i = usize::from(r.u16()?);
+                    if i >= columns.len() {
+                        return Err(corrupt("index column out of range"));
+                    }
+                    cols.push(i);
+                }
+                indexes.push(IndexDef {
+                    name: iname,
+                    unique,
+                    columns: cols,
+                    tree_meta: PageId(r.u64()?),
+                });
+            }
+        }
         if !r.bytes.is_empty() {
             return Err(corrupt("trailing bytes"));
         }
@@ -214,6 +267,7 @@ impl TableDef {
             tree_meta,
             next_auto_inc,
             next_row_id,
+            indexes,
         })
     }
 
@@ -273,5 +327,66 @@ impl Catalog {
             names.push(String::from_utf8(key).map_err(|_| corrupt("table name is not UTF-8"))?);
         }
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(indexes: Vec<IndexDef>) -> TableDef {
+        let col = |name: &str| Column {
+            name: name.to_string(),
+            ty: DataType::Int,
+            nullable: true,
+            default: None,
+            auto_increment: false,
+        };
+        TableDef {
+            name: "t".to_string(),
+            columns: vec![col("a"), col("b"), col("c")],
+            primary_key: vec![0],
+            tree_meta: PageId(5),
+            next_auto_inc: 1,
+            next_row_id: 1,
+            indexes,
+        }
+    }
+
+    fn idx(name: &str, unique: bool, columns: Vec<usize>, meta: u64) -> IndexDef {
+        IndexDef {
+            name: name.to_string(),
+            unique,
+            columns,
+            tree_meta: PageId(meta),
+        }
+    }
+
+    #[test]
+    fn v2_roundtrip_with_indexes() {
+        let d = def(vec![
+            idx("ib", false, vec![1], 10),
+            idx("uac", true, vec![0, 2], 11),
+        ]);
+        assert_eq!(TableDef::decode(&d.encode()).unwrap(), d);
+    }
+
+    #[test]
+    fn decodes_v1_entries() {
+        let mut bytes = def(Vec::new()).encode();
+        bytes[0] = 1;
+        bytes.truncate(bytes.len() - 2);
+        let d = TableDef::decode(&bytes).unwrap();
+        assert!(d.indexes.is_empty());
+        assert_eq!(d, def(Vec::new()));
+    }
+
+    #[test]
+    fn bad_index_column_is_corrupt() {
+        let bytes = def(vec![idx("ib", false, vec![3], 10)]).encode();
+        assert!(matches!(
+            TableDef::decode(&bytes),
+            Err(Error::Storage(rustql_storage::Error::Corrupt(_)))
+        ));
     }
 }

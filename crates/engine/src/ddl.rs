@@ -228,6 +228,7 @@ impl Database {
             tree_meta: tree.meta_page(),
             next_auto_inc: 1,
             next_row_id: 1,
+            indexes: Vec::new(),
         };
         if let Err(e) = self.catalog.put(&def) {
             let _ = tree.destroy();

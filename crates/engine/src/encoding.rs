@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::value::Value;
 use rustql_sql::DataType;
 
-const TAG_NULL: u8 = 0x00;
+pub(crate) const TAG_NULL: u8 = 0x00;
 const TAG_INT: u8 = 0x01;
 const TAG_DOUBLE: u8 = 0x02;
 const TAG_TEXT: u8 = 0x03;

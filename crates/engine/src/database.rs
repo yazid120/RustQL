@@ -193,6 +193,7 @@ mod tests {
             tree_meta: PageId(77),
             next_auto_inc: 12,
             next_row_id: 99,
+            indexes: Vec::new(),
         };
         let bytes = def.encode();
         assert_eq!(TableDef::decode(&bytes).unwrap(), def);
