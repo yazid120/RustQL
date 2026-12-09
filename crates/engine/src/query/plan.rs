@@ -280,8 +280,27 @@ fn class_of(ty: &DataType) -> Class {
     }
 }
 
-/// The class of a qualified column reference, if it names a column of a bound table.
-fn column_class(e: &Expr, tables: &[BoundTable]) -> Option<Class> {
+/// Type families within which a value converts exactly to any column type of the
+/// family (up to range), so an index lookup finds exactly what `=` matches.
+#[derive(PartialEq)]
+enum Family {
+    Integer,
+    Double,
+    Text,
+    Temporal,
+}
+
+fn family_of(ty: &DataType) -> Family {
+    match ty {
+        DataType::TinyInt | DataType::Boolean | DataType::Int | DataType::BigInt => Family::Integer,
+        DataType::Double => Family::Double,
+        DataType::Varchar(_) | DataType::Text => Family::Text,
+        DataType::Date | DataType::DateTime => Family::Temporal,
+    }
+}
+
+/// The type of a qualified column reference, if it names a column of a bound table.
+fn column_type<'a>(e: &Expr, tables: &'a [BoundTable]) -> Option<&'a DataType> {
     let Expr::Column {
         table: Some(label),
         name,
@@ -295,7 +314,22 @@ fn column_class(e: &Expr, tables: &[BoundTable]) -> Option<Class> {
         .columns
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case(name))?;
-    Some(class_of(&c.ty))
+    Some(&c.ty)
+}
+
+/// The class of a qualified column reference, if it names a column of a bound table.
+fn column_class(e: &Expr, tables: &[BoundTable]) -> Option<Class> {
+    column_type(e, tables).map(class_of)
+}
+
+/// Whether hash key `(l, r)` may drive an index lookup on `r`: both column types
+/// are known and of the same family, so the lookup never changes results (a mixed
+/// integer/DOUBLE key would miss integral values beyond 2^53 that `=` matches).
+fn lookup_key(l: &Expr, r: &Expr, tables: &[BoundTable]) -> bool {
+    match (column_type(l, tables), column_type(r, tables)) {
+        (Some(a), Some(b)) => family_of(a) == family_of(b),
+        _ => false,
+    }
 }
 
 /// The label of a qualified column reference.
@@ -377,10 +411,12 @@ fn access(t: &BoundTable, conds: Vec<Expr>) -> Plan {
 /// join's conjuncts each with its hash key, if any. An index nested-loop join when
 /// hash keys cover a leading prefix of an index of `t`, unless `t`'s own conjuncts
 /// already give it a single-row lookup; else 3a's choice over `t`'s access path: a
-/// hash join when there are hash keys, else a nested-loop join.
+/// hash join when there are hash keys, else a nested-loop join. Only keys whose two
+/// columns share a type family (`lookup_key`) can drive the lookup.
 fn join_plan(
     left: Plan,
     t: &BoundTable,
+    tables: &[BoundTable],
     pushed: Vec<Expr>,
     kind: JoinKind,
     classified: Vec<(Expr, Option<(Expr, Expr)>)>,
@@ -395,7 +431,10 @@ fn join_plan(
     );
     let rights: Vec<Option<&Expr>> = classified
         .iter()
-        .map(|(_, k)| k.as_ref().map(|(_, r)| r))
+        .map(|(_, k)| match k {
+            Some((l, r)) if lookup_key(l, r, tables) => Some(r),
+            _ => None,
+        })
         .collect();
     if let (false, Some(lookup)) = (single, join_lookup(t, &rights)) {
         // `lookup.keys` index `classified`, one per leading index column.
@@ -556,7 +595,7 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan
                 (c, k)
             })
             .collect();
-        let join = join_plan(plan, t, pushed, kind, classified);
+        let join = join_plan(plan, t, &tables, pushed, kind, classified);
         plan = filtered(join, above);
     }
     Ok(filtered(plan, top))
@@ -1272,6 +1311,28 @@ mod tests {
         assert_eq!(
             shape_with(&idx, "SELECT 1 FROM u JOIN o ON o.uid = u.id"),
             "INL[Index lookup on o using iu (o.uid = u.id)|](S[u])"
+        );
+    }
+
+    #[test]
+    fn inlj_only_on_same_type_family() {
+        let f = ["CREATE TABLE f (id INT PRIMARY KEY, x DOUBLE, INDEX ix (x))"];
+        // INT = DOUBLE: a lookup could miss integral values beyond 2^53 that `=`
+        // matches, so the join stays a hash join.
+        assert_eq!(
+            shape_with(&f, "SELECT 1 FROM f JOIN u ON u.id = f.x"),
+            "HJ[f.x=u.id](S[f],S[u])"
+        );
+        // DOUBLE = DOUBLE onto an indexed DOUBLE column.
+        assert_eq!(
+            shape_with(&f, "SELECT 1 FROM f JOIN f g ON g.x = f.x"),
+            "INL[Index lookup on g using ix (g.x = f.x)|](S[f])"
+        );
+        // A mixed key does not drive the lookup; with another key driving it, it
+        // becomes part of the join condition.
+        assert_eq!(
+            shape_with(&f, "SELECT 1 FROM f JOIN f g ON g.id = f.x AND g.x = f.x"),
+            "INL[Index lookup on g using ix (g.x = f.x)|(g.id = f.x)](S[f])"
         );
     }
 

@@ -615,8 +615,9 @@ EXPLAIN SELECT p.pid, t.id FROM p LEFT JOIN t ON t.a = p.a AND t.d >= '2024-01-0
     -> Filter: (t.d >= '2024-01-02')
         -> Index lookup on t using ia (t.a = p.a)
 
-# A DOUBLE left value probes the INT index only when it converts exactly: 2.5
-# finds nothing, 10.0 finds the 10s.
+# A DOUBLE key on an INT index is no lookup key (integral values beyond 2^53
+# could be missed), so the join stays a hash join: 2.5 finds nothing, 10.0 finds
+# the 10s.
 
 query rowsort
 SELECT p.pid, t.id FROM p JOIN t ON t.a = p.x
@@ -644,9 +645,44 @@ SELECT p.pid, t.id FROM p LEFT JOIN t ON t.a = p.x WHERE p.pid = 1
 query
 EXPLAIN SELECT p.pid, t.id FROM p JOIN t ON t.a = p.x
 ----
--> Nested loop inner join
+-> Inner hash join (p.x = t.a)
     -> Table scan on p
-    -> Index lookup on t using ia (t.a = p.x)
+    -> Hash
+        -> Table scan on t
+
+# A BIGINT left value probes the INT index; one outside the INT range finds
+# nothing, and the left join NULL-fills.
+
+statement ok
+CREATE TABLE bg (id INT PRIMARY KEY, v BIGINT)
+
+statement ok
+INSERT INTO bg VALUES (1, 10), (2, 5000000000), (3, NULL)
+
+query rowsort
+SELECT bg.id, t.id FROM bg LEFT JOIN t ON t.a = bg.v
+----
+1|1
+1|3
+1|6
+2|NULL
+3|NULL
+
+query rowsort
+SELECT bg.id, n.id FROM bg LEFT JOIN n ON n.a = bg.v
+----
+1|1
+1|3
+1|6
+2|NULL
+3|NULL
+
+query
+EXPLAIN SELECT bg.id, t.id FROM bg LEFT JOIN t ON t.a = bg.v
+----
+-> Nested loop left join
+    -> Table scan on bg
+    -> Index lookup on t using ia (t.a = bg.v)
 
 # When the right table's own conjuncts already give a single-row lookup, the join
 # keeps its hash method over that lookup.

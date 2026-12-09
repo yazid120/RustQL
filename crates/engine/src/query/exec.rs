@@ -1101,9 +1101,9 @@ mod tests {
         let (_g, p) = crate::test_util::tmp();
         let mut db = crate::database::Database::open(&p).unwrap();
         db.execute(
-            "CREATE TABLE u (id INT PRIMARY KEY, k DOUBLE); \
+            "CREATE TABLE u (id INT PRIMARY KEY, k BIGINT); \
              CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT, INDEX iu (uid)); \
-             INSERT INTO u VALUES (1, 1), (2, 2.5), (3, NULL), (4, 4), (5, 5); \
+             INSERT INTO u VALUES (1, 1), (2, 5000000000), (3, NULL), (4, 4), (5, 5); \
              INSERT INTO o VALUES (10, 1, 7), (11, 1, 2), (12, 4, 1), (13, NULL, 9), (14, 5, 8)",
         )
         .unwrap();
@@ -1124,8 +1124,8 @@ mod tests {
             ]
         );
         let n = Value::Null;
-        // 1 finds 10 (11 fails the right filter); 2.5 is no INT and 3 is NULL: no
-        // match; 4 finds 12, which fails the right filter; 5 finds 14, which fails
+        // 1 finds 10 (11 fails the right filter); 5000000000 is out of the INT range
+        // and 3 is NULL: no match; 4 finds 12, which fails the right filter; 5 finds 14, which fails
         // the join condition (14 = 5 * 3 - 1).
         assert_eq!(
             query(&mut db, sql),
