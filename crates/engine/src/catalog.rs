@@ -314,6 +314,14 @@ impl Catalog {
         Ok(())
     }
 
+    /// Test helper: stores raw entry bytes (e.g. a v1-encoded definition).
+    #[cfg(test)]
+    pub(crate) fn put_raw(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.tree
+            .insert(name.to_ascii_lowercase().as_bytes(), bytes)?;
+        Ok(())
+    }
+
     pub fn remove(&mut self, name: &str) -> Result<()> {
         self.tree.delete(name.to_ascii_lowercase().as_bytes())?;
         Ok(())

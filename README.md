@@ -119,6 +119,43 @@ rustql> EXPLAIN SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS spent FROM u 
 8 rows in set (0.00 sec)
 ```
 
-Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, subqueries, `UNION`, and functions other than the five aggregates. There are no indexes beyond the primary key yet, so every plan is a table scan; secondary indexes come in Milestone 3b.
+Secondary indexes: `CREATE [UNIQUE] INDEX name ON t (col, ...)`, `DROP INDEX name ON t`, `SHOW INDEX FROM t`, and inline `INDEX`/`KEY`/`UNIQUE` clauses in `CREATE TABLE`. Indexes are maintained by `INSERT`/`UPDATE`/`DELETE`, a `UNIQUE` index rejects duplicates with `ERROR 1062` (NULLs never conflict), and the planner uses them (and the primary key) for equality lookups, range scans and nested-loop joins; results never depend on which indexes exist.
+
+```
+rustql> CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(30), age INT);
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> INSERT INTO users VALUES (1, 'a@x.com', 30), (2, 'b@x.com', 25), (3, 'c@x.com', 41);
+Query OK, 3 rows affected (0.01 sec)
+
+rustql> CREATE INDEX idx_age ON users (age);
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> CREATE UNIQUE INDEX uq_email ON users (email);
+Query OK, 0 rows affected (0.01 sec)
+
+rustql> SHOW INDEX FROM users;
++-------+------------+----------+--------------+-------------+------+------------+
+| Table | Non_unique | Key_name | Seq_in_index | Column_name | Null | Index_type |
++-------+------------+----------+--------------+-------------+------+------------+
+| users |          0 | PRIMARY  |            1 | id          |      | BTREE      |
+| users |          1 | idx_age  |            1 | age         | YES  | BTREE      |
+| users |          0 | uq_email |            1 | email       | YES  | BTREE      |
++-------+------------+----------+--------------+-------------+------+------------+
+3 rows in set (0.00 sec)
+
+rustql> EXPLAIN SELECT * FROM users WHERE age = 25;
++---------------------------------------------------------+
+| EXPLAIN                                                 |
++---------------------------------------------------------+
+| -> Index lookup on users using idx_age (users.age = 25) |
++---------------------------------------------------------+
+1 row in set (0.00 sec)
+
+rustql> INSERT INTO users VALUES (4, 'a@x.com', 50);
+ERROR 1062: Duplicate entry 'a@x.com' for key 'uq_email'
+```
+
+Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, subqueries, `UNION`, and functions other than the five aggregates. Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, `ALTER TABLE` (so no `ADD INDEX`), and index-driven `UPDATE`/`DELETE` (they scan the table, though they do maintain indexes).
 
 Note for Windows: on a machine with Smart App Control enabled the `rustql` binary is blocked like the test executables; run it under Linux or WSL.

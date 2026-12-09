@@ -9,6 +9,8 @@ pub mod encoding;
 pub mod error;
 pub mod eval;
 mod index;
+#[cfg(test)]
+mod index_tests;
 mod query;
 #[cfg(test)]
 mod test_util;
