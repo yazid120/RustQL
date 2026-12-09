@@ -573,10 +573,13 @@ mod tests {
         db.execute("CREATE TABLE t (a INT UNIQUE, b INT, KEY (a), INDEX (a))")
             .unwrap();
         assert_eq!(index_names(&db, "t"), ["a", "a_2", "a_3"]);
-        // Names compare case-insensitively; the column's spelling is kept.
+        // Names compare case-insensitively; the definition's spelling is kept.
         db.execute("CREATE TABLE u (B INT, INDEX (b), KEY (B))")
             .unwrap();
-        assert_eq!(index_names(&db, "u"), ["b", "b_2"]);
+        assert_eq!(index_names(&db, "u"), ["B", "B_2"]);
+        db.execute("CREATE TABLE x (`primary` INT, KEY (`primary`))")
+            .unwrap();
+        assert_eq!(index_names(&db, "x"), ["primary_2"]);
         crate::index::check_indexes(&db, "t").unwrap();
     }
 

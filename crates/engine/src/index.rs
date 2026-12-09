@@ -224,9 +224,17 @@ pub(crate) fn validate_index(
     let resolved = match name {
         Some(n) => n.to_string(),
         None => {
-            // Named after the first column, as written in the clause.
-            let base = cols.first().cloned().unwrap_or_default();
-            let taken = |n: &str| def.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(n));
+            // Named after the first column, as spelled in the table definition;
+            // PRIMARY counts as taken.
+            let base = positions
+                .first()
+                .and_then(|&i| def.columns.get(i))
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+            let taken = |n: &str| {
+                n.eq_ignore_ascii_case("PRIMARY")
+                    || def.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(n))
+            };
             let mut candidate = base.clone();
             let mut k = 2;
             while taken(&candidate) {

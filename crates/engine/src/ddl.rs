@@ -22,7 +22,8 @@ pub(crate) const MAX_KEY: u64 = 1024;
 const MAX_COLUMNS: usize = 4096;
 /// Longest table or column name, in characters.
 const MAX_IDENTIFIER: usize = 64;
-/// The B+tree's limit on key length plus value length (a catalog entry).
+/// The B+tree's limit on key length plus value length (a catalog entry);
+/// mirrors `MAX_ENTRY` in rustql_storage btree/node.rs.
 const MAX_CATALOG_ENTRY: usize = 4000;
 
 fn invalid_default(column: &str) -> Error {
