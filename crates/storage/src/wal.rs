@@ -440,18 +440,33 @@ impl Wal {
             return Err(Error::Corrupt(format!("cannot truncate log to lsn {lsn}")));
         }
         let off = HEADER_LEN + (lsn - g.base_lsn);
-        g.truncate_at(off)
+        if off > g.file_end {
+            // The cut lies inside the unflushed buffer: the file is untouched.
+            let keep = (off - g.file_end) as usize;
+            g.buf.truncate(keep);
+            Ok(())
+        } else {
+            g.truncate_at(off)
+        }
     }
 
     /// Empties the log, keeping LSNs monotonic: the new `base_lsn` is the old
     /// end LSN.
     pub fn reset(&self) -> Result<()> {
         let mut g = self.lock();
-        g.base_lsn = g.lsn_at(g.end_offset());
+        let old_base = g.base_lsn;
+        let new_base = g.lsn_at(g.end_offset());
+        g.base_lsn = new_base;
+        let io = (|| {
+            g.write_header()?;
+            g.file.set_len(HEADER_LEN)?;
+            g.file.sync()
+        })();
+        if let Err(e) = io {
+            g.base_lsn = old_base; // buffer and offsets untouched
+            return Err(e);
+        }
         g.buf.clear();
-        g.write_header()?;
-        g.file.set_len(HEADER_LEN)?;
-        g.file.sync()?;
         g.file_end = HEADER_LEN;
         g.durable_end = HEADER_LEN;
         Ok(())
@@ -639,6 +654,23 @@ mod tests {
             let got: Vec<Record> = wal.scan().unwrap().into_iter().map(|x| x.1).collect();
             assert_eq!(got, vec![a, c]);
         }
+    }
+
+    #[test]
+    fn truncate_inside_unflushed_buffer() {
+        let disk = SimDisk::new(3);
+        let wal = new_wal(&disk);
+        let a = Record::Begin { txn: 1 };
+        let b = Record::Begin { txn: 2 };
+        let c = Record::MtrEnd;
+        let l = wal.append(&[a.clone(), b]).unwrap();
+        wal.truncate_to(l[1]).unwrap();
+        assert_eq!(wal.end_lsn(), l[1]);
+        let l2 = wal.append(std::slice::from_ref(&c)).unwrap();
+        assert_eq!(l2[0], l[1]);
+        wal.flush_to(wal.end_lsn()).unwrap();
+        let got: Vec<Record> = wal.scan().unwrap().into_iter().map(|x| x.1).collect();
+        assert_eq!(got, vec![a, c]);
     }
 
     #[test]
