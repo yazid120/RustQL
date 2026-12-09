@@ -699,3 +699,9 @@ EXPLAIN SELECT p.pid, t.id FROM p JOIN t ON t.a = p.a WHERE t.id = 3
     -> Table scan on p
     -> Hash
         -> Single-row index lookup on t using PRIMARY (t.id = 3)
+
+# An inverted range finds nothing.
+
+query
+SELECT id FROM t WHERE a > 5 AND a < 3
+----

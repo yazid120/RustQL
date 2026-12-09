@@ -1,17 +1,15 @@
 //! DDL statements: CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE.
 
-use std::ops::Bound;
-
 use rustql_sql::{CreateIndex, CreateTable, DataType, Expr, Literal, UnaryOp};
 use rustql_storage::{BTree, PageId};
 
 use crate::catalog::{Column, IndexDef, TableDef};
 use crate::database::{Database, QueryResult};
 use crate::dml::row_too_large;
-use crate::encoding::{decode_row, encode_key};
+use crate::encoding::decode_row;
 use crate::error::{Error, Result};
 use crate::index::{
-    entry_key, has_null, index_values, prefix_successor, unique_violation, validate_index,
+    entry_key, has_null, index_values, open_tree, unique_conflict, unique_violation, validate_index,
 };
 use crate::types::{coerce, type_name};
 use crate::value::Value;
@@ -248,8 +246,7 @@ impl Database {
         };
         // Validate every index clause, in source order, before any tree exists.
         for clause in &ct.indexes {
-            let (name, columns) =
-                validate_index(&def, clause.name.as_deref(), clause.unique, &clause.columns)?;
+            let (name, columns) = validate_index(&def, clause.name.as_deref(), &clause.columns)?;
             def.indexes.push(IndexDef {
                 name,
                 unique: clause.unique,
@@ -293,7 +290,7 @@ impl Database {
 
     pub(crate) fn create_index(&mut self, ci: &CreateIndex) -> Result<QueryResult> {
         let mut def = self.lookup(&ci.table)?;
-        let (name, columns) = validate_index(&def, Some(&ci.name), ci.unique, &ci.columns)?;
+        let (name, columns) = validate_index(&def, Some(&ci.name), &ci.columns)?;
         let mut idx = IndexDef {
             name,
             unique: ci.unique,
@@ -327,22 +324,9 @@ impl Database {
             let (ck, bytes) = entry?;
             let row = decode_row(&bytes, &types)?;
             let values = index_values(idx, &row);
-            if idx.unique && !has_null(&values) {
-                let p = encode_key(&values);
-                let end = match prefix_successor(&p) {
-                    Some(s) => Bound::Excluded(s),
-                    None => Bound::Unbounded,
-                };
-                if let Some(hit) = tree
-                    .range(
-                        Bound::Included(p.as_slice()),
-                        end.as_ref().map(Vec::as_slice),
-                    )?
-                    .next()
-                {
-                    hit?;
-                    return Err(unique_violation(idx, &row));
-                }
+            if idx.unique && !has_null(&values) && unique_conflict(self, idx, &values, &|_| false)?
+            {
+                return Err(unique_violation(idx, &row));
             }
             tree.insert(&entry_key(idx, &row, &ck), &ck)?;
         }
@@ -362,7 +346,7 @@ impl Database {
             ));
         };
         let idx = def.indexes.remove(pos);
-        let tree = BTree::open(std::sync::Arc::clone(&self.pool), idx.tree_meta)?;
+        let tree = open_tree(self, &idx)?;
         // Catalog first, like DROP TABLE: a crash in between leaks pages
         // instead of leaving them with two owners.
         self.catalog.put(&def)?;
@@ -422,7 +406,7 @@ impl Database {
             let Some(def) = self.catalog.get(name)? else {
                 continue;
             };
-            let tree = BTree::open(std::sync::Arc::clone(&self.pool), def.tree_meta)?;
+            let tree = self.tree(&def)?;
             // `destroy` writes free-list links to disk at once, so the catalog
             // entry is removed and flushed first: a crash in between then leaks
             // the table's pages instead of leaving them with two owners.
@@ -430,7 +414,7 @@ impl Database {
             self.pool.flush_all()?;
             tree.destroy()?;
             for idx in &def.indexes {
-                BTree::open(std::sync::Arc::clone(&self.pool), idx.tree_meta)?.destroy()?;
+                open_tree(self, idx)?.destroy()?;
             }
         }
         Ok(QueryResult::Affected { rows: 0 })

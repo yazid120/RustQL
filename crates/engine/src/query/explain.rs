@@ -460,7 +460,7 @@ mod tests {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();
         db.execute(
-            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10), d DATE,              x DOUBLE, INDEX ia (a), UNIQUE INDEX ub (b), INDEX iad (a, d), INDEX ix (x))",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10), d DATE, x DOUBLE, INDEX ia (a), UNIQUE INDEX ub (b), INDEX iad (a, d), INDEX ix (x))",
         )
         .unwrap();
         let one = |sql: &str| {

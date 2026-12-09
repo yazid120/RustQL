@@ -167,7 +167,6 @@ const ROW_ID_KEY_SIZE: u64 = 7;
 pub(crate) fn validate_index(
     def: &TableDef,
     name: Option<&str>,
-    _unique: bool,
     cols: &[String],
 ) -> Result<(String, Vec<usize>)> {
     if let Some(n) = name {
@@ -332,7 +331,7 @@ pub(crate) fn check_indexes(db: &Database, table: &str) -> Result<()> {
         rows.push((ck, decode_row(&bytes, &types)?));
     }
     for idx in &def.indexes {
-        let itree = BTree::open(std::sync::Arc::clone(&db.pool), idx.tree_meta)?;
+        let itree = open_tree(db, idx)?;
         let mut entries = Vec::new();
         for entry in itree.iter()? {
             entries.push(entry?);
