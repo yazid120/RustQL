@@ -149,14 +149,48 @@ fn same_results_with_and_without_indexes() {
     compare(&mut db);
     check_indexes(&db, "t_idx").unwrap();
 
-    // The index table really uses its indexes for some of these queries.
-    assert!(explain(&mut db, "SELECT * FROM t_idx WHERE a = 5").contains("using ia"));
+    // Representative queries really run through an index on t_idx.
+    for (sql, expect) in [
+        (
+            "SELECT * FROM t_idx WHERE a = 5",
+            "Index lookup on t_idx using ia",
+        ),
+        (
+            "SELECT * FROM t_idx WHERE a BETWEEN -5 AND 5",
+            "Index range scan on t_idx using ia",
+        ),
+        (
+            "SELECT * FROM t_idx WHERE a = 3 AND d >= '2024-02-01'",
+            "Index range scan on t_idx using iad",
+        ),
+        (
+            "SELECT * FROM t_idx WHERE b = 'b17'",
+            "Single-row index lookup on t_idx using ub",
+        ),
+        (
+            "SELECT * FROM t_idx WHERE id = 42",
+            "Single-row index lookup on t_idx using PRIMARY",
+        ),
+        (
+            "SELECT * FROM t_idx WHERE id > 250",
+            "Index range scan on t_idx using PRIMARY",
+        ),
+        (
+            "SELECT t.id, g.a FROM g JOIN t_idx t ON g.a = t.a",
+            "Index lookup on t using ia",
+        ),
+    ] {
+        let plan = explain(&mut db, sql);
+        assert!(plan.contains(expect), "{sql}\n{plan}");
+    }
+    let join = explain(&mut db, "SELECT t.id, g.a FROM g JOIN t_idx t ON g.a = t.a");
+    assert!(join.contains("Nested loop"), "{join}");
 
     // A batch of random modifications applied identically to both tables.
     let mut next_id = 301;
     let mut counter = 0;
     for _ in 0..120 {
-        let sql = match rng.next(7) {
+        let sql = match rng.next(8) {
             0 => format!(
                 "UPDATE {{t}} SET a = {} WHERE id = {}",
                 rng.next(41) as i64 - 20,
@@ -181,6 +215,7 @@ fn same_results_with_and_without_indexes() {
                 -20 + rng.next(10) as i64,
                 rng.next(10)
             ),
+            6 => format!("UPDATE {{t}} SET b = NULL WHERE id = {}", 1 + rng.next(320)),
             _ => {
                 next_id += 1;
                 format!("INSERT INTO {{t}} VALUES {}", insert_row(&mut rng, next_id))
