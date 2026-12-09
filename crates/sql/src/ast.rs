@@ -130,6 +130,25 @@ pub struct CreateTable {
     /// Columns of each table-level `PRIMARY KEY (...)` clause, in order.
     /// More than one clause is kept so the engine can reject it (1068).
     pub primary_keys: Vec<Vec<String>>,
+    /// Index clauses in source order; a column-level `UNIQUE` is recorded as
+    /// an unnamed unique clause on that column when its definition is parsed.
+    pub indexes: Vec<IndexClause>,
+}
+
+/// An index declared inside `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexClause {
+    pub name: Option<String>,
+    pub unique: bool,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndex {
+    pub name: String,
+    pub table: String,
+    pub unique: bool,
+    pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,4 +242,7 @@ pub enum Statement {
     Delete(Delete),
     ShowTables,
     Describe(String),
+    CreateIndex(CreateIndex),
+    DropIndex { name: String, table: String },
+    ShowIndex(String),
 }

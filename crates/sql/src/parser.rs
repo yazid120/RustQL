@@ -6,12 +6,12 @@ use crate::lexer::{Tok, Token, tokenize};
 
 /// Words that cannot be used as unquoted identifiers or implicit aliases.
 /// `OFFSET` and `FULL` are not reserved, as in MySQL.
-const RESERVED: [&str; 48] = [
+const RESERVED: [&str; 50] = [
     "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
     "DROP", "TABLE", "AND", "OR", "NOT", "NULL", "IS", "LIKE", "IN", "BETWEEN", "AS", "PRIMARY",
     "KEY", "DEFAULT", "TRUE", "FALSE", "DIV", "MOD", "SHOW", "DESC", "DESCRIBE", "JOIN", "INNER",
     "LEFT", "RIGHT", "OUTER", "CROSS", "NATURAL", "ON", "USING", "GROUP", "BY", "HAVING", "ORDER",
-    "ASC", "LIMIT", "DISTINCT", "EXPLAIN",
+    "ASC", "LIMIT", "DISTINCT", "EXPLAIN", "INDEX", "UNIQUE",
 ];
 
 /// Maximum nesting of parentheses / prefix operators, to bound recursion.
@@ -212,12 +212,11 @@ impl Parser<'_> {
         } else if self.accept_kw("DELETE") {
             self.delete().map(Statement::Delete)
         } else if self.accept_kw("CREATE") {
-            self.create_table().map(Statement::CreateTable)
+            self.create()
         } else if self.accept_kw("DROP") {
-            self.drop_table()
+            self.drop()
         } else if self.accept_kw("SHOW") {
-            self.expect_kw("TABLES")?;
-            Ok(Statement::ShowTables)
+            self.show()
         } else if self.accept_kw("DESCRIBE") || self.accept_kw("DESC") {
             self.ident().map(Statement::Describe)
         } else {
@@ -471,6 +470,55 @@ impl Parser<'_> {
         Ok(Delete { table, selection })
     }
 
+    fn show(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("TABLES") {
+            return Ok(Statement::ShowTables);
+        }
+        if self.accept_kw("INDEX") || self.accept_kw("INDEXES") || self.accept_kw("KEYS") {
+            if !self.accept_kw("FROM") {
+                self.expect_kw("IN")?;
+            }
+            return self.ident().map(Statement::ShowIndex);
+        }
+        Err(self.err())
+    }
+
+    fn create(&mut self) -> Result<Statement, ParseError> {
+        let unique = self.accept_kw("UNIQUE");
+        if unique || self.is_kw("INDEX") {
+            self.expect_kw("INDEX")?;
+            let name = self.ident()?;
+            self.expect_kw("ON")?;
+            let table = self.ident()?;
+            let columns = self.paren_ident_list()?;
+            return Ok(Statement::CreateIndex(CreateIndex {
+                name,
+                table,
+                unique,
+                columns,
+            }));
+        }
+        self.create_table().map(Statement::CreateTable)
+    }
+
+    fn drop(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("INDEX") {
+            let name = self.ident()?;
+            self.expect_kw("ON")?;
+            let table = self.ident()?;
+            return Ok(Statement::DropIndex { name, table });
+        }
+        self.drop_table()
+    }
+
+    /// `( ident, ... )` with at least one name.
+    fn paren_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect_punct("(")?;
+        let cols = self.ident_list()?;
+        self.expect_punct(")")?;
+        Ok(cols)
+    }
+
     fn drop_table(&mut self) -> Result<Statement, ParseError> {
         self.expect_kw("TABLE")?;
         let if_exists = if self.accept_kw("IF") {
@@ -499,14 +547,29 @@ impl Parser<'_> {
         self.expect_punct("(")?;
         let mut columns = Vec::new();
         let mut primary_keys = Vec::new();
+        let mut indexes = Vec::new();
         loop {
             if self.accept_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
-                self.expect_punct("(")?;
-                primary_keys.push(self.ident_list()?);
-                self.expect_punct(")")?;
+                primary_keys.push(self.paren_ident_list()?);
+            } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") || self.is_kw("KEY") {
+                let unique = self.accept_kw("UNIQUE");
+                if !self.accept_kw("INDEX") {
+                    self.accept_kw("KEY");
+                }
+                let name = if self.is_punct("(") {
+                    None
+                } else {
+                    Some(self.ident()?)
+                };
+                let columns = self.paren_ident_list()?;
+                indexes.push(IndexClause {
+                    name,
+                    unique,
+                    columns,
+                });
             } else {
-                columns.push(self.column_def()?);
+                columns.push(self.column_def(&mut indexes)?);
             }
             if !self.accept_punct(",") {
                 break;
@@ -518,10 +581,11 @@ impl Parser<'_> {
             if_not_exists,
             columns,
             primary_keys,
+            indexes,
         })
     }
 
-    fn column_def(&mut self) -> Result<ColumnDef, ParseError> {
+    fn column_def(&mut self, indexes: &mut Vec<IndexClause>) -> Result<ColumnDef, ParseError> {
         let name = self.ident()?;
         let ty = self.data_type()?;
         let mut def = ColumnDef {
@@ -546,6 +610,13 @@ impl Parser<'_> {
             } else if self.accept_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 def.primary_key = true;
+            } else if self.accept_kw("UNIQUE") {
+                self.accept_kw("KEY");
+                indexes.push(IndexClause {
+                    name: None,
+                    unique: true,
+                    columns: vec![def.name.clone()],
+                });
             } else {
                 return Ok(def);
             }
@@ -1278,6 +1349,7 @@ mod tests {
                 def("ok", DataType::Boolean),
             ],
             primary_keys: vec![vec!["id".into()]],
+            indexes: vec![],
         });
         assert_eq!(got, vec![expected]);
     }
@@ -1309,6 +1381,87 @@ mod tests {
                 vec!["b".to_string(), "a".to_string()]
             ]
         );
+    }
+
+    fn idx(name: Option<&str>, unique: bool, cols: &[&str]) -> IndexClause {
+        IndexClause {
+            name: name.map(String::from),
+            unique,
+            columns: cols.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn create_index_forms() {
+        let got = parse("CREATE UNIQUE INDEX ux ON t (a, b); CREATE INDEX i ON t (a)").unwrap();
+        assert_eq!(
+            got,
+            vec![
+                Statement::CreateIndex(CreateIndex {
+                    name: "ux".into(),
+                    table: "t".into(),
+                    unique: true,
+                    columns: vec!["a".into(), "b".into()],
+                }),
+                Statement::CreateIndex(CreateIndex {
+                    name: "i".into(),
+                    table: "t".into(),
+                    unique: false,
+                    columns: vec!["a".into()],
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn drop_index() {
+        assert_eq!(
+            parse("DROP INDEX i ON t").unwrap(),
+            vec![Statement::DropIndex {
+                name: "i".into(),
+                table: "t".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn show_index_forms() {
+        for sql in ["SHOW INDEX FROM t", "SHOW KEYS IN t", "SHOW INDEXES FROM t"] {
+            assert_eq!(parse(sql).unwrap(), vec![Statement::ShowIndex("t".into())]);
+        }
+        assert!(parse("SHOW INDEX t").is_err());
+    }
+
+    #[test]
+    fn create_table_index_clauses_in_source_order() {
+        let got =
+            parse("CREATE TABLE t (a INT UNIQUE, b INT, INDEX ib (b), UNIQUE KEY (a, b), KEY (b))")
+                .unwrap();
+        let Statement::CreateTable(ct) = &got[0] else {
+            panic!()
+        };
+        assert_eq!(
+            ct.indexes,
+            vec![
+                idx(None, true, &["a"]),
+                idx(Some("ib"), false, &["b"]),
+                idx(None, true, &["a", "b"]),
+                idx(None, false, &["b"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn index_errors() {
+        assert!(parse("CREATE INDEX ON t (a)").is_err());
+        assert!(parse("CREATE INDEX i ON t ()").is_err());
+        assert!(parse("CREATE INDEX i t (a)").is_err());
+    }
+
+    #[test]
+    fn index_is_reserved() {
+        assert!(parse("CREATE TABLE t (index INT)").is_err());
+        assert!(parse("CREATE TABLE t (`index` INT)").is_ok());
     }
 
     #[test]

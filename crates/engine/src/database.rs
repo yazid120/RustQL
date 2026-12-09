@@ -7,7 +7,7 @@ use rustql_sql::{Statement, parse};
 use rustql_storage::{BufferPool, DiskManager};
 
 use crate::catalog::Catalog;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::value::Value;
 
 /// Buffer pool size in frames.
@@ -102,6 +102,10 @@ impl Database {
 
     fn run(&mut self, stmt: &Statement) -> Result<QueryResult> {
         match stmt {
+            Statement::CreateTable(ct) if !ct.indexes.is_empty() => Err(indexes_unsupported()),
+            Statement::CreateIndex(_) | Statement::DropIndex { .. } | Statement::ShowIndex(_) => {
+                Err(indexes_unsupported())
+            }
             Statement::CreateTable(ct) => self.create_table(ct),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
             Statement::ShowTables => self.show_tables(),
@@ -130,6 +134,11 @@ impl Database {
     }
 }
 
+/// Temporary until indexes are wired into the engine.
+fn indexes_unsupported() -> Error {
+    Error::sql(1235, "This version of RustQL doesn't yet support 'indexes'")
+}
+
 /// True for statements that can change the file.
 fn is_write(stmt: &Statement) -> bool {
     !matches!(
@@ -138,6 +147,7 @@ fn is_write(stmt: &Statement) -> bool {
             | Statement::Explain(_)
             | Statement::ShowTables
             | Statement::Describe(_)
+            | Statement::ShowIndex(_)
     )
 }
 
