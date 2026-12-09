@@ -4,6 +4,7 @@ pub mod disk;
 pub mod error;
 pub mod io;
 pub mod page;
+pub mod wal;
 
 mod btree;
 
