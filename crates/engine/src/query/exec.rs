@@ -6,15 +6,16 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 
 use rustql_sql::{DataType, Expr, JoinKind};
-use rustql_storage::RangeIter;
+use rustql_storage::{BTree, RangeIter};
 
 use crate::database::Database;
 use crate::encoding::decode_row;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::eval::{Scope, eval, is_true};
+use crate::index::{key_range, open_tree};
 use crate::query::aggregate::AggState;
 use crate::query::keys::{hash_key, sort_cmp};
-use crate::query::plan::Plan;
+use crate::query::plan::{IndexChoice, Plan};
 use crate::value::Value;
 
 pub(crate) type Row = Vec<Value>;
@@ -33,6 +34,39 @@ pub(crate) fn build(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
             iter: db.tree(table)?.iter()?,
             types: table.columns.iter().map(|c| c.ty.clone()).collect(),
         }),
+        Plan::IndexScan {
+            table,
+            index,
+            eq,
+            lower,
+            upper,
+            ..
+        } => {
+            let values: Vec<Value> = eq.iter().map(|(_, v)| v.clone()).collect();
+            let range = key_range(
+                &values,
+                lower.as_ref().map(|b| (&b.value, b.inclusive)),
+                upper.as_ref().map(|b| (&b.value, b.inclusive)),
+            );
+            let table_tree = db.tree(table)?;
+            let (tree, fetch) = match index {
+                IndexChoice::Primary => (table_tree, None),
+                IndexChoice::Secondary(i) => {
+                    let idx = table.indexes.get(*i).ok_or_else(|| {
+                        Error::sql(1105, "Unknown error: index scan on a missing index")
+                    })?;
+                    (open_tree(db, idx)?, Some(table_tree))
+                }
+            };
+            Box::new(IndexScan {
+                iter: tree.range(
+                    range.lower.as_ref().map(Vec::as_slice),
+                    range.upper.as_ref().map(Vec::as_slice),
+                )?,
+                fetch,
+                types: table.columns.iter().map(|c| c.ty.clone()).collect(),
+            })
+        }
         Plan::Filter { input, cond } => Box::new(Filter {
             input: build(input, db)?,
             cond: cond.clone(),
@@ -169,6 +203,31 @@ impl Operator for TableScan {
                 Ok(Some(decode_row(&bytes, &self.types)?))
             }
         }
+    }
+}
+
+/// The rows of a key range, in key order, decoded as they are pulled. Over the
+/// table tree (`fetch` is `None`) entries are rows; over a secondary index each
+/// entry's value is a clustered key whose row is fetched from `fetch`.
+struct IndexScan {
+    iter: RangeIter,
+    fetch: Option<BTree>,
+    types: Vec<DataType>,
+}
+
+impl Operator for IndexScan {
+    fn next(&mut self) -> Result<Option<Row>> {
+        let Some(entry) = self.iter.next() else {
+            return Ok(None);
+        };
+        let (_, value) = entry?;
+        let bytes = match &self.fetch {
+            None => value,
+            Some(table) => table
+                .get(&value)?
+                .ok_or_else(|| Error::sql(1105, "Unknown error: index entry without row"))?,
+        };
+        Ok(Some(decode_row(&bytes, &self.types)?))
     }
 }
 

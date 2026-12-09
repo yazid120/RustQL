@@ -1,0 +1,440 @@
+# Index access paths: primary-key and secondary-index lookups and range scans.
+# Every query gives the same rows as on `n`, an unindexed copy of `t` (compared
+# with rowsort, since an index scan returns rows in index order), and EXPLAIN
+# shows the chosen path.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, a INT, name VARCHAR(10), d DATE, INDEX ia (a), UNIQUE INDEX un (name), INDEX iad (a, d))
+
+statement ok
+CREATE TABLE n (id INT, a INT, name VARCHAR(10), d DATE)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a', '2024-01-01'), (2, 20, 'ab', '2024-01-02'), (3, 10, 'az', '2024-01-03'), (4, NULL, 'b', '2024-01-01'), (5, 30, NULL, '2024-02-01'), (6, 10, NULL, NULL), (7, -5, 'c', '2023-12-31')
+
+statement ok
+INSERT INTO n VALUES (1, 10, 'a', '2024-01-01'), (2, 20, 'ab', '2024-01-02'), (3, 10, 'az', '2024-01-03'), (4, NULL, 'b', '2024-01-01'), (5, 30, NULL, '2024-02-01'), (6, 10, NULL, NULL), (7, -5, 'c', '2023-12-31')
+
+# Single-row primary-key lookup.
+
+query
+SELECT id, a FROM t WHERE id = 3
+----
+3|10
+
+query
+SELECT id, a FROM n WHERE id = 3
+----
+3|10
+
+query
+EXPLAIN SELECT id, a FROM t WHERE id = 3
+----
+-> Single-row index lookup on t using PRIMARY (t.id = 3)
+
+# A missing key finds nothing.
+
+query
+SELECT id FROM t WHERE id = 99
+----
+
+query
+SELECT id FROM t WHERE a = 99
+----
+
+# 2.5 is not an INT: no index, and no row matches.
+
+query
+SELECT id FROM t WHERE id = 2.5
+----
+
+query
+EXPLAIN SELECT id FROM t WHERE id = 2.5
+----
+-> Filter: (t.id = 2.5)
+    -> Table scan on t
+
+# Single-row lookup on a UNIQUE index: 'a' finds only 'a', not 'ab' or 'az'.
+
+query
+SELECT id, name FROM t WHERE name = 'a'
+----
+1|a
+
+query
+SELECT id, name FROM n WHERE name = 'a'
+----
+1|a
+
+query
+EXPLAIN SELECT id FROM t WHERE name = 'a'
+----
+-> Single-row index lookup on t using un (t.name = 'a')
+
+# IS NULL on a UNIQUE index is a lookup that may find several rows.
+
+query rowsort
+SELECT id FROM t WHERE name IS NULL
+----
+5
+6
+
+query rowsort
+SELECT id FROM n WHERE name IS NULL
+----
+5
+6
+
+query
+EXPLAIN SELECT id FROM t WHERE name IS NULL
+----
+-> Index lookup on t using un (t.name = NULL)
+
+# Non-unique lookup; `ia` and `iad` tie on one equality, creation order picks `ia`.
+
+query rowsort
+SELECT id FROM t WHERE a = 10
+----
+1
+3
+6
+
+query rowsort
+SELECT id FROM n WHERE a = 10
+----
+1
+3
+6
+
+query
+EXPLAIN SELECT id FROM t WHERE a = 10
+----
+-> Index lookup on t using ia (t.a = 10)
+
+# 10.0 converts exactly to INT.
+
+query
+EXPLAIN SELECT id FROM t WHERE a = 10.0
+----
+-> Index lookup on t using ia (t.a = 10)
+
+# The longest equality prefix wins.
+
+query
+SELECT id FROM t WHERE d = '2024-01-03' AND a = 10
+----
+3
+
+query
+SELECT id FROM n WHERE d = '2024-01-03' AND a = 10
+----
+3
+
+query
+EXPLAIN SELECT id FROM t WHERE d = '2024-01-03' AND a = 10
+----
+-> Index lookup on t using iad (t.a = 10, t.d = '2024-01-03')
+
+# Text range: 'a' <= name < 'b' holds 'a', 'ab' and 'az' but not 'b'.
+
+query
+SELECT name FROM t WHERE name >= 'a' AND name < 'b'
+----
+a
+ab
+az
+
+query rowsort
+SELECT name FROM n WHERE name >= 'a' AND name < 'b'
+----
+a
+ab
+az
+
+query
+EXPLAIN SELECT name FROM t WHERE name >= 'a' AND name < 'b'
+----
+-> Index range scan on t using un over ('a' <= t.name < 'b')
+
+# Primary-key range; other conjuncts stay a filter.
+
+query
+SELECT id FROM t WHERE id > 5
+----
+6
+7
+
+query
+EXPLAIN SELECT id FROM t WHERE id > 5
+----
+-> Index range scan on t using PRIMARY over (5 < t.id)
+
+query
+SELECT id FROM t WHERE a > 1 AND id > 3
+----
+5
+6
+
+query rowsort
+SELECT id FROM n WHERE a > 1 AND id > 3
+----
+5
+6
+
+query
+EXPLAIN SELECT id FROM t WHERE a > 1 AND id > 3
+----
+-> Filter: (t.a > 1)
+    -> Index range scan on t using PRIMARY over (3 < t.id)
+
+# BETWEEN; rows come in index order.
+
+query
+SELECT id, a FROM t WHERE a BETWEEN 10 AND 20
+----
+1|10
+3|10
+6|10
+2|20
+
+query rowsort
+SELECT id, a FROM n WHERE a BETWEEN 10 AND 20
+----
+1|10
+3|10
+6|10
+2|20
+
+query
+EXPLAIN SELECT id FROM t WHERE a BETWEEN 10 AND 20
+----
+-> Index range scan on t using ia over (10 <= t.a <= 20)
+
+# NULL never satisfies a range: row 4 (a NULL) is not in `a < 15`.
+
+query
+SELECT id FROM t WHERE a < 15
+----
+7
+1
+3
+6
+
+query rowsort
+SELECT id FROM n WHERE a < 15
+----
+1
+3
+6
+7
+
+query
+EXPLAIN SELECT id FROM t WHERE a < 15
+----
+-> Index range scan on t using ia over (t.a < 15)
+
+# Negative literals drive an index.
+
+query
+SELECT id FROM t WHERE a > -10 AND a < 0
+----
+7
+
+query
+EXPLAIN SELECT id FROM t WHERE a > -10 AND a < 0
+----
+-> Index range scan on t using ia over (-10 < t.a < 0)
+
+# A constant that does not convert exactly stays a filter.
+
+query rowsort
+SELECT id FROM t WHERE a > 2.5
+----
+1
+2
+3
+5
+6
+
+query rowsort
+SELECT id FROM n WHERE a > 2.5
+----
+1
+2
+3
+5
+6
+
+query
+EXPLAIN SELECT id FROM t WHERE a > 2.5
+----
+-> Filter: (t.a > 2.5)
+    -> Table scan on t
+
+# Non-literal constants stay a filter.
+
+query
+EXPLAIN SELECT id FROM t WHERE a = 5 + 5
+----
+-> Filter: (t.a = (5 + 5))
+    -> Table scan on t
+
+# Equality prefix plus a range on a composite primary key.
+
+statement ok
+CREATE TABLE e (g INT, k INT, v VARCHAR(5), PRIMARY KEY (g, k))
+
+statement ok
+INSERT INTO e VALUES (2, 1, 'w'), (1, 3, 'z'), (1, 1, 'x'), (1, 2, 'y')
+
+query
+SELECT v FROM e WHERE g = 1 AND k >= 2
+----
+y
+z
+
+query
+EXPLAIN SELECT v FROM e WHERE g = 1 AND k >= 2
+----
+-> Index range scan on e using PRIMARY over (e.g = 1 AND 2 <= e.k)
+
+query
+SELECT v FROM e WHERE g = 1
+----
+x
+y
+z
+
+query
+EXPLAIN SELECT v FROM e WHERE g = 1
+----
+-> Index lookup on e using PRIMARY (e.g = 1)
+
+query
+EXPLAIN SELECT v FROM e WHERE k = 2 AND g = 1
+----
+-> Single-row index lookup on e using PRIMARY (e.g = 1, e.k = 2)
+
+# Equality prefix plus a range on a secondary index; NULL stays out of both ranges.
+
+statement ok
+CREATE TABLE r (id INT PRIMARY KEY, a INT, d DATE, INDEX iad (a, d))
+
+statement ok
+INSERT INTO r VALUES (1, 10, '2024-01-01'), (2, 10, '2024-01-05'), (3, 10, '2024-02-01'), (4, 20, '2024-01-05'), (5, 10, NULL)
+
+query
+SELECT id FROM r WHERE a = 10 AND d > '2024-01-01'
+----
+2
+3
+
+query
+EXPLAIN SELECT id FROM r WHERE a = 10 AND d > '2024-01-01'
+----
+-> Index range scan on r using iad over (r.a = 10 AND '2024-01-01' < r.d)
+
+query
+SELECT id FROM r WHERE a = 10 AND d < '2024-02-01'
+----
+1
+2
+
+query
+EXPLAIN SELECT id FROM r WHERE a = 10 AND d < '2024-02-01'
+----
+-> Index range scan on r using iad over (r.a = 10 AND r.d < '2024-02-01')
+
+# DATE and DATETIME indexes: a date finds a DATETIME only at midnight.
+
+statement ok
+CREATE TABLE ev (id INT PRIMARY KEY, d DATE, dt DATETIME, INDEX idd (d), INDEX idt (dt))
+
+statement ok
+INSERT INTO ev VALUES (1, '2024-01-01', '2024-01-01 00:00:00'), (2, '2024-01-01', '2024-01-01 10:30:00'), (3, '2024-01-02', '2024-01-02 00:00:00')
+
+query
+SELECT id FROM ev WHERE d = '2024-01-01'
+----
+1
+2
+
+query
+EXPLAIN SELECT id FROM ev WHERE d = '2024-01-01'
+----
+-> Index lookup on ev using idd (ev.d = '2024-01-01')
+
+query
+SELECT id FROM ev WHERE dt = '2024-01-01'
+----
+1
+
+query
+EXPLAIN SELECT id FROM ev WHERE dt = '2024-01-01'
+----
+-> Index lookup on ev using idt (ev.dt = '2024-01-01 00:00:00')
+
+query
+SELECT id FROM ev WHERE dt >= '2024-01-01' AND dt < '2024-01-02'
+----
+1
+2
+
+query
+EXPLAIN SELECT id FROM ev WHERE dt >= '2024-01-01' AND dt < '2024-01-02'
+----
+-> Index range scan on ev using idt over ('2024-01-01 00:00:00' <= ev.dt < '2024-01-02 00:00:00')
+
+# A time of day is not a DATE: no index, and no row matches.
+
+query
+SELECT id FROM ev WHERE d = '2024-01-01 10:30:00'
+----
+
+query
+EXPLAIN SELECT id FROM ev WHERE d = '2024-01-01 10:30:00'
+----
+-> Filter: (ev.d = '2024-01-01 10:30:00')
+    -> Table scan on ev
+
+# A table without a primary key reads its secondary index; rows in index order.
+
+statement ok
+CREATE TABLE hx (x INT, INDEX ix (x))
+
+statement ok
+INSERT INTO hx VALUES (3), (1), (2), (1)
+
+query
+SELECT x FROM hx WHERE x = 1
+----
+1
+1
+
+query
+EXPLAIN SELECT x FROM hx WHERE x = 1
+----
+-> Index lookup on hx using ix (hx.x = 1)
+
+query
+SELECT x FROM hx WHERE x > 1
+----
+2
+3
+
+# Joins keep their method; each input uses its own access path.
+
+query rowsort
+SELECT t.id, n.id FROM t JOIN n ON n.a = t.a WHERE t.id = 3
+----
+3|1
+3|3
+3|6
+
+query
+EXPLAIN SELECT t.id, n.id FROM t JOIN n ON n.a = t.a WHERE t.id = 3
+----
+-> Inner hash join (t.a = n.a)
+    -> Single-row index lookup on t using PRIMARY (t.id = 3)
+    -> Hash
+        -> Table scan on n

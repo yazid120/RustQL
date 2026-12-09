@@ -1,5 +1,6 @@
 //! Query planning and execution: name resolution, plans and operators.
 
+pub(crate) mod access;
 pub(crate) mod aggregate;
 pub(crate) mod bind;
 pub(crate) mod exec;

@@ -19,8 +19,11 @@ use crate::types::coerce;
 use crate::value::{Value, parse_date, parse_datetime};
 
 const SECS_PER_DAY: i64 = 86_400;
-/// 2^63 as f64: integral doubles strictly inside `(-2^63, 2^63)` convert to i64 exactly.
-const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
+/// 2^53: integers with a magnitude above it do not all have an exact double, and
+/// SQL compares an integer with a double as doubles. A conversion between the two
+/// only keeps byte order equal to SQL order strictly inside `(-2^53, 2^53)` for
+/// doubles, and within `[-2^53, 2^53]` for integers.
+const EXACT_LIMIT: i64 = 1 << 53;
 
 /// The row's values for the index columns, in index order. Positions outside
 /// the row (a corrupt definition) yield NULL rather than panicking.
@@ -69,10 +72,14 @@ pub(crate) fn exact(v: &Value, ty: &DataType) -> Option<Value> {
     }
     match (v, ty) {
         (Value::Int(_), t) if is_int_type(t) => coerce(v.clone(), t, "", 0).ok(),
-        (Value::Int(i), DataType::Double) => Some(Value::Double(*i as f64)),
+        (Value::Int(i), DataType::Double) => {
+            (i.unsigned_abs() <= EXACT_LIMIT as u64).then_some(Value::Double(*i as f64))
+        }
         (Value::Double(d), DataType::Double) => Some(Value::Double(*d)),
         (Value::Double(d), t) if is_int_type(t) => {
-            if d.fract() == 0.0 && d.abs() < I64_LIMIT {
+            // An INT row beyond 2^53 can compare equal to an integral double near
+            // 2^53 without being equal as an integer.
+            if d.fract() == 0.0 && d.abs() < EXACT_LIMIT as f64 {
                 coerce(Value::Int(*d as i64), t, "", 0).ok()
             } else {
                 None
@@ -251,7 +258,7 @@ pub(crate) fn unique_violation(idx: &IndexDef, row: &[Value]) -> Error {
     duplicate_entry(&index_values(idx, row), &idx.name)
 }
 
-fn open_tree(db: &Database, idx: &IndexDef) -> Result<BTree> {
+pub(crate) fn open_tree(db: &Database, idx: &IndexDef) -> Result<BTree> {
     Ok(BTree::open(Arc::clone(&db.pool), idx.tree_meta)?)
 }
 
@@ -410,6 +417,17 @@ mod tests {
         assert_eq!(exact(&Value::Double(2.5), i), None);
         assert_eq!(exact(&Value::Double(3.0), i), Some(Value::Int(3)));
         assert_eq!(exact(&Value::Double(1e30), i), None);
+        let lim = 1i64 << 53;
+        assert_eq!(
+            exact(&Value::Double((lim - 1) as f64), &DataType::BigInt),
+            Some(Value::Int(lim - 1))
+        );
+        assert_eq!(exact(&Value::Double(lim as f64), &DataType::BigInt), None);
+        assert_eq!(
+            exact(&Value::Int(-lim), &DataType::Double),
+            Some(Value::Double(-lim as f64))
+        );
+        assert_eq!(exact(&Value::Int(lim + 1), &DataType::Double), None);
         assert_eq!(
             exact(&Value::Int(3), &DataType::Double),
             Some(Value::Double(3.0))

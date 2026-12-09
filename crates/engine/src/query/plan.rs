@@ -7,8 +7,44 @@ use crate::catalog::TableDef;
 use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
+use crate::query::access::choose_access;
 use crate::query::aggregate::{contains_aggregate, map_expr};
 use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
+use crate::value::Value;
+
+/// The index an `IndexScan` reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum IndexChoice {
+    /// The table tree itself, keyed by the primary key.
+    Primary,
+    /// `TableDef::indexes[i]`.
+    Secondary(usize),
+}
+
+impl IndexChoice {
+    /// The column positions of the chosen index, in key order.
+    pub(crate) fn columns(self, table: &TableDef) -> Option<&[usize]> {
+        match self {
+            IndexChoice::Primary => Some(&table.primary_key),
+            IndexChoice::Secondary(i) => table.indexes.get(i).map(|x| x.columns.as_slice()),
+        }
+    }
+
+    /// `PRIMARY` or the index name.
+    pub(crate) fn name(self, table: &TableDef) -> Option<&str> {
+        match self {
+            IndexChoice::Primary => Some("PRIMARY"),
+            IndexChoice::Secondary(i) => table.indexes.get(i).map(|x| x.name.as_str()),
+        }
+    }
+}
+
+/// One end of an index range on the column after the equality prefix.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Bound1 {
+    pub value: Value,
+    pub inclusive: bool,
+}
 
 /// A node of a query plan. Plain data, so `EXPLAIN` can print it without running it.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +54,19 @@ pub(crate) enum Plan {
     TableScan {
         table: TableDef,
         label: String,
+    },
+    /// Rows of one table found through an index: the leading index columns equal
+    /// `eq` (values already converted to the column types), the next column within
+    /// the optional bounds. `single_row` marks a lookup that finds at most one row.
+    IndexScan {
+        table: TableDef,
+        label: String,
+        index: IndexChoice,
+        single_row: bool,
+        /// `(column name as defined, value)` per leading index column.
+        eq: Vec<(String, Value)>,
+        lower: Option<Bound1>,
+        upper: Option<Bound1>,
     },
     Filter {
         input: Box<Plan>,
@@ -75,7 +124,7 @@ impl Plan {
     pub(crate) fn scope(&self) -> Scope {
         match self {
             Plan::SingleRow => Scope::default(),
-            Plan::TableScan { table, label } => {
+            Plan::TableScan { table, label } | Plan::IndexScan { table, label, .. } => {
                 let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
                 Scope::single(Some(label), &names)
             }
@@ -375,11 +424,8 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan
         .iter()
         .zip(on_scan)
         .map(|(t, conds)| {
-            let scan = Plan::TableScan {
-                table: t.def.clone(),
-                label: t.label.clone(),
-            };
-            filtered(scan, conds)
+            let (scan, rest) = choose_access(t, conds);
+            filtered(scan, rest)
         })
         .collect::<Vec<_>>()
         .into_iter();
@@ -932,6 +978,26 @@ mod tests {
         match p {
             Plan::SingleRow => "R".to_string(),
             Plan::TableScan { label, .. } => format!("S[{label}]"),
+            Plan::IndexScan {
+                table,
+                label,
+                index,
+                single_row,
+                eq,
+                lower,
+                upper,
+            } => format!(
+                "I[{}]",
+                crate::query::explain::index_scan_text(
+                    table,
+                    label,
+                    *index,
+                    *single_row,
+                    eq,
+                    lower.as_ref(),
+                    upper.as_ref()
+                )
+            ),
             Plan::Filter { input, cond } => format!("F[{cond}]({})", render(input)),
             Plan::NestedLoopJoin {
                 left,
@@ -1078,16 +1144,41 @@ mod tests {
     #[test]
     fn constant_conjunct_on_top() {
         assert_eq!(
+            shape("SELECT 1 FROM u WHERE 1 = 1 AND u.name > 'b'"),
+            "F[(1 = 1)](F[(u.name > 'b')](S[u]))"
+        );
+        // A primary-key range becomes the scan itself.
+        assert_eq!(
             shape("SELECT 1 FROM u WHERE 1 = 1 AND u.id > 2"),
-            "F[(1 = 1)](F[(u.id > 2)](S[u]))"
+            "F[(1 = 1)](I[Index range scan on u using PRIMARY over (2 < u.id)])"
         );
     }
 
     #[test]
     fn pushed_filters_combine_in_order() {
         assert_eq!(
-            shape("SELECT 1 FROM o, u WHERE o.total > 1 AND u.id = o.uid AND o.id < 9"),
-            "HJ[o.uid=u.id](F[((o.total > 1) and (o.id < 9))](S[o]),S[u])"
+            shape("SELECT 1 FROM o, u WHERE o.total > 1 AND u.id = o.uid AND o.uid < 9"),
+            "HJ[o.uid=u.id](F[((o.total > 1) and (o.uid < 9))](S[o]),S[u])"
+        );
+        // Conjuncts the access path consumes leave the filter; the rest keep their order.
+        assert_eq!(
+            shape(
+                "SELECT 1 FROM o, u WHERE o.total > 1 AND u.id = o.uid AND o.id < 9 AND o.uid > 0"
+            ),
+            "HJ[o.uid=u.id](F[((o.total > 1) and (o.uid > 0))](I[Index range scan on o using PRIMARY over (o.id < 9)]),S[u])"
+        );
+    }
+
+    #[test]
+    fn join_inputs_use_access_paths() {
+        // Joins keep their method; each side's own conjuncts pick its scan.
+        assert_eq!(
+            shape("SELECT 1 FROM o JOIN u ON o.uid = u.id WHERE u.id = 3 AND o.id >= 2"),
+            "HJ[o.uid=u.id](I[Index range scan on o using PRIMARY over (2 <= o.id)],I[Single-row index lookup on u using PRIMARY (u.id = 3)])"
+        );
+        assert_eq!(
+            shape("SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id AND o.id = 7"),
+            "HJleft[u.id=o.uid](S[u],I[Single-row index lookup on o using PRIMARY (o.id = 7)])"
         );
     }
 

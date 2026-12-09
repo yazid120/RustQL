@@ -1,11 +1,12 @@
 //! `EXPLAIN`: prints a plan as an indented tree, one line per node.
 
-use rustql_sql::{Expr, JoinKind, Select};
+use rustql_sql::{Expr, JoinKind, Literal, Select};
 
+use crate::catalog::TableDef;
 use crate::database::{Database, QueryResult};
 use crate::error::Result;
 use crate::query::aggregate::map_expr;
-use crate::query::plan::{Plan, plan_select};
+use crate::query::plan::{Bound1, IndexChoice, Plan, plan_select};
 use crate::value::Value;
 
 impl Database {
@@ -117,6 +118,63 @@ fn parenthesized(text: &str) -> String {
     }
 }
 
+/// `v` as a SQL literal, printed like the expression printer prints literals;
+/// temporal values print as quoted text.
+fn sql_literal(v: &Value) -> String {
+    let lit = match v {
+        Value::Null => Literal::Null,
+        Value::Int(i) => Literal::Int(*i),
+        Value::Double(d) => Literal::Double(*d),
+        Value::Text(s) => Literal::Str(s.clone()),
+        Value::Date(_) | Value::DateTime(_) => Literal::Str(v.to_string()),
+    };
+    lit.to_string()
+}
+
+/// The `EXPLAIN` text of an `IndexScan` (without the `-> ` arrow).
+pub(crate) fn index_scan_text(
+    table: &TableDef,
+    label: &str,
+    index: IndexChoice,
+    single_row: bool,
+    eq: &[(String, Value)],
+    lower: Option<&Bound1>,
+    upper: Option<&Bound1>,
+) -> String {
+    let name = index.name(table).unwrap_or("?");
+    let mut parts: Vec<String> = eq
+        .iter()
+        .map(|(col, v)| format!("{label}.{col} = {}", sql_literal(v)))
+        .collect();
+    if lower.is_none() && upper.is_none() {
+        let what = if single_row {
+            "Single-row index lookup"
+        } else {
+            "Index lookup"
+        };
+        return format!("{what} on {label} using {name} ({})", parts.join(", "));
+    }
+    let col = index
+        .columns(table)
+        .and_then(|cols| cols.get(eq.len()))
+        .and_then(|&i| table.columns.get(i))
+        .map_or_else(|| "?".to_string(), |c| format!("{label}.{}", c.name));
+    let op = |b: &Bound1| if b.inclusive { "<=" } else { "<" };
+    let mut range = String::new();
+    if let Some(lo) = lower {
+        range.push_str(&format!("{} {} ", sql_literal(&lo.value), op(lo)));
+    }
+    range.push_str(&col);
+    if let Some(hi) = upper {
+        range.push_str(&format!(" {} {}", op(hi), sql_literal(&hi.value)));
+    }
+    parts.push(range);
+    format!(
+        "Index range scan on {label} using {name} over ({})",
+        parts.join(" AND ")
+    )
+}
+
 fn kind_text(kind: JoinKind) -> &'static str {
     match kind {
         JoinKind::Left => "left",
@@ -130,6 +188,26 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
         Plan::Project { input, .. } => walk(input, depth, out),
         Plan::SingleRow => out.push(format!("{pad}-> Rows fetched before execution")),
         Plan::TableScan { label, .. } => out.push(format!("{pad}-> Table scan on {label}")),
+        Plan::IndexScan {
+            table,
+            label,
+            index,
+            single_row,
+            eq,
+            lower,
+            upper,
+        } => out.push(format!(
+            "{pad}-> {}",
+            index_scan_text(
+                table,
+                label,
+                *index,
+                *single_row,
+                eq,
+                lower.as_ref(),
+                upper.as_ref()
+            )
+        )),
         Plan::Filter { input, cond } => {
             out.push(format!("{pad}-> Filter: {}", show(cond, input)));
             walk(input, depth + 1, out);
@@ -271,6 +349,54 @@ mod tests {
              \x20               -> Table scan on o\n\
              \x20           -> Hash\n\
              \x20               -> Table scan on u"
+        );
+    }
+
+    #[test]
+    fn explain_index_scans() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(10), d DATE,              x DOUBLE, INDEX ia (a), UNIQUE INDEX ub (b), INDEX iad (a, d), INDEX ix (x))",
+        )
+        .unwrap();
+        let one = |sql: &str| {
+            lines(&db, sql).join(
+                "
+",
+            )
+        };
+        assert_eq!(
+            one("SELECT id FROM t WHERE id = 5"),
+            "-> Single-row index lookup on t using PRIMARY (t.id = 5)"
+        );
+        assert_eq!(
+            one("SELECT id FROM t WHERE b = 'it''s'"),
+            "-> Single-row index lookup on t using ub (t.b = 'it''s')"
+        );
+        assert_eq!(
+            one("SELECT id FROM t WHERE b IS NULL"),
+            "-> Index lookup on t using ub (t.b = NULL)"
+        );
+        assert_eq!(
+            one("SELECT id FROM t q WHERE q.d = '2024-01-01' AND q.a = -1"),
+            "-> Index lookup on q using iad (q.a = -1, q.d = '2024-01-01')"
+        );
+        assert_eq!(
+            one("SELECT id FROM t WHERE id > 3"),
+            "-> Index range scan on t using PRIMARY over (3 < t.id)"
+        );
+        assert_eq!(
+            one("SELECT id FROM t WHERE x <= 2.5"),
+            "-> Index range scan on t using ix over (t.x <= 2.5)"
+        );
+        assert_eq!(
+            one("SELECT id FROM t WHERE a BETWEEN 1 AND 4 AND b > 'k'"),
+            "-> Filter: (t.b > 'k')\n    -> Index range scan on t using ia over (1 <= t.a <= 4)"
+        );
+        assert_eq!(
+            one("SELECT id FROM t WHERE id >= 2 AND id < 9"),
+            "-> Index range scan on t using PRIMARY over (2 <= t.id < 9)"
         );
     }
 }
