@@ -3,17 +3,22 @@
 //! power loss and a reopen. The recovered tree must hold exactly the
 //! committed transactions.
 //!
+//! Two workloads share the harness (see `SMALL` and `EVICTION`): the brief's
+//! small tree with frequent checkpoints, and a tree much larger than the
+//! pool with rare checkpoints, so uncommitted dirty pages are evicted
+//! (stolen) and failures strike inside inserts and deletes too.
+//!
 //! Per seed:
 //! - open on a fresh `SimDisk` (32 frames, `FlushPolicy::Sync`, checkpoint
-//!   at 64 KiB of log, so checkpoints run too);
-//! - create the tree in its own committed transaction and name it in the
-//!   header's root pointer. This happens before any failure point, so the
+//!   at 64 KiB of log for `SMALL`, so checkpoints run too);
+//! - create the tree (preloaded for `EVICTION`) in its own committed
+//!   transaction and name it in the header's root pointer. This happens before any failure point, so the
 //!   tree always exists after recovery; reopening through `root_pointer()`
 //!   (rather than a remembered meta id) also checks that the header page is
 //!   recovered;
 //! - arm `set_fail_after` with a seeded count, then run up to 60
 //!   transactions of 1 to 40 insert / overwrite / delete operations (keys
-//!   0..500, values 1..=300 bytes), each ending in commit (80%) or
+//!   0..500, values 1..=300 bytes for `SMALL`), each ending in commit (80%) or
 //!   rollback. The model (`BTreeMap`) takes a transaction only when
 //!   `commit()` returns `Ok`;
 //! - stop at the first `Err` (the WAL poisons itself after an I/O failure),
@@ -26,7 +31,8 @@
 //!   model plus the in-flight transaction when the failure struck inside
 //!   `commit()` (its `Commit` record may or may not have reached the disk).
 //!
-//! `RUSTQL_CRASH_SEEDS` sets the number of seeds (default 200);
+//! `RUSTQL_CRASH_SEEDS` sets the number of seeds (default 200 for `SMALL`,
+//! 100 for `EVICTION`);
 //! `RUSTQL_CRASH_SEED` runs that single seed. Each failure names its seed.
 
 use std::collections::BTreeMap;
@@ -36,22 +42,58 @@ use rustql_storage::{
     BTree, BufferPool, Error, FlushPolicy, PageId, Result, SimDisk, StorageOptions,
 };
 
-const DEFAULT_SEEDS: u64 = 200;
 const MAX_TXNS: usize = 60;
 const MAX_OPS: usize = 40;
-const KEYS: u32 = 500;
-const MAX_VALUE: usize = 300;
 const COMMIT_PERCENT: usize = 80;
 const RECOVERY_CRASH_PERCENT: usize = 30;
-/// The failure point is drawn from `0..OPS_PER_TXN * txns` file operations.
-/// A committed transaction takes about two (log write and sync) plus page
-/// evictions and checkpoints, so most seeds fail partway and some never
-/// fail before the final power loss.
-const OPS_PER_TXN: usize = 4;
 /// A crash during recovery strikes within this many file operations.
 const RECOVERY_FAIL_RANGE: usize = 12;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// The workload of one test.
+struct Params {
+    /// Seeds run unless `RUSTQL_CRASH_SEEDS` says otherwise.
+    seeds: u64,
+    /// Keys are drawn from `0..keys`.
+    keys: u32,
+    /// Values are 1..=max_value bytes.
+    max_value: usize,
+    checkpoint_bytes: u64,
+    /// Keys `0..preload` are committed with the tree, before the failure
+    /// point is armed.
+    preload: u32,
+    /// The failure point is drawn from `0..ops_per_txn * txns` file
+    /// operations, so most seeds fail partway and some never fail before
+    /// the final power loss.
+    ops_per_txn: usize,
+}
+
+/// The brief's workload. The tree stays small enough to fit in the pool,
+/// and checkpoints every 64 KiB of log keep pages clean: failures strike in
+/// commit (a log write and sync, about two file operations), rollback,
+/// checkpoints and recovery.
+const SMALL: Params = Params {
+    seeds: 200,
+    keys: 500,
+    max_value: 300,
+    checkpoint_bytes: 64 * 1024,
+    preload: 0,
+    ops_per_txn: 4,
+};
+
+/// A tree far larger than the 32 frames (16 KiB pages) and a log that is
+/// rarely checkpointed: uncommitted dirty pages are stolen (evicted to the
+/// data file) mid-transaction, and failures also strike inside inserts and
+/// deletes.
+const EVICTION: Params = Params {
+    seeds: 100,
+    keys: 2000,
+    max_value: 2000,
+    checkpoint_bytes: 8 * 1024 * 1024,
+    preload: 1000,
+    ops_per_txn: 16,
+};
 
 /// xorshift64* seeded through splitmix64 so small seeds give distinct streams.
 struct Rng(u64);
@@ -85,22 +127,19 @@ impl Rng {
 }
 
 fn key(i: u32) -> Vec<u8> {
-    format!("k{i:03}").into_bytes()
+    format!("k{i:04}").into_bytes()
 }
 
-fn opts() -> StorageOptions {
-    StorageOptions {
+fn try_open(p: &Params, disk: &SimDisk) -> Result<Arc<BufferPool>> {
+    let opts = StorageOptions {
         frames: 32,
         flush: FlushPolicy::Sync,
-        checkpoint_bytes: 64 * 1024,
-    }
-}
-
-fn try_open(disk: &SimDisk) -> Result<Arc<BufferPool>> {
+        checkpoint_bytes: p.checkpoint_bytes,
+    };
     BufferPool::open_with(
         Box::new(disk.file("data")),
         Box::new(disk.file("wal")),
-        opts(),
+        opts,
     )
 }
 
@@ -119,7 +158,9 @@ fn power_loss(disk: &SimDisk, pool: Arc<BufferPool>, tree: Option<BTree>) {
 enum FailedIn {
     /// Nowhere: power was lost after the last transaction.
     Nothing,
-    /// In `begin` or an insert or delete.
+    /// In `begin()`.
+    Begin,
+    /// In an insert or delete (page eviction I/O).
     Op,
     /// Inside `rollback()`.
     Rollback,
@@ -129,22 +170,28 @@ enum FailedIn {
 
 /// One transaction's operations, applied to `tree` and to `view` (the
 /// model as the transaction sees it). Returns the first error.
-fn run_ops(rng: &mut Rng, tree: &mut BTree, view: &mut Model, log: &mut Vec<String>) -> Result<()> {
+fn run_ops(
+    p: &Params,
+    rng: &mut Rng,
+    tree: &mut BTree,
+    view: &mut Model,
+    log: &mut Vec<String>,
+) -> Result<()> {
     let n = 1 + rng.below(MAX_OPS);
     for _ in 0..n {
         match rng.below(3) {
             0 => {
                 // Insert: any key (new or existing).
-                let k = key(rng.below(KEYS as usize) as u32);
-                let v = value(rng);
+                let k = key(rng.below(p.keys as usize) as u32);
+                let v = value(p, rng);
                 log.push(format!("insert {} ({} bytes)", show(&k), v.len()));
                 let got = tree.insert(&k, &v)?;
                 assert_eq!(got, view.insert(k, v), "insert result ({})", log.join("; "));
             }
             1 => {
                 // Overwrite: an existing key if there is one.
-                let k = pick_existing(rng, view);
-                let v = value(rng);
+                let k = pick_existing(p, rng, view);
+                let v = value(p, rng);
                 log.push(format!("overwrite {} ({} bytes)", show(&k), v.len()));
                 let got = tree.insert(&k, &v)?;
                 assert_eq!(
@@ -157,9 +204,9 @@ fn run_ops(rng: &mut Rng, tree: &mut BTree, view: &mut Model, log: &mut Vec<Stri
             _ => {
                 // Delete: an existing key three times in four.
                 let k = if rng.below(4) == 0 {
-                    key(rng.below(KEYS as usize) as u32)
+                    key(rng.below(p.keys as usize) as u32)
                 } else {
-                    pick_existing(rng, view)
+                    pick_existing(p, rng, view)
                 };
                 log.push(format!("delete {}", show(&k)));
                 let got = tree.delete(&k)?;
@@ -170,15 +217,15 @@ fn run_ops(rng: &mut Rng, tree: &mut BTree, view: &mut Model, log: &mut Vec<Stri
     Ok(())
 }
 
-/// A value of 1..=MAX_VALUE random bytes.
-fn value(rng: &mut Rng) -> Vec<u8> {
-    let len = 1 + rng.below(MAX_VALUE);
+/// A value of 1..=max_value random bytes.
+fn value(p: &Params, rng: &mut Rng) -> Vec<u8> {
+    let len = 1 + rng.below(p.max_value);
     rng.bytes(len)
 }
 
-fn pick_existing(rng: &mut Rng, view: &Model) -> Vec<u8> {
+fn pick_existing(p: &Params, rng: &mut Rng, view: &Model) -> Vec<u8> {
     if view.is_empty() {
-        return key(rng.below(KEYS as usize) as u32);
+        return key(rng.below(p.keys as usize) as u32);
     }
     view.keys()
         .nth(rng.below(view.len()))
@@ -247,6 +294,7 @@ fn injected(seed: u64, e: &Error, log: &[String]) {
 #[derive(Default)]
 struct Stats {
     no_failure: usize,
+    failed_in_begin: usize,
     failed_in_op: usize,
     failed_in_commit: usize,
     failed_in_rollback: usize,
@@ -255,27 +303,32 @@ struct Stats {
     committed: usize,
 }
 
-fn run_seed(seed: u64, stats: &mut Stats) {
+fn run_seed(p: &Params, seed: u64, stats: &mut Stats) {
     let mut rng = Rng::new(seed);
     let disk = SimDisk::new(seed);
-    let pool = try_open(&disk).unwrap_or_else(|e| panic!("seed {seed}: initial open: {e}"));
+    let pool = try_open(p, &disk).unwrap_or_else(|e| panic!("seed {seed}: initial open: {e}"));
 
-    // The tree is created and named in a committed transaction before any
-    // failure point, so it must exist after every recovery.
+    // The tree is created, named and preloaded in a committed transaction
+    // before any failure point, so it must exist after every recovery.
+    let mut model = Model::new();
     let mut tree = {
         pool.begin().expect("begin");
-        let t = BTree::create(Arc::clone(&pool)).expect("create tree");
+        let mut t = BTree::create(Arc::clone(&pool)).expect("create tree");
         pool.set_root_pointer(t.meta_page().0)
             .expect("set root pointer");
+        for i in 0..p.preload {
+            let v = value(p, &mut rng);
+            t.insert(&key(i), &v).expect("preload");
+            model.insert(key(i), v);
+        }
         pool.commit().expect("commit tree creation");
         t
     };
 
     let txns = 1 + rng.below(MAX_TXNS);
-    let fail_after = rng.below(OPS_PER_TXN * txns) as u64;
+    let fail_after = rng.below(p.ops_per_txn * txns) as u64;
     disk.set_fail_after(Some(fail_after));
 
-    let mut model = Model::new();
     let mut in_flight: Option<Model> = None;
     let mut failed = FailedIn::Nothing;
     let mut log: Vec<String> = Vec::new();
@@ -283,10 +336,12 @@ fn run_seed(seed: u64, stats: &mut Stats) {
         log.clear();
         log.push(format!("txn {t}"));
         let mut view = model.clone();
-        let r = pool
-            .begin()
-            .and_then(|()| run_ops(&mut rng, &mut tree, &mut view, &mut log));
-        if let Err(e) = r {
+        if let Err(e) = pool.begin() {
+            injected(seed, &e, &log);
+            failed = FailedIn::Begin;
+            break;
+        }
+        if let Err(e) = run_ops(p, &mut rng, &mut tree, &mut view, &mut log) {
             injected(seed, &e, &log);
             failed = FailedIn::Op;
             break;
@@ -316,6 +371,7 @@ fn run_seed(seed: u64, stats: &mut Stats) {
     }
     match failed {
         FailedIn::Nothing => stats.no_failure += 1,
+        FailedIn::Begin => stats.failed_in_begin += 1,
         FailedIn::Op => stats.failed_in_op += 1,
         FailedIn::Commit => stats.failed_in_commit += 1,
         FailedIn::Rollback => stats.failed_in_rollback += 1,
@@ -332,7 +388,7 @@ fn run_seed(seed: u64, stats: &mut Stats) {
         stats.recovery_crashes += 1;
         let n = rng.below(RECOVERY_FAIL_RANGE) as u64;
         disk.set_fail_after(Some(n));
-        match try_open(&disk) {
+        match try_open(p, &disk) {
             Ok(pool) => {
                 // Recovery needed fewer operations: it must be right too.
                 // Its outcome for the in-flight commit is now checkpointed,
@@ -354,7 +410,7 @@ fn run_seed(seed: u64, stats: &mut Stats) {
         }
     }
 
-    let pool = try_open(&disk).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
+    let pool = try_open(p, &disk).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
     let tree = verify(&pool, &model, in_flight.as_ref(), &ctx);
 
     // The recovered database keeps working.
@@ -374,25 +430,28 @@ fn run_seed(seed: u64, stats: &mut Stats) {
     );
 }
 
-#[test]
-fn random_crashes_match_committed_model() {
+/// Runs every seed of `p` (or `RUSTQL_CRASH_SEED` alone) and prints a
+/// summary line headed by `name`.
+fn run_all(name: &str, p: &Params) -> Stats {
     let seeds: Vec<u64> = match std::env::var("RUSTQL_CRASH_SEED") {
         Ok(s) => vec![s.parse().expect("RUSTQL_CRASH_SEED is a number")],
         Err(_) => {
             let n = std::env::var("RUSTQL_CRASH_SEEDS")
                 .map(|s| s.parse().expect("RUSTQL_CRASH_SEEDS is a number"))
-                .unwrap_or(DEFAULT_SEEDS);
+                .unwrap_or(p.seeds);
             (0..n).collect()
         }
     };
     let mut stats = Stats::default();
     for &seed in &seeds {
-        run_seed(seed, &mut stats);
+        run_seed(p, seed, &mut stats);
     }
     eprintln!(
-        "{} seeds: I/O failed in an operation {}, in commit {}, in rollback {}, \
-         never {}; {} commits; {} crashed recoveries attempted, {} struck",
+        "{name}: {} seeds: I/O failed in begin {}, in an insert or delete {}, \
+         in commit {}, in rollback {}, never {}; {} commits; \
+         {} crashed recoveries attempted, {} struck",
         seeds.len(),
+        stats.failed_in_begin,
         stats.failed_in_op,
         stats.failed_in_commit,
         stats.failed_in_rollback,
@@ -401,4 +460,25 @@ fn random_crashes_match_committed_model() {
         stats.recovery_crashes,
         stats.recovery_crash_hit,
     );
+    stats
+}
+
+#[test]
+fn random_crashes_match_committed_model() {
+    run_all("small tree", &SMALL);
+}
+
+/// Review focus: steal. Dirty pages of uncommitted transactions reach the
+/// data file through eviction, then the transaction rolls back or the
+/// power fails; recovery must undo them.
+#[test]
+fn random_crashes_during_eviction_match_model() {
+    let stats = run_all("eviction", &EVICTION);
+    // Guards the coverage this test exists for (a single seed may miss it).
+    if std::env::var("RUSTQL_CRASH_SEED").is_err() {
+        assert!(
+            stats.failed_in_op > 0,
+            "no seed's I/O failure struck inside an insert or delete"
+        );
+    }
 }
