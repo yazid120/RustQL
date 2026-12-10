@@ -47,7 +47,9 @@ impl From<rustql_storage::Error> for Error {
 
 impl From<rustql_sql::ParseError> for Error {
     fn from(e: rustql_sql::ParseError) -> Error {
-        if e.unsupported.is_some() {
+        if let Some(code) = e.code {
+            Error::sql(code, e.message)
+        } else if e.unsupported.is_some() {
             Error::sql(1235, e.message)
         } else {
             Error::Parse(e)

@@ -9,7 +9,7 @@ use crate::dml::row_too_large;
 use crate::encoding::decode_row;
 use crate::error::{Error, Result};
 use crate::index::{
-    entry_key, has_null, index_values, open_tree, unique_conflict, unique_violation, validate_index,
+    entry_key, has_null, index_values, unique_conflict, unique_violation, validate_index,
 };
 use crate::types::{coerce, type_name};
 use crate::value::Value;
@@ -256,29 +256,17 @@ impl Database {
         }
         check_def_size(&def)?;
 
-        let mut trees: Vec<BTree> = Vec::new();
-        let outcome = self.create_trees(&mut def, &mut trees);
-        if let Err(e) = outcome {
-            for t in trees {
-                let _ = t.destroy();
-            }
-            return Err(e);
-        }
+        self.create_trees(&mut def)?;
         Ok(QueryResult::Affected { rows: 0 })
     }
 
-    /// Creates the table tree and one tree per index, recording each in
-    /// `trees` so the caller can destroy them on failure, then stores `def`.
-    fn create_trees(&mut self, def: &mut TableDef, trees: &mut Vec<BTree>) -> Result<()> {
-        let table_tree = BTree::create(std::sync::Arc::clone(&self.pool))?;
-        def.tree_meta = table_tree.meta_page();
-        trees.push(table_tree);
-        for i in 0..def.indexes.len() {
-            let t = BTree::create(std::sync::Arc::clone(&self.pool))?;
-            if let Some(idx) = def.indexes.get_mut(i) {
-                idx.tree_meta = t.meta_page();
-            }
-            trees.push(t);
+    /// Creates the table tree and one tree per index, then stores `def`.
+    /// Runs in the statement's transaction: on failure, its rollback undoes
+    /// the trees' creation and frees them.
+    fn create_trees(&mut self, def: &mut TableDef) -> Result<()> {
+        def.tree_meta = BTree::create(std::sync::Arc::clone(&self.pool))?.meta_page();
+        for idx in &mut def.indexes {
+            idx.tree_meta = BTree::create(std::sync::Arc::clone(&self.pool))?.meta_page();
         }
         match self.catalog.put(def) {
             Err(Error::Storage(rustql_storage::Error::EntryTooLarge { .. })) => {
@@ -301,17 +289,12 @@ impl Database {
         check_def_size(&def)?;
         def.indexes.pop();
 
+        // On failure, the statement's rollback undoes the tree's creation.
         let mut tree = BTree::create(std::sync::Arc::clone(&self.pool))?;
         idx.tree_meta = tree.meta_page();
-        if let Err(e) = self.fill_index(&def, &idx, &mut tree) {
-            let _ = tree.destroy();
-            return Err(e);
-        }
+        self.fill_index(&def, &idx, &mut tree)?;
         def.indexes.push(idx);
-        if let Err(e) = self.catalog.put(&def) {
-            let _ = tree.destroy();
-            return Err(e);
-        }
+        self.catalog.put(&def)?;
         Ok(QueryResult::Affected { rows: 0 })
     }
 
@@ -346,12 +329,10 @@ impl Database {
             ));
         };
         let idx = def.indexes.remove(pos);
-        let tree = open_tree(self, &idx)?;
-        // Catalog first, like DROP TABLE: a crash in between leaks pages
-        // instead of leaving them with two owners.
+        // The catalog change is undoable; the tree's pages are freed only
+        // once the transaction's commit is durable.
         self.catalog.put(&def)?;
-        self.pool.flush_all()?;
-        tree.destroy()?;
+        self.pool.drop_tree_at_commit(idx.tree_meta);
         Ok(QueryResult::Affected { rows: 0 })
     }
 
@@ -406,15 +387,13 @@ impl Database {
             let Some(def) = self.catalog.get(name)? else {
                 continue;
             };
-            let tree = self.tree(&def)?;
-            // `destroy` writes free-list links to disk at once, so the catalog
-            // entry is removed and flushed first: a crash in between then leaks
-            // the table's pages instead of leaving them with two owners.
+            // The catalog delete is undoable; the trees' pages are freed only
+            // once the transaction's commit is durable (a crash in between
+            // leaks them).
             self.catalog.remove(name)?;
-            self.pool.flush_all()?;
-            tree.destroy()?;
+            self.pool.drop_tree_at_commit(def.tree_meta);
             for idx in &def.indexes {
-                open_tree(self, idx)?.destroy()?;
+                self.pool.drop_tree_at_commit(idx.tree_meta);
             }
         }
         Ok(QueryResult::Affected { rows: 0 })
