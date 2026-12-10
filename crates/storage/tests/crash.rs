@@ -444,7 +444,15 @@ fn run_all(name: &str, p: &Params) -> Stats {
     };
     let mut stats = Stats::default();
     for &seed in &seeds {
-        run_seed(p, seed, &mut stats);
+        // Every panic names its seed, including asserts and `expect`s whose
+        // own message does not.
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_seed(p, seed, &mut stats)
+        }));
+        if let Err(panic) = run {
+            eprintln!("{name}: seed {seed} failed (rerun with RUSTQL_CRASH_SEED={seed})");
+            std::panic::resume_unwind(panic);
+        }
     }
     eprintln!(
         "{name}: {} seeds: I/O failed in begin {}, in an insert or delete {}, \
