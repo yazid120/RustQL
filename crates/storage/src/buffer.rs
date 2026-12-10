@@ -290,53 +290,80 @@ impl BufferPool {
         Ok(())
     }
 
-    /// Recovery's redo entry: applies a `PageImage` or `PageDiff` to its
-    /// frame without logging, then sets the page LSN to `lsn`, the LSN of the
-    /// `MtrEnd` closing the record's group. An image is always applied; a
-    /// diff only if the page LSN is below `lsn` (its group is not on the page
-    /// yet). Other records are ignored. Pages past `page_count` are allowed:
-    /// the header change that grew the file may not be applied yet.
+    /// Recovery's redo entry: replays one complete mtr group without
+    /// logging. `records` are the group's records in log order; `end` is the
+    /// LSN of its `MtrEnd` (what `Mtr::commit` stamped into its pages).
+    ///
+    /// The decision is per (page, group): a page whose LSN is already `end`
+    /// or more holds the whole group and is left alone. Otherwise every
+    /// record of the group for that page is applied in order (`PageImage`
+    /// overwrites, `PageDiff` patches), and the page LSN is set to `end` only
+    /// after the last of them. Pages are not stamped until the group is fully
+    /// applied, so the decision can be read from the page itself each time.
+    /// Replaying a group twice is therefore a no-op the second time. Records
+    /// other than page records are ignored. Pages past `page_count` are
+    /// allowed: the header change that grew the file may not be applied yet.
     #[allow(dead_code)] // called by recovery (Milestone 4 Task 5)
-    pub(crate) fn redo_apply(&self, rec: &Record, lsn: Lsn) -> Result<()> {
-        let id = match rec {
-            Record::PageImage { page, .. } | Record::PageDiff { page, .. } => *page,
-            _ => return Ok(()),
-        };
-        let frame = self.pin_page(id, false)?;
-        let mut pin = FramePin {
-            pool: self,
-            frame,
-            id,
-            mark_dirty: false,
-        };
-        let mut g = self.frames[frame]
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        match rec {
-            Record::PageImage { bytes, .. } => g[..PAGE_USABLE].copy_from_slice(&bytes[..]),
-            Record::PageDiff { ranges, .. } => {
-                if page_lsn(&g) >= lsn {
-                    return Ok(());
-                }
-                for (off, data) in ranges {
-                    let off = *off as usize;
-                    if off + data.len() > PAGE_USABLE {
-                        return Err(Error::Corrupt(format!(
-                            "log diff for page {id:?} overruns the page"
-                        )));
-                    }
-                    g[off..off + data.len()].copy_from_slice(data);
-                }
+    pub(crate) fn redo_group(&self, records: &[(Lsn, Record)], end: Lsn) -> Result<()> {
+        let mut applied: Vec<PageId> = Vec::new();
+        for (_, rec) in records {
+            let id = match rec {
+                Record::PageImage { page, .. } | Record::PageDiff { page, .. } => *page,
+                _ => continue,
+            };
+            let frame = self.pin_page(id, false)?;
+            let mut pin = FramePin {
+                pool: self,
+                frame,
+                id,
+                mark_dirty: false,
+            };
+            let mut g = self.frames[frame]
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if page_lsn(&g) >= end {
+                continue; // the page already holds this group
             }
-            _ => unreachable!("filtered above"),
+            match rec {
+                Record::PageImage { bytes, .. } => g[..PAGE_USABLE].copy_from_slice(&bytes[..]),
+                Record::PageDiff { ranges, .. } => {
+                    for (off, data) in ranges {
+                        let off = *off as usize;
+                        if off + data.len() > PAGE_USABLE {
+                            return Err(Error::Corrupt(format!(
+                                "log diff for page {id:?} overruns the page"
+                            )));
+                        }
+                        g[off..off + data.len()].copy_from_slice(data);
+                    }
+                }
+                _ => unreachable!("filtered above"),
+            }
+            if id == PageId::HEADER {
+                self.refresh_header(&g);
+            }
+            pin.mark_dirty = true;
+            drop(g);
+            drop(pin);
+            if !applied.contains(&id) {
+                applied.push(id);
+            }
         }
-        set_page_lsn(&mut g, lsn);
-        if id == PageId::HEADER {
-            self.refresh_header(&g);
+        for id in applied {
+            let frame = self.pin_page(id, false)?;
+            let pin = FramePin {
+                pool: self,
+                frame,
+                id,
+                mark_dirty: true,
+            };
+            let mut g = self.frames[frame]
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            set_page_lsn(&mut g, end);
+            drop(g);
+            drop(pin);
         }
-        pin.mark_dirty = true;
-        drop(g);
-        drop(pin);
         Ok(())
     }
 
@@ -402,6 +429,28 @@ impl BufferPool {
                 inner.meta[f] = FrameMeta::default();
             }
         }
+    }
+
+    /// Testing aid: overwrites page `id`'s frame (trailer included) without
+    /// logging, refreshing the header mirror if it is the header.
+    #[cfg(test)]
+    pub(crate) fn overwrite_page(&self, id: PageId, buf: &PageBuf) {
+        let frame = self.pin_page(id, false).unwrap();
+        let pin = FramePin {
+            pool: self,
+            frame,
+            id,
+            mark_dirty: true,
+        };
+        let mut g = self.frames[frame]
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        **g = *buf;
+        if id == PageId::HEADER {
+            self.refresh_header(&g);
+        }
+        drop(g);
+        drop(pin);
     }
 
     /// Testing aid: whether page `id` is in a frame.

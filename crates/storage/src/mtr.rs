@@ -129,15 +129,35 @@ impl<'a> Mtr<'a> {
         let mut h = self.fetch_write(PageId::HEADER)?;
         let count = read_u64(&h[..], HDR_PAGE_COUNT);
         let head = read_u64(&h[..], HDR_FREE_HEAD);
+        if count == 0 {
+            // An unrecovered, never-initialised header: allocating would
+            // hand out page 0 (the header itself).
+            return Err(Error::Corrupt("header page count is zero".to_string()));
+        }
         if head != 0 {
             if head >= count {
                 return Err(Error::Corrupt(format!(
                     "free list head {head} out of range"
                 )));
             }
+            // A free page is used by nobody. Only this mtr's own pin (from
+            // freeing it earlier in the same mtr) is allowed; anything more
+            // (a live guard of ours, another holder) means a corrupt free
+            // list, and fetching it could self-deadlock.
+            let ours = self
+                .state
+                .borrow()
+                .pages
+                .get(&PageId(head))
+                .is_some_and(|e| e.pinned);
+            if self.pool.pin_count(PageId(head)) > usize::from(ours) {
+                return Err(Error::Corrupt(format!("free page {head} is in use")));
+            }
             let mut g = self.fetch(PageId(head), true)?;
             let next = read_u64(&g[..], 0);
             if next >= count || next == head {
+                // Unchanged and no longer fresh: dropping `g` logs nothing.
+                g.fresh = false;
                 return Err(Error::Corrupt(format!(
                     "free list link {next} out of range"
                 )));
@@ -199,7 +219,9 @@ impl<'a> Mtr<'a> {
     /// log buffer, stamps the `MtrEnd`'s LSN into every changed page and
     /// unpins them. Returns that LSN, the group's end LSN. An mtr that
     /// changed nothing and has no transaction record appends nothing and
-    /// returns the log's current end. If the append fails the mtr rolls back.
+    /// returns `wal.end_lsn()`: the LSN the *next* record will get, not an
+    /// `MtrEnd`'s LSN (no page was stamped with it). If the append fails the
+    /// mtr rolls back.
     pub fn commit(self) -> Result<Lsn> {
         let mut recs = {
             let mut st = self.state.borrow_mut();
@@ -756,32 +778,87 @@ mod tests {
         assert!(diff_ranges(&old, &old).is_empty());
     }
 
+    /// One mtr logging two diffs each for a node page and the header.
+    /// Returns (page, pre-mtr page and header, group records, end LSN).
+    fn two_diff_group(pool: &BufferPool) -> (PageId, PageBuf, PageBuf, Vec<(Lsn, Record)>, Lsn) {
+        let id = alloc(pool, 1, 0)[0];
+        let (pre, pre_h) = (page(pool, id), page(pool, PageId::HEADER));
+        let start = pool.wal().end_lsn();
+        let mtr = pool.mtr();
+        mtr.fetch_write(id).unwrap()[10] = 1;
+        mtr.set_root_pointer(5).unwrap();
+        {
+            let mut g = mtr.fetch_write(id).unwrap();
+            g[10] = 2;
+            g[300] = 3;
+        }
+        mtr.set_root_pointer(6).unwrap();
+        let end = mtr.commit().unwrap();
+        let group: Vec<(Lsn, Record)> = log_from(pool, start)
+            .into_iter()
+            .filter(|(l, _)| *l < end)
+            .collect();
+        let count = |want: PageId| {
+            group
+                .iter()
+                .filter(|(_, r)| matches!(r, Record::PageDiff { page, .. } if *page == want))
+                .count()
+        };
+        assert_eq!(count(id), 2, "two diffs for the page");
+        assert_eq!(count(PageId::HEADER), 2, "two diffs for the header");
+        (id, pre, pre_h, group, end)
+    }
+
     #[test]
-    fn redo_apply_writes_without_logging() {
+    fn redo_group_applies_every_record_of_a_page() {
         let d = SimDisk::new(1);
         let pool = sim_pool(&d, 32);
-        let id = alloc(&pool, 1, 0)[0];
-        let end = pool.wal().end_lsn();
-        let lsn = page_lsn(&page(&pool, id));
-        let diff = Record::PageDiff {
-            page: id,
-            ranges: vec![(3, vec![9, 9])],
-        };
-        // Already applied (page LSN not below): skipped.
-        pool.redo_apply(&diff, lsn).unwrap();
-        assert_eq!(page(&pool, id)[3], 0);
-        pool.redo_apply(&diff, lsn + 1000).unwrap();
-        let p = page(&pool, id);
-        assert_eq!(&p[3..5], &[9, 9]);
-        assert_eq!(page_lsn(&p), lsn + 1000);
-        let mut bytes = Box::new([0u8; PAGE_USABLE]);
-        bytes[0] = 0x77;
-        pool.redo_apply(&Record::PageImage { page: id, bytes }, lsn + 2000)
+        let (id, pre, pre_h, group, end) = two_diff_group(&pool);
+        let (post, post_h) = (page(&pool, id), page(&pool, PageId::HEADER));
+        pool.overwrite_page(id, &pre);
+        pool.overwrite_page(PageId::HEADER, &pre_h);
+        assert_eq!(pool.root_pointer(), 0);
+        let log_end = pool.wal().end_lsn();
+
+        pool.redo_group(&group, end).unwrap();
+        assert!(page(&pool, id) == post, "page bytes after redo");
+        assert!(page(&pool, PageId::HEADER) == post_h, "header after redo");
+        assert_eq!(page_lsn(&page(&pool, id)), end);
+        assert_eq!(pool.root_pointer(), 6);
+        assert_eq!(pool.wal().end_lsn(), log_end, "redo logs nothing");
+    }
+
+    #[test]
+    fn redo_group_twice_is_idempotent() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let (id, pre, pre_h, group, end) = two_diff_group(&pool);
+        let post = page(&pool, id);
+        pool.overwrite_page(id, &pre);
+        pool.overwrite_page(PageId::HEADER, &pre_h);
+        pool.redo_group(&group, end).unwrap();
+        pool.redo_group(&group, end).unwrap();
+        assert!(page(&pool, id) == post);
+        assert_eq!(pool.root_pointer(), 6);
+    }
+
+    #[test]
+    fn redo_group_skips_page_already_at_end_lsn() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let (id, _, _, group, end) = two_diff_group(&pool);
+        let mut marked = [0xC3u8; PAGE_SIZE];
+        crate::page::set_page_lsn(&mut marked, end);
+        pool.overwrite_page(id, &marked);
+        pool.redo_group(&group, end).unwrap();
+        assert!(
+            page(&pool, id) == marked,
+            "a page at the group's end LSN is untouched"
+        );
+        // A page image is skipped too when the page already holds the group.
+        let bytes = Box::new([0u8; PAGE_USABLE]);
+        pool.redo_group(&[(end - 1, Record::PageImage { page: id, bytes })], end)
             .unwrap();
-        let p = page(&pool, id);
-        assert_eq!(p[0], 0x77);
-        assert_eq!(p[3], 0);
-        assert_eq!(page_lsn(&p), lsn + 2000);
-        assert_eq!(pool.wal().end_lsn(), end);
+        assert!(page(&pool, id) == marked);
     }
 }

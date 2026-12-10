@@ -43,9 +43,11 @@ impl Database {
         let root = pool.root_pointer();
         let catalog = if root == 0 {
             let catalog = Catalog::create(Arc::clone(&pool))?;
-            // The header is written immediately, so the catalog's pages must
-            // reach disk first: a header pointing at unwritten pages would
-            // leave the file unopenable.
+            // The catalog's pages reach disk before the root pointer names
+            // them. The root pointer itself is a logged header change that
+            // reaches disk with the next flush (the next write statement or
+            // close): a crash before that leaks the catalog's pages and the
+            // next open creates a new one. Recovery (Task 5) closes the gap.
             pool.flush_all()?;
             pool.set_root_pointer(catalog.meta_page().0)?;
             catalog
