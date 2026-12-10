@@ -293,6 +293,7 @@ fn injected(seed: u64, e: &Error, log: &[String]) {
 /// Outcome of one seed, for the summary line.
 #[derive(Default)]
 struct Stats {
+    seeds: usize,
     no_failure: usize,
     failed_in_begin: usize,
     failed_in_op: usize,
@@ -442,7 +443,10 @@ fn run_all(name: &str, p: &Params) -> Stats {
             (0..n).collect()
         }
     };
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        seeds: seeds.len(),
+        ..Stats::default()
+    };
     for &seed in &seeds {
         // Every panic names its seed, including asserts and `expect`s whose
         // own message does not.
@@ -473,7 +477,14 @@ fn run_all(name: &str, p: &Params) -> Stats {
 
 #[test]
 fn random_crashes_match_committed_model() {
-    run_all("small tree", &SMALL);
+    let stats = run_all("small tree", &SMALL);
+    // Guards the coverage this test exists for (a short run may miss it).
+    if stats.seeds >= 50 {
+        assert!(
+            stats.failed_in_commit > 0,
+            "no seed's I/O failure struck inside a commit"
+        );
+    }
 }
 
 /// Review focus: steal. Dirty pages of uncommitted transactions reach the

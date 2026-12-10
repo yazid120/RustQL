@@ -438,6 +438,11 @@ impl Wal {
             if end < len {
                 inner.truncate_at(end)?;
             } else {
+                // The bytes may have been written without a sync (NoSync
+                // commit, kill before fsync, failed fsync): make them durable
+                // before recovery trusts them and writes pages that depend on
+                // them.
+                inner.file.sync()?;
                 inner.file_end = end;
                 inner.durable_end = end;
             }
@@ -735,6 +740,23 @@ mod tests {
         // Reopening preserves the base.
         let wal2 = new_wal(&disk);
         assert_eq!(wal2.end_lsn(), wal.end_lsn());
+    }
+
+    #[test]
+    fn reopen_syncs_unsynced_tail() {
+        for seed in 0..20 {
+            let disk = SimDisk::new(seed);
+            let wal = new_wal(&disk);
+            let recs = samples();
+            wal.append(&recs).unwrap();
+            wal.write_to(wal.end_lsn()).unwrap(); // written, never synced
+            drop(wal);
+            let _reopened = new_wal(&disk); // reopen without a crash
+            disk.crash();
+            let wal = new_wal(&disk);
+            let got: Vec<Record> = wal.scan().unwrap().into_iter().map(|x| x.1).collect();
+            assert_eq!(got, recs, "seed {seed}");
+        }
     }
 
     #[test]

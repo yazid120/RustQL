@@ -145,11 +145,10 @@ impl BufferPool {
     /// Opens (creating if missing) the database at `path`, with its log at
     /// `log_path(path)`; see `open_with`.
     pub fn open(path: &Path, opts: StorageOptions) -> Result<Arc<BufferPool>> {
-        BufferPool::open_with(
-            Box::new(OsFile::open(path)?),
-            Box::new(OsFile::open(log_path(path))?),
-            opts,
-        )
+        // The data file's format is checked before the log file is created,
+        // so a refused file leaves no stray `.wal` behind.
+        let disk = DiskManager::new(Box::new(OsFile::open(path)?))?;
+        BufferPool::open_disk(disk, Box::new(OsFile::open(log_path(path))?), opts)
     }
 
     /// Opens a database over the data file `data` and the log file `log`,
@@ -172,7 +171,14 @@ impl BufferPool {
         log: Box<dyn FileIo>,
         opts: StorageOptions,
     ) -> Result<Arc<BufferPool>> {
-        let disk = DiskManager::new(data)?;
+        BufferPool::open_disk(DiskManager::new(data)?, log, opts)
+    }
+
+    fn open_disk(
+        disk: DiskManager,
+        log: Box<dyn FileIo>,
+        opts: StorageOptions,
+    ) -> Result<Arc<BufferPool>> {
         let wal = Arc::new(Wal::open(log)?);
         let pool = Arc::new(BufferPool::build(disk, wal, &opts));
         pool.set_flush_policy(opts.flush);

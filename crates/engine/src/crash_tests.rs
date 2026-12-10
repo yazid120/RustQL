@@ -506,6 +506,17 @@ fn sql_random_crashes_match_model() {
         stats.in_flight_allowed,
         stats.in_flight_present,
     );
+    // Guards the coverage this test exists for (a short run may miss it).
+    if seeds.len() >= 50 {
+        assert!(
+            stats.failed.get("Commit").copied().unwrap_or(0) > 0,
+            "no seed's I/O failure struck inside a block's COMMIT"
+        );
+        assert!(
+            stats.in_flight_present > 0,
+            "no seed recovered the in-flight unit"
+        );
+    }
 }
 
 fn ids(db: &mut Database) -> Vec<Vec<Value>> {

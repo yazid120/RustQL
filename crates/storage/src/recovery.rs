@@ -615,6 +615,18 @@ mod tests {
     }
 
     #[test]
+    fn refused_v1_file_leaves_no_wal() {
+        let (_g, p) = tmp();
+        let mut hdr = vec![0u8; PAGE_SIZE];
+        hdr[0..8].copy_from_slice(&MAGIC);
+        hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&p, &hdr).unwrap();
+        let err = BufferPool::open(&p, opts()).err().expect("v1 refused");
+        assert!(matches!(err, Error::OldFormat(1)));
+        assert!(!log_path(&p).exists(), "no stray log file");
+    }
+
+    #[test]
     fn empty_data_file_bootstraps() {
         let disk = SimDisk::new(11);
         let pool = open(&disk);
