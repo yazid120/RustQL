@@ -2,6 +2,8 @@
 //! the catalog and the `Database` entry point.
 
 pub mod catalog;
+#[cfg(test)]
+mod crash_tests;
 mod database;
 mod ddl;
 mod dml;

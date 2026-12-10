@@ -353,7 +353,7 @@ mod tests {
     use super::*;
     use crate::catalog::{Column, TableDef};
     use crate::error::Error;
-    use crate::test_util::tmp;
+    use crate::test_util::{crash_and_reopen, open_sim, tmp};
     use rustql_sql::DataType;
     use rustql_storage::PageId;
 
@@ -1102,28 +1102,6 @@ mod tests {
         let mut db = open(&disk);
         assert_eq!(ids(&mut db), ints(&[1]));
         db.close().unwrap();
-    }
-
-    fn open_sim(disk: &rustql_storage::SimDisk, frames: usize) -> Database {
-        let opts = StorageOptions {
-            frames,
-            ..StorageOptions::default()
-        };
-        Database::open_on(
-            Box::new(disk.file("db")),
-            Box::new(disk.file("db.wal")),
-            opts,
-        )
-        .unwrap()
-    }
-
-    /// Power loss, then a reopen with I/O working again.
-    fn crash_and_reopen(disk: &rustql_storage::SimDisk, frames: usize) -> Database {
-        disk.crash();
-        disk.set_fail_after(None);
-        let db = open_sim(disk, frames);
-        assert!(!db.in_transaction());
-        db
     }
 
     const BROKEN: &str =

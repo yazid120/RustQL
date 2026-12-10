@@ -1,0 +1,729 @@
+//! Crash tests over SQL: random statements and transactions on a `SimDisk`
+//! whose I/O starts failing after a seeded number of file operations, then
+//! a power loss and a reopen. Plus persistence tests on real files and
+//! targeted crashes after DDL.
+//!
+//! `sql_random_crashes_match_model`, per seed:
+//! - open on a fresh `SimDisk` (32 frames, checkpoint at 32 KiB of log) and
+//!   create `t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v))`
+//!   before any failure point; every tenth seed also preloads 6000 rows
+//!   and mixes in full scans, so dirty pages are evicted (see
+//!   `EVICTION_EVERY`);
+//! - arm `set_fail_after` with a seeded count, then run up to 40 units: an
+//!   autocommitted statement, or a `BEGIN` block of 1 to 6 statements ending
+//!   in `COMMIT` (75%) or `ROLLBACK`. Statements are inserts, updates and
+//!   deletes by primary key or by `v`; a duplicate `id` or `u` must fail with
+//!   1062 (and leaves the block open). The model takes a unit when its
+//!   autocommitted statement or its `COMMIT` returns `Ok`;
+//! - stop at the first injected failure, lose power and reopen;
+//! - `SELECT id, u, v FROM t ORDER BY id` must equal the model, or the model
+//!   plus the in-flight unit when the failure struck inside its commit (the
+//!   database then reports itself broken: see `struck_in_commit`);
+//! - `check_indexes` must pass and the database must keep working.
+//!
+//! `RUSTQL_CRASH_SEEDS` sets the number of seeds (default 100);
+//! `RUSTQL_CRASH_SEED` runs that single seed. Each failure names its seed.
+
+use std::collections::BTreeMap;
+
+use rustql_storage::{FlushPolicy, SimDisk, StorageOptions};
+
+use crate::database::{Database, QueryResult};
+use crate::error::Error;
+use crate::index::check_indexes;
+use crate::test_util::{Lcg, open_sim, power_loss, tmp, try_open_sim};
+use crate::value::Value;
+
+const SEEDS: u64 = 100;
+const MAX_UNITS: u64 = 40;
+const MAX_BLOCK_STATEMENTS: u64 = 6;
+/// The failure point is drawn from `0..OPS_PER_UNIT * units` file
+/// operations (an autocommit costs about two, a log write and a sync;
+/// rollbacks and failed statements usually none), so most seeds fail partway
+/// and a few never fail before the final power loss.
+const OPS_PER_UNIT: u64 = 6;
+/// Every `EVICTION_EVERY`-th seed preloads `PRELOAD` rows (ids from 1000,
+/// `u` NULL, `v` 20 characters from `p`), more pages than the 32 frames,
+/// and its units sometimes scan the table: the scans evict dirty pages,
+/// uncommitted ones included (steal), so failures strike inside statements
+/// and rollbacks too.
+const EVICTION_EVERY: u64 = 10;
+const PRELOAD: i64 = 6000;
+const IDS: u64 = 40;
+const US: u64 = 40;
+const VS: u64 = 8;
+
+const BROKEN: &str =
+    "ERROR 1105: Unknown error: database must be reopened after a failed commit or rollback";
+
+/// `id -> (u, v)`.
+type Model = BTreeMap<i64, (Option<i64>, Option<String>)>;
+
+fn rows(mut r: Vec<QueryResult>) -> Vec<Vec<Value>> {
+    match r.pop() {
+        Some(QueryResult::Rows { rows, .. }) => rows,
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+fn q(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    match db.execute(sql) {
+        Ok(r) => rows(r),
+        Err(e) => panic!("{sql}: {e}"),
+    }
+}
+
+fn run(db: &mut Database, sql: &str) {
+    if let Err(e) = db.execute(sql) {
+        panic!("{sql}: {e}");
+    }
+}
+
+fn t(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+fn ints(v: &[i64]) -> Vec<Vec<Value>> {
+    v.iter().map(|&i| vec![Value::Int(i)]).collect()
+}
+
+/// The model as `SELECT id, u, v FROM t ORDER BY id` returns it.
+fn expected(model: &Model) -> Vec<Vec<Value>> {
+    model
+        .iter()
+        .map(|(&id, (u, v))| {
+            vec![
+                Value::Int(id),
+                u.map_or(Value::Null, Value::Int),
+                v.as_ref().map_or(Value::Null, |s| t(s)),
+            ]
+        })
+        .collect()
+}
+
+fn sql_int(u: Option<i64>) -> String {
+    u.map_or("NULL".to_string(), |u| u.to_string())
+}
+
+fn sql_text(v: &Option<String>) -> String {
+    v.as_ref().map_or("NULL".to_string(), |v| format!("'{v}'"))
+}
+
+/// Whether another row than `except` holds `u`.
+fn u_taken(view: &Model, u: Option<i64>, except: Option<i64>) -> bool {
+    u.is_some()
+        && view
+            .iter()
+            .any(|(&id, (ru, _))| Some(id) != except && *ru == u)
+}
+
+fn random_u(rng: &mut Lcg) -> Option<i64> {
+    if rng.next(8) == 0 {
+        None
+    } else {
+        Some(rng.next(US) as i64)
+    }
+}
+
+fn random_v(rng: &mut Lcg) -> Option<String> {
+    if rng.next(8) == 0 {
+        None
+    } else {
+        Some(format!("v{}", rng.next(VS)))
+    }
+}
+
+/// An existing id three times in four (when there is one), else any id.
+fn pick_id(rng: &mut Lcg, view: &Model) -> i64 {
+    if view.is_empty() || rng.next(4) == 0 {
+        rng.next(IDS) as i64
+    } else {
+        *view
+            .keys()
+            .nth(rng.next(view.len() as u64) as usize)
+            .expect("index below len")
+    }
+}
+
+/// A random write statement. Applies it to `view` when it should succeed
+/// and returns `(sql, should_succeed)`; a statement that should fail
+/// (duplicate `id` or `u`) must fail with 1062 and leaves `view` alone.
+fn statement(rng: &mut Lcg, view: &mut Model) -> (String, bool) {
+    match rng.next(10) {
+        0..=3 => {
+            let id = rng.next(IDS) as i64;
+            let (u, v) = (random_u(rng), random_v(rng));
+            let sql = format!(
+                "INSERT INTO t VALUES ({id}, {}, {})",
+                sql_int(u),
+                sql_text(&v)
+            );
+            let ok = !view.contains_key(&id) && !u_taken(view, u, None);
+            if ok {
+                view.insert(id, (u, v));
+            }
+            (sql, ok)
+        }
+        4 | 5 => {
+            let id = pick_id(rng, view);
+            let (u, v) = (random_u(rng), random_v(rng));
+            let sql = format!(
+                "UPDATE t SET u = {}, v = {} WHERE id = {id}",
+                sql_int(u),
+                sql_text(&v)
+            );
+            let ok = !view.contains_key(&id) || !u_taken(view, u, Some(id));
+            if let Some(row) = view.get_mut(&id).filter(|_| ok) {
+                *row = (u, v);
+            }
+            (sql, ok)
+        }
+        6 => {
+            // Several rows at once, found through the index on `v`.
+            let from = format!("v{}", rng.next(VS));
+            let to = random_v(rng);
+            let sql = format!("UPDATE t SET v = {} WHERE v = '{from}'", sql_text(&to));
+            for (_, v) in view.values_mut() {
+                if v.as_deref() == Some(from.as_str()) {
+                    *v = to.clone();
+                }
+            }
+            (sql, true)
+        }
+        7 | 8 => {
+            let id = pick_id(rng, view);
+            view.remove(&id);
+            (format!("DELETE FROM t WHERE id = {id}"), true)
+        }
+        _ => {
+            let v = format!("v{}", rng.next(VS));
+            view.retain(|_, (_, rv)| rv.as_deref() != Some(v.as_str()));
+            (format!("DELETE FROM t WHERE v = '{v}'"), true)
+        }
+    }
+}
+
+/// Whether `e` comes from the injected I/O failure (directly, or as the
+/// refusal of a database broken by it).
+fn is_injected(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Storage(rustql_storage::Error::Io(_) | rustql_storage::Error::WalPoisoned)
+    ) || e.to_string() == BROKEN
+}
+
+/// After a failed committing statement (an autocommitted write or a
+/// `COMMIT`): whether the failure struck inside the commit. A failed commit
+/// breaks the database; a statement that failed before its commit is rolled
+/// back and leaves the database usable, unless that rollback failed too
+/// (then the unit is absent all the same, so allowing it is only weaker).
+fn struck_in_commit(db: &mut Database) -> bool {
+    matches!(db.execute("SELECT id FROM t WHERE id = -1"), Err(e) if e.to_string() == BROKEN)
+}
+
+/// Where the failure struck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailedIn {
+    /// Nowhere: power was lost after the last unit.
+    Nothing,
+    /// In an autocommitted statement (its run, rollback or commit).
+    Autocommit,
+    /// In `BEGIN` or a statement of a block.
+    Block,
+    /// In an autocommitted scan (outside any transaction).
+    Read,
+    /// In a block's `COMMIT`.
+    Commit,
+    /// In a block's `ROLLBACK`.
+    Rollback,
+}
+
+#[derive(Default)]
+struct Stats {
+    failed: BTreeMap<String, usize>,
+    in_flight_allowed: usize,
+    in_flight_present: usize,
+    committed_units: usize,
+}
+
+fn sim_opts() -> StorageOptions {
+    StorageOptions {
+        frames: 32,
+        flush: FlushPolicy::Sync,
+        checkpoint_bytes: 32 * 1024,
+    }
+}
+
+/// How a statement met the injected failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Struck {
+    /// It ran and failed on I/O (in its run, rollback or commit).
+    Here,
+    /// It was refused, unrun: an earlier statement that failed with 1062
+    /// broke the database because its rollback hit the I/O failure.
+    Earlier,
+}
+
+/// Runs `sql`: `Ok` if it succeeded, or failed with 1062, as the model
+/// predicts; `Err` on an injected failure. Panics on any other outcome.
+fn step(
+    db: &mut Database,
+    sql: &str,
+    should_succeed: bool,
+    log: &[String],
+) -> std::result::Result<(), Struck> {
+    match db.execute(sql) {
+        Ok(_) if should_succeed => Ok(()),
+        Ok(_) => panic!(
+            "{sql}: succeeded, the model expected 1062 ({})",
+            log.join("; ")
+        ),
+        Err(e) if e.to_string() == BROKEN => Err(Struck::Earlier),
+        Err(e) if is_injected(&e) => Err(Struck::Here),
+        Err(Error::Sql { code: 1062, .. }) if !should_succeed => Ok(()),
+        Err(e) => panic!("{sql}: {e} ({})", log.join("; ")),
+    }
+}
+
+/// A full scan of the clustered index or of the index on `v`, whose count
+/// must match `view`. `Err` on an injected failure.
+fn scan(
+    rng: &mut Lcg,
+    db: &mut Database,
+    view: &Model,
+    log: &[String],
+) -> std::result::Result<(), ()> {
+    let (sql, want) = if rng.next(2) == 0 {
+        ("SELECT COUNT(*) FROM t", view.len())
+    } else {
+        let n = view
+            .values()
+            .filter(|(_, v)| v.as_deref().is_some_and(|v| v < "q"))
+            .count();
+        ("SELECT COUNT(*) FROM t WHERE v < 'q'", n)
+    };
+    match db.execute(sql) {
+        Ok(r) => {
+            assert_eq!(
+                rows(r),
+                vec![vec![Value::Int(want as i64)]],
+                "{sql} ({})",
+                log.join("; ")
+            );
+            Ok(())
+        }
+        Err(e) if is_injected(&e) => Err(()),
+        Err(e) => panic!("{sql}: {e} ({})", log.join("; ")),
+    }
+}
+
+fn run_seed(seed: u64, stats: &mut Stats) {
+    let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED);
+    let disk = SimDisk::new(seed);
+    let mut db = try_open_sim(&disk, sim_opts())
+        .unwrap_or_else(|e| panic!("seed {seed}: initial open: {e}"));
+    run(
+        &mut db,
+        "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v))",
+    );
+
+    let mut model = Model::new();
+    let eviction = seed % EVICTION_EVERY == EVICTION_EVERY - 1;
+    if eviction {
+        for chunk in (0..PRELOAD).collect::<Vec<_>>().chunks(500) {
+            let values: Vec<String> = chunk
+                .iter()
+                .map(|i| format!("({}, NULL, 'p{i:019}')", 1000 + i))
+                .collect();
+            run(
+                &mut db,
+                &format!("INSERT INTO t VALUES {}", values.join(", ")),
+            );
+            for i in chunk {
+                model.insert(1000 + i, (None, Some(format!("p{i:019}"))));
+            }
+        }
+    }
+
+    let units = 1 + rng.next(MAX_UNITS);
+    let fail_after = rng.next(OPS_PER_UNIT * units);
+    disk.set_fail_after(Some(fail_after));
+
+    let mut in_flight: Option<Model> = None;
+    let mut failed = FailedIn::Nothing;
+    let mut log: Vec<String> = Vec::new();
+    'units: for unit in 0..units {
+        log.clear();
+        log.push(format!("unit {unit}"));
+        let mut view = model.clone();
+        if eviction && rng.next(5) == 0 {
+            log.push("scan".to_string());
+            if scan(&mut rng, &mut db, &view, &log).is_err() {
+                failed = FailedIn::Read;
+                break;
+            }
+            continue;
+        }
+        if rng.next(10) < 6 {
+            let (sql, ok) = statement(&mut rng, &mut view);
+            log.push(sql.clone());
+            if let Err(struck) = step(&mut db, &sql, ok, &log) {
+                failed = FailedIn::Autocommit;
+                if ok && struck == Struck::Here && struck_in_commit(&mut db) {
+                    in_flight = Some(view);
+                }
+                break;
+            }
+            if ok {
+                model = view;
+                stats.committed_units += 1;
+            }
+            continue;
+        }
+        log.push("BEGIN".to_string());
+        if step(&mut db, "BEGIN", true, &log).is_err() {
+            failed = FailedIn::Block;
+            break;
+        }
+        for _ in 0..1 + rng.next(MAX_BLOCK_STATEMENTS) {
+            if eviction && rng.next(4) == 0 {
+                log.push("scan".to_string());
+                if scan(&mut rng, &mut db, &view, &log).is_err() {
+                    failed = FailedIn::Block;
+                    break 'units;
+                }
+                continue;
+            }
+            let before = view.clone();
+            let (sql, ok) = statement(&mut rng, &mut view);
+            log.push(sql.clone());
+            if step(&mut db, &sql, ok, &log).is_err() {
+                failed = FailedIn::Block;
+                break 'units;
+            }
+            if !ok {
+                assert_eq!(view, before);
+            }
+        }
+        if rng.next(4) < 3 {
+            log.push("COMMIT".to_string());
+            match step(&mut db, "COMMIT", true, &log) {
+                Ok(()) => {}
+                Err(Struck::Earlier) => {
+                    failed = FailedIn::Block;
+                    break;
+                }
+                Err(Struck::Here) => {
+                    failed = FailedIn::Commit;
+                    // A failed COMMIT always breaks the database.
+                    assert!(struck_in_commit(&mut db), "{}", log.join("; "));
+                    in_flight = Some(view);
+                    break;
+                }
+            }
+            model = view;
+            stats.committed_units += 1;
+        } else {
+            log.push("ROLLBACK".to_string());
+            if step(&mut db, "ROLLBACK", true, &log).is_err() {
+                failed = FailedIn::Rollback;
+                break;
+            }
+        }
+    }
+    *stats.failed.entry(format!("{failed:?}")).or_default() += 1;
+    if in_flight.is_some() {
+        stats.in_flight_allowed += 1;
+    }
+    let ctx = format!(
+        "seed {seed} (fail after {fail_after} ops, failed in {failed:?}, last: {})",
+        log.join("; ")
+    );
+
+    power_loss(&disk, db);
+    let mut db = try_open_sim(&disk, sim_opts()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
+    assert!(!db.in_transaction(), "{ctx}");
+    let got = q(&mut db, "SELECT id, u, v FROM t ORDER BY id");
+    let alt = in_flight.as_ref().map(expected);
+    if got != expected(&model) {
+        assert_eq!(
+            Some(&got),
+            alt.as_ref(),
+            "{ctx}: recovered rows match neither the model nor the model plus the in-flight unit"
+        );
+        stats.in_flight_present += 1;
+    }
+    if let Err(e) = check_indexes(&db, "t") {
+        panic!("{ctx}: {e}");
+    }
+
+    // The recovered database keeps working, its indexes included.
+    run(&mut db, "DELETE FROM t WHERE id >= 0");
+    run(&mut db, "INSERT INTO t VALUES (1, 1, 'after')");
+    assert_eq!(
+        q(&mut db, "SELECT id FROM t WHERE v = 'after'"),
+        ints(&[1]),
+        "{ctx}"
+    );
+    check_indexes(&db, "t").unwrap_or_else(|e| panic!("{ctx}: after recovery: {e}"));
+    db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
+}
+
+/// The seeds to run: `RUSTQL_CRASH_SEED` alone, or `0..RUSTQL_CRASH_SEEDS`
+/// (default `default`).
+fn seeds(default: u64) -> Vec<u64> {
+    match std::env::var("RUSTQL_CRASH_SEED") {
+        Ok(s) => vec![s.parse().expect("RUSTQL_CRASH_SEED is a number")],
+        Err(_) => {
+            let n = std::env::var("RUSTQL_CRASH_SEEDS")
+                .map(|s| s.parse().expect("RUSTQL_CRASH_SEEDS is a number"))
+                .unwrap_or(default);
+            (0..n).collect()
+        }
+    }
+}
+
+#[test]
+fn sql_random_crashes_match_model() {
+    let seeds = seeds(SEEDS);
+    let mut stats = Stats::default();
+    for &seed in &seeds {
+        // Every panic names its seed, including asserts whose own message
+        // does not.
+        let r =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_seed(seed, &mut stats)));
+        if let Err(panic) = r {
+            eprintln!("sql crash test: seed {seed} failed (rerun with RUSTQL_CRASH_SEED={seed})");
+            std::panic::resume_unwind(panic);
+        }
+    }
+    eprintln!(
+        "sql crash test: {} seeds; failed in {:?}; {} committed units; \
+         in-flight unit allowed {} times, present {}",
+        seeds.len(),
+        stats.failed,
+        stats.committed_units,
+        stats.in_flight_allowed,
+        stats.in_flight_present,
+    );
+}
+
+fn ids(db: &mut Database) -> Vec<Vec<Value>> {
+    q(db, "SELECT id FROM t ORDER BY id")
+}
+
+#[test]
+fn committed_txn_survives_reopen() {
+    let (_g, p) = tmp();
+    let mut db = Database::open(&p).unwrap();
+    run(
+        &mut db,
+        "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v))",
+    );
+    run(
+        &mut db,
+        "BEGIN; INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'); \
+         UPDATE t SET v = 'z' WHERE id = 2; COMMIT",
+    );
+    // Killed: no close, no drop.
+    std::mem::forget(db);
+    let mut db = Database::open(&p).unwrap();
+    assert_eq!(
+        q(&mut db, "SELECT id, u, v FROM t ORDER BY id"),
+        vec![
+            vec![Value::Int(1), Value::Int(10), t("a")],
+            vec![Value::Int(2), Value::Int(20), t("z")],
+        ]
+    );
+    assert_eq!(q(&mut db, "SELECT id FROM t WHERE v = 'z'"), ints(&[2]));
+    check_indexes(&db, "t").unwrap();
+    // And after a clean close.
+    run(&mut db, "BEGIN; DELETE FROM t WHERE id = 1; COMMIT");
+    db.close().unwrap();
+    let mut db = Database::open(&p).unwrap();
+    assert_eq!(ids(&mut db), ints(&[2]));
+    check_indexes(&db, "t").unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn rolled_back_txn_absent_after_reopen() {
+    let (_g, p) = tmp();
+    let mut db = Database::open(&p).unwrap();
+    run(
+        &mut db,
+        "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v)); \
+         INSERT INTO t VALUES (1, 10, 'a')",
+    );
+    run(
+        &mut db,
+        "BEGIN; INSERT INTO t VALUES (2, 20, 'b'); UPDATE t SET u = 11 WHERE id = 1; \
+         DELETE FROM t WHERE id = 1; ROLLBACK",
+    );
+    std::mem::forget(db);
+    let mut db = Database::open(&p).unwrap();
+    assert_eq!(
+        q(&mut db, "SELECT id, u, v FROM t"),
+        vec![vec![Value::Int(1), Value::Int(10), t("a")]]
+    );
+    check_indexes(&db, "t").unwrap();
+    // The rolled-back values are free.
+    run(
+        &mut db,
+        "INSERT INTO t VALUES (2, 20, 'b'); BEGIN; INSERT INTO t VALUES (3, 30, 'c'); ROLLBACK",
+    );
+    db.close().unwrap();
+    let mut db = Database::open(&p).unwrap();
+    assert_eq!(ids(&mut db), ints(&[1, 2]));
+    check_indexes(&db, "t").unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn close_with_open_txn_rolls_back() {
+    let (_g, p) = tmp();
+    let mut db = Database::open(&p).unwrap();
+    run(
+        &mut db,
+        "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v)); \
+         INSERT INTO t VALUES (1, 10, 'a')",
+    );
+    run(
+        &mut db,
+        "BEGIN; INSERT INTO t VALUES (2, 20, 'b'); DELETE FROM t WHERE id = 1",
+    );
+    assert!(db.in_transaction());
+    db.close().unwrap();
+    let mut db = Database::open(&p).unwrap();
+    assert!(!db.in_transaction());
+    assert_eq!(ids(&mut db), ints(&[1]));
+    check_indexes(&db, "t").unwrap();
+    // Without autocommit, the implicitly opened transaction is rolled back too.
+    run(
+        &mut db,
+        "SET autocommit = 0; INSERT INTO t VALUES (3, 30, 'c')",
+    );
+    assert!(db.in_transaction());
+    db.close().unwrap();
+    let mut db = Database::open(&p).unwrap();
+    assert_eq!(ids(&mut db), ints(&[1]));
+    db.close().unwrap();
+}
+
+#[test]
+fn drop_table_then_crash_no_corruption() {
+    for seed in 0..16 {
+        let disk = SimDisk::new(seed);
+        let mut db = open_sim(&disk, 32);
+        run(
+            &mut db,
+            "CREATE TABLE keep (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v)); \
+             CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v))",
+        );
+        // Enough rows for multi-level trees, so the drop frees many pages.
+        for i in 0..20 {
+            let values: Vec<String> = (0..50)
+                .map(|j| {
+                    let n = i * 50 + j;
+                    format!("({n}, {n}, 'v{}')", n % 13)
+                })
+                .collect();
+            let values = values.join(", ");
+            run(&mut db, &format!("INSERT INTO keep VALUES {values}"));
+            run(&mut db, &format!("INSERT INTO t VALUES {values}"));
+        }
+        run(&mut db, "DROP TABLE t");
+        // The crash comes right after the DROP's commit.
+        power_loss(&disk, db);
+        let mut db = open_sim(&disk, 32);
+        assert_eq!(
+            q(&mut db, "SHOW TABLES"),
+            vec![vec![t("keep")]],
+            "seed {seed}"
+        );
+        assert_eq!(
+            q(&mut db, "SELECT COUNT(*) FROM keep"),
+            vec![vec![Value::Int(1000)]],
+            "seed {seed}"
+        );
+        assert_eq!(
+            q(&mut db, "SELECT COUNT(*) FROM keep WHERE v = 'v3'"),
+            vec![vec![Value::Int(77)]],
+            "seed {seed}"
+        );
+        check_indexes(&db, "keep").unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        // The freed pages are reused without damaging `keep`.
+        run(
+            &mut db,
+            "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v))",
+        );
+        for i in 0..20 {
+            let values: Vec<String> = (0..50)
+                .map(|j| format!("({}, {}, 'w')", i * 50 + j, i * 50 + j))
+                .collect();
+            run(
+                &mut db,
+                &format!("INSERT INTO t VALUES {}", values.join(", ")),
+            );
+        }
+        check_indexes(&db, "t").unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        check_indexes(&db, "keep").unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn failed_create_index_then_crash() {
+    for seed in 0..16 {
+        let disk = SimDisk::new(seed);
+        let mut db = open_sim(&disk, 32);
+        run(
+            &mut db,
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, v VARCHAR(20))",
+        );
+        let values: Vec<String> = (0..400).map(|i| format!("({i}, {i}, 'v{i}')")).collect();
+        run(
+            &mut db,
+            &format!("INSERT INTO t VALUES {}", values.join(", ")),
+        );
+        // The duplicate comes last, after most of the index is built.
+        run(&mut db, "INSERT INTO t VALUES (400, 7, 'dup')");
+        let e = db
+            .execute("CREATE UNIQUE INDEX ua ON t (a)")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "ERROR 1062: Duplicate entry '7' for key 'ua'");
+        power_loss(&disk, db);
+        let mut db = open_sim(&disk, 32);
+        let show = q(&mut db, "SHOW INDEX FROM t");
+        assert_eq!(show.len(), 1, "seed {seed}: {show:?}");
+        assert_eq!(show[0][2], t("PRIMARY"));
+        assert_eq!(
+            q(&mut db, "SELECT COUNT(*) FROM t"),
+            vec![vec![Value::Int(401)]]
+        );
+        check_indexes(&db, "t").unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        // The table stays usable: a non-unique index on the same column.
+        run(&mut db, "CREATE INDEX ia ON t (a)");
+        assert_eq!(q(&mut db, "SELECT id FROM t WHERE a = 7"), ints(&[7, 400]));
+        check_indexes(&db, "t").unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn v1_file_refused_by_database() {
+    let (_g, p) = tmp();
+    let mut hdr = vec![0u8; rustql_storage::PAGE_SIZE];
+    hdr[0..8].copy_from_slice(b"RUSTQL\0\x01");
+    hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+    std::fs::write(&p, &hdr).unwrap();
+    let e = Database::open(&p).err().expect("a v1 file is refused");
+    assert_eq!(
+        e.to_string(),
+        "ERROR 1030: Got error from storage engine: \
+         database file format 1 is from an older RustQL; recreate it"
+    );
+    // The file is left as it was.
+    assert_eq!(std::fs::read(&p).unwrap(), hdr);
+}
