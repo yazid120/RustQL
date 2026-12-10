@@ -20,8 +20,8 @@
 //!
 //! Locks: the `inner` mutex (page table, frame metadata, clock hand,
 //! `DiskManager`, header mirror), one `RwLock` per frame holding the page
-//! bytes, the WAL's own mutex, and the `imaged` set's mutex (a leaf: nothing
-//! is acquired while holding it). The order is frame lock, then pool mutex,
+//! bytes, the WAL's own mutex, and the `imaged` set's and `txn` mutexes
+//! (leaves: nothing is acquired while holding them). The order is frame lock, then pool mutex,
 //! then WAL mutex; the WAL never takes a pool or frame lock.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
@@ -69,6 +69,7 @@ use crate::disk::{
 use crate::error::{Error, Result};
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
+use crate::txn::TxnManager;
 use crate::wal::{Lsn, Record, Wal};
 
 pub(crate) type Frame = RwLock<Box<PageBuf>>;
@@ -110,6 +111,8 @@ pub struct BufferPool {
     /// Pages logged in full since the last checkpoint: their next change is
     /// logged as a `PageDiff`. Cleared by a checkpoint.
     pub(crate) imaged: Mutex<HashSet<PageId>>,
+    /// The active transaction (see `crate::txn`). A leaf lock.
+    pub(crate) txn: Mutex<TxnManager>,
 }
 
 impl BufferPool {
@@ -137,6 +140,7 @@ impl BufferPool {
             frames,
             wal,
             imaged: Mutex::new(HashSet::new()),
+            txn: Mutex::new(TxnManager::default()),
         };
         if fresh {
             // Does no I/O: the header frame is mapped without a read, nothing

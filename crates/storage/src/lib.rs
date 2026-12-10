@@ -5,6 +5,7 @@ pub mod error;
 pub mod io;
 pub mod mtr;
 pub mod page;
+pub mod txn;
 pub mod wal;
 
 mod btree;
@@ -20,4 +21,5 @@ pub use error::{Error, Result};
 pub use io::{FileIo, OsFile, SimDisk, SimFile};
 pub use mtr::{Mtr, MtrGuard};
 pub use page::{PAGE_LSN_OFFSET, PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
-pub use wal::{Lsn, Record, Wal, log_path};
+pub use txn::{FlushPolicy, Savepoint};
+pub use wal::{Lsn, Record, UndoOp, Wal, log_path};

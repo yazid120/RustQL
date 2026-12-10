@@ -16,6 +16,9 @@ pub enum Error {
     },
     /// The data file has an older, unsupported format version.
     OldFormat(u32),
+    /// A transaction call made in the wrong state (e.g. `begin` while one
+    /// is active).
+    Transaction(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -35,6 +38,7 @@ impl fmt::Display for Error {
                 f,
                 "database file format {v} is from an older RustQL; recreate it"
             ),
+            Error::Transaction(msg) => write!(f, "{msg}"),
         }
     }
 }

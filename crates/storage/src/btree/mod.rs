@@ -18,8 +18,12 @@
 //! error the `?` drops the mtr, which restores every page it changed: a
 //! failed operation (an I/O error, a pool exhausted mid-split) leaves the
 //! tree exactly as it was. `destroy` frees pages in mtrs of at most
-//! `DESTROY_BATCH` frees each, the meta page last. Reads use plain read
-//! guards; every write goes through the mtr passed to the private helpers.
+//! `DESTROY_BATCH` frees each, the meta page last. Inside a transaction
+//! (`crate::txn`) the `create`, `insert` and `delete` mtrs also carry the
+//! `Undo` record for the change; rollback applies inverses through
+//! `insert_logged`/`delete_logged`, whose mtrs carry a `Clr` instead.
+//! Reads use plain read guards; every write goes through the mtr passed to
+//! the private helpers.
 //! Node pages use their first `PAGE_USABLE` bytes (the rest is the page LSN).
 //!
 //! # Guard discipline
@@ -73,6 +77,7 @@ use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
+use crate::wal::{Lsn, Record, UndoOp};
 use node::{MAX_ENTRY, MAX_KEY, NodeKind};
 
 /// Bytes 8..16 of a meta page: marks it as a B+tree meta page.
@@ -123,7 +128,13 @@ impl BTree {
             meta[8..16].copy_from_slice(&META_TAG);
             let meta_id = meta.page_id();
             drop(meta);
-            mtr.commit()?;
+            let undo = pool.undo_txn().map(|(txn, prev)| Record::Undo {
+                txn,
+                prev,
+                tree: meta_id,
+                op: UndoOp::CreateTree,
+            });
+            pool.commit_logged(mtr, undo)?;
             meta_id
         };
         Ok(BTree {
@@ -208,7 +219,21 @@ impl BTree {
     }
 
     /// Inserts or replaces `key`, returning the previous value if any.
+    /// Inside a transaction the mtr also logs `Undo { op: Put }`.
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.insert_logged(key, value, None)?.0)
+    }
+
+    /// `insert` whose mtr carries `clr` as its transaction record, logging no
+    /// `Undo` (rollback applying an inverse); with `None`, the ambient
+    /// transaction's `Undo`, if any. Also returns the transaction record's
+    /// LSN.
+    pub(crate) fn insert_logged(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        clr: Option<Record>,
+    ) -> Result<(Option<Vec<u8>>, Option<Lsn>)> {
         // Validate before touching any page: inside the tree a failed node
         // insert means "split needed", never "too large".
         if key.len() > MAX_KEY {
@@ -230,24 +255,64 @@ impl BTree {
         if let Some((sep, right)) = split {
             self.grow_root(&mtr, root, &sep, right)?;
         }
-        mtr.commit()?;
-        Ok(old)
+        let rec = clr.or_else(|| {
+            self.undo_record(UndoOp::Put {
+                key: key.to_vec(),
+                old: old.clone(),
+            })
+        });
+        let lsn = self.pool.commit_logged(mtr, rec)?;
+        Ok((old, lsn))
     }
 
     /// Removes `key`, returning its value if it was present. Underfull nodes
     /// on the path are merged with a sibling when the result fits a page.
+    /// Inside a transaction a delete that removed the key also logs
+    /// `Undo { op: Del }`; deleting a missing key logs nothing.
     pub fn delete(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if key.len() > MAX_KEY {
-            return Ok(None); // can never have been inserted
-        }
+        Ok(self.delete_logged(key, None)?.0)
+    }
+
+    /// `delete` whose mtr carries `clr` as its transaction record, logging no
+    /// `Undo`, even if the key is missing; with `None`, the ambient
+    /// transaction's `Undo` if a key was removed. Also returns the
+    /// transaction record's LSN.
+    pub(crate) fn delete_logged(
+        &mut self,
+        key: &[u8],
+        clr: Option<Record>,
+    ) -> Result<(Option<Vec<u8>>, Option<Lsn>)> {
         let mtr = self.pool.mtr();
-        let root = self.root()?;
-        let (old, _) = self.delete_from(&mtr, root, key, 0)?;
-        if old.is_some() {
-            self.collapse_root(&mtr)?;
+        let mut old = None;
+        // A key that is too long can never have been inserted.
+        if key.len() <= MAX_KEY {
+            let root = self.root()?;
+            old = self.delete_from(&mtr, root, key, 0)?.0;
+            if old.is_some() {
+                self.collapse_root(&mtr)?;
+            }
         }
-        mtr.commit()?;
-        Ok(old)
+        let rec = clr.or_else(|| {
+            old.as_ref().and_then(|v| {
+                self.undo_record(UndoOp::Del {
+                    key: key.to_vec(),
+                    old: v.clone(),
+                })
+            })
+        });
+        let lsn = self.pool.commit_logged(mtr, rec)?;
+        Ok((old, lsn))
+    }
+
+    /// The ambient transaction's `Undo` record for `op` on this tree, or
+    /// `None` outside a transaction.
+    fn undo_record(&self, op: UndoOp) -> Option<Record> {
+        self.pool.undo_txn().map(|(txn, prev)| Record::Undo {
+            txn,
+            prev,
+            tree: self.meta,
+            op,
+        })
     }
 
     /// Iterates the entries with keys within `start..end` in ascending order.

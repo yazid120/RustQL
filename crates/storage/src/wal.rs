@@ -170,6 +170,25 @@ fn encode_frame(lsn: Lsn, rec: &Record) -> Vec<u8> {
     f
 }
 
+/// Decodes the frame at the start of `data`, which must carry LSN `lsn`.
+/// Returns the record and the frame length, or `None` if the frame is short,
+/// CRC-bad, out of sequence or malformed.
+fn parse_frame(data: &[u8], lsn: Lsn) -> Option<(Record, usize)> {
+    let flen = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    if flen < FRAME_FIXED {
+        return None;
+    }
+    let frame = data.get(..flen)?;
+    let crc = u32::from_le_bytes(frame[4..8].try_into().ok()?);
+    if crc != crc32(&frame[8..]) {
+        return None;
+    }
+    if u64::from_le_bytes(frame[8..16].try_into().ok()?) != lsn {
+        return None;
+    }
+    Some((decode_body(frame[16], &frame[FRAME_FIXED..])?, flen))
+}
+
 /// Bounds-checked reader over a record body; every getter yields `None` on
 /// truncation so a malformed body ends the scan instead of panicking.
 struct Reader<'a> {
@@ -307,26 +326,8 @@ impl Inner {
         data.truncate(n);
         let mut out = Vec::new();
         let mut pos = 0usize;
-        while let Some(head) = data.get(pos..pos + 4) {
-            let flen = u32::from_le_bytes(head.try_into().expect("4 bytes")) as usize;
-            if flen < FRAME_FIXED {
-                break;
-            }
-            let Some(frame) = data.get(pos..pos.saturating_add(flen)) else {
-                break;
-            };
-            let crc = u32::from_le_bytes(frame[4..8].try_into().expect("4 bytes"));
-            if crc != crc32(&frame[8..]) {
-                break;
-            }
-            let lsn = u64::from_le_bytes(frame[8..16].try_into().expect("8 bytes"));
-            if lsn != self.base_lsn + pos as u64 {
-                break;
-            }
-            let Some(rec) = decode_body(frame[16], &frame[FRAME_FIXED..]) else {
-                break;
-            };
-            out.push((lsn, rec));
+        while let Some((rec, flen)) = parse_frame(&data[pos..], self.base_lsn + pos as u64) {
+            out.push((self.base_lsn + pos as u64, rec));
             pos += flen;
         }
         Ok((out, HEADER_LEN + pos as u64))
@@ -431,6 +432,54 @@ impl Wal {
         g.file.sync()?;
         g.durable_end = g.file_end;
         Ok(())
+    }
+
+    /// Writes the buffered records to the file *without* syncing, if the
+    /// file does not already hold everything below `lsn`. The records then
+    /// survive a process crash but not a power loss (`FlushPolicy::NoSync`).
+    pub fn write_to(&self, lsn: Lsn) -> Result<()> {
+        let mut g = self.lock();
+        if g.lsn_at(g.file_end) >= lsn || g.buf.is_empty() {
+            return Ok(());
+        }
+        let off = g.file_end;
+        let buf = std::mem::take(&mut g.buf);
+        if let Err(e) = g.file.write_at(off, &buf) {
+            g.buf = buf;
+            return Err(e);
+        }
+        g.file_end += buf.len() as u64;
+        Ok(())
+    }
+
+    /// Reads the record that starts at `lsn`, from the unflushed buffer or
+    /// the file. Fails with `Corrupt` if no valid record starts there.
+    pub fn read_at(&self, lsn: Lsn) -> Result<Record> {
+        let mut g = self.lock();
+        let bad = || Error::Corrupt(format!("no log record at lsn {lsn}"));
+        if lsn < g.base_lsn || lsn >= g.lsn_at(g.end_offset()) {
+            return Err(bad());
+        }
+        let off = HEADER_LEN + (lsn - g.base_lsn);
+        if off >= g.file_end {
+            let pos = (off - g.file_end) as usize;
+            return parse_frame(&g.buf[pos..], lsn)
+                .map(|(rec, _)| rec)
+                .ok_or_else(bad);
+        }
+        let mut head = [0u8; 4];
+        if g.file.read_at(off, &mut head)? < head.len() {
+            return Err(bad());
+        }
+        let flen = u32::from_le_bytes(head) as usize;
+        if flen < FRAME_FIXED || off + flen as u64 > g.file_end {
+            return Err(bad());
+        }
+        let mut frame = vec![0u8; flen];
+        if g.file.read_at(off, &mut frame)? < flen {
+            return Err(bad());
+        }
+        parse_frame(&frame, lsn).map(|(rec, _)| rec).ok_or_else(bad)
     }
 
     /// Reads the records stored in the *file* (not the unflushed buffer); meant

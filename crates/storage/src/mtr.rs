@@ -223,6 +223,13 @@ impl<'a> Mtr<'a> {
     /// `MtrEnd`'s LSN (no page was stamped with it). If the append fails the
     /// mtr rolls back.
     pub fn commit(self) -> Result<Lsn> {
+        Ok(self.commit_lsns()?.1)
+    }
+
+    /// `commit`, also returning the LSN of the transaction record (the
+    /// group's first record) if one was set.
+    pub(crate) fn commit_lsns(self) -> Result<(Option<Lsn>, Lsn)> {
+        let has_txn = self.state.borrow().txn.is_some();
         let mut recs = {
             let mut st = self.state.borrow_mut();
             let mut recs: Vec<Record> = st.txn.take().into_iter().collect();
@@ -232,7 +239,7 @@ impl<'a> Mtr<'a> {
         if recs.is_empty() {
             // Nothing changed, so nothing is pinned.
             self.committed.set(true);
-            return Ok(self.pool.wal().end_lsn());
+            return Ok((None, self.pool.wal().end_lsn()));
         }
         recs.push(Record::MtrEnd);
         // On error `self` drops here and rolls back.
@@ -253,7 +260,7 @@ impl<'a> Mtr<'a> {
             release.push((e.frame, id, false));
         }
         self.pool.mtr_release(&release);
-        Ok(end)
+        Ok((has_txn.then_some(lsns[0]), end))
     }
 }
 
