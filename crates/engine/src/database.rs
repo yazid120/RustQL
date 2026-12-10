@@ -7,7 +7,7 @@ use rustql_sql::{Statement, parse};
 use rustql_storage::{BufferPool, FileIo, StorageOptions};
 
 use crate::catalog::Catalog;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::value::Value;
 
 /// Stack size of the worker thread that runs statements (see `Database::execute`).
@@ -29,6 +29,12 @@ pub enum QueryResult {
 /// log makes each commit durable. Call `close` for a clean shutdown;
 /// dropping a `Database` without it only rolls back an open transaction
 /// (the next open recovers from the log).
+///
+/// A failed commit, rollback or statement rollback (or any error reporting
+/// the log poisoned) leaves the database *broken*: what is on disk and in
+/// memory may disagree, and a transaction may be left half undone. Every
+/// later `execute` then fails with ERROR 1105 (see `broken_error`), `close`
+/// only releases the files, and the next open recovers from the log.
 pub struct Database {
     pub(crate) pool: Arc<BufferPool>,
     pub(crate) catalog: Catalog,
@@ -36,6 +42,17 @@ pub struct Database {
     /// `SET autocommit`: when off, the first statement opens a transaction
     /// that stays open until `COMMIT` or `ROLLBACK`.
     autocommit: bool,
+    /// Set by a failed commit, rollback or statement rollback, or by an
+    /// error reporting the log poisoned; cleared only by reopening.
+    broken: bool,
+}
+
+/// The error every statement gets once the database is broken.
+fn broken_error() -> Error {
+    Error::sql(
+        1105,
+        "Unknown error: database must be reopened after a failed commit or rollback",
+    )
 }
 
 /// How the statement loop wraps a statement in a transaction.
@@ -120,6 +137,7 @@ impl Database {
             catalog,
             name,
             autocommit: true,
+            broken: false,
         })
     }
 
@@ -138,7 +156,7 @@ impl Database {
                 .stack_size(STATEMENT_STACK)
                 .spawn_scoped(s, || self.execute_here(sql))
                 .map_err(|e| {
-                    crate::Error::sql(1105, format!("Unknown error: cannot start worker: {e}"))
+                    Error::sql(1105, format!("Unknown error: cannot start worker: {e}"))
                 })?;
             match worker.join() {
                 Ok(r) => r,
@@ -148,12 +166,33 @@ impl Database {
     }
 
     fn execute_here(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+        if self.broken {
+            return Err(broken_error());
+        }
         let statements = parse(sql)?;
         let mut results = Vec::with_capacity(statements.len());
         for stmt in &statements {
-            results.push(self.run_in_txn(stmt)?);
+            match self.run_in_txn(stmt) {
+                Ok(r) => results.push(r),
+                Err(e) => {
+                    if matches!(e, Error::Storage(rustql_storage::Error::WalPoisoned)) {
+                        self.broken = true;
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(results)
+    }
+
+    /// Passes a commit or rollback result through, marking the database
+    /// broken if it failed: the transaction may still be active, half
+    /// undone, or committed without its trees freed.
+    fn ended<T>(&mut self, r: rustql_storage::Result<T>) -> Result<T> {
+        if r.is_err() {
+            self.broken = true;
+        }
+        Ok(r?)
     }
 
     /// Runs one statement under the transaction rules:
@@ -169,9 +208,10 @@ impl Database {
     ///   error) under autocommit; without autocommit it opens a transaction
     ///   that stays open, and an error rolls back only the statement.
     ///
-    /// If the rollback after an error fails too (the log is unusable after
-    /// an I/O error), the statement's error is still the one returned;
-    /// later statements fail as well, and the database must be reopened.
+    /// If the commit fails, or the rollback after an error fails, the
+    /// database becomes broken (see `Database`): the statement's own error
+    /// is returned (the commit's, for a failed commit), and every later
+    /// statement fails with ERROR 1105 until the database is reopened.
     fn run_in_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
         match kind(stmt) {
             Kind::Control => {
@@ -183,7 +223,8 @@ impl Database {
                     Statement::Commit => self.commit_open()?,
                     Statement::Rollback => {
                         if self.pool.in_txn() {
-                            self.pool.rollback()?;
+                            let r = self.pool.rollback();
+                            self.ended(r)?;
                         }
                     }
                     Statement::SetAutocommit(on) => {
@@ -209,7 +250,8 @@ impl Database {
                 let sp = self.pool.savepoint();
                 let r = self.run(stmt);
                 if r.is_err() {
-                    let _ = self.pool.rollback_to(sp);
+                    let undone = self.pool.rollback_to(sp);
+                    let _ = self.ended(undone);
                 }
                 r
             }
@@ -217,9 +259,10 @@ impl Database {
     }
 
     /// Commits the open transaction, if any.
-    fn commit_open(&self) -> Result<()> {
+    fn commit_open(&mut self) -> Result<()> {
         if self.pool.in_txn() {
-            self.pool.commit()?;
+            let r = self.pool.commit();
+            self.ended(r)?;
         }
         Ok(())
     }
@@ -230,11 +273,13 @@ impl Database {
         self.pool.begin()?;
         match self.run(stmt) {
             Ok(r) => {
-                self.pool.commit()?;
+                let committed = self.pool.commit();
+                self.ended(committed)?;
                 Ok(r)
             }
             Err(e) => {
-                let _ = self.pool.rollback();
+                let undone = self.pool.rollback();
+                let _ = self.ended(undone);
                 Err(e)
             }
         }
@@ -270,10 +315,15 @@ impl Database {
 
     /// Closes the database cleanly, as a MySQL disconnect does: rolls back
     /// an open transaction, then checkpoints (everything on disk, log
-    /// emptied) and syncs.
-    pub fn close(self) -> Result<()> {
+    /// emptied) and syncs. A broken database is only released (`Ok`): the
+    /// next open recovers from the log.
+    pub fn close(mut self) -> Result<()> {
+        if self.broken {
+            return Ok(());
+        }
         if self.pool.in_txn() {
-            self.pool.rollback()?;
+            let r = self.pool.rollback();
+            self.ended(r)?;
         }
         let pool = Arc::clone(&self.pool);
         // Drops the catalog's and `self`'s handles: `pool` is the last one.
@@ -288,10 +338,11 @@ impl Database {
 }
 
 impl Drop for Database {
-    /// Without `close`: rolls back an open transaction (best effort) and
-    /// does nothing else; the next open recovers from the log.
+    /// Without `close`: rolls back an open transaction (best effort, and
+    /// not when broken) and does nothing else; the next open recovers from
+    /// the log.
     fn drop(&mut self) {
-        if self.pool.in_txn() {
+        if !self.broken && self.pool.in_txn() {
             let _ = self.pool.rollback();
         }
     }
@@ -1050,6 +1101,112 @@ mod tests {
         disk.crash();
         let mut db = open(&disk);
         assert_eq!(ids(&mut db), ints(&[1]));
+        db.close().unwrap();
+    }
+
+    fn open_sim(disk: &rustql_storage::SimDisk, frames: usize) -> Database {
+        let opts = StorageOptions {
+            frames,
+            ..StorageOptions::default()
+        };
+        Database::open_on(
+            Box::new(disk.file("db")),
+            Box::new(disk.file("db.wal")),
+            opts,
+        )
+        .unwrap()
+    }
+
+    /// Power loss, then a reopen with I/O working again.
+    fn crash_and_reopen(disk: &rustql_storage::SimDisk, frames: usize) -> Database {
+        disk.crash();
+        disk.set_fail_after(None);
+        let db = open_sim(disk, frames);
+        assert!(!db.in_transaction());
+        db
+    }
+
+    const BROKEN: &str =
+        "ERROR 1105: Unknown error: database must be reopened after a failed commit or rollback";
+
+    /// An I/O failure at each point of a COMMIT. If the COMMIT fails, the
+    /// database refuses every later statement; after a crash, the
+    /// transaction is either all there or absent. If it succeeds, it is
+    /// durable.
+    #[test]
+    fn failed_commit_breaks_until_reopen() {
+        let mut failures = 0;
+        for n in 0..6 {
+            let disk = rustql_storage::SimDisk::new(n);
+            let mut db = open_sim(&disk, 1024);
+            db.execute(
+                "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE); INSERT INTO t VALUES (1, 1)",
+            )
+            .unwrap();
+            db.execute("BEGIN; INSERT INTO t VALUES (2, 2), (3, 3)")
+                .unwrap();
+            disk.set_fail_after(Some(n));
+            let committed = db.execute("COMMIT").is_ok();
+            if committed {
+                std::mem::forget(db);
+            } else {
+                failures += 1;
+                // Autocommit writes and reads are refused, not run in the
+                // dangling transaction.
+                assert_eq!(err(&mut db, "INSERT INTO t VALUES (4, 4)"), BROKEN);
+                assert_eq!(err(&mut db, "SELECT * FROM t"), BROKEN);
+                assert_eq!(err(&mut db, "COMMIT"), BROKEN);
+                db.close().unwrap();
+            }
+            let mut db = crash_and_reopen(&disk, 1024);
+            let got = ids(&mut db);
+            if committed {
+                assert_eq!(got, ints(&[1, 2, 3]), "n={n}");
+            } else {
+                assert!(
+                    got == ints(&[1]) || got == ints(&[1, 2, 3]),
+                    "n={n}: {got:?}"
+                );
+            }
+            crate::index::check_indexes(&db, "t").unwrap();
+            db.execute("INSERT INTO t VALUES (9, 9)").unwrap();
+            db.close().unwrap();
+        }
+        assert!(failures > 0, "no COMMIT failed");
+    }
+
+    /// A statement inside BEGIN fails on I/O after writing; its rollback
+    /// fails too, so the database refuses every later statement. After a
+    /// crash, only the committed state remains.
+    #[test]
+    fn failed_statement_rollback_breaks_until_reopen() {
+        let disk = rustql_storage::SimDisk::new(3);
+        // A small pool: the big INSERT has to evict (and so write) pages.
+        let mut db = open_sim(&disk, 32);
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a')")
+            .unwrap();
+        db.execute("BEGIN; INSERT INTO t VALUES (2, 'b')").unwrap();
+        let rows: Vec<String> = (10..2000)
+            .map(|i| format!("({i}, '{}')", "x".repeat(300)))
+            .collect();
+        disk.set_fail_after(Some(0));
+        let e = db
+            .execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+            .expect_err("the INSERT must hit the I/O failure")
+            .to_string();
+        assert_ne!(e, BROKEN);
+        let after = db.execute("SELECT * FROM t").map(|_| ());
+        assert_eq!(
+            after.map_err(|e| e.to_string()),
+            Err(BROKEN.to_string()),
+            "INSERT failed with: {e}"
+        );
+        assert_eq!(err(&mut db, "COMMIT"), BROKEN);
+        assert_eq!(err(&mut db, "ROLLBACK"), BROKEN);
+        db.close().unwrap();
+        let mut db = crash_and_reopen(&disk, 32);
+        assert_eq!(ids(&mut db), ints(&[1]));
+        crate::index::check_indexes(&db, "t").unwrap();
         db.close().unwrap();
     }
 
