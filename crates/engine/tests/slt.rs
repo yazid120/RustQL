@@ -30,7 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustql_engine::{Database, QueryResult, Value};
+use rustql_engine::{Database, FlushPolicy, QueryResult, StorageOptions, Value};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +43,7 @@ impl TempDb {
         let path =
             std::env::temp_dir().join(format!("rustql-slt-{}-{n}-{tag}.rql", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(rustql_storage_log(&path));
         TempDb(path)
     }
 }
@@ -50,7 +51,25 @@ impl TempDb {
 impl Drop for TempDb {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(rustql_storage_log(&self.0));
     }
+}
+
+/// The write-ahead log next to a data file (`<path>.wal`).
+fn rustql_storage_log(data: &Path) -> PathBuf {
+    let mut s = data.as_os_str().to_owned();
+    s.push(".wal");
+    PathBuf::from(s)
+}
+
+/// Opens `path` without syncing the log at each commit: the suite would
+/// otherwise fsync after every statement.
+fn open_nosync(path: &Path) -> rustql_engine::Result<Database> {
+    let opts = StorageOptions {
+        flush: FlushPolicy::NoSync,
+        ..StorageOptions::default()
+    };
+    Database::open_with(path, opts)
 }
 
 #[derive(Debug)]
@@ -204,7 +223,7 @@ fn run_file(path: &Path) -> Vec<String> {
     };
     // Declared first, so it is dropped last: the database closes before the file goes.
     let temp = TempDb::new(&name);
-    let mut db = match Database::open(&temp.0) {
+    let mut db = match open_nosync(&temp.0) {
         Ok(db) => db,
         Err(e) => return vec![format!("{name}: cannot open database: {e}")],
     };

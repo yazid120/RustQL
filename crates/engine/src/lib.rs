@@ -2,6 +2,8 @@
 //! the catalog and the `Database` entry point.
 
 pub mod catalog;
+#[cfg(test)]
+mod crash_tests;
 mod database;
 mod ddl;
 mod dml;
@@ -20,3 +22,6 @@ pub mod value;
 pub use database::{Database, QueryResult};
 pub use error::{Error, Result};
 pub use value::Value;
+
+/// Storage types needed to open a database (`Database::open_with` / `open_on`).
+pub use rustql_storage::{FileIo, FlushPolicy, SimDisk, SimFile, StorageOptions};

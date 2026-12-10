@@ -11,15 +11,30 @@
 //!   `i` is `(key_i, child_i)` and `child_i` holds keys in `[key_i, key_i+1)`.
 //! - Leaf: sorted `(key, value)` cells; `aux` is the next leaf (0 = none).
 //!
+//! # Mini-transactions
+//!
+//! `create`, `insert` and `delete` each run inside exactly one mtr and
+//! commit at the end, so each is atomic in the log (and on recovery). On
+//! error the `?` drops the mtr, which restores every page it changed: a
+//! failed operation (an I/O error, a pool exhausted mid-split) leaves the
+//! tree exactly as it was. `destroy` frees pages in mtrs of at most
+//! `DESTROY_BATCH` frees each, the meta page last. Inside a transaction
+//! (`crate::txn`) the `create`, `insert` and `delete` mtrs also carry the
+//! `Undo` record for the change; rollback applies inverses through
+//! `insert_logged`/`delete_logged`, whose mtrs carry a `Clr` instead.
+//! Reads use plain read guards; every write goes through the mtr passed to
+//! the private helpers.
+//! Node pages use their first `PAGE_USABLE` bytes (the rest is the page LSN).
+//!
 //! # Guard discipline
 //!
 //! Frame locks are not reentrant, so no guard is ever held across recursion
 //! into a child: a node is read, its child id computed and the guard dropped
 //! before descending. At most three guards are held at once: a split holds
 //! the node plus its freshly allocated right sibling, a merge holds the parent
-//! plus the two children being merged. So a pool of a few frames never hits
-//! `PoolExhausted` (`buffer::MIN_CAPACITY` is 4). A page is freed
-//! (`delete_page`) only after every guard on it has been dropped, and
+//! plus the two children being merged. The mtr additionally pins every page
+//! it changed until it commits (`buffer::MIN_CAPACITY` is 32). A page is
+//! freed (`free_page`) only after every guard on it has been dropped, and
 //! `RangeIter` holds no guard between `next` calls.
 //!
 //! # Delete
@@ -60,7 +75,9 @@ use std::sync::Arc;
 
 use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
-use crate::page::{PAGE_SIZE, PageBuf, PageId};
+use crate::mtr::Mtr;
+use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
+use crate::wal::{Lsn, Record, UndoOp};
 use node::{MAX_ENTRY, MAX_KEY, NodeKind};
 
 /// Bytes 8..16 of a meta page: marks it as a B+tree meta page.
@@ -75,7 +92,10 @@ const MAX_DEPTH: usize = 32;
 type Split = Option<(Vec<u8>, PageId)>;
 
 /// A node lighter than this after losing an entry tries to merge.
-const UNDERFULL: usize = PAGE_SIZE / 4;
+const UNDERFULL: usize = PAGE_USABLE / 4;
+
+/// `destroy` frees at most this many pages per mtr.
+const DESTROY_BATCH: usize = 16;
 
 /// What `delete_from` saw in a node while holding only a read guard.
 enum Step {
@@ -96,16 +116,27 @@ pub struct BTree {
 impl BTree {
     /// Allocates a meta page and an empty leaf root.
     pub fn create(pool: Arc<BufferPool>) -> Result<BTree> {
-        let mut meta = pool.new_page()?;
-        let root = {
-            let mut g = pool.new_page()?;
-            node::init(&mut g, NodeKind::Leaf);
-            g.page_id()
+        let meta_id = {
+            let mtr = pool.mtr();
+            let mut meta = mtr.new_page()?;
+            let root = {
+                let mut g = mtr.new_page()?;
+                node::init(&mut g, NodeKind::Leaf);
+                g.page_id()
+            };
+            meta[0..8].copy_from_slice(&root.0.to_le_bytes());
+            meta[8..16].copy_from_slice(&META_TAG);
+            let meta_id = meta.page_id();
+            drop(meta);
+            let undo = pool.undo_txn().map(|(txn, prev)| Record::Undo {
+                txn,
+                prev,
+                tree: meta_id,
+                op: UndoOp::CreateTree,
+            });
+            pool.commit_logged(mtr, undo)?;
+            meta_id
         };
-        meta[0..8].copy_from_slice(&root.0.to_le_bytes());
-        meta[8..16].copy_from_slice(&META_TAG);
-        let meta_id = meta.page_id();
-        drop(meta);
         Ok(BTree {
             pool,
             meta: meta_id,
@@ -134,12 +165,13 @@ impl BTree {
     }
 
     /// Frees every page of the tree, the meta page included. All page ids
-    /// are collected first (one guard at a time), then deleted with no guard
-    /// held. Fails with `Corrupt` on a cycle or a page reached twice, before
-    /// anything is freed.
+    /// are collected first (one guard at a time), then freed with no guard
+    /// held, in mtrs of at most `DESTROY_BATCH` frees, the meta page last.
+    /// Fails with `Corrupt` on a cycle or a page reached twice, before
+    /// anything is freed. A failure partway leaks the pages not yet freed.
     pub fn destroy(self) -> Result<()> {
         let mut seen = HashSet::from([self.meta]);
-        let mut order = vec![self.meta];
+        let mut order = Vec::new();
         let mut stack = vec![(self.root()?, 0usize)];
         while let Some((page, depth)) = stack.pop() {
             if depth >= MAX_DEPTH {
@@ -157,8 +189,13 @@ impl BTree {
                 }
             }
         }
-        for page in order {
-            self.pool.delete_page(page)?;
+        order.push(self.meta);
+        for batch in order.chunks(DESTROY_BATCH) {
+            let mtr = self.pool.mtr();
+            for &page in batch {
+                mtr.free_page(page)?;
+            }
+            mtr.commit()?;
         }
         Ok(())
     }
@@ -182,7 +219,21 @@ impl BTree {
     }
 
     /// Inserts or replaces `key`, returning the previous value if any.
+    /// Inside a transaction the mtr also logs `Undo { op: Put }`.
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.insert_logged(key, value, None)?.0)
+    }
+
+    /// `insert` whose mtr carries `clr` as its transaction record, logging no
+    /// `Undo` (rollback applying an inverse); with `None`, the ambient
+    /// transaction's `Undo`, if any. Also returns the transaction record's
+    /// LSN.
+    pub(crate) fn insert_logged(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        clr: Option<Record>,
+    ) -> Result<(Option<Vec<u8>>, Option<Lsn>)> {
         // Validate before touching any page: inside the tree a failed node
         // insert means "split needed", never "too large".
         if key.len() > MAX_KEY {
@@ -198,26 +249,70 @@ impl BTree {
                 max: MAX_ENTRY,
             });
         }
+        let mtr = self.pool.mtr();
         let root = self.root()?;
-        let (old, split) = self.insert_into(root, key, value, 0)?;
+        let (old, split) = self.insert_into(&mtr, root, key, value, 0)?;
         if let Some((sep, right)) = split {
-            self.grow_root(root, &sep, right)?;
+            self.grow_root(&mtr, root, &sep, right)?;
         }
-        Ok(old)
+        let rec = clr.or_else(|| {
+            self.undo_record(UndoOp::Put {
+                key: key.to_vec(),
+                old: old.clone(),
+            })
+        });
+        let lsn = self.pool.commit_logged(mtr, rec)?;
+        Ok((old, lsn))
     }
 
     /// Removes `key`, returning its value if it was present. Underfull nodes
     /// on the path are merged with a sibling when the result fits a page.
+    /// Inside a transaction a delete that removed the key also logs
+    /// `Undo { op: Del }`; deleting a missing key logs nothing.
     pub fn delete(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if key.len() > MAX_KEY {
-            return Ok(None); // can never have been inserted
+        Ok(self.delete_logged(key, None)?.0)
+    }
+
+    /// `delete` whose mtr carries `clr` as its transaction record, logging no
+    /// `Undo`, even if the key is missing; with `None`, the ambient
+    /// transaction's `Undo` if a key was removed. Also returns the
+    /// transaction record's LSN.
+    pub(crate) fn delete_logged(
+        &mut self,
+        key: &[u8],
+        clr: Option<Record>,
+    ) -> Result<(Option<Vec<u8>>, Option<Lsn>)> {
+        let mtr = self.pool.mtr();
+        let mut old = None;
+        // A key that is too long can never have been inserted.
+        if key.len() <= MAX_KEY {
+            let root = self.root()?;
+            old = self.delete_from(&mtr, root, key, 0)?.0;
+            if old.is_some() {
+                self.collapse_root(&mtr)?;
+            }
         }
-        let root = self.root()?;
-        let (old, _) = self.delete_from(root, key, 0)?;
-        if old.is_some() {
-            self.collapse_root()?;
-        }
-        Ok(old)
+        let rec = clr.or_else(|| {
+            old.as_ref().and_then(|v| {
+                self.undo_record(UndoOp::Del {
+                    key: key.to_vec(),
+                    old: v.clone(),
+                })
+            })
+        });
+        let lsn = self.pool.commit_logged(mtr, rec)?;
+        Ok((old, lsn))
+    }
+
+    /// The ambient transaction's `Undo` record for `op` on this tree, or
+    /// `None` outside a transaction.
+    fn undo_record(&self, op: UndoOp) -> Option<Record> {
+        self.pool.undo_txn().map(|(txn, prev)| Record::Undo {
+            txn,
+            prev,
+            tree: self.meta,
+            op,
+        })
     }
 
     /// Iterates the entries with keys within `start..end` in ascending order.
@@ -378,6 +473,7 @@ impl BTree {
     /// across the recursive call.
     fn insert_into(
         &self,
+        mtr: &Mtr<'_>,
         page: PageId,
         key: &[u8],
         value: &[u8],
@@ -395,11 +491,11 @@ impl BTree {
             }
         };
         match child {
-            None => self.insert_leaf(page, key, value),
+            None => self.insert_leaf(mtr, page, key, value),
             Some(child) => {
-                let (old, split) = self.insert_into(child, key, value, depth + 1)?;
+                let (old, split) = self.insert_into(mtr, child, key, value, depth + 1)?;
                 let split = match split {
-                    Some((sep, right)) => self.insert_internal(page, sep, right)?,
+                    Some((sep, right)) => self.insert_internal(mtr, page, sep, right)?,
                     None => None,
                 };
                 Ok((old, split))
@@ -412,11 +508,12 @@ impl BTree {
     /// the new right sibling.
     fn insert_leaf(
         &self,
+        mtr: &Mtr<'_>,
         page: PageId,
         key: &[u8],
         value: &[u8],
     ) -> Result<(Option<Vec<u8>>, Split)> {
-        let mut g = self.pool.fetch_write(page)?;
+        let mut g = mtr.fetch_write(page)?;
         let (pos, old) = match node::search(&g, key) {
             Ok(i) => (i, Some(node::value_at(&g, i).to_vec())),
             Err(i) => (i, None),
@@ -463,7 +560,7 @@ impl BTree {
         let mut right_buf = build_leaf(&entries[m..])?;
         node::set_aux(&mut right_buf, node::aux(&g));
 
-        let mut right = self.pool.new_page()?;
+        let mut right = mtr.new_page()?;
         let right_id = right.page_id();
         *right = right_buf;
         drop(right);
@@ -474,8 +571,14 @@ impl BTree {
 
     /// Links the new child `right` (holding keys `>= sep`) into internal node
     /// `page`, splitting it if needed. Holds at most two guards.
-    fn insert_internal(&self, page: PageId, sep: Vec<u8>, right: PageId) -> Result<Split> {
-        let mut g = self.pool.fetch_write(page)?;
+    fn insert_internal(
+        &self,
+        mtr: &Mtr<'_>,
+        page: PageId,
+        sep: Vec<u8>,
+        right: PageId,
+    ) -> Result<Split> {
+        let mut g = mtr.fetch_write(page)?;
         let pos = match node::search(&g, &sep) {
             Ok(_) => {
                 return Err(Error::Corrupt(format!(
@@ -512,7 +615,7 @@ impl BTree {
         let left = build_internal(node::aux(&g), &entries[..m])?;
         let right_buf = build_internal(up_child, &entries[m + 1..])?;
 
-        let mut new = self.pool.new_page()?;
+        let mut new = mtr.new_page()?;
         let new_id = new.page_id();
         *new = right_buf;
         drop(new);
@@ -522,9 +625,9 @@ impl BTree {
 
     /// The root split: a new internal root over the old root and its new
     /// right sibling, recorded in the meta page.
-    fn grow_root(&self, old_root: PageId, sep: &[u8], right: PageId) -> Result<()> {
+    fn grow_root(&self, mtr: &Mtr<'_>, old_root: PageId, sep: &[u8], right: PageId) -> Result<()> {
         let new_root = {
-            let mut g = self.pool.new_page()?;
+            let mut g = mtr.new_page()?;
             node::init(&mut g, NodeKind::Internal);
             node::set_aux(&mut g, old_root);
             if !node::internal_insert_at(&mut g, 0, sep, right) {
@@ -534,11 +637,11 @@ impl BTree {
             }
             g.page_id()
         };
-        self.set_root(new_root)
+        self.set_root(mtr, new_root)
     }
 
-    fn set_root(&self, root: PageId) -> Result<()> {
-        let mut meta = self.pool.fetch_write(self.meta)?;
+    fn set_root(&self, mtr: &Mtr<'_>, root: PageId) -> Result<()> {
+        let mut meta = mtr.fetch_write(self.meta)?;
         meta[0..8].copy_from_slice(&root.0.to_le_bytes());
         Ok(())
     }
@@ -548,6 +651,7 @@ impl BTree {
     /// caller should try to merge it). Holds no guard across the recursion.
     fn delete_from(
         &self,
+        mtr: &Mtr<'_>,
         page: PageId,
         key: &[u8],
         depth: usize,
@@ -570,7 +674,7 @@ impl BTree {
         match step {
             Step::Missing => Ok((None, false)),
             Step::Leaf => {
-                let mut g = self.pool.fetch_write(page)?;
+                let mut g = mtr.fetch_write(page)?;
                 match node::search(&g, key) {
                     Ok(i) => {
                         let old = node::value_at(&g, i).to_vec();
@@ -581,8 +685,8 @@ impl BTree {
                 }
             }
             Step::Child(pos, child) => {
-                let (old, child_underfull) = self.delete_from(child, key, depth + 1)?;
-                let underfull = child_underfull && self.merge_child(page, pos)?;
+                let (old, child_underfull) = self.delete_from(mtr, child, key, depth + 1)?;
+                let underfull = child_underfull && self.merge_child(mtr, page, pos)?;
                 Ok((old, underfull))
             }
         }
@@ -599,7 +703,7 @@ impl BTree {
     /// dropped before the other pair is tried, and all guards are dropped
     /// before the emptied page is freed. A transient error (`PoolExhausted`,
     /// I/O) before any page changes means "no merge", not failure.
-    fn merge_child(&self, parent: PageId, pos: usize) -> Result<bool> {
+    fn merge_child(&self, mtr: &Mtr<'_>, parent: PageId, pos: usize) -> Result<bool> {
         /// Unwraps a fallible step taken before anything is modified: a
         /// transient failure abandons the (optional) merge.
         macro_rules! or_skip {
@@ -611,7 +715,7 @@ impl BTree {
                 }
             };
         }
-        let mut pg = or_skip!(self.pool.fetch_write(parent));
+        let mut pg = or_skip!(mtr.fetch_write(parent));
         node::validate(&pg)?;
         let n = node::len(&pg);
         if n == 0 {
@@ -632,9 +736,9 @@ impl BTree {
                 )));
             }
             let sep = node::key_at(&pg, l).to_vec();
-            let mut lg = or_skip!(self.pool.fetch_write(left_id));
+            let mut lg = or_skip!(mtr.fetch_write(left_id));
             node::validate(&lg)?;
-            let rg = or_skip!(self.pool.fetch_write(right_id));
+            let rg = or_skip!(mtr.fetch_write(right_id));
             node::validate(&rg)?;
             let kind = node::kind(&lg)?;
             if node::kind(&rg)? != kind {
@@ -654,7 +758,7 @@ impl BTree {
             if kind == NodeKind::Internal {
                 need += node::internal_cell_need(sep.len());
             }
-            if need > PAGE_SIZE {
+            if need > PAGE_USABLE {
                 continue; // drops `lg` and `rg`; try the other pair
             }
             let merged = match kind {
@@ -691,7 +795,7 @@ impl BTree {
             drop(rg);
             drop(lg);
             drop(pg);
-            self.pool.delete_page(right_id)?;
+            mtr.free_page(right_id)?;
             return Ok(parent_underfull);
         }
         Ok(false)
@@ -699,7 +803,7 @@ impl BTree {
 
     /// While the root is an internal node with zero keys, makes its only
     /// child the root and frees the old root page.
-    fn collapse_root(&self) -> Result<()> {
+    fn collapse_root(&self, mtr: &Mtr<'_>) -> Result<()> {
         for _ in 0..MAX_DEPTH {
             let root = self.root()?;
             let child = {
@@ -715,8 +819,8 @@ impl BTree {
                     "empty root {root:?} points at {child:?}"
                 )));
             }
-            self.set_root(child)?;
-            self.pool.delete_page(root)?;
+            self.set_root(mtr, child)?;
+            mtr.free_page(root)?;
         }
         Err(too_deep())
     }
@@ -963,11 +1067,11 @@ fn too_deep() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::DiskManager;
-    use crate::test_util::tmp;
+    use crate::io::SimDisk;
+    use crate::test_util::{os_pool, sim_pool, tmp};
 
     fn tree(path: &std::path::Path, capacity: usize) -> BTree {
-        let pool = Arc::new(BufferPool::new(DiskManager::open(path).unwrap(), capacity));
+        let pool = os_pool(path, capacity);
         BTree::create(pool).unwrap()
     }
 
@@ -1423,7 +1527,7 @@ mod tests {
     #[test]
     fn destroy_frees_all_pages() {
         let (_g, p) = tmp();
-        let pool = Arc::new(BufferPool::new(DiskManager::open(&p).unwrap(), 16));
+        let pool = os_pool(&p, 16);
         let mut a = BTree::create(Arc::clone(&pool)).unwrap();
         for i in 0..2_000u32 {
             a.insert(format!("key{i:08}").as_bytes(), &big_value(i))
@@ -1442,7 +1546,7 @@ mod tests {
     #[test]
     fn open_checks_meta_tag() {
         let (_g, p) = tmp();
-        let pool = Arc::new(BufferPool::new(DiskManager::open(&p).unwrap(), 16));
+        let pool = os_pool(&p, 16);
         let mut t = BTree::create(Arc::clone(&pool)).unwrap();
         t.insert(b"a", b"1").unwrap();
         let root = t.root().unwrap();
@@ -1501,20 +1605,38 @@ mod tests {
     #[test]
     fn merge_skipped_when_pool_exhausted() {
         let (_g, p) = tmp();
-        let mut t = three_leaf_tree(crate::buffer::MIN_CAPACITY, &p);
+        let cap = crate::buffer::MIN_CAPACITY;
+        let mut t = three_leaf_tree(cap, &p);
         let pool = Arc::clone(&t.pool);
-        let held = [pool.new_page().unwrap(), pool.new_page().unwrap()];
+        // Pin all but two frames with read guards on spare pages.
+        let spare: Vec<PageId> = {
+            let mtr = pool.mtr();
+            let ids = (0..cap - 2)
+                .map(|_| {
+                    let mut g = mtr.new_page().unwrap();
+                    g[0] = 1;
+                    g.page_id()
+                })
+                .collect();
+            mtr.commit().unwrap();
+            ids
+        };
+        let held: Vec<_> = spare
+            .iter()
+            .map(|&id| pool.fetch_read(id).unwrap())
+            .collect();
         for i in 9..14u32 {
             let key = format!("k{i:02}");
             assert_eq!(t.delete(key.as_bytes()).unwrap(), Some(vec![i as u8; 1000]));
         }
         assert_eq!(t.reachable_pages().unwrap(), 5, "merge skipped");
         t.check_invariants().unwrap();
-        for g in held {
-            let id = g.page_id();
-            drop(g);
-            pool.delete_page(id).unwrap();
+        drop(held);
+        let mtr = pool.mtr();
+        for &id in &spare {
+            mtr.free_page(id).unwrap();
         }
+        mtr.commit().unwrap();
         // With frames free again, the next underfull delete merges (B at 3
         // entries now fits with C, so the right pair is taken).
         assert_eq!(t.delete(b"k14").unwrap(), Some(vec![14u8; 1000]));
@@ -1537,15 +1659,59 @@ mod tests {
         let root = t.root().unwrap();
         {
             // Swap the two slots so the keys read "b", "a".
-            let mut g = t.pool.fetch_write(root).unwrap();
+            let mtr = t.pool.mtr();
+            let mut g = mtr.fetch_write(root).unwrap();
             let (s0, s1) = (node::HEADER, node::HEADER + 2);
             let slot0 = [g[s0], g[s0 + 1]];
             g.copy_within(s1..s1 + 2, s0);
             g[s1..s1 + 2].copy_from_slice(&slot0);
+            drop(g);
+            mtr.commit().unwrap();
         }
         assert!(matches!(t.check_invariants(), Err(Error::Corrupt(_))));
         // The scan refuses to go backwards on the corrupt leaf.
         let items: Vec<Result<(Vec<u8>, Vec<u8>)>> = t.iter().unwrap().collect();
         assert!(matches!(items.last(), Some(Err(Error::Corrupt(_)))));
+    }
+
+    /// A write failure while a split evicts a page makes the insert fail as a
+    /// whole: the mtr rolls back, so the tree is exactly as before.
+    #[test]
+    fn insert_failure_midsplit_leaves_tree_intact() {
+        let d = SimDisk::new(3);
+        let pool = sim_pool(&d, crate::buffer::MIN_CAPACITY);
+        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
+        let key = |i: u32| format!("key{i:08}").into_bytes();
+        let mut n = 0u32;
+        while n < 3_000 {
+            t.insert(&key(n), &big_value(n)).unwrap();
+            n += 1;
+        }
+        // From now on every disk write fails: the next insert that needs a
+        // fresh frame for a dirty victim fails. Sequential keys keep the
+        // descent path cached, so that is a split's `new_page`.
+        d.set_fail_after(Some(0));
+        let failed = loop {
+            match t.insert(&key(n), &big_value(n)) {
+                Ok(_) => n += 1,
+                Err(Error::Io(_)) => break n,
+                Err(e) => panic!("unexpected error {e}"),
+            }
+            assert!(n < 10_000, "no insert ever failed");
+        };
+        d.set_fail_after(None);
+        t.check_invariants().unwrap();
+        assert_eq!(t.get(&key(failed)).unwrap(), None);
+        for i in 0..failed {
+            assert_eq!(t.get(&key(i)).unwrap(), Some(big_value(i)), "key {i}");
+        }
+        // The failed insert was a split: retried, it adds pages.
+        let pages = t.reachable_pages().unwrap();
+        t.insert(&key(failed), &big_value(failed)).unwrap();
+        assert!(
+            t.reachable_pages().unwrap() > pages,
+            "the failed insert split"
+        );
+        t.check_invariants().unwrap();
     }
 }

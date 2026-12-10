@@ -15,6 +15,10 @@ pub struct ParseError {
     /// (e.g. `RIGHT JOIN`): the name of the feature, reported by the engine
     /// as error 1235 instead of a syntax error.
     pub unsupported: Option<&'static str>,
+    /// Set when the statement parsed but is refused with a specific MySQL
+    /// error instead of a syntax error (e.g. 1193 for `SET` of an unknown
+    /// variable); `message` is then that error's text without its code.
+    pub code: Option<u16>,
 }
 
 impl ParseError {
@@ -35,6 +39,18 @@ impl ParseError {
             line,
             col,
             unsupported: None,
+            code: None,
+        }
+    }
+
+    /// An error reported as MySQL error `code` with `message`.
+    pub fn coded(code: u16, message: String, line: u32, col: u32) -> ParseError {
+        ParseError {
+            message,
+            line,
+            col,
+            unsupported: None,
+            code: Some(code),
         }
     }
 
@@ -46,6 +62,7 @@ impl ParseError {
             line,
             col,
             unsupported: Some(feature),
+            code: None,
         }
     }
 }

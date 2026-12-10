@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::database::{Database, QueryResult};
 use crate::index::check_indexes;
-use crate::test_util::tmp;
+use crate::test_util::{Lcg, tmp};
 use crate::value::Value;
 
 fn rows(mut r: Vec<QueryResult>) -> Vec<Vec<Value>> {
@@ -43,19 +43,6 @@ fn explain(db: &mut Database, sql: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Deterministic linear congruential generator.
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self, bound: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 33) % bound
-    }
 }
 
 const SCHEMA: &str = "id INT PRIMARY KEY, a INT, b VARCHAR(8), d DATE";

@@ -234,7 +234,10 @@ pub struct Delete {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTable),
-    DropTable { names: Vec<String>, if_exists: bool },
+    DropTable {
+        names: Vec<String>,
+        if_exists: bool,
+    },
     Insert(Insert),
     Select(Select),
     Explain(Select),
@@ -243,6 +246,17 @@ pub enum Statement {
     ShowTables,
     Describe(String),
     CreateIndex(CreateIndex),
-    DropIndex { name: String, table: String },
+    DropIndex {
+        name: String,
+        table: String,
+    },
     ShowIndex(String),
+    /// `BEGIN [WORK]` or `START TRANSACTION`.
+    Begin,
+    /// `COMMIT [WORK]`.
+    Commit,
+    /// `ROLLBACK [WORK]`.
+    Rollback,
+    /// `SET autocommit = 0|1|ON|OFF`.
+    SetAutocommit(bool),
 }

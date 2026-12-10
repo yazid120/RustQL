@@ -219,8 +219,63 @@ impl Parser<'_> {
             self.show()
         } else if self.accept_kw("DESCRIBE") || self.accept_kw("DESC") {
             self.ident().map(Statement::Describe)
+        } else if self.accept_kw("BEGIN") {
+            // Not reserved: `BEGIN` is a keyword only as a statement's first word.
+            self.accept_kw("WORK");
+            Ok(Statement::Begin)
+        } else if self.accept_kw("START") {
+            self.expect_kw("TRANSACTION")?;
+            Ok(Statement::Begin)
+        } else if self.accept_kw("COMMIT") {
+            self.accept_kw("WORK");
+            Ok(Statement::Commit)
+        } else if self.accept_kw("ROLLBACK") {
+            self.accept_kw("WORK");
+            Ok(Statement::Rollback)
+        } else if self.accept_kw("SET") {
+            self.set()
         } else {
             Err(self.err())
+        }
+    }
+
+    /// `SET <name> = <value>` after `SET`. Only `autocommit` is known: its
+    /// value is `0`, `1`, `ON` or `OFF` (else error 1231); any other name
+    /// is error 1193 once its value has parsed.
+    fn set(&mut self) -> Result<Statement, ParseError> {
+        let name = match self.peek() {
+            Tok::Word(w) | Tok::QuotedIdent(w) => w.clone(),
+            _ => return Err(self.err()),
+        };
+        let (line, col) = self.here();
+        self.advance();
+        self.expect_punct("=")?;
+        if !name.eq_ignore_ascii_case("autocommit") {
+            self.root_expr()?;
+            return Err(ParseError::coded(
+                1193,
+                format!("Unknown system variable '{name}'"),
+                line,
+                col,
+            ));
+        }
+        let (line, col) = self.here();
+        let value = match self.peek() {
+            Tok::Word(w) | Tok::Number(w) | Tok::Str(w) | Tok::QuotedIdent(w) => w.clone(),
+            _ => return Err(self.err()),
+        };
+        self.advance();
+        if value == "1" || value.eq_ignore_ascii_case("ON") {
+            Ok(Statement::SetAutocommit(true))
+        } else if value == "0" || value.eq_ignore_ascii_case("OFF") {
+            Ok(Statement::SetAutocommit(false))
+        } else {
+            Err(ParseError::coded(
+                1231,
+                format!("Variable 'autocommit' can't be set to the value of '{value}'"),
+                line,
+                col,
+            ))
         }
     }
 
@@ -1569,6 +1624,97 @@ mod tests {
                 if_exists: true
             }
         );
+    }
+
+    #[test]
+    fn transaction_statements() {
+        let got = parse(
+            "BEGIN; begin work; START TRANSACTION; COMMIT; Commit Work; ROLLBACK; rollback work",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            [
+                Statement::Begin,
+                Statement::Begin,
+                Statement::Begin,
+                Statement::Commit,
+                Statement::Commit,
+                Statement::Rollback,
+                Statement::Rollback,
+            ]
+        );
+        for sql in [
+            "START",
+            "START WORK",
+            "BEGIN TRANSACTION",
+            "COMMIT TRANSACTION",
+            "ROLLBACK TO x",
+            "BEGIN 1",
+        ] {
+            let e = parse(sql).unwrap_err();
+            assert_eq!((e.code, e.unsupported), (None, None), "{sql}");
+        }
+    }
+
+    #[test]
+    fn set_autocommit() {
+        for (sql, on) in [
+            ("SET autocommit = 0", false),
+            ("SET AUTOCOMMIT = 1", true),
+            ("set AutoCommit = on", true),
+            ("SET autocommit = OFF", false),
+            ("SET autocommit=0", false),
+        ] {
+            assert_eq!(parse(sql).unwrap(), [Statement::SetAutocommit(on)], "{sql}");
+        }
+        for sql in ["SET autocommit", "SET autocommit = ", "SET = 1", "SET"] {
+            let e = parse(sql).unwrap_err();
+            assert_eq!(e.code, None, "{sql}");
+        }
+        let e = parse("SET autocommit = 2").unwrap_err();
+        assert_eq!(e.code, Some(1231));
+        assert_eq!(
+            e.message,
+            "Variable 'autocommit' can't be set to the value of '2'"
+        );
+        let e = parse("SET autocommit = maybe").unwrap_err();
+        assert_eq!(e.code, Some(1231));
+        assert_eq!(
+            e.message,
+            "Variable 'autocommit' can't be set to the value of 'maybe'"
+        );
+        let e = parse("SET names = 1").unwrap_err();
+        assert_eq!(e.code, Some(1193));
+        assert_eq!(e.message, "Unknown system variable 'names'");
+        let e = parse("SET `Foo` = 'x'").unwrap_err();
+        assert_eq!(e.code, Some(1193));
+        assert_eq!(e.message, "Unknown system variable 'Foo'");
+    }
+
+    #[test]
+    fn transaction_words_are_not_reserved() {
+        let got = parse("CREATE TABLE begin_t (begin INT, commit INT, rollback INT, start INT, transaction INT, work INT, autocommit INT)").unwrap();
+        let Statement::CreateTable(ct) = &got[0] else {
+            panic!("{got:?}");
+        };
+        let names: Vec<&str> = ct.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "begin",
+                "commit",
+                "rollback",
+                "start",
+                "transaction",
+                "work",
+                "autocommit"
+            ]
+        );
+        let sel = select_of("SELECT begin, work FROM begin_t begin WHERE commit = 1");
+        assert_eq!(sel.from[0].base, tref("begin_t", Some("begin")));
+        assert!(parse("INSERT INTO begin (begin) VALUES (1)").is_ok());
+        assert!(parse("UPDATE t SET begin = 1, autocommit = 2").is_ok());
     }
 
     #[test]

@@ -1,0 +1,258 @@
+# Transactions: BEGIN / START TRANSACTION / COMMIT / ROLLBACK and autocommit.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(10), KEY (v))
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
+
+# ROLLBACK undoes inserts, updates and deletes, index entries included.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (4, 40, 'd'), (5, 50, 'b')
+
+statement ok
+UPDATE t SET u = u + 1, v = 'z' WHERE id = 2
+
+statement ok
+DELETE FROM t WHERE id = 3
+
+query
+SELECT * FROM t
+----
+1|10|a
+2|21|z
+4|40|d
+5|50|b
+
+statement ok
+ROLLBACK
+
+query
+SELECT * FROM t
+----
+1|10|a
+2|20|b
+3|30|c
+
+query
+SELECT id FROM t WHERE v = 'b'
+----
+2
+
+query
+SELECT id FROM t WHERE u = 30
+----
+3
+
+query
+SELECT id FROM t WHERE u = 40
+----
+
+query
+SELECT id, v FROM t WHERE v >= 'a' ORDER BY v
+----
+1|a
+2|b
+3|c
+
+# The rolled-back UNIQUE value is free again.
+statement ok
+INSERT INTO t VALUES (6, 21, 'f')
+
+statement ok
+DELETE FROM t WHERE id = 6
+
+# COMMIT keeps the changes.
+statement ok
+BEGIN WORK
+
+statement ok
+INSERT INTO t VALUES (4, 40, 'd'), (5, 50, 'b')
+
+statement ok
+UPDATE t SET u = u + 1, v = 'z' WHERE id = 2
+
+statement ok
+DELETE FROM t WHERE id = 3
+
+statement ok
+COMMIT
+
+query
+SELECT * FROM t
+----
+1|10|a
+2|21|z
+4|40|d
+5|50|b
+
+query
+SELECT id FROM t WHERE v = 'b'
+----
+5
+
+query
+SELECT id FROM t WHERE u = 21
+----
+2
+
+# A failed statement inside a transaction rolls back only itself.
+statement ok
+START TRANSACTION
+
+statement ok
+INSERT INTO t VALUES (7, 70, 'g')
+
+statement error ERROR 1062: Duplicate entry '70' for key 'u'
+INSERT INTO t VALUES (8, 80, 'h'), (9, 70, 'i')
+
+statement ok
+COMMIT
+
+query
+SELECT * FROM t
+----
+1|10|a
+2|21|z
+4|40|d
+5|50|b
+7|70|g
+
+query
+SELECT id FROM t WHERE u = 80
+----
+
+# autocommit = 0 opens a transaction with the first statement.
+statement ok
+SET autocommit = 0
+
+statement ok
+INSERT INTO t VALUES (10, 100, 'j')
+
+query
+SELECT id FROM t WHERE id = 10
+----
+10
+
+statement ok
+ROLLBACK
+
+query
+SELECT id FROM t WHERE id = 10
+----
+
+statement ok
+SET autocommit = 1
+
+# SET autocommit = 1 commits the open transaction.
+statement ok
+SET autocommit = OFF
+
+statement ok
+INSERT INTO t VALUES (11, 110, 'k')
+
+statement ok
+SET autocommit = ON
+
+statement ok
+ROLLBACK
+
+query
+SELECT id FROM t WHERE id = 11
+----
+11
+
+# DDL commits the open transaction, and runs in its own.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (12, 120, 'l')
+
+statement ok
+CREATE TABLE x (a INT)
+
+statement ok
+ROLLBACK
+
+query
+SELECT id FROM t WHERE id = 12
+----
+12
+
+query
+SHOW TABLES
+----
+t
+x
+
+# ROLLBACK after DROP TABLE does not bring the table back.
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE x
+
+statement ok
+ROLLBACK
+
+query
+SHOW TABLES
+----
+t
+
+# COMMIT and ROLLBACK with no transaction do nothing.
+statement ok
+COMMIT
+
+statement ok
+ROLLBACK
+
+statement ok
+COMMIT WORK
+
+statement ok
+ROLLBACK WORK
+
+# BEGIN inside a transaction commits the first one.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (13, 130, 'm')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (14, 140, 'n')
+
+statement ok
+ROLLBACK
+
+query
+SELECT id FROM t WHERE id >= 13
+----
+13
+
+# Only autocommit is a known variable.
+statement error ERROR 1193: Unknown system variable 'names'
+SET names = 1
+
+statement error ERROR 1231: Variable 'autocommit' can't be set to the value of '2'
+SET autocommit = 2
+
+# The transaction words stay usable as names.
+statement ok
+CREATE TABLE begin_t (begin INT, commit INT, work INT)
+
+statement ok
+INSERT INTO begin_t (begin, commit, work) VALUES (1, 2, 3)
+
+query
+SELECT begin, commit, work FROM begin_t
+----
+1|2|3

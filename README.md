@@ -158,4 +158,49 @@ ERROR 1062: Duplicate entry 'a@x.com' for key 'uq_email'
 
 Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, subqueries, `UNION`, and functions other than the five aggregates. Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, `ALTER TABLE` (so no `ADD INDEX`), and index-driven `UPDATE`/`DELETE` (they scan the table, though they do maintain indexes).
 
+## Transactions and crash safety
+
+Every statement runs in a transaction. By default each one commits on its own (autocommit); `BEGIN` (or `START TRANSACTION`) opens a transaction that lasts until `COMMIT` or `ROLLBACK`, and `SET autocommit = 0` makes the first write open one. A statement that fails inside a transaction is undone on its own and the transaction stays open. DDL (`CREATE`/`DROP` of tables and indexes) commits an open transaction first, then runs in its own. Leaving the shell (`exit`, `quit`, `\q` or end of input) rolls back an open transaction, as a MySQL disconnect does.
+
+Changes are written ahead to a log next to the database file, `<file>.wal` (`bank.db.wal` for `bank.db`). A `COMMIT` returns once its log record is synced, so a committed transaction survives a crash or power loss: the next open replays the log and rolls back whatever was not committed. A clean exit checkpoints the database and empties the log.
+
+```
+rustql> CREATE TABLE accounts (id INT PRIMARY KEY, owner VARCHAR(10), balance INT);
+Query OK, 0 rows affected (0.02 sec)
+
+rustql> BEGIN;
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> INSERT INTO accounts VALUES (1, 'alice', 100);
+Query OK, 1 row affected (0.00 sec)
+
+rustql> ROLLBACK;
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> SELECT * FROM accounts;
+Empty set (0.00 sec)
+
+rustql> BEGIN;
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 50);
+Query OK, 2 rows affected (0.00 sec)
+
+rustql> COMMIT;
+Query OK, 0 rows affected (0.00 sec)
+
+rustql> SELECT * FROM accounts;
++----+-------+---------+
+| id | owner | balance |
++----+-------+---------+
+|  1 | alice |     100 |
+|  2 | bob   |      50 |
++----+-------+---------+
+2 rows in set (0.00 sec)
+```
+
+A database file written by an earlier version of RustQL (file format 1, before the log existed) is refused with `database file format 1 is from an older RustQL; recreate it`.
+
+Crash safety is tested by fault injection: `crates/storage/tests/crash.rs` (B+tree transactions) and `crates/engine/src/crash_tests.rs` (SQL statements and transactions) run seeded workloads on a simulated disk whose writes start failing at a random point, cut the power (keeping only synced data plus a random part of the rest), reopen, and compare the result with a model of the committed transactions. `RUSTQL_CRASH_SEEDS=<n>` changes the number of seeds and `RUSTQL_CRASH_SEED=<n>` reruns one.
+
 Note for Windows: on a machine with Smart App Control enabled the `rustql` binary is blocked like the test executables; run it under Linux or WSL.

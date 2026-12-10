@@ -148,6 +148,8 @@ fn main() -> ExitCode {
         Some(sql) => run_sql_arg(&mut db, sql),
         None => run_stdin(&mut db),
     };
+    // On `quit`, `exit`, `\q` or EOF: a clean shutdown, which rolls back an
+    // open transaction as a MySQL disconnect does.
     let closed = db.close();
     if let Err(e) = &closed {
         eprintln!("{e}");
@@ -156,5 +158,91 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustql_engine::{QueryResult, Value};
+    use std::path::PathBuf;
+
+    /// A fresh temp database path; the file and its log are removed on drop.
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new(tag: &str) -> TempDb {
+            let p = std::env::temp_dir()
+                .join(format!("rustql-cli-test-{}-{tag}.db", std::process::id()));
+            let db = TempDb(p);
+            db.remove();
+            db
+        }
+
+        fn wal(&self) -> PathBuf {
+            let mut s = self.0.clone().into_os_string();
+            s.push(".wal");
+            PathBuf::from(s)
+        }
+
+        fn remove(&self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.wal());
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            self.remove();
+        }
+    }
+
+    #[test]
+    fn transaction_statements_print_query_ok() {
+        let tmp = TempDb::new("txn-ok");
+        let mut db = Database::open(&tmp.0).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+        for sql in [
+            "BEGIN",
+            "COMMIT",
+            "START TRANSACTION",
+            "ROLLBACK",
+            "SET autocommit = 0",
+            "SET autocommit = 1",
+        ] {
+            let r = db.execute(sql).unwrap();
+            assert_eq!(r.len(), 1, "{sql}");
+            assert_eq!(
+                format::render_result(&r[0], 0.0),
+                "Query OK, 0 rows affected (0.00 sec)",
+                "{sql}"
+            );
+        }
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn exit_with_open_transaction_rolls_back() {
+        let tmp = TempDb::new("exit-rollback");
+        let mut db = Database::open(&tmp.0).unwrap();
+        assert!(run_sql_arg(
+            &mut db,
+            "CREATE TABLE t (id INT PRIMARY KEY);\nINSERT INTO t VALUES (1);\n\
+             BEGIN;\nINSERT INTO t VALUES (2);"
+        ));
+        assert!(db.in_transaction());
+        // What `main` does on exit.
+        db.close().unwrap();
+        // The log lives next to the data file.
+        assert!(tmp.wal().exists());
+        let mut db = Database::open(&tmp.0).unwrap();
+        assert_eq!(
+            db.execute("SELECT id FROM t").unwrap(),
+            vec![QueryResult::Rows {
+                columns: vec!["id".to_string()],
+                rows: vec![vec![Value::Int(1)]],
+            }]
+        );
+        db.close().unwrap();
     }
 }

@@ -1,11 +1,28 @@
 //! Buffer pool: a fixed set of in-memory frames caching disk pages, with
 //! clock (second-chance) eviction.
 //!
+//! Every page change goes through a mini-transaction (`mtr()`, see
+//! `crate::mtr`): the pool itself only offers read access. The header page
+//! (page 0: magic, version, `page_count`, `free_list_head`, `root_pointer`,
+//! `next_txn_id`) is cached like any other page and changed only through
+//! mtrs. The pool mirrors `page_count` and `root_pointer` under its mutex,
+//! refreshed whenever the header's bytes change, so bounds checks never need
+//! the header's frame lock.
+//!
+//! # WAL rule
+//!
+//! Before a dirty page is written to the data file (eviction, `flush_all`),
+//! the log is made durable past the page's LSN. A page with changes whose
+//! records are not yet appended is pinned by its mtr, so eviction never sees
+//! it, and `flush_all` skips it.
+//!
 //! # Locking protocol
 //!
-//! There are two kinds of lock: the single `inner` mutex (page table, frame
-//! metadata, clock hand, `DiskManager`) and one `RwLock` per frame holding the
-//! page bytes.
+//! Locks: the `inner` mutex (page table, frame metadata, clock hand,
+//! `DiskManager`, header mirror), one `RwLock` per frame holding the page
+//! bytes, the WAL's own mutex, and the `imaged` set's and `txn` mutexes
+//! (leaves: nothing is acquired while holding them). The order is frame lock, then pool mutex,
+//! then WAL mutex; the WAL never takes a pool or frame lock.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
 //!   released, and only then is the frame lock acquired. The pool never
@@ -13,6 +30,7 @@
 //! - The allowed nesting is "frame lock, then mutex" (a guard holder fetching
 //!   another page, a guard dropping, `flush_all`). The reverse is only ever
 //!   done with `try_write`, which cannot block.
+//! - Eviction calls `wal.flush_to` (a log fsync) under the pool mutex.
 //! - Guards release their frame lock before unpinning, so a frame with
 //!   `pin_count == 0` has no lock holder and nobody about to acquire it. Only
 //!   such frames are eviction victims; the evictor takes them with
@@ -36,19 +54,28 @@
 //!
 //! The frame locks are not reentrant: a thread holding a write guard on a page
 //! must not fetch that page again, and must not call `flush_all` (which takes
-//! a read lock on every dirty frame) while holding any write guard.
+//! a read lock on every dirty frame) while holding any guard or open mtr.
 
-use std::collections::HashMap;
-use std::ops::{Deref, DerefMut};
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::path::Path;
 use std::sync::{
-    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
 
-use crate::disk::DiskManager;
+use crate::disk::{
+    DiskManager, FORMAT_VERSION, HDR_FREE_HEAD, HDR_NEXT_TXN, HDR_PAGE_COUNT, HDR_ROOT,
+    HDR_VERSION, MAGIC, read_u32, read_u64,
+};
 use crate::error::{Error, Result};
-use crate::page::{PAGE_SIZE, PageBuf, PageId};
+use crate::io::{FileIo, OsFile};
+use crate::mtr::Mtr;
+use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
+use crate::recovery;
+use crate::txn::{FlushPolicy, TxnManager};
+use crate::wal::{Lsn, Record, Wal, log_path};
 
-type Frame = RwLock<Box<PageBuf>>;
+pub(crate) type Frame = RwLock<Box<PageBuf>>;
 
 /// Bookkeeping for one frame, protected by the `inner` mutex.
 #[derive(Default)]
@@ -57,6 +84,9 @@ struct FrameMeta {
     pin_count: usize,
     dirty: bool,
     ref_bit: bool,
+    /// Pins held by mtrs that changed the page and have not committed or
+    /// rolled back yet: its newest changes are not in the log.
+    mtr_pins: usize,
 }
 
 struct Inner {
@@ -64,42 +94,244 @@ struct Inner {
     meta: Vec<FrameMeta>,
     hand: usize,
     disk: DiskManager,
+    /// Mirror of the header page's `page_count`.
+    page_count: u64,
+    /// Mirror of the header page's `root_pointer`.
+    root_pointer: u64,
 }
 
-/// The smallest number of frames a pool is given. The B+tree holds at most
-/// three guards at once, so four frames always leave one to evict into.
-pub const MIN_CAPACITY: usize = 4;
+/// The smallest number of frames a pool is given. An mtr pins every page it
+/// changes until it commits: a worst-case B+tree insert pins about three
+/// pages per level plus the meta, header and free-list pages.
+pub const MIN_CAPACITY: usize = 32;
 
-/// A fixed-capacity page cache over a `DiskManager`. `Send + Sync`; share it
-/// as `Arc<BufferPool>`.
+/// A fixed-capacity page cache over a `DiskManager`, logging to a `Wal`.
+/// `Send + Sync`; share it as `Arc<BufferPool>`.
 pub struct BufferPool {
     inner: Mutex<Inner>,
     frames: Vec<Frame>,
+    wal: Arc<Wal>,
+    /// Pages logged in full since the last checkpoint: their next change is
+    /// logged as a `PageDiff`. Cleared by a checkpoint.
+    pub(crate) imaged: Mutex<HashSet<PageId>>,
+    /// The active transaction (see `crate::txn`). A leaf lock.
+    pub(crate) txn: Mutex<TxnManager>,
+    /// A commit checkpoints once the log is larger than this.
+    checkpoint_bytes: u64,
+}
+
+/// How a pool is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageOptions {
+    /// Buffer pool frames (raised to `MIN_CAPACITY` if below).
+    pub frames: usize,
+    /// How `commit` makes its record durable.
+    pub flush: FlushPolicy,
+    /// A commit checkpoints once the log file is larger than this.
+    pub checkpoint_bytes: u64,
+}
+
+impl Default for StorageOptions {
+    fn default() -> StorageOptions {
+        StorageOptions {
+            frames: 1024,
+            flush: FlushPolicy::Sync,
+            checkpoint_bytes: 8 * 1024 * 1024,
+        }
+    }
 }
 
 impl BufferPool {
-    /// Creates a pool with `capacity` frames over `disk`. A capacity below
-    /// `MIN_CAPACITY` is raised to `MIN_CAPACITY`.
-    pub fn new(disk: DiskManager, capacity: usize) -> BufferPool {
-        let capacity = capacity.max(MIN_CAPACITY);
+    /// Opens (creating if missing) the database at `path`, with its log at
+    /// `log_path(path)`; see `open_with`.
+    pub fn open(path: &Path, opts: StorageOptions) -> Result<Arc<BufferPool>> {
+        // The data file's format is checked before the log file is created,
+        // so a refused file leaves no stray `.wal` behind.
+        let disk = DiskManager::new(Box::new(OsFile::open(path)?))?;
+        BufferPool::open_disk(disk, Box::new(OsFile::open(log_path(path))?), opts)
+    }
+
+    /// Opens a database over the data file `data` and the log file `log`,
+    /// recovering from a crash if needed. The open sequence:
+    ///
+    /// 1. Check the data file's magic and version only (an empty file, or
+    ///    one whose header was never written, passes).
+    /// 2. Open the log, writing a fresh header if it is empty. A missing
+    ///    log means the last shutdown was clean.
+    /// 3. Recovery (`crate::recovery`): analysis, redo of every complete mtr
+    ///    group, undo of the transactions that never ended. Redo can rebuild
+    ///    the header page from its image.
+    /// 4. Validate the header (`page_count`, `free_list_head`) against the
+    ///    file, or bootstrap it in a logged mtr if it is still all zeros (a
+    ///    brand-new database). `next_txn_id` is raised past every
+    ///    transaction id in the log.
+    /// 5. Checkpoint: everything is on disk and the log is empty.
+    pub fn open_with(
+        data: Box<dyn FileIo>,
+        log: Box<dyn FileIo>,
+        opts: StorageOptions,
+    ) -> Result<Arc<BufferPool>> {
+        BufferPool::open_disk(DiskManager::new(data)?, log, opts)
+    }
+
+    fn open_disk(
+        disk: DiskManager,
+        log: Box<dyn FileIo>,
+        opts: StorageOptions,
+    ) -> Result<Arc<BufferPool>> {
+        let wal = Arc::new(Wal::open(log)?);
+        let pool = Arc::new(BufferPool::build(disk, wal, &opts));
+        pool.set_flush_policy(opts.flush);
+        let max_txn = recovery::recover(&pool)?;
+        pool.finish_header(max_txn)?;
+        pool.checkpoint()?;
+        Ok(pool)
+    }
+
+    /// A pool with `opts.frames` frames over `disk`, logging to `wal`; no
+    /// recovery or bootstrap.
+    fn build(disk: DiskManager, wal: Arc<Wal>, opts: &StorageOptions) -> BufferPool {
+        let capacity = opts.frames.max(MIN_CAPACITY);
         let frames = (0..capacity)
             .map(|_| RwLock::new(Box::new([0u8; PAGE_SIZE])))
             .collect();
         let meta = (0..capacity).map(|_| FrameMeta::default()).collect();
+        let page_count = disk.initial_page_count();
+        let root_pointer = disk.initial_root_pointer();
         BufferPool {
             inner: Mutex::new(Inner {
                 page_table: HashMap::new(),
                 meta,
                 hand: 0,
                 disk,
+                page_count,
+                root_pointer,
             }),
             frames,
+            wal,
+            imaged: Mutex::new(HashSet::new()),
+            txn: Mutex::new(TxnManager::default()),
+            checkpoint_bytes: opts.checkpoint_bytes,
         }
+    }
+
+    /// Open step 4: bootstraps an all-zero header page, or validates it;
+    /// then makes sure `next_txn_id` is above `max_txn`.
+    fn finish_header(&self, max_txn: u64) -> Result<()> {
+        let (zero, magic, version, count, free, next) = {
+            let h = self.fetch_read(PageId::HEADER)?;
+            (
+                h[..PAGE_USABLE].iter().all(|&b| b == 0),
+                h[0..8] == MAGIC,
+                read_u32(&h[..], HDR_VERSION),
+                read_u64(&h[..], HDR_PAGE_COUNT),
+                read_u64(&h[..], HDR_FREE_HEAD),
+                read_u64(&h[..], HDR_NEXT_TXN),
+            )
+        };
+        if zero {
+            // Pages already in the file (a crash during an earlier bootstrap
+            // can leave zero pages after the header) are counted, so the
+            // length check of later opens holds; they stay unused (leaked).
+            let len = self.lock_inner().disk.len()?;
+            let pages = len.div_ceil(PAGE_SIZE as u64).max(1);
+            return self.bootstrap(max_txn + 1, pages);
+        }
+        if !magic || version != FORMAT_VERSION {
+            return Err(Error::Corrupt("bad header page after recovery".to_string()));
+        }
+        if count == 0 {
+            return Err(Error::Corrupt("header page count is zero".to_string()));
+        }
+        if free >= count {
+            return Err(Error::Corrupt(format!(
+                "free list head {free} out of range (page count {count})"
+            )));
+        }
+        let len = self.lock_inner().disk.len()?;
+        if len > count * PAGE_SIZE as u64 {
+            return Err(Error::Corrupt(format!(
+                "data file of {len} bytes is longer than its {count} pages"
+            )));
+        }
+        if next <= max_txn {
+            let mtr = self.mtr();
+            mtr.fetch_write(PageId::HEADER)?[HDR_NEXT_TXN..HDR_NEXT_TXN + 8]
+                .copy_from_slice(&(max_txn + 1).to_le_bytes());
+            mtr.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Initialises the header page of a new database through a logged mtr
+    /// (a `PageImage`, so a crash before the next checkpoint redoes it),
+    /// counting `page_count` pages: the header plus any pages already in the
+    /// file.
+    fn bootstrap(&self, next_txn: u64, page_count: u64) -> Result<()> {
+        let mtr = self.mtr();
+        {
+            let mut h = mtr.fetch_write(PageId::HEADER)?;
+            h[..PAGE_USABLE].fill(0);
+            h[0..8].copy_from_slice(&MAGIC);
+            h[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+            h[HDR_PAGE_COUNT..HDR_PAGE_COUNT + 8].copy_from_slice(&page_count.to_le_bytes());
+            h[HDR_FREE_HEAD..HDR_FREE_HEAD + 8].copy_from_slice(&0u64.to_le_bytes());
+            h[HDR_ROOT..HDR_ROOT + 8].copy_from_slice(&0u64.to_le_bytes());
+            h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&next_txn.max(1).to_le_bytes());
+        }
+        mtr.commit()?;
+        Ok(())
+    }
+
+    /// A sharp checkpoint: makes the log durable, writes and syncs every
+    /// dirty page, then empties the log (its `base_lsn` becomes the end
+    /// LSN) and clears the `imaged` set, so each page's next change is
+    /// logged in full. Refused while a transaction is active: the log must
+    /// keep every record its rollback may read. The caller must hold no
+    /// page guard or open mtr.
+    pub fn checkpoint(&self) -> Result<()> {
+        if self.in_txn() {
+            return Err(Error::Transaction(
+                "cannot checkpoint while a transaction is active".to_string(),
+            ));
+        }
+        self.wal.flush_to(self.wal.end_lsn())?;
+        self.flush_all()?;
+        if self.lock_inner().meta.iter().any(|m| m.dirty) {
+            return Err(Error::Transaction(
+                "cannot checkpoint while a mini-transaction is open".to_string(),
+            ));
+        }
+        self.wal.reset()?;
+        self.imaged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        Ok(())
+    }
+
+    /// Checkpoints if the log has grown past `checkpoint_bytes` and no
+    /// transaction is active. Run after each commit.
+    pub(crate) fn maybe_checkpoint(&self) -> Result<()> {
+        if !self.in_txn() && self.wal.size() > self.checkpoint_bytes {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// The log this pool writes to.
+    pub fn wal(&self) -> &Arc<Wal> {
+        &self.wal
+    }
+
+    /// Starts a mini-transaction: the only way to change pages.
+    pub fn mtr(&self) -> Mtr<'_> {
+        Mtr::new(self)
     }
 
     /// Pins page `id` and returns a shared guard on its bytes.
     pub fn fetch_read(&self, id: PageId) -> Result<PageReadGuard<'_>> {
-        let frame = self.pin(id, false)?;
+        let frame = self.pin_page(id, true)?;
         let pin = FramePin {
             pool: self,
             frame,
@@ -112,76 +344,9 @@ impl BufferPool {
         Ok(PageReadGuard { guard, pin })
     }
 
-    /// Pins page `id`, marks it dirty and returns an exclusive guard on its bytes.
-    pub fn fetch_write(&self, id: PageId) -> Result<PageWriteGuard<'_>> {
-        let frame = self.pin(id, true)?;
-        Ok(self.write_guard(frame, id))
-    }
-
-    /// Allocates a page on disk and returns an exclusive guard on its zeroed,
-    /// dirty frame.
-    pub fn new_page(&self) -> Result<PageWriteGuard<'_>> {
-        let (frame, id) = {
-            let mut lock = self.lock_inner();
-            let inner = &mut *lock;
-            // Claim a frame before allocating, so a full pool leaks no page.
-            let (f, mut buf) = self.claim_victim(inner)?;
-            let id = inner.disk.allocate_page()?;
-            if let Some(stale) = inner.page_table.get(&id).copied() {
-                // A free page should never be cached (`delete_page` unmaps
-                // it). If it is, its bytes are stale: an unpinned copy is
-                // simply discarded. A pinned one means someone still uses a
-                // page the disk just handed out again: real corruption.
-                if stale != f {
-                    if inner.meta[stale].pin_count > 0 {
-                        return Err(Error::Corrupt(format!(
-                            "freshly allocated page {id:?} is pinned in the pool"
-                        )));
-                    }
-                    inner.page_table.remove(&id);
-                    inner.meta[stale] = FrameMeta::default();
-                }
-                // `stale == f`: the victim frame held the stale copy; it is
-                // unmapped and overwritten below like any victim.
-            }
-            if let Some(old) = inner.meta[f].page {
-                inner.page_table.remove(&old);
-            }
-            buf.fill(0);
-            drop(buf);
-            inner.page_table.insert(id, f);
-            inner.meta[f] = FrameMeta {
-                page: Some(id),
-                pin_count: 1,
-                dirty: true,
-                ref_bit: true,
-            };
-            (f, id)
-        };
-        Ok(self.write_guard(frame, id))
-    }
-
-    /// Drops page `id` from the pool without writing it back and returns it
-    /// to the disk free list. Fails with `PagePinned` if anyone holds it.
-    pub fn delete_page(&self, id: PageId) -> Result<()> {
-        let mut lock = self.lock_inner();
-        let inner = &mut *lock;
-        match inner.page_table.get(&id).copied() {
-            Some(f) => {
-                if inner.meta[f].pin_count > 0 {
-                    return Err(Error::PagePinned(id));
-                }
-                // Deallocate first: on failure the cached page stays intact.
-                inner.disk.deallocate_page(id)?;
-                inner.page_table.remove(&id);
-                inner.meta[f] = FrameMeta::default();
-                Ok(())
-            }
-            None => inner.disk.deallocate_page(id),
-        }
-    }
-
-    /// Writes every dirty frame to disk, then syncs the file.
+    /// Writes every dirty frame to disk (the log first, through each page's
+    /// LSN), then syncs the data file. Pages with changes of an open mtr are
+    /// skipped: their records are not in the log yet.
     pub fn flush_all(&self) -> Result<()> {
         let dirty: Vec<(usize, PageId)> = {
             let inner = self.lock_inner();
@@ -189,15 +354,19 @@ impl BufferPool {
                 .meta
                 .iter()
                 .enumerate()
-                .filter_map(|(f, m)| m.page.filter(|_| m.dirty).map(|p| (f, p)))
+                .filter_map(|(f, m)| {
+                    m.page
+                        .filter(|_| m.dirty && m.mtr_pins == 0)
+                        .map(|p| (f, p))
+                })
                 .collect()
         };
         for (frame, id) in dirty {
             {
                 let mut inner = self.lock_inner();
                 let m = &mut inner.meta[frame];
-                if m.page != Some(id) || !m.dirty {
-                    continue; // evicted, deleted or flushed meanwhile
+                if m.page != Some(id) || !m.dirty || m.mtr_pins > 0 {
+                    continue; // evicted, changed or flushed meanwhile
                 }
                 m.pin_count += 1;
             }
@@ -211,16 +380,22 @@ impl BufferPool {
             let buf = self.frames[frame]
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            let result = {
-                let mut lock = self.lock_inner();
-                let inner = &mut *lock;
-                let r = inner.disk.write_page(id, &buf);
-                if r.is_ok() {
-                    // A writer pinned after this point re-marks dirty on drop.
-                    inner.meta[frame].dirty = false;
-                }
-                r
-            };
+            let result = self
+                .wal
+                .flush_to(page_lsn(&buf).saturating_add(1))
+                .and_then(|()| {
+                    let mut lock = self.lock_inner();
+                    let inner = &mut *lock;
+                    if inner.meta[frame].mtr_pins > 0 {
+                        return Ok(()); // an mtr changed it before we locked it
+                    }
+                    let r = inner.disk.write_page(id, &buf);
+                    if r.is_ok() {
+                        // A writer pinned after this point re-marks dirty.
+                        inner.meta[frame].dirty = false;
+                    }
+                    r
+                });
             drop(buf);
             drop(pin);
             result?;
@@ -228,62 +403,241 @@ impl BufferPool {
         self.lock_inner().disk.sync()
     }
 
-    /// Flushes every dirty page, syncs the file and closes the pool,
-    /// reporting any error (dropping the pool flushes too, but can only
-    /// ignore failures). The caller must hold no guards, which `self` by
-    /// value guarantees.
-    pub fn close(self) -> Result<()> {
+    /// Closes the pool cleanly: rolls back an open transaction, then
+    /// checkpoints, reporting any error (dropping the pool only flushes
+    /// pages, and can only ignore failures). After a successful close the
+    /// log is empty, so the next open has nothing to recover. Other handles
+    /// to the pool must not be in use.
+    pub fn close(self: Arc<Self>) -> Result<()> {
+        if self.in_txn() {
+            self.rollback()?;
+        }
         // On success, `Drop` then finds nothing dirty.
-        self.flush_all()
+        self.checkpoint()
     }
 
-    /// Total pages in the underlying file, including the header page.
+    /// Total pages in the file, including the header page.
     pub fn page_count(&self) -> u64 {
-        self.lock_inner().disk.page_count()
+        self.lock_inner().page_count
     }
 
     /// The opaque root pointer stored in the file header (0 if never set).
     pub fn root_pointer(&self) -> u64 {
-        self.lock_inner().disk.root_pointer()
+        self.lock_inner().root_pointer
     }
 
-    /// Sets the header's root pointer, written to disk immediately.
+    /// Sets the header's root pointer in a one-step mtr.
     pub fn set_root_pointer(&self, v: u64) -> Result<()> {
-        self.lock_inner().disk.set_root_pointer(v)
+        let mtr = self.mtr();
+        mtr.set_root_pointer(v)?;
+        mtr.commit()?;
+        Ok(())
+    }
+
+    /// Recovery's redo entry: replays one complete mtr group without
+    /// logging. `records` are the group's records in log order; `end` is the
+    /// LSN of its `MtrEnd` (what `Mtr::commit` stamped into its pages).
+    ///
+    /// The decision is per (page, group), made at the page's first record
+    /// in the group: either every record of the group for that page is
+    /// applied in order (`PageImage` overwrites, `PageDiff` patches) and the
+    /// page LSN is then set to `end`, or none is. They are applied if the
+    /// page's LSN is below `end`, or if the group holds a `PageImage` of the
+    /// page: an image is always replayed, because a torn data page can carry
+    /// a newer LSN (its last sector) over older bytes. Lowering such a page's
+    /// LSN to `end` is safe: every later group that changed the page follows
+    /// in the log and is replayed after this one. Pages are not stamped until
+    /// the group is fully applied. Replaying a group twice gives the same
+    /// page. Records other than page records are ignored. Pages past
+    /// `page_count` are allowed: the header change that grew the file may
+    /// not be applied yet.
+    pub(crate) fn redo_group(&self, records: &[(Lsn, Record)], end: Lsn) -> Result<()> {
+        let page_of = |rec: &Record| match rec {
+            Record::PageImage { page, .. } | Record::PageDiff { page, .. } => Some(*page),
+            _ => None,
+        };
+        let imaged: Vec<PageId> = records
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Record::PageImage { page, .. } => Some(*page),
+                _ => None,
+            })
+            .collect();
+        let mut decided: Vec<(PageId, bool)> = Vec::new();
+        let mut applied: Vec<PageId> = Vec::new();
+        for (_, rec) in records {
+            let Some(id) = page_of(rec) else {
+                continue;
+            };
+            let frame = self.pin_page(id, false)?;
+            let mut pin = FramePin {
+                pool: self,
+                frame,
+                id,
+                mark_dirty: false,
+            };
+            let mut g = self.frames[frame]
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let apply = match decided.iter().find(|(p, _)| *p == id) {
+                Some(&(_, a)) => a,
+                None => {
+                    let a = imaged.contains(&id) || page_lsn(&g) < end;
+                    decided.push((id, a));
+                    a
+                }
+            };
+            if !apply {
+                continue; // the page already holds this group
+            }
+            match rec {
+                Record::PageImage { bytes, .. } => g[..PAGE_USABLE].copy_from_slice(&bytes[..]),
+                Record::PageDiff { ranges, .. } => {
+                    for (off, data) in ranges {
+                        let off = *off as usize;
+                        if off + data.len() > PAGE_USABLE {
+                            return Err(Error::Corrupt(format!(
+                                "log diff for page {id:?} overruns the page"
+                            )));
+                        }
+                        g[off..off + data.len()].copy_from_slice(data);
+                    }
+                }
+                _ => unreachable!("filtered above"),
+            }
+            if id == PageId::HEADER {
+                self.refresh_header(&g);
+            }
+            pin.mark_dirty = true;
+            drop(g);
+            drop(pin);
+            if !applied.contains(&id) {
+                applied.push(id);
+            }
+        }
+        for id in applied {
+            let frame = self.pin_page(id, false)?;
+            let pin = FramePin {
+                pool: self,
+                frame,
+                id,
+                mark_dirty: true,
+            };
+            let mut g = self.frames[frame]
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            set_page_lsn(&mut g, end);
+            drop(g);
+            drop(pin);
+        }
+        Ok(())
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write_guard(&self, frame: usize, id: PageId) -> PageWriteGuard<'_> {
+    pub(crate) fn frame(&self, f: usize) -> &Frame {
+        &self.frames[f]
+    }
+
+    /// Updates the header mirror from header page bytes `buf`. Called with
+    /// the header's frame lock held (frame lock, then mutex).
+    pub(crate) fn refresh_header(&self, buf: &PageBuf) {
+        let mut inner = self.lock_inner();
+        inner.page_count = read_u64(buf, HDR_PAGE_COUNT);
+        inner.root_pointer = read_u64(buf, HDR_ROOT);
+    }
+
+    /// Pins on page `id`, or 0 if it is not cached.
+    pub(crate) fn pin_count(&self, id: PageId) -> usize {
+        let inner = self.lock_inner();
+        inner
+            .page_table
+            .get(&id)
+            .map_or(0, |&f| inner.meta[f].pin_count)
+    }
+
+    /// Drops one plain pin on `frame`.
+    pub(crate) fn unpin(&self, frame: usize) {
+        let mut inner = self.lock_inner();
+        let m = &mut inner.meta[frame];
+        m.pin_count = m.pin_count.saturating_sub(1);
+    }
+
+    /// An mtr guard on `frame` changed its page: marks it dirty, and hands
+    /// the guard's pin to the mtr, or drops it if the mtr already holds one.
+    /// Called with the frame lock held, so `flush_all` cannot slip in between
+    /// the change and this mark.
+    pub(crate) fn mtr_keep(&self, frame: usize, already_held: bool) {
+        let mut inner = self.lock_inner();
+        let m = &mut inner.meta[frame];
+        m.dirty = true;
+        if already_held {
+            m.pin_count = m.pin_count.saturating_sub(1);
+        } else {
+            m.mtr_pins += 1;
+        }
+    }
+
+    /// Releases an mtr's pins: `(frame, page, grown)` each. A page the mtr
+    /// grew the file by that now lies past `page_count` (rolled back) is
+    /// unmapped once unpinned.
+    pub(crate) fn mtr_release(&self, pages: &[(usize, PageId, bool)]) {
+        let mut lock = self.lock_inner();
+        let inner = &mut *lock;
+        for &(f, id, grown) in pages {
+            let m = &mut inner.meta[f];
+            m.pin_count = m.pin_count.saturating_sub(1);
+            m.mtr_pins = m.mtr_pins.saturating_sub(1);
+            if grown && m.pin_count == 0 && m.page == Some(id) && id.0 >= inner.page_count {
+                inner.page_table.remove(&id);
+                inner.meta[f] = FrameMeta::default();
+            }
+        }
+    }
+
+    /// Testing aid: overwrites page `id`'s frame (trailer included) without
+    /// logging, refreshing the header mirror if it is the header.
+    #[cfg(test)]
+    pub(crate) fn overwrite_page(&self, id: PageId, buf: &PageBuf) {
+        let frame = self.pin_page(id, false).unwrap();
         let pin = FramePin {
             pool: self,
             frame,
             id,
             mark_dirty: true,
         };
-        let guard = self.frames[frame]
+        let mut g = self.frames[frame]
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        PageWriteGuard { guard, pin }
+        **g = *buf;
+        if id == PageId::HEADER {
+            self.refresh_header(&g);
+        }
+        drop(g);
+        drop(pin);
+    }
+
+    /// Testing aid: whether page `id` is in a frame.
+    #[cfg(test)]
+    pub(crate) fn is_cached(&self, id: PageId) -> bool {
+        self.lock_inner().page_table.contains_key(&id)
     }
 
     /// Pins page `id`, loading it into a frame if needed. Returns the frame.
-    fn pin(&self, id: PageId, write: bool) -> Result<usize> {
+    /// With `checked`, ids past `page_count` are refused.
+    pub(crate) fn pin_page(&self, id: PageId, checked: bool) -> Result<usize> {
         let mut lock = self.lock_inner();
         let inner = &mut *lock;
         if let Some(&f) = inner.page_table.get(&id) {
             let m = &mut inner.meta[f];
             m.pin_count += 1;
             m.ref_bit = true;
-            if write {
-                m.dirty = true;
-            }
             return Ok(f);
         }
         // Reject bad ids before evicting anything for them.
-        if id == PageId::HEADER || id.0 >= inner.disk.page_count() {
+        if checked && id != PageId::HEADER && id.0 >= inner.page_count {
             return Err(Error::PageOutOfBounds(id));
         }
         let (f, mut buf) = self.claim_victim(inner)?;
@@ -293,21 +647,29 @@ impl BufferPool {
         // The victim is clean now; if the read fails the frame stays empty.
         inner.meta[f] = FrameMeta::default();
         inner.disk.read_page(id, &mut buf)?;
+        if id == PageId::HEADER {
+            // Only reached when the header is not cached, so the disk copy
+            // is the newest one.
+            inner.page_count = read_u64(&buf[..], HDR_PAGE_COUNT);
+            inner.root_pointer = read_u64(&buf[..], HDR_ROOT);
+        }
         drop(buf);
         inner.page_table.insert(id, f);
         inner.meta[f] = FrameMeta {
             page: Some(id),
             pin_count: 1,
-            dirty: write,
+            dirty: false,
             ref_bit: true,
+            mtr_pins: 0,
         };
         Ok(f)
     }
 
-    /// Runs the clock to find an unpinned frame, writes it back if dirty and
-    /// returns it write-locked. Its old page stays mapped (and is now clean)
-    /// so the caller decides when to unmap it. Called with the mutex held;
-    /// never blocks on a frame lock.
+    /// Runs the clock to find an unpinned frame, writes it back if dirty
+    /// (making the log durable past its LSN first) and returns it
+    /// write-locked. Its old page stays mapped (and is now clean) so the
+    /// caller decides when to unmap it. Called with the mutex held; never
+    /// blocks on a frame lock.
     fn claim_victim<'s>(
         &'s self,
         inner: &mut Inner,
@@ -334,6 +696,9 @@ impl BufferPool {
             };
             if m.dirty {
                 if let Some(old) = m.page {
+                    // WAL rule: the log is durable past the page's last
+                    // record before the page reaches the data file.
+                    self.wal.flush_to(page_lsn(&buf).saturating_add(1))?;
                     inner.disk.write_page(old, &buf)?;
                 }
                 m.dirty = false;
@@ -392,182 +757,169 @@ impl Deref for PageReadGuard<'_> {
     }
 }
 
-/// Exclusive access to a pinned, dirty page. Dropping it unpins the page.
-pub struct PageWriteGuard<'a> {
-    // Field order matters: `guard` drops (unlocks) before `pin` unpins.
-    guard: RwLockWriteGuard<'a, Box<PageBuf>>,
-    pin: FramePin<'a>,
-}
-
-impl PageWriteGuard<'_> {
-    pub fn page_id(&self) -> PageId {
-        self.pin.id
-    }
-}
-
-impl Deref for PageWriteGuard<'_> {
-    type Target = PageBuf;
-
-    fn deref(&self) -> &PageBuf {
-        &self.guard
-    }
-}
-
-impl DerefMut for PageWriteGuard<'_> {
-    fn deref_mut(&mut self) -> &mut PageBuf {
-        &mut self.guard
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::tmp;
+    use crate::io::SimDisk;
+    use crate::page::{PAGE_USABLE, page_lsn};
+    use crate::test_util::{os_pool, sim_pool, tmp};
     use std::sync::Arc;
     use std::thread;
 
-    fn pool(path: &std::path::Path, capacity: usize) -> BufferPool {
-        BufferPool::new(DiskManager::open(path).unwrap(), capacity)
+    /// Allocates `n` pages, one mtr each, page `i` filled with `i as u8`.
+    fn fill_pages(pool: &BufferPool, n: usize) -> Vec<PageId> {
+        (0..n)
+            .map(|i| {
+                let mtr = pool.mtr();
+                let id = {
+                    let mut g = mtr.new_page().unwrap();
+                    g[..PAGE_USABLE].fill(i as u8);
+                    g.page_id()
+                };
+                mtr.commit().unwrap();
+                id
+            })
+            .collect()
+    }
+
+    fn usable(buf: &PageBuf) -> &[u8] {
+        &buf[..PAGE_USABLE]
     }
 
     #[test]
     fn new_page_write_then_read() {
-        let (_g, p) = tmp();
-        let pool = pool(&p, 4);
-        let id = {
-            let mut g = pool.new_page().unwrap();
-            *g = [7; PAGE_SIZE];
-            g.page_id()
-        };
-        assert_eq!(*pool.fetch_read(id).unwrap(), [7u8; PAGE_SIZE]);
+        let pool = sim_pool(&SimDisk::new(1), 4);
+        let id = fill_pages(&pool, 8)[7];
+        assert_eq!(
+            usable(&pool.fetch_read(id).unwrap()),
+            &[7u8; PAGE_USABLE][..]
+        );
     }
 
     #[test]
     fn eviction_round_trips_through_disk() {
-        let (_g, p) = tmp();
-        let pool = pool(&p, MIN_CAPACITY);
-        let mut ids = Vec::new();
-        for i in 0..10u8 {
-            let mut g = pool.new_page().unwrap();
-            *g = [i; PAGE_SIZE];
-            ids.push(g.page_id());
-        }
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
+        let ids = fill_pages(&pool, 3 * MIN_CAPACITY);
         for (i, id) in ids.iter().enumerate() {
             let g = pool.fetch_read(*id).unwrap();
-            assert_eq!(*g, [i as u8; PAGE_SIZE]);
+            assert_eq!(usable(&g), &[i as u8; PAGE_USABLE][..]);
         }
     }
 
     #[test]
     fn all_pinned_is_exhausted() {
-        let (_g, p) = tmp();
-        let pool = pool(&p, MIN_CAPACITY);
-        let held: Vec<_> = (0..MIN_CAPACITY)
-            .map(|_| pool.new_page().unwrap())
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
+        let ids = fill_pages(&pool, MIN_CAPACITY + 1);
+        let held: Vec<_> = ids[..MIN_CAPACITY]
+            .iter()
+            .map(|&id| pool.fetch_read(id).unwrap())
             .collect();
-        assert!(matches!(pool.new_page(), Err(Error::PoolExhausted)));
+        assert!(matches!(
+            pool.fetch_read(ids[MIN_CAPACITY]),
+            Err(Error::PoolExhausted)
+        ));
         drop(held);
-        assert!(pool.new_page().is_ok());
+        assert!(pool.fetch_read(ids[MIN_CAPACITY]).is_ok());
     }
 
     #[test]
     fn capacity_is_clamped_to_minimum() {
-        let (_g, p) = tmp();
-        let pool = pool(&p, 0);
-        // A zero-frame pool would fail every fetch; the clamp gives it four.
-        let held: Vec<_> = (0..MIN_CAPACITY)
-            .map(|_| pool.new_page().unwrap())
+        let pool = sim_pool(&SimDisk::new(1), 0);
+        // A zero-frame pool would fail every fetch; the clamp gives it 32.
+        let ids = fill_pages(&pool, MIN_CAPACITY + 1);
+        let held: Vec<_> = ids[..MIN_CAPACITY]
+            .iter()
+            .map(|&id| pool.fetch_read(id).unwrap())
             .collect();
-        assert!(matches!(pool.new_page(), Err(Error::PoolExhausted)));
+        assert!(matches!(
+            pool.fetch_read(ids[MIN_CAPACITY]),
+            Err(Error::PoolExhausted)
+        ));
         drop(held);
+    }
+
+    #[test]
+    fn mtr_pins_exhaust_pool_and_rollback_frees_them() {
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
+        let mtr = pool.mtr();
+        // The header plus 31 fresh pages pin every frame.
+        for _ in 0..MIN_CAPACITY - 1 {
+            mtr.new_page().unwrap()[0] = 1;
+        }
+        assert!(matches!(mtr.new_page(), Err(Error::PoolExhausted)));
+        drop(mtr);
+        assert_eq!(pool.page_count(), 1);
+        assert_eq!(fill_pages(&pool, 1), vec![PageId(1)]);
     }
 
     #[test]
     fn close_flushes_dirty_pages() {
         let (_g, p) = tmp();
-        let pool = pool(&p, MIN_CAPACITY);
-        let id = {
-            let mut g = pool.new_page().unwrap();
-            *g = [5; PAGE_SIZE];
-            g.page_id()
-        };
+        let pool = os_pool(&p, MIN_CAPACITY);
+        let id = fill_pages(&pool, 6)[5];
+        let lsn = page_lsn(&pool.fetch_read(id).unwrap());
         pool.close().unwrap();
         let mut dm = DiskManager::open(&p).unwrap();
         let mut out = [0u8; PAGE_SIZE];
         dm.read_page(id, &mut out).unwrap();
-        assert_eq!(out, [5u8; PAGE_SIZE]);
-    }
-
-    #[test]
-    fn new_page_discards_stale_unpinned_copy_of_free_page() {
-        let (_g, p) = tmp();
-        let pool = pool(&p, MIN_CAPACITY);
-        let id = {
-            let mut g = pool.new_page().unwrap();
-            *g = [3; PAGE_SIZE];
-            g.page_id()
-        };
-        // Free the page on disk behind the pool's back, leaving a stale
-        // cached copy (the pool API itself never does this).
-        pool.lock_inner().disk.deallocate_page(id).unwrap();
-        let g = pool.new_page().unwrap();
-        assert_eq!(g.page_id(), id);
-        assert_eq!(*g, [0u8; PAGE_SIZE]);
-        drop(g);
-        let inner = pool.lock_inner();
-        let mapped = inner.meta.iter().filter(|m| m.page == Some(id)).count();
-        assert_eq!(mapped, 1, "exactly one frame maps the page");
-    }
-
-    #[test]
-    fn delete_pinned_page_fails() {
-        let (_g, p) = tmp();
-        let pool = pool(&p, 4);
-        let g = pool.new_page().unwrap();
-        let id = g.page_id();
-        assert!(matches!(pool.delete_page(id), Err(Error::PagePinned(x)) if x == id));
-        drop(g);
-        assert!(pool.delete_page(id).is_ok());
+        assert_eq!(usable(&out), &[5u8; PAGE_USABLE][..]);
+        assert_eq!(page_lsn(&out), lsn);
     }
 
     #[test]
     fn drop_flushes_dirty_pages() {
         let (_g, p) = tmp();
         let id = {
-            let pool = pool(&p, 4);
-            let mut g = pool.new_page().unwrap();
-            *g = [9; PAGE_SIZE];
-            let id = g.page_id();
-            drop(g);
-            id
+            let pool = os_pool(&p, MIN_CAPACITY);
+            fill_pages(&pool, 10)[9]
         };
         let mut dm = DiskManager::open(&p).unwrap();
         let mut out = [0u8; PAGE_SIZE];
         dm.read_page(id, &mut out).unwrap();
-        assert_eq!(out, [9u8; PAGE_SIZE]);
+        assert_eq!(usable(&out), &[9u8; PAGE_USABLE][..]);
+    }
+
+    #[test]
+    fn header_survives_reopen() {
+        let (_g, p) = tmp();
+        {
+            let pool = os_pool(&p, MIN_CAPACITY);
+            fill_pages(&pool, 3);
+            pool.set_root_pointer(42).unwrap();
+            pool.close().unwrap();
+        }
+        let pool = os_pool(&p, MIN_CAPACITY);
+        assert_eq!(pool.page_count(), 4);
+        assert_eq!(pool.root_pointer(), 42);
+        let g = pool.fetch_read(PageId(3)).unwrap();
+        assert_eq!(usable(&g), &[2u8; PAGE_USABLE][..]);
+    }
+
+    #[test]
+    fn fetch_out_of_bounds() {
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
+        fill_pages(&pool, 2);
+        assert!(matches!(
+            pool.fetch_read(PageId(3)),
+            Err(Error::PageOutOfBounds(PageId(3)))
+        ));
+        assert!(pool.fetch_read(PageId::HEADER).is_ok());
     }
 
     #[test]
     fn concurrent_readers() {
-        let (_g, p) = tmp();
-        let pool = Arc::new(pool(&p, 4));
-        let mut ids = Vec::new();
-        for i in 0..8u8 {
-            let mut g = pool.new_page().unwrap();
-            *g = [i; PAGE_SIZE];
-            ids.push(g.page_id());
-        }
-        let ids = Arc::new(ids);
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
+        let ids = Arc::new(fill_pages(&pool, 2 * MIN_CAPACITY));
         let handles: Vec<_> = (0..4usize)
             .map(|t| {
                 let pool = Arc::clone(&pool);
                 let ids = Arc::clone(&ids);
                 thread::spawn(move || {
                     for n in 0..1000usize {
-                        let k = (t * 3 + n) % ids.len();
+                        let k = (t * 3 + n * 7) % ids.len();
                         let g = pool.fetch_read(ids[k]).unwrap();
                         assert_eq!(g.page_id(), ids[k]);
-                        assert!(g.iter().all(|&b| b == k as u8));
+                        assert!(g[..PAGE_USABLE].iter().all(|&b| b == k as u8));
                     }
                 })
             })
@@ -575,5 +927,36 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    /// One writer committing mtrs while readers scan: the lock order (frame
+    /// lock, then pool mutex, then WAL) must not deadlock.
+    #[test]
+    fn writer_with_concurrent_readers() {
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
+        let ids = Arc::new(fill_pages(&pool, 2 * MIN_CAPACITY));
+        let readers: Vec<_> = (0..3usize)
+            .map(|t| {
+                let pool = Arc::clone(&pool);
+                let ids = Arc::clone(&ids);
+                thread::spawn(move || {
+                    for n in 0..500usize {
+                        let k = (t + n * 5) % ids.len();
+                        let g = pool.fetch_read(ids[k]).unwrap();
+                        assert_eq!(g[PAGE_USABLE - 1], k as u8);
+                    }
+                })
+            })
+            .collect();
+        for n in 0..300usize {
+            let mtr = pool.mtr();
+            let k = (n * 11) % ids.len();
+            mtr.fetch_write(ids[k]).unwrap()[0] = n as u8;
+            mtr.commit().unwrap();
+        }
+        for h in readers {
+            h.join().unwrap();
+        }
+        pool.flush_all().unwrap();
     }
 }
