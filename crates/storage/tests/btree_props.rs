@@ -3,8 +3,8 @@
 //! Each test loops over fixed seeds and drives a tiny in-file xorshift RNG,
 //! so failures are reproducible: assert messages carry the seed and op index.
 //!
-//! The trees run on a minimum-size pool (`MIN_CAPACITY` = 4 frames), so
-//! nearly every page access goes through eviction and disk. The key pool
+//! The trees run on a minimum-size pool (`MIN_CAPACITY` = 32 frames), so
+//! most page accesses of a grown tree go through eviction and disk. The key pool
 //! mixes short keys with 512..=1024-byte ones, so internal nodes hold few
 //! cells and trees grow several levels deep with modest op counts.
 //!
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustql_storage::{BTree, BufferPool, DiskManager, MIN_CAPACITY, PageId};
+use rustql_storage::{BTree, BufferPool, DiskManager, MIN_CAPACITY, OsFile, PageId, Wal, log_path};
 
 const SEEDS: u64 = 64;
 const KEY_POOL: usize = 4_000;
@@ -54,6 +54,7 @@ impl TempPath {
 impl Drop for TempPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(log_path(&self.0));
     }
 }
 
@@ -92,7 +93,9 @@ impl Rng {
 /// a tree (`meta` = `None`) or reopens the one with meta page `meta`.
 fn open_tree(path: &Path, capacity: usize, meta: Option<PageId>) -> (Arc<BufferPool>, BTree) {
     let disk = DiskManager::open(path).expect("open disk");
-    let pool = Arc::new(BufferPool::new(disk, capacity));
+    let log = OsFile::open(log_path(path)).expect("open log file");
+    let wal = Arc::new(Wal::open(Box::new(log)).expect("open log"));
+    let pool = Arc::new(BufferPool::new(disk, wal, capacity));
     let tree = match meta {
         None => BTree::create(Arc::clone(&pool)).expect("create tree"),
         Some(meta) => BTree::open(Arc::clone(&pool), meta).expect("open tree"),

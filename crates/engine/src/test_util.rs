@@ -11,6 +11,7 @@ pub(crate) struct TempPath(PathBuf);
 impl Drop for TempPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(rustql_storage::log_path(&self.0));
     }
 }
 
@@ -19,5 +20,6 @@ pub(crate) fn tmp() -> (TempPath, PathBuf) {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let p = std::env::temp_dir().join(format!("rustql-engine-test-{}-{n}.rql", std::process::id()));
     let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(rustql_storage::log_path(&p));
     (TempPath(p.clone()), p)
 }

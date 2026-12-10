@@ -43,6 +43,7 @@ impl TempDb {
         let path =
             std::env::temp_dir().join(format!("rustql-slt-{}-{n}-{tag}.rql", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(rustql_storage_log(&path));
         TempDb(path)
     }
 }
@@ -50,7 +51,15 @@ impl TempDb {
 impl Drop for TempDb {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(rustql_storage_log(&self.0));
     }
+}
+
+/// The write-ahead log next to a data file (`<path>.wal`).
+fn rustql_storage_log(data: &Path) -> PathBuf {
+    let mut s = data.as_os_str().to_owned();
+    s.push(".wal");
+    PathBuf::from(s)
 }
 
 #[derive(Debug)]

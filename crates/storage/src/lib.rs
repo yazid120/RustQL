@@ -3,6 +3,7 @@ pub mod crc;
 pub mod disk;
 pub mod error;
 pub mod io;
+pub mod mtr;
 pub mod page;
 pub mod wal;
 
@@ -12,9 +13,11 @@ mod btree;
 pub(crate) mod test_util;
 
 pub use btree::{BTree, RangeIter};
-pub use buffer::{BufferPool, MIN_CAPACITY, PageReadGuard, PageWriteGuard};
+pub use buffer::{BufferPool, MIN_CAPACITY, PageReadGuard};
 pub use crc::crc32;
 pub use disk::DiskManager;
 pub use error::{Error, Result};
 pub use io::{FileIo, OsFile, SimDisk, SimFile};
-pub use page::{PAGE_SIZE, PageBuf, PageId};
+pub use mtr::{Mtr, MtrGuard};
+pub use page::{PAGE_LSN_OFFSET, PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
+pub use wal::{Lsn, Record, Wal, log_path};

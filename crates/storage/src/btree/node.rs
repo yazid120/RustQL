@@ -1,6 +1,9 @@
 //! Slotted-page layout of a B+tree node inside one 16 KiB page. Pure byte
 //! manipulation, no I/O.
 //!
+//! A node uses the page's first `PAGE_USABLE` bytes; the last 8 are the page
+//! LSN trailer, which node code never touches.
+//!
 //! Layout (all integers little-endian):
 //!
 //! ```text
@@ -8,7 +11,7 @@
 //! 1      pad         u8
 //! 2..4   cell_count  u16
 //! 4..6   free_start  u16  end of the slot array (16 + 2 * cell_count)
-//! 6..8   free_end    u16  start of the cell area (cells grow down from PAGE_SIZE)
+//! 6..8   free_end    u16  start of the cell area (cells grow down from PAGE_USABLE)
 //! 8..16  aux         u64  leaf: next leaf; internal: leftmost child
 //! 16..   slot array: u16 cell offsets, sorted by key, growing up
 //! ...    cells, growing down from the page end
@@ -26,7 +29,7 @@
 use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
-use crate::page::{PAGE_SIZE, PageBuf, PageId};
+use crate::page::{PAGE_USABLE, PageBuf, PageId};
 
 pub(crate) const MAX_KEY: usize = 1024;
 pub(crate) const MAX_ENTRY: usize = 4000;
@@ -61,7 +64,7 @@ fn rd64(buf: &PageBuf, p: usize) -> u64 {
     }
 }
 
-/// Callers guarantee `p + 2 <= PAGE_SIZE` and `v <= u16::MAX`.
+/// Callers guarantee `p + 2 <= PAGE_USABLE` and `v <= u16::MAX`.
 fn wr16(buf: &mut PageBuf, p: usize, v: usize) {
     buf[p..p + 2].copy_from_slice(&(v as u16).to_le_bytes());
 }
@@ -71,13 +74,13 @@ fn is_leaf(buf: &PageBuf) -> bool {
 }
 
 pub(crate) fn init(buf: &mut PageBuf, kind: NodeKind) {
-    buf.fill(0);
+    buf[..PAGE_USABLE].fill(0);
     buf[0] = match kind {
         NodeKind::Leaf => TYPE_LEAF,
         NodeKind::Internal => TYPE_INTERNAL,
     };
     wr16(buf, 4, HEADER);
-    wr16(buf, 6, PAGE_SIZE);
+    wr16(buf, 6, PAGE_USABLE);
 }
 
 pub(crate) fn kind(buf: &PageBuf) -> Result<NodeKind> {
@@ -94,15 +97,15 @@ pub(crate) fn len(buf: &PageBuf) -> usize {
 
 /// Checks the header and every slot of a node page, so that afterwards the
 /// accessors read real cells: the type byte is known, `free_start` is exactly
-/// the end of the slot array, `free_start <= free_end <= PAGE_SIZE`, and every
-/// cell lies within `[free_end, PAGE_SIZE)` with key and entry sizes within
+/// the end of the slot array, `free_start <= free_end <= PAGE_USABLE`, and every
+/// cell lies within `[free_end, PAGE_USABLE)` with key and entry sizes within
 /// `MAX_KEY` / `MAX_ENTRY` (which the split algorithm relies on).
 pub(crate) fn validate(buf: &PageBuf) -> Result<()> {
     let leaf = kind(buf)? == NodeKind::Leaf;
     let n = len(buf);
     let free_start = rd16(buf, 4);
     let free_end = rd16(buf, 6);
-    if free_start != HEADER + SLOT * n || free_start > free_end || free_end > PAGE_SIZE {
+    if free_start != HEADER + SLOT * n || free_start > free_end || free_end > PAGE_USABLE {
         return Err(Error::Corrupt(format!(
             "bad node header: {n} cells, free_start {free_start}, free_end {free_end}"
         )));
@@ -110,14 +113,14 @@ pub(crate) fn validate(buf: &PageBuf) -> Result<()> {
     let fixed = if leaf { 4 } else { 10 };
     for i in 0..n {
         let off = slot_off(buf, i);
-        if off < free_end || off + fixed > PAGE_SIZE {
+        if off < free_end || off + fixed > PAGE_USABLE {
             return Err(Error::Corrupt(format!(
-                "slot {i} offset {off} outside cell area [{free_end}, {PAGE_SIZE})"
+                "slot {i} offset {off} outside cell area [{free_end}, {PAGE_USABLE})"
             )));
         }
         let klen = rd16(buf, off);
         let vlen = if leaf { rd16(buf, off + 2) } else { 0 };
-        if klen > MAX_KEY || klen + vlen > MAX_ENTRY || off + fixed + klen + vlen > PAGE_SIZE {
+        if klen > MAX_KEY || klen + vlen > MAX_ENTRY || off + fixed + klen + vlen > PAGE_USABLE {
             return Err(Error::Corrupt(format!(
                 "slot {i} cell at {off} (key {klen}, value {vlen} bytes) is oversized or overruns the page"
             )));
@@ -201,7 +204,7 @@ pub(crate) fn used_bytes(buf: &PageBuf) -> usize {
 }
 
 pub(crate) fn free_bytes(buf: &PageBuf) -> usize {
-    PAGE_SIZE.saturating_sub(used_bytes(buf))
+    PAGE_USABLE.saturating_sub(used_bytes(buf))
 }
 
 /// Rewrites all live cells contiguously at the page end. Returns false (the
@@ -209,15 +212,15 @@ pub(crate) fn free_bytes(buf: &PageBuf) -> usize {
 fn compact(buf: &mut PageBuf) -> bool {
     let n = len(buf);
     let slots_end = HEADER + SLOT * n;
-    if slots_end > PAGE_SIZE {
+    if slots_end > PAGE_USABLE {
         return false;
     }
-    let old = *buf;
-    let mut end = PAGE_SIZE;
+    let old: PageBuf = *buf;
+    let mut end = PAGE_USABLE;
     for i in 0..n {
         let off = slot_off(&old, i);
         let size = cell_size(&old, i);
-        if off + size > PAGE_SIZE || end < slots_end + size {
+        if off + size > PAGE_USABLE || end < slots_end + size {
             return false;
         }
         end -= size;
@@ -233,11 +236,11 @@ fn insert_cell(buf: &mut PageBuf, i: usize, cell: &[u8]) -> bool {
     let count = len(buf);
     let slots_end = HEADER + SLOT * count;
     let need = cell.len() + SLOT;
-    if i > count || slots_end > PAGE_SIZE || free_bytes(buf) < need {
+    if i > count || slots_end > PAGE_USABLE || free_bytes(buf) < need {
         return false;
     }
     let mut free_end = rd16(buf, 6);
-    if free_end > PAGE_SIZE || free_end < slots_end + need {
+    if free_end > PAGE_USABLE || free_end < slots_end + need {
         if !compact(buf) {
             return false;
         }
@@ -285,7 +288,7 @@ pub(crate) fn internal_insert_at(buf: &mut PageBuf, i: usize, key: &[u8], child:
 pub(crate) fn remove_at(buf: &mut PageBuf, i: usize) {
     let count = len(buf);
     let slots_end = HEADER + SLOT * count;
-    if i >= count || slots_end > PAGE_SIZE {
+    if i >= count || slots_end > PAGE_USABLE {
         return;
     }
     let slot_pos = HEADER + SLOT * i;
@@ -297,6 +300,7 @@ pub(crate) fn remove_at(buf: &mut PageBuf, i: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page::PAGE_SIZE;
 
     fn leaf_put(buf: &mut PageBuf, key: &[u8], value: &[u8]) -> bool {
         let pos = search(buf, key).unwrap_or_else(|p| p);
@@ -381,7 +385,7 @@ mod tests {
         assert!(matches!(validate(&buf), Err(Error::Corrupt(_))));
         // Slot 0 pointing so close to the page end that the cell overruns it.
         buf = good;
-        wr16(&mut buf, HEADER, PAGE_SIZE - 2);
+        wr16(&mut buf, HEADER, PAGE_USABLE - 2);
         assert!(matches!(validate(&buf), Err(Error::Corrupt(_))));
     }
 

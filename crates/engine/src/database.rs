@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustql_sql::{Statement, parse};
-use rustql_storage::{BufferPool, DiskManager};
+use rustql_storage::{BufferPool, DiskManager, OsFile, Wal, log_path};
 
 use crate::catalog::Catalog;
 use crate::error::Result;
@@ -38,7 +38,8 @@ impl Database {
     /// Opens the database file, creating it (and its catalog) if needed.
     pub fn open(path: &Path) -> Result<Database> {
         let disk = DiskManager::open(path)?;
-        let pool = Arc::new(BufferPool::new(disk, POOL_FRAMES));
+        let wal = Arc::new(Wal::open(Box::new(OsFile::open(log_path(path))?))?);
+        let pool = Arc::new(BufferPool::new(disk, wal, POOL_FRAMES));
         let root = pool.root_pointer();
         let catalog = if root == 0 {
             let catalog = Catalog::create(Arc::clone(&pool))?;

@@ -405,6 +405,13 @@ impl Wal {
         g.lsn_at(g.end_offset())
     }
 
+    /// The LSN up to which the log is durable: every record that starts
+    /// below it is complete in the synced file.
+    pub fn durable_lsn(&self) -> Lsn {
+        let g = self.lock();
+        g.lsn_at(g.durable_end)
+    }
+
     /// Makes the log durable through `lsn` (the whole buffer is written).
     /// A no-op if that much is already durable.
     pub fn flush_to(&self, lsn: Lsn) -> Result<()> {

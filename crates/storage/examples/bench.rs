@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rustql_storage::{BTree, BufferPool, DiskManager};
+use rustql_storage::{BTree, BufferPool, DiskManager, OsFile, Wal, log_path};
 
 const N: u64 = 100_000;
 const POOL_CAPACITY: usize = 1024;
@@ -15,6 +15,7 @@ struct TempFile(PathBuf);
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(log_path(&self.0));
     }
 }
 
@@ -25,7 +26,9 @@ fn temp_file(tag: &str) -> TempFile {
 
 fn new_tree(file: &TempFile) -> BTree {
     let disk = DiskManager::open(&file.0).expect("open disk");
-    let pool = Arc::new(BufferPool::new(disk, POOL_CAPACITY));
+    let log = OsFile::open(log_path(&file.0)).expect("open log file");
+    let wal = Arc::new(Wal::open(Box::new(log)).expect("open log"));
+    let pool = Arc::new(BufferPool::new(disk, wal, POOL_CAPACITY));
     BTree::create(pool).expect("create tree")
 }
 

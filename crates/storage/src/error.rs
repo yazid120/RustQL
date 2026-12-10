@@ -10,7 +10,12 @@ pub enum Error {
     PageOutOfBounds(PageId),
     PoolExhausted,
     PagePinned(PageId),
-    EntryTooLarge { size: usize, max: usize },
+    EntryTooLarge {
+        size: usize,
+        max: usize,
+    },
+    /// The data file has an older, unsupported format version.
+    OldFormat(u32),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -26,6 +31,10 @@ impl fmt::Display for Error {
             Error::EntryTooLarge { size, max } => {
                 write!(f, "entry of {size} bytes exceeds maximum of {max} bytes")
             }
+            Error::OldFormat(v) => write!(
+                f,
+                "database file format {v} is from an older RustQL; recreate it"
+            ),
         }
     }
 }
