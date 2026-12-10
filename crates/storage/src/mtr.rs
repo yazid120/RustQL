@@ -465,10 +465,11 @@ mod tests {
         assert_eq!(&h[0..8], b"RUSTQL\0\x01");
         assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 2);
         assert_eq!(u64::from_le_bytes(h[36..44].try_into().unwrap()), 1);
-        let log = log_from(&pool, 0);
-        assert!(matches!(&log[0].1, Record::PageImage { page, .. } if *page == PageId::HEADER));
-        assert_eq!(log[1].1, Record::MtrEnd);
-        assert_eq!(page_lsn(&h), log[1].0);
+        // The bootstrap mtr stamped the header; the open's checkpoint then
+        // emptied the log past it.
+        assert!(page_lsn(&h) > 0);
+        assert!(log_from(&pool, 0).is_empty());
+        assert!(pool.wal().end_lsn() > page_lsn(&h));
     }
 
     #[test]
@@ -862,10 +863,13 @@ mod tests {
             page(&pool, id) == marked,
             "a page at the group's end LSN is untouched"
         );
-        // A page image is skipped too when the page already holds the group.
-        let bytes = Box::new([0u8; PAGE_USABLE]);
+        // A page image is always replayed (a torn page can carry a newer
+        // LSN), and the page LSN becomes the group's end.
+        let bytes = Box::new([7u8; PAGE_USABLE]);
         pool.redo_group(&[(end - 1, Record::PageImage { page: id, bytes })], end)
             .unwrap();
-        assert!(page(&pool, id) == marked);
+        let got = page(&pool, id);
+        assert!(got[..PAGE_USABLE].iter().all(|&b| b == 7));
+        assert_eq!(page_lsn(&got), end);
     }
 }

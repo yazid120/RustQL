@@ -5,6 +5,7 @@ pub mod error;
 pub mod io;
 pub mod mtr;
 pub mod page;
+mod recovery;
 pub mod txn;
 pub mod wal;
 
@@ -14,7 +15,7 @@ mod btree;
 pub(crate) mod test_util;
 
 pub use btree::{BTree, RangeIter};
-pub use buffer::{BufferPool, MIN_CAPACITY, PageReadGuard};
+pub use buffer::{BufferPool, MIN_CAPACITY, PageReadGuard, StorageOptions};
 pub use crc::crc32;
 pub use disk::DiskManager;
 pub use error::{Error, Result};

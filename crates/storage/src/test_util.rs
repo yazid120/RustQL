@@ -4,10 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::buffer::BufferPool;
-use crate::disk::DiskManager;
-use crate::io::{OsFile, SimDisk};
-use crate::wal::{Wal, log_path};
+use crate::buffer::{BufferPool, StorageOptions};
+use crate::io::SimDisk;
+use crate::wal::log_path;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -30,16 +29,24 @@ pub(crate) fn tmp() -> (TempPath, PathBuf) {
     (TempPath(p.clone()), p)
 }
 
+fn opts(capacity: usize) -> StorageOptions {
+    StorageOptions {
+        frames: capacity,
+        ..StorageOptions::default()
+    }
+}
+
 /// A pool over the real file at `path`, with its log at `log_path(path)`.
-pub(crate) fn os_pool(path: &Path, capacity: usize) -> BufferPool {
-    let disk = DiskManager::open(path).unwrap();
-    let wal = Wal::open(Box::new(OsFile::open(log_path(path)).unwrap())).unwrap();
-    BufferPool::new(disk, Arc::new(wal), capacity)
+pub(crate) fn os_pool(path: &Path, capacity: usize) -> Arc<BufferPool> {
+    BufferPool::open(path, opts(capacity)).unwrap()
 }
 
 /// A pool over the simulated files "data" and "wal" of `disk`.
-pub(crate) fn sim_pool(disk: &SimDisk, capacity: usize) -> BufferPool {
-    let dm = DiskManager::new(Box::new(disk.file("data"))).unwrap();
-    let wal = Wal::open(Box::new(disk.file("wal"))).unwrap();
-    BufferPool::new(dm, Arc::new(wal), capacity)
+pub(crate) fn sim_pool(disk: &SimDisk, capacity: usize) -> Arc<BufferPool> {
+    BufferPool::open_with(
+        Box::new(disk.file("data")),
+        Box::new(disk.file("wal")),
+        opts(capacity),
+    )
+    .unwrap()
 }

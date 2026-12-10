@@ -1071,7 +1071,7 @@ mod tests {
     use crate::test_util::{os_pool, sim_pool, tmp};
 
     fn tree(path: &std::path::Path, capacity: usize) -> BTree {
-        let pool = Arc::new(os_pool(path, capacity));
+        let pool = os_pool(path, capacity);
         BTree::create(pool).unwrap()
     }
 
@@ -1527,7 +1527,7 @@ mod tests {
     #[test]
     fn destroy_frees_all_pages() {
         let (_g, p) = tmp();
-        let pool = Arc::new(os_pool(&p, 16));
+        let pool = os_pool(&p, 16);
         let mut a = BTree::create(Arc::clone(&pool)).unwrap();
         for i in 0..2_000u32 {
             a.insert(format!("key{i:08}").as_bytes(), &big_value(i))
@@ -1546,7 +1546,7 @@ mod tests {
     #[test]
     fn open_checks_meta_tag() {
         let (_g, p) = tmp();
-        let pool = Arc::new(os_pool(&p, 16));
+        let pool = os_pool(&p, 16);
         let mut t = BTree::create(Arc::clone(&pool)).unwrap();
         t.insert(b"a", b"1").unwrap();
         let root = t.root().unwrap();
@@ -1679,7 +1679,7 @@ mod tests {
     #[test]
     fn insert_failure_midsplit_leaves_tree_intact() {
         let d = SimDisk::new(3);
-        let pool = Arc::new(sim_pool(&d, crate::buffer::MIN_CAPACITY));
+        let pool = sim_pool(&d, crate::buffer::MIN_CAPACITY);
         let mut t = BTree::create(Arc::clone(&pool)).unwrap();
         let key = |i: u32| format!("key{i:08}").into_bytes();
         let mut n = 0u32;

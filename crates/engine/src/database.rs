@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustql_sql::{Statement, parse};
-use rustql_storage::{BufferPool, DiskManager, OsFile, Wal, log_path};
+use rustql_storage::{BufferPool, StorageOptions};
 
 use crate::catalog::Catalog;
 use crate::error::Result;
@@ -37,9 +37,11 @@ pub struct Database {
 impl Database {
     /// Opens the database file, creating it (and its catalog) if needed.
     pub fn open(path: &Path) -> Result<Database> {
-        let disk = DiskManager::open(path)?;
-        let wal = Arc::new(Wal::open(Box::new(OsFile::open(log_path(path))?))?);
-        let pool = Arc::new(BufferPool::new(disk, wal, POOL_FRAMES));
+        let opts = StorageOptions {
+            frames: POOL_FRAMES,
+            ..StorageOptions::default()
+        };
+        let pool = BufferPool::open(path, opts)?;
         let root = pool.root_pointer();
         let catalog = if root == 0 {
             let catalog = Catalog::create(Arc::clone(&pool))?;
@@ -120,14 +122,11 @@ impl Database {
         }
     }
 
-    /// Flushes everything to disk and syncs the file.
+    /// Closes the storage cleanly (a checkpoint: everything on disk, log emptied).
     pub fn close(self) -> Result<()> {
         let Database { pool, catalog, .. } = self;
         drop(catalog);
-        match Arc::try_unwrap(pool) {
-            Ok(pool) => Ok(pool.close()?),
-            Err(pool) => Ok(pool.flush_all()?),
-        }
+        Ok(pool.close()?)
     }
 
     /// The database name (the file stem), used by `SHOW TABLES`.

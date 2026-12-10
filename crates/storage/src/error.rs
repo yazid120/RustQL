@@ -19,6 +19,9 @@ pub enum Error {
     /// A transaction call made in the wrong state (e.g. `begin` while one
     /// is active).
     Transaction(String),
+    /// An earlier I/O failure left the write-ahead log in an unknown state
+    /// and every later log operation fails; reopening the database recovers.
+    WalPoisoned,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -39,6 +42,10 @@ impl fmt::Display for Error {
                 "database file format {v} is from an older RustQL; recreate it"
             ),
             Error::Transaction(msg) => write!(f, "{msg}"),
+            Error::WalPoisoned => write!(
+                f,
+                "the write-ahead log failed after an I/O error; reopen the database to recover"
+            ),
         }
     }
 }

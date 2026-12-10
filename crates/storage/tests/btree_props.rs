@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustql_storage::{BTree, BufferPool, DiskManager, MIN_CAPACITY, OsFile, PageId, Wal, log_path};
+use rustql_storage::{BTree, BufferPool, MIN_CAPACITY, PageId, StorageOptions, log_path};
 
 const SEEDS: u64 = 64;
 const KEY_POOL: usize = 4_000;
@@ -92,10 +92,11 @@ impl Rng {
 /// Opens the database at `path` with a pool of `capacity` frames and creates
 /// a tree (`meta` = `None`) or reopens the one with meta page `meta`.
 fn open_tree(path: &Path, capacity: usize, meta: Option<PageId>) -> (Arc<BufferPool>, BTree) {
-    let disk = DiskManager::open(path).expect("open disk");
-    let log = OsFile::open(log_path(path)).expect("open log file");
-    let wal = Arc::new(Wal::open(Box::new(log)).expect("open log"));
-    let pool = Arc::new(BufferPool::new(disk, wal, capacity));
+    let opts = StorageOptions {
+        frames: capacity,
+        ..StorageOptions::default()
+    };
+    let pool = BufferPool::open(path, opts).expect("open pool");
     let tree = match meta {
         None => BTree::create(Arc::clone(&pool)).expect("create tree"),
         Some(meta) => BTree::open(Arc::clone(&pool), meta).expect("open tree"),
@@ -108,10 +109,8 @@ fn open_tree(path: &Path, capacity: usize, meta: Option<PageId>) -> (Arc<BufferP
 fn close_tree(pool: Arc<BufferPool>, tree: BTree) -> PageId {
     let meta = tree.meta_page();
     drop(tree);
-    match Arc::try_unwrap(pool) {
-        Ok(pool) => pool.close().expect("close pool"),
-        Err(_) => panic!("pool still shared at close"),
-    }
+    assert_eq!(Arc::strong_count(&pool), 1, "pool still shared at close");
+    pool.close().expect("close pool");
     meta
 }
 

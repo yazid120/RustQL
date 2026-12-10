@@ -1,10 +1,9 @@
 //! Plain timing benchmark: `cargo run --release -p rustql-storage --example bench`.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
-use rustql_storage::{BTree, BufferPool, DiskManager, OsFile, Wal, log_path};
+use rustql_storage::{BTree, BufferPool, StorageOptions, log_path};
 
 const N: u64 = 100_000;
 const POOL_CAPACITY: usize = 1024;
@@ -25,10 +24,11 @@ fn temp_file(tag: &str) -> TempFile {
 }
 
 fn new_tree(file: &TempFile) -> BTree {
-    let disk = DiskManager::open(&file.0).expect("open disk");
-    let log = OsFile::open(log_path(&file.0)).expect("open log file");
-    let wal = Arc::new(Wal::open(Box::new(log)).expect("open log"));
-    let pool = Arc::new(BufferPool::new(disk, wal, POOL_CAPACITY));
+    let opts = StorageOptions {
+        frames: POOL_CAPACITY,
+        ..StorageOptions::default()
+    };
+    let pool = BufferPool::open(&file.0, opts).expect("open pool");
     BTree::create(pool).expect("create tree")
 }
 

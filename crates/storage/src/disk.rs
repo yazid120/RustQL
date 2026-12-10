@@ -75,6 +75,11 @@ impl DiskManager {
         self.file.write_at(id.0 * PAGE_SIZE as u64, buf)
     }
 
+    /// The data file's length in bytes.
+    pub(crate) fn len(&mut self) -> Result<u64> {
+        self.file.len()
+    }
+
     /// Flushes the file to stable storage.
     pub fn sync(&mut self) -> Result<()> {
         self.file.sync()

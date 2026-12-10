@@ -103,7 +103,7 @@ fn no_txn() -> Error {
     Error::Transaction("no transaction is active".to_string())
 }
 
-fn txn_of(rec: &Record) -> Option<u64> {
+pub(crate) fn txn_of(rec: &Record) -> Option<u64> {
     match rec {
         Record::Begin { txn }
         | Record::Undo { txn, .. }
@@ -183,6 +183,8 @@ impl BufferPool {
     /// ends the transaction, then destroys the trees queued for dropping.
     /// The transaction is over once `Commit` is durable, so a failure while
     /// destroying trees leaks their pages but still reports the error.
+    /// Finally, with no transaction active any more, it checkpoints if the
+    /// log has grown past `StorageOptions::checkpoint_bytes`.
     pub fn commit(self: &Arc<Self>) -> Result<()> {
         let (id, last) = self.active_ids()?;
         let mtr = self.mtr();
@@ -357,7 +359,10 @@ impl BufferPool {
 
     /// Destroys every tree in `trees`, trying all of them; returns the first
     /// error.
-    fn destroy_trees(self: &Arc<Self>, trees: impl IntoIterator<Item = PageId>) -> Result<()> {
+    pub(crate) fn destroy_trees(
+        self: &Arc<Self>,
+        trees: impl IntoIterator<Item = PageId>,
+    ) -> Result<()> {
         let mut first = Ok(());
         for meta in trees {
             let r = BTree::open(Arc::clone(self), meta).and_then(BTree::destroy);
@@ -368,9 +373,11 @@ impl BufferPool {
         first
     }
 
-    /// Task 5's checkpoint trigger, run after each commit. A no-op for now.
-    fn maybe_checkpoint(&self) -> Result<()> {
-        Ok(())
+    /// Testing aid: forgets the active transaction without ending it, as a
+    /// crash would; returns its id and last LSN.
+    #[cfg(test)]
+    pub(crate) fn abandon_txn(&self) -> Option<(u64, Lsn)> {
+        self.txn_state().active.take().map(|a| (a.id, a.last_lsn))
     }
 }
 
@@ -388,7 +395,7 @@ mod tests {
 
     fn setup(seed: u64) -> (SimDisk, Arc<BufferPool>) {
         let disk = SimDisk::new(seed);
-        let pool = Arc::new(sim_pool(&disk, 32));
+        let pool = sim_pool(&disk, 32);
         (disk, pool)
     }
 

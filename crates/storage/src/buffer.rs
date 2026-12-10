@@ -58,19 +58,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
+use std::path::Path;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
 
 use crate::disk::{
     DiskManager, FORMAT_VERSION, HDR_FREE_HEAD, HDR_NEXT_TXN, HDR_PAGE_COUNT, HDR_ROOT,
-    HDR_VERSION, MAGIC, read_u64,
+    HDR_VERSION, MAGIC, read_u32, read_u64,
 };
 use crate::error::{Error, Result};
+use crate::io::{FileIo, OsFile};
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
-use crate::txn::TxnManager;
-use crate::wal::{Lsn, Record, Wal};
+use crate::recovery;
+use crate::txn::{FlushPolicy, TxnManager};
+use crate::wal::{Lsn, Record, Wal, log_path};
 
 pub(crate) type Frame = RwLock<Box<PageBuf>>;
 
@@ -113,22 +116,83 @@ pub struct BufferPool {
     pub(crate) imaged: Mutex<HashSet<PageId>>,
     /// The active transaction (see `crate::txn`). A leaf lock.
     pub(crate) txn: Mutex<TxnManager>,
+    /// A commit checkpoints once the log is larger than this.
+    checkpoint_bytes: u64,
+}
+
+/// How a pool is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageOptions {
+    /// Buffer pool frames (raised to `MIN_CAPACITY` if below).
+    pub frames: usize,
+    /// How `commit` makes its record durable.
+    pub flush: FlushPolicy,
+    /// A commit checkpoints once the log file is larger than this.
+    pub checkpoint_bytes: u64,
+}
+
+impl Default for StorageOptions {
+    fn default() -> StorageOptions {
+        StorageOptions {
+            frames: 1024,
+            flush: FlushPolicy::Sync,
+            checkpoint_bytes: 8 * 1024 * 1024,
+        }
+    }
 }
 
 impl BufferPool {
-    /// Creates a pool with `capacity` frames over `disk`, logging to `wal`.
-    /// A capacity below `MIN_CAPACITY` is raised to `MIN_CAPACITY`. A new
-    /// (empty) data file gets its header page through a logged mtr.
-    pub fn new(disk: DiskManager, wal: Arc<Wal>, capacity: usize) -> BufferPool {
-        let capacity = capacity.max(MIN_CAPACITY);
+    /// Opens (creating if missing) the database at `path`, with its log at
+    /// `log_path(path)`; see `open_with`.
+    pub fn open(path: &Path, opts: StorageOptions) -> Result<Arc<BufferPool>> {
+        BufferPool::open_with(
+            Box::new(OsFile::open(path)?),
+            Box::new(OsFile::open(log_path(path))?),
+            opts,
+        )
+    }
+
+    /// Opens a database over the data file `data` and the log file `log`,
+    /// recovering from a crash if needed. The open sequence:
+    ///
+    /// 1. Check the data file's magic and version only (an empty file, or
+    ///    one whose header was never written, passes).
+    /// 2. Open the log, writing a fresh header if it is empty. A missing
+    ///    log means the last shutdown was clean.
+    /// 3. Recovery (`crate::recovery`): analysis, redo of every complete mtr
+    ///    group, undo of the transactions that never ended. Redo can rebuild
+    ///    the header page from its image.
+    /// 4. Validate the header (`page_count`, `free_list_head`) against the
+    ///    file, or bootstrap it in a logged mtr if it is still all zeros (a
+    ///    brand-new database). `next_txn_id` is raised past every
+    ///    transaction id in the log.
+    /// 5. Checkpoint: everything is on disk and the log is empty.
+    pub fn open_with(
+        data: Box<dyn FileIo>,
+        log: Box<dyn FileIo>,
+        opts: StorageOptions,
+    ) -> Result<Arc<BufferPool>> {
+        let disk = DiskManager::new(data)?;
+        let wal = Arc::new(Wal::open(log)?);
+        let pool = Arc::new(BufferPool::build(disk, wal, &opts));
+        pool.set_flush_policy(opts.flush);
+        let max_txn = recovery::recover(&pool)?;
+        pool.finish_header(max_txn)?;
+        pool.checkpoint()?;
+        Ok(pool)
+    }
+
+    /// A pool with `opts.frames` frames over `disk`, logging to `wal`; no
+    /// recovery or bootstrap.
+    fn build(disk: DiskManager, wal: Arc<Wal>, opts: &StorageOptions) -> BufferPool {
+        let capacity = opts.frames.max(MIN_CAPACITY);
         let frames = (0..capacity)
             .map(|_| RwLock::new(Box::new([0u8; PAGE_SIZE])))
             .collect();
         let meta = (0..capacity).map(|_| FrameMeta::default()).collect();
-        let fresh = disk.is_new();
         let page_count = disk.initial_page_count();
         let root_pointer = disk.initial_root_pointer();
-        let pool = BufferPool {
+        BufferPool {
             inner: Mutex::new(Inner {
                 page_table: HashMap::new(),
                 meta,
@@ -141,45 +205,104 @@ impl BufferPool {
             wal,
             imaged: Mutex::new(HashSet::new()),
             txn: Mutex::new(TxnManager::default()),
-        };
-        if fresh {
-            // Does no I/O: the header frame is mapped without a read, nothing
-            // is dirty to evict, and the log append only buffers.
-            pool.bootstrap()
-                .expect("bootstrapping an empty pool does no I/O");
+            checkpoint_bytes: opts.checkpoint_bytes,
         }
-        pool
     }
 
-    /// Initialises the header page of a new file through a logged mtr.
-    /// Milestone 4 Task 5 moves this into the open sequence, after recovery.
-    fn bootstrap(&self) -> Result<()> {
-        {
-            let mut lock = self.lock_inner();
-            let inner = &mut *lock;
-            let (f, mut buf) = self.claim_victim(inner)?;
-            if let Some(old) = inner.meta[f].page {
-                inner.page_table.remove(&old);
-            }
-            buf.fill(0);
-            drop(buf);
-            inner.page_table.insert(PageId::HEADER, f);
-            inner.meta[f] = FrameMeta {
-                page: Some(PageId::HEADER),
-                ..FrameMeta::default()
-            };
+    /// Open step 4: bootstraps an all-zero header page, or validates it;
+    /// then makes sure `next_txn_id` is above `max_txn`.
+    fn finish_header(&self, max_txn: u64) -> Result<()> {
+        let (zero, magic, version, count, free, next) = {
+            let h = self.fetch_read(PageId::HEADER)?;
+            (
+                h[..PAGE_USABLE].iter().all(|&b| b == 0),
+                h[0..8] == MAGIC,
+                read_u32(&h[..], HDR_VERSION),
+                read_u64(&h[..], HDR_PAGE_COUNT),
+                read_u64(&h[..], HDR_FREE_HEAD),
+                read_u64(&h[..], HDR_NEXT_TXN),
+            )
+        };
+        if zero {
+            return self.bootstrap(max_txn + 1);
         }
+        if !magic || version != FORMAT_VERSION {
+            return Err(Error::Corrupt("bad header page after recovery".to_string()));
+        }
+        if count == 0 {
+            return Err(Error::Corrupt("header page count is zero".to_string()));
+        }
+        if free >= count {
+            return Err(Error::Corrupt(format!(
+                "free list head {free} out of range (page count {count})"
+            )));
+        }
+        let len = self.lock_inner().disk.len()?;
+        if len > count * PAGE_SIZE as u64 {
+            return Err(Error::Corrupt(format!(
+                "data file of {len} bytes is longer than its {count} pages"
+            )));
+        }
+        if next <= max_txn {
+            let mtr = self.mtr();
+            mtr.fetch_write(PageId::HEADER)?[HDR_NEXT_TXN..HDR_NEXT_TXN + 8]
+                .copy_from_slice(&(max_txn + 1).to_le_bytes());
+            mtr.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Initialises the header page of a new database through a logged mtr
+    /// (a `PageImage`, so a crash before the next checkpoint redoes it).
+    fn bootstrap(&self, next_txn: u64) -> Result<()> {
         let mtr = self.mtr();
         {
             let mut h = mtr.fetch_write(PageId::HEADER)?;
+            h[..PAGE_USABLE].fill(0);
             h[0..8].copy_from_slice(&MAGIC);
             h[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
             h[HDR_PAGE_COUNT..HDR_PAGE_COUNT + 8].copy_from_slice(&1u64.to_le_bytes());
             h[HDR_FREE_HEAD..HDR_FREE_HEAD + 8].copy_from_slice(&0u64.to_le_bytes());
             h[HDR_ROOT..HDR_ROOT + 8].copy_from_slice(&0u64.to_le_bytes());
-            h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&1u64.to_le_bytes());
+            h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&next_txn.max(1).to_le_bytes());
         }
         mtr.commit()?;
+        Ok(())
+    }
+
+    /// A sharp checkpoint: makes the log durable, writes and syncs every
+    /// dirty page, then empties the log (its `base_lsn` becomes the end
+    /// LSN) and clears the `imaged` set, so each page's next change is
+    /// logged in full. Refused while a transaction is active: the log must
+    /// keep every record its rollback may read. The caller must hold no
+    /// page guard or open mtr.
+    pub fn checkpoint(&self) -> Result<()> {
+        if self.in_txn() {
+            return Err(Error::Transaction(
+                "cannot checkpoint while a transaction is active".to_string(),
+            ));
+        }
+        self.wal.flush_to(self.wal.end_lsn())?;
+        self.flush_all()?;
+        if self.lock_inner().meta.iter().any(|m| m.dirty) {
+            return Err(Error::Transaction(
+                "cannot checkpoint while a mini-transaction is open".to_string(),
+            ));
+        }
+        self.wal.reset()?;
+        self.imaged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        Ok(())
+    }
+
+    /// Checkpoints if the log has grown past `checkpoint_bytes` and no
+    /// transaction is active. Run after each commit.
+    pub(crate) fn maybe_checkpoint(&self) -> Result<()> {
+        if !self.in_txn() && self.wal.size() > self.checkpoint_bytes {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
@@ -267,13 +390,17 @@ impl BufferPool {
         self.lock_inner().disk.sync()
     }
 
-    /// Flushes every dirty page, syncs the file and closes the pool,
-    /// reporting any error (dropping the pool flushes too, but can only
-    /// ignore failures). The caller must hold no guards, which `self` by
-    /// value guarantees.
-    pub fn close(self) -> Result<()> {
+    /// Closes the pool cleanly: rolls back an open transaction, then
+    /// checkpoints, reporting any error (dropping the pool only flushes
+    /// pages, and can only ignore failures). After a successful close the
+    /// log is empty, so the next open has nothing to recover. Other handles
+    /// to the pool must not be in use.
+    pub fn close(self: Arc<Self>) -> Result<()> {
+        if self.in_txn() {
+            self.rollback()?;
+        }
         // On success, `Drop` then finds nothing dirty.
-        self.flush_all()
+        self.checkpoint()
     }
 
     /// Total pages in the file, including the header page.
@@ -298,22 +425,36 @@ impl BufferPool {
     /// logging. `records` are the group's records in log order; `end` is the
     /// LSN of its `MtrEnd` (what `Mtr::commit` stamped into its pages).
     ///
-    /// The decision is per (page, group): a page whose LSN is already `end`
-    /// or more holds the whole group and is left alone. Otherwise every
-    /// record of the group for that page is applied in order (`PageImage`
-    /// overwrites, `PageDiff` patches), and the page LSN is set to `end` only
-    /// after the last of them. Pages are not stamped until the group is fully
-    /// applied, so the decision can be read from the page itself each time.
-    /// Replaying a group twice is therefore a no-op the second time. Records
-    /// other than page records are ignored. Pages past `page_count` are
-    /// allowed: the header change that grew the file may not be applied yet.
-    #[allow(dead_code)] // called by recovery (Milestone 4 Task 5)
+    /// The decision is per (page, group), made at the page's first record
+    /// in the group: either every record of the group for that page is
+    /// applied in order (`PageImage` overwrites, `PageDiff` patches) and the
+    /// page LSN is then set to `end`, or none is. They are applied if the
+    /// page's LSN is below `end`, or if the group holds a `PageImage` of the
+    /// page: an image is always replayed, because a torn data page can carry
+    /// a newer LSN (its last sector) over older bytes. Lowering such a page's
+    /// LSN to `end` is safe: every later group that changed the page follows
+    /// in the log and is replayed after this one. Pages are not stamped until
+    /// the group is fully applied. Replaying a group twice gives the same
+    /// page. Records other than page records are ignored. Pages past
+    /// `page_count` are allowed: the header change that grew the file may
+    /// not be applied yet.
     pub(crate) fn redo_group(&self, records: &[(Lsn, Record)], end: Lsn) -> Result<()> {
+        let page_of = |rec: &Record| match rec {
+            Record::PageImage { page, .. } | Record::PageDiff { page, .. } => Some(*page),
+            _ => None,
+        };
+        let imaged: Vec<PageId> = records
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Record::PageImage { page, .. } => Some(*page),
+                _ => None,
+            })
+            .collect();
+        let mut decided: Vec<(PageId, bool)> = Vec::new();
         let mut applied: Vec<PageId> = Vec::new();
         for (_, rec) in records {
-            let id = match rec {
-                Record::PageImage { page, .. } | Record::PageDiff { page, .. } => *page,
-                _ => continue,
+            let Some(id) = page_of(rec) else {
+                continue;
             };
             let frame = self.pin_page(id, false)?;
             let mut pin = FramePin {
@@ -325,7 +466,15 @@ impl BufferPool {
             let mut g = self.frames[frame]
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            if page_lsn(&g) >= end {
+            let apply = match decided.iter().find(|(p, _)| *p == id) {
+                Some(&(_, a)) => a,
+                None => {
+                    let a = imaged.contains(&id) || page_lsn(&g) < end;
+                    decided.push((id, a));
+                    a
+                }
+            };
+            if !apply {
                 continue; // the page already holds this group
             }
             match rec {
@@ -746,7 +895,7 @@ mod tests {
 
     #[test]
     fn concurrent_readers() {
-        let pool = Arc::new(sim_pool(&SimDisk::new(1), MIN_CAPACITY));
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
         let ids = Arc::new(fill_pages(&pool, 2 * MIN_CAPACITY));
         let handles: Vec<_> = (0..4usize)
             .map(|t| {
@@ -771,7 +920,7 @@ mod tests {
     /// lock, then pool mutex, then WAL) must not deadlock.
     #[test]
     fn writer_with_concurrent_readers() {
-        let pool = Arc::new(sim_pool(&SimDisk::new(1), MIN_CAPACITY));
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
         let ids = Arc::new(fill_pages(&pool, 2 * MIN_CAPACITY));
         let readers: Vec<_> = (0..3usize)
             .map(|t| {

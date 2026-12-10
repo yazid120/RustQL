@@ -299,6 +299,9 @@ struct Inner {
     durable_end: u64,
     /// Appended frames not yet written to the file.
     buf: Vec<u8>,
+    /// An I/O failure while writing, syncing, truncating or resetting left
+    /// the file in an unknown state: every later operation fails.
+    poisoned: bool,
 }
 
 impl Inner {
@@ -308,6 +311,22 @@ impl Inner {
 
     fn lsn_at(&self, off: u64) -> Lsn {
         self.base_lsn + (off - HEADER_LEN)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.poisoned {
+            Err(Error::WalPoisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Passes `r` through, poisoning the log if it is an error.
+    fn poison_on_err<T>(&mut self, r: Result<T>) -> Result<T> {
+        if r.is_err() {
+            self.poisoned = true;
+        }
+        r
     }
 
     fn write_header(&mut self) -> Result<()> {
@@ -341,9 +360,53 @@ impl Inner {
         self.durable_end = off;
         Ok(())
     }
+
+    /// Writes the whole buffer to the file (no sync).
+    fn write_buf(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let off = self.file_end;
+        let buf = std::mem::take(&mut self.buf);
+        if let Err(e) = self.file.write_at(off, &buf) {
+            self.buf = buf;
+            return Err(e);
+        }
+        self.file_end += buf.len() as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.write_buf()?;
+        self.file.sync()?;
+        self.durable_end = self.file_end;
+        Ok(())
+    }
+
+    /// Empties the log with `base_lsn` = the old end LSN. The new header is
+    /// made durable *before* the file is shortened: a crash in between
+    /// leaves the new base with stale frames whose LSNs no longer match (so
+    /// they are never replayed, and the next open cuts them), never the old
+    /// base with an empty log (LSNs going back).
+    fn reset(&mut self) -> Result<()> {
+        self.base_lsn = self.lsn_at(self.end_offset());
+        self.buf.clear();
+        self.write_header()?;
+        self.file.sync()?;
+        self.file.set_len(HEADER_LEN)?;
+        self.file.sync()?;
+        self.file_end = HEADER_LEN;
+        self.durable_end = HEADER_LEN;
+        Ok(())
+    }
 }
 
 /// The write-ahead log. Appends are buffered; `flush_to` makes them durable.
+///
+/// After an I/O failure in `flush_to`, `write_to`, `truncate_to` or `reset`
+/// the log is *poisoned*: what reached the file is unknown, so every later
+/// operation fails with `Error::WalPoisoned` until the database is reopened
+/// (and recovered).
 pub struct Wal {
     inner: Mutex<Inner>,
 }
@@ -358,6 +421,7 @@ impl Wal {
             file_end: HEADER_LEN,
             durable_end: HEADER_LEN,
             buf: Vec::new(),
+            poisoned: false,
         };
         let len = inner.file.len()?;
         if len < HEADER_LEN {
@@ -390,6 +454,7 @@ impl Wal {
     /// Buffers `recs` and returns each record's LSN. Does not touch the file.
     pub fn append(&self, recs: &[Record]) -> Result<Vec<Lsn>> {
         let mut g = self.lock();
+        g.check()?;
         let mut lsns = Vec::with_capacity(recs.len());
         for rec in recs {
             let lsn = g.lsn_at(g.end_offset());
@@ -406,6 +471,11 @@ impl Wal {
         g.lsn_at(g.end_offset())
     }
 
+    /// The size of the log in bytes, header and buffered records included.
+    pub fn size(&self) -> u64 {
+        self.lock().end_offset()
+    }
+
     /// The LSN up to which the log is durable: every record that starts
     /// below it is complete in the synced file.
     pub fn durable_lsn(&self) -> Lsn {
@@ -417,21 +487,12 @@ impl Wal {
     /// A no-op if that much is already durable.
     pub fn flush_to(&self, lsn: Lsn) -> Result<()> {
         let mut g = self.lock();
+        g.check()?;
         if g.lsn_at(g.durable_end) >= lsn.min(g.lsn_at(g.end_offset())) {
             return Ok(());
         }
-        if !g.buf.is_empty() {
-            let off = g.file_end;
-            let buf = std::mem::take(&mut g.buf);
-            if let Err(e) = g.file.write_at(off, &buf) {
-                g.buf = buf;
-                return Err(e);
-            }
-            g.file_end += buf.len() as u64;
-        }
-        g.file.sync()?;
-        g.durable_end = g.file_end;
-        Ok(())
+        let r = g.flush();
+        g.poison_on_err(r)
     }
 
     /// Writes the buffered records to the file *without* syncing, if the
@@ -439,23 +500,19 @@ impl Wal {
     /// survive a process crash but not a power loss (`FlushPolicy::NoSync`).
     pub fn write_to(&self, lsn: Lsn) -> Result<()> {
         let mut g = self.lock();
-        if g.lsn_at(g.file_end) >= lsn || g.buf.is_empty() {
+        g.check()?;
+        if g.lsn_at(g.file_end) >= lsn {
             return Ok(());
         }
-        let off = g.file_end;
-        let buf = std::mem::take(&mut g.buf);
-        if let Err(e) = g.file.write_at(off, &buf) {
-            g.buf = buf;
-            return Err(e);
-        }
-        g.file_end += buf.len() as u64;
-        Ok(())
+        let r = g.write_buf();
+        g.poison_on_err(r)
     }
 
     /// Reads the record that starts at `lsn`, from the unflushed buffer or
     /// the file. Fails with `Corrupt` if no valid record starts there.
     pub fn read_at(&self, lsn: Lsn) -> Result<Record> {
         let mut g = self.lock();
+        g.check()?;
         let bad = || Error::Corrupt(format!("no log record at lsn {lsn}"));
         if lsn < g.base_lsn || lsn >= g.lsn_at(g.end_offset()) {
             return Err(bad());
@@ -486,12 +543,15 @@ impl Wal {
     /// for recovery, when the buffer is empty. Stops at the first short,
     /// CRC-bad or out-of-sequence record.
     pub fn scan(&self) -> Result<Vec<(Lsn, Record)>> {
-        Ok(self.lock().scan_file()?.0)
+        let mut g = self.lock();
+        g.check()?;
+        Ok(g.scan_file()?.0)
     }
 
     /// Durably cuts the log at `lsn`, dropping buffered bytes beyond it too.
     pub fn truncate_to(&self, lsn: Lsn) -> Result<()> {
         let mut g = self.lock();
+        g.check()?;
         if lsn < g.base_lsn || lsn > g.lsn_at(g.end_offset()) {
             return Err(Error::Corrupt(format!("cannot truncate log to lsn {lsn}")));
         }
@@ -502,30 +562,18 @@ impl Wal {
             g.buf.truncate(keep);
             Ok(())
         } else {
-            g.truncate_at(off)
+            let r = g.truncate_at(off);
+            g.poison_on_err(r)
         }
     }
 
     /// Empties the log, keeping LSNs monotonic: the new `base_lsn` is the old
-    /// end LSN.
+    /// end LSN. Buffered records are dropped: flush them first.
     pub fn reset(&self) -> Result<()> {
         let mut g = self.lock();
-        let old_base = g.base_lsn;
-        let new_base = g.lsn_at(g.end_offset());
-        g.base_lsn = new_base;
-        let io = (|| {
-            g.write_header()?;
-            g.file.set_len(HEADER_LEN)?;
-            g.file.sync()
-        })();
-        if let Err(e) = io {
-            g.base_lsn = old_base; // buffer and offsets untouched
-            return Err(e);
-        }
-        g.buf.clear();
-        g.file_end = HEADER_LEN;
-        g.durable_end = HEADER_LEN;
-        Ok(())
+        g.check()?;
+        let r = g.reset();
+        g.poison_on_err(r)
     }
 }
 
@@ -742,6 +790,72 @@ mod tests {
             let wal = new_wal(&disk);
             let got: Vec<Record> = wal.scan().unwrap().into_iter().map(|x| x.1).collect();
             assert_eq!(got, recs);
+        }
+    }
+
+    /// Ruling R4: any I/O failure while writing, syncing, truncating or
+    /// resetting poisons the log; every later operation fails.
+    #[test]
+    fn io_failure_poisons_the_log() {
+        type Op = fn(&Wal) -> Result<()>;
+        let failing: [(&str, Op); 4] = [
+            ("flush_to", |w| w.flush_to(w.end_lsn())),
+            ("write_to", |w| w.write_to(w.end_lsn())),
+            ("truncate_to", |w| w.truncate_to(w.end_lsn() - 17)),
+            ("reset", |w| w.reset()),
+        ];
+        for (name, op) in failing {
+            let disk = SimDisk::new(1);
+            let wal = new_wal(&disk);
+            wal.append(&samples()).unwrap();
+            if name == "truncate_to" || name == "reset" {
+                wal.flush_to(wal.end_lsn()).unwrap();
+            }
+            wal.append(&[Record::MtrEnd]).unwrap();
+            disk.set_fail_after(Some(0));
+            assert!(op(&wal).is_err(), "{name} fails");
+            disk.set_fail_after(None);
+            let poisoned = |r: Result<()>| matches!(r, Err(Error::WalPoisoned));
+            assert!(
+                poisoned(wal.append(&[Record::MtrEnd]).map(|_| ())),
+                "{name}"
+            );
+            assert!(poisoned(wal.flush_to(wal.end_lsn() + 1)), "{name}");
+            assert!(poisoned(wal.write_to(wal.end_lsn() + 1)), "{name}");
+            assert!(poisoned(wal.reset()), "{name}");
+            assert!(poisoned(wal.truncate_to(wal.end_lsn())), "{name}");
+            assert!(poisoned(wal.scan().map(|_| ())), "{name}");
+            assert!(poisoned(wal.read_at(0).map(|_| ())), "{name}");
+            assert!(
+                Error::WalPoisoned.to_string().contains("reopen"),
+                "the message says what to do"
+            );
+        }
+    }
+
+    /// A crash anywhere inside `reset` never replays a stale record and never
+    /// moves LSNs back: the old log is either kept whole or emptied.
+    #[test]
+    fn crash_during_reset_is_safe() {
+        for seed in 0..20 {
+            for n in 0..4 {
+                let disk = SimDisk::new(seed);
+                let wal = new_wal(&disk);
+                let recs = samples();
+                wal.append(&recs).unwrap();
+                wal.flush_to(wal.end_lsn()).unwrap();
+                let end = wal.end_lsn();
+                disk.set_fail_after(Some(n));
+                let _ = wal.reset();
+                disk.set_fail_after(None);
+                disk.crash();
+                let wal = new_wal(&disk);
+                let got: Vec<Record> = wal.scan().unwrap().into_iter().map(|x| x.1).collect();
+                assert!(got.is_empty() || got == recs, "seed {seed} n {n}");
+                if got.is_empty() {
+                    assert_eq!(wal.end_lsn(), end, "LSNs never go back: seed {seed} n {n}");
+                }
+            }
         }
     }
 }
