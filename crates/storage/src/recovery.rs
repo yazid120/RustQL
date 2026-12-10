@@ -493,6 +493,44 @@ mod tests {
         assert!(grown > size);
     }
 
+    /// Recovery's undo runs with no active transaction: the inverses log
+    /// only CLRs (and then the Abort), never an `Undo`.
+    #[test]
+    fn recovery_undo_logs_no_undo_records() {
+        let disk = SimDisk::new(15);
+        let pool = open(&disk);
+        let mut t = base_tree(&pool, 200);
+        let want = contents(&t);
+        pool.begin().unwrap();
+        for i in 200..600 {
+            t.insert(&key(i), &value(i, b'b', 150)).unwrap();
+        }
+        for i in (0..200).step_by(2) {
+            t.delete(&key(i)).unwrap();
+        }
+        for i in (1..200).step_by(2) {
+            t.insert(&key(i), &value(i, b'z', 90)).unwrap();
+        }
+        let (id, last) = pool.abandon_txn().expect("active");
+        let start = pool.wal().end_lsn();
+        undo_losers(&pool, &[(id, last)]).unwrap();
+        let txn_recs: Vec<Record> = groups(&pool)
+            .into_iter()
+            .flatten()
+            .filter(|(l, r)| *l >= start && crate::txn::txn_of(r).is_some())
+            .map(|x| x.1)
+            .collect();
+        let clrs = txn_recs
+            .iter()
+            .filter(|r| matches!(r, Record::Clr { .. }))
+            .count();
+        assert_eq!(clrs, 400 + 100 + 100, "one CLR per undone change");
+        assert_eq!(txn_recs.len(), clrs + 1, "only CLRs and the Abort");
+        assert!(matches!(txn_recs.last(), Some(Record::Abort { txn, .. }) if *txn == id));
+        assert_eq!(contents(&t), want);
+        t.check_invariants().unwrap();
+    }
+
     #[test]
     fn checkpoint_truncates_log() {
         let disk = SimDisk::new(8);
@@ -597,12 +635,22 @@ mod tests {
 
     #[test]
     fn zero_header_in_non_empty_file_bootstraps() {
+        // Two and a half zero pages: the file's pages are counted (and left
+        // unused), so every later open's length check passes.
         let disk = SimDisk::new(12);
         let mut f = disk.file("data");
-        f.write_at(0, &[0u8; 2 * PAGE_SIZE]).unwrap();
+        f.write_at(0, &[0u8; 2 * PAGE_SIZE + PAGE_SIZE / 2])
+            .unwrap();
         f.sync().unwrap();
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 1);
+        assert_eq!(pool.page_count(), 3);
+        // Reopen right after the bootstrap: clean close, then a crash.
+        pool.close().unwrap();
+        let pool = open(&disk);
+        assert_eq!(pool.page_count(), 3);
+        crash(&disk, pool);
+        let pool = open(&disk);
+        assert_eq!(pool.page_count(), 3);
         let t = base_tree(&pool, 10);
         let want = contents(&t);
         drop(t);

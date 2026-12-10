@@ -224,7 +224,12 @@ impl BufferPool {
             )
         };
         if zero {
-            return self.bootstrap(max_txn + 1);
+            // Pages already in the file (a crash during an earlier bootstrap
+            // can leave zero pages after the header) are counted, so the
+            // length check of later opens holds; they stay unused (leaked).
+            let len = self.lock_inner().disk.len()?;
+            let pages = len.div_ceil(PAGE_SIZE as u64).max(1);
+            return self.bootstrap(max_txn + 1, pages);
         }
         if !magic || version != FORMAT_VERSION {
             return Err(Error::Corrupt("bad header page after recovery".to_string()));
@@ -253,15 +258,17 @@ impl BufferPool {
     }
 
     /// Initialises the header page of a new database through a logged mtr
-    /// (a `PageImage`, so a crash before the next checkpoint redoes it).
-    fn bootstrap(&self, next_txn: u64) -> Result<()> {
+    /// (a `PageImage`, so a crash before the next checkpoint redoes it),
+    /// counting `page_count` pages: the header plus any pages already in the
+    /// file.
+    fn bootstrap(&self, next_txn: u64, page_count: u64) -> Result<()> {
         let mtr = self.mtr();
         {
             let mut h = mtr.fetch_write(PageId::HEADER)?;
             h[..PAGE_USABLE].fill(0);
             h[0..8].copy_from_slice(&MAGIC);
             h[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-            h[HDR_PAGE_COUNT..HDR_PAGE_COUNT + 8].copy_from_slice(&1u64.to_le_bytes());
+            h[HDR_PAGE_COUNT..HDR_PAGE_COUNT + 8].copy_from_slice(&page_count.to_le_bytes());
             h[HDR_FREE_HEAD..HDR_FREE_HEAD + 8].copy_from_slice(&0u64.to_le_bytes());
             h[HDR_ROOT..HDR_ROOT + 8].copy_from_slice(&0u64.to_le_bytes());
             h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&next_txn.max(1).to_le_bytes());

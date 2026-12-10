@@ -549,6 +549,34 @@ mod tests {
         assert_eq!(log[1].1, Record::MtrEnd);
     }
 
+    /// A dropped (failed) mtr un-marks the pages it imaged, so the next
+    /// change to such a page is still logged in full.
+    #[test]
+    fn dropped_mtr_unmarks_imaged_pages() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let id = alloc(&pool, 1, 3)[0];
+        pool.checkpoint().unwrap(); // clears `imaged`
+        {
+            let mtr = pool.mtr();
+            mtr.fetch_write(id).unwrap()[7] = 1;
+            assert!(pool.imaged.lock().unwrap().contains(&id));
+            // dropped without commit
+        }
+        assert!(!pool.imaged.lock().unwrap().contains(&id));
+        assert_eq!(page(&pool, id)[7], 3, "the change was undone");
+        let start = pool.wal().end_lsn();
+        let mtr = pool.mtr();
+        mtr.fetch_write(id).unwrap()[8] = 2;
+        mtr.commit().unwrap();
+        let log = log_from(&pool, start);
+        assert!(
+            matches!(&log[0].1, Record::PageImage { page, bytes } if *page == id && bytes[8] == 2),
+            "{:?}",
+            log[0].1
+        );
+    }
+
     #[test]
     fn unchanged_page_logs_nothing() {
         let d = SimDisk::new(1);
