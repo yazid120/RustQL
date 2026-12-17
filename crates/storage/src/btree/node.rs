@@ -32,7 +32,9 @@ use crate::error::{Error, Result};
 use crate::page::{PAGE_USABLE, PageBuf, PageId};
 
 pub(crate) const MAX_KEY: usize = 1024;
-pub(crate) const MAX_ENTRY: usize = 4000;
+/// The largest key + value: the engine's 4000-byte row limit plus a
+/// versioned record's header.
+pub(crate) const MAX_ENTRY: usize = 4000 + crate::mvcc::VERSION_HDR;
 
 /// Bytes of node header before the slot array (an empty node uses exactly this).
 pub(crate) const HEADER: usize = 16;

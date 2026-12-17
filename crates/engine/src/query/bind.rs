@@ -4,7 +4,7 @@
 use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableWithJoins};
 
 use crate::catalog::TableDef;
-use crate::database::Database;
+use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::eval::{Scope, check_columns};
 
@@ -43,7 +43,7 @@ fn not_unique(label: &str) -> Error {
     Error::sql(1066, format!("Not unique table/alias: '{label}'"))
 }
 
-impl Database {
+impl Shared {
     /// Looks up every table, checks labels are unique and qualifies each `ON`.
     pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
         let mut tables: Vec<BoundTable> = Vec::new();
@@ -237,6 +237,7 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::Database;
     use crate::test_util::tmp;
     use rustql_sql::{Select, Statement, parse};
 
@@ -260,7 +261,7 @@ mod tests {
     }
 
     fn bind(db: &Database, sql: &str) -> Result<BoundFrom> {
-        db.bind_from(&select(sql).from)
+        db.shared.bind_from(&select(sql).from)
     }
 
     fn bind_err(db: &Database, sql: &str) -> String {
@@ -327,7 +328,7 @@ mod tests {
     fn star_expands_all_in_order() {
         let (_g, db) = setup();
         let sel = select("SELECT * FROM a, b");
-        let from = db.bind_from(&sel.from).unwrap();
+        let from = db.shared.bind_from(&sel.from).unwrap();
         let items = expand_items(&sel.items, &from).unwrap();
         let headers: Vec<&str> = items.iter().map(|(_, h)| h.as_str()).collect();
         assert_eq!(headers, ["id", "x", "id"]);
@@ -347,7 +348,7 @@ mod tests {
             expand_items(&sel.items, &from).unwrap_err().to_string(),
             "ERROR 1052: Column 'id' in field list is ambiguous"
         );
-        let none = db.bind_from(&[]).unwrap();
+        let none = db.shared.bind_from(&[]).unwrap();
         let sel = select("SELECT *");
         assert_eq!(
             expand_items(&sel.items, &none).unwrap_err().to_string(),
@@ -359,7 +360,7 @@ mod tests {
     fn qualify_adds_labels() {
         let (_g, db) = setup();
         let sel = select("SELECT 1 FROM a WHERE x > 1");
-        let from = db.bind_from(&sel.from).unwrap();
+        let from = db.shared.bind_from(&sel.from).unwrap();
         let cond = sel.selection.unwrap();
         let q = qualify(&cond, &from.scope, "where clause").unwrap();
         assert_eq!(q.to_string(), "(a.x > 1)");

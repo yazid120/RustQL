@@ -1,0 +1,241 @@
+# Multi-version reads with two connections. Each record runs on the connection
+# named by the last `connection` line.
+
+connection a
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, v INT, KEY (v))
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+
+# Repeatable read (the default): a transaction keeps the snapshot of its first read.
+statement ok
+BEGIN
+
+query
+SELECT id, v FROM t ORDER BY id
+----
+1|10
+2|20
+3|30
+
+connection b
+statement ok
+UPDATE t SET v = 99 WHERE id = 1
+
+statement ok
+INSERT INTO t VALUES (4, 40)
+
+statement ok
+DELETE FROM t WHERE id = 3
+
+query
+SELECT id, v FROM t ORDER BY id
+----
+1|99
+2|20
+4|40
+
+connection a
+query
+SELECT id, v FROM t ORDER BY id
+----
+1|10
+2|20
+3|30
+
+# The index scan agrees with the snapshot: v = 10 is still row 1, v = 99 is not yet.
+query
+SELECT id FROM t WHERE v = 10
+----
+1
+
+query
+SELECT id FROM t WHERE v = 99
+----
+
+query
+SELECT id FROM t WHERE v = 30
+----
+3
+
+statement ok
+COMMIT
+
+query
+SELECT id, v FROM t ORDER BY id
+----
+1|99
+2|20
+4|40
+
+query
+SELECT id FROM t WHERE v = 10
+----
+
+query
+SELECT id FROM t WHERE v = 99
+----
+1
+
+# No dirty reads: B's uncommitted changes are invisible to A, an index scan included.
+connection b
+statement ok
+BEGIN
+
+statement ok
+UPDATE t SET v = 5 WHERE id = 2
+
+statement ok
+INSERT INTO t VALUES (5, 50)
+
+query
+SELECT id, v FROM t ORDER BY id
+----
+1|99
+2|5
+4|40
+5|50
+
+connection a
+query
+SELECT id, v FROM t ORDER BY id
+----
+1|99
+2|20
+4|40
+
+query
+SELECT id FROM t WHERE v = 5
+----
+
+query
+SELECT id FROM t WHERE v = 20
+----
+2
+
+# Rollback leaves nothing behind.
+connection b
+statement ok
+ROLLBACK
+
+query
+SELECT id, v FROM t ORDER BY id
+----
+1|99
+2|20
+4|40
+
+query
+SELECT id FROM t WHERE v = 5
+----
+
+query
+SELECT id FROM t WHERE v = 20
+----
+2
+
+# Read committed: each statement takes a new snapshot, inside one transaction.
+connection a
+statement ok
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+statement ok
+BEGIN
+
+query
+SELECT COUNT(*) FROM t
+----
+3
+
+connection b
+statement ok
+INSERT INTO t VALUES (6, 60)
+
+connection a
+query
+SELECT COUNT(*) FROM t
+----
+4
+
+connection b
+statement ok
+UPDATE t SET v = 61 WHERE id = 6
+
+connection a
+query
+SELECT id FROM t WHERE v = 61
+----
+6
+
+query
+SELECT id FROM t WHERE v = 60
+----
+
+statement ok
+COMMIT
+
+# The one-shot form applies to the next transaction only.
+statement ok
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+statement ok
+BEGIN
+
+query
+SELECT COUNT(*) FROM t
+----
+4
+
+connection b
+statement ok
+INSERT INTO t VALUES (7, 70)
+
+connection a
+query
+SELECT COUNT(*) FROM t
+----
+5
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+query
+SELECT COUNT(*) FROM t
+----
+5
+
+connection b
+statement ok
+INSERT INTO t VALUES (8, 80)
+
+connection a
+query
+SELECT COUNT(*) FROM t
+----
+5
+
+statement ok
+COMMIT
+
+# Unsupported levels and a misplaced one-shot form.
+statement error 1235
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+statement error 1235
+SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
+
+statement ok
+BEGIN
+
+statement error 1568
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+statement ok
+ROLLBACK

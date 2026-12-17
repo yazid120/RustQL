@@ -22,6 +22,8 @@ pub enum Error {
     /// An earlier I/O failure left the write-ahead log in an unknown state
     /// and every later log operation fails; reopening the database recovers.
     WalPoisoned,
+    /// Every transaction-table slot is taken.
+    TooManyTransactions,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -46,6 +48,7 @@ impl fmt::Display for Error {
                 f,
                 "the write-ahead log failed after an I/O error; reopen the database to recover"
             ),
+            Error::TooManyTransactions => write!(f, "Too many active concurrent transactions"),
         }
     }
 }

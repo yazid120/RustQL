@@ -41,7 +41,12 @@ impl std::error::Error for Error {
 
 impl From<rustql_storage::Error> for Error {
     fn from(e: rustql_storage::Error) -> Error {
-        Error::Storage(e)
+        match e {
+            rustql_storage::Error::TooManyTransactions => {
+                Error::sql(1637, "Too many active concurrent transactions")
+            }
+            e => Error::Storage(e),
+        }
     }
 }
 

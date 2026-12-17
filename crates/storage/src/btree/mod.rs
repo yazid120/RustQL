@@ -18,12 +18,22 @@
 //! error the `?` drops the mtr, which restores every page it changed: a
 //! failed operation (an I/O error, a pool exhausted mid-split) leaves the
 //! tree exactly as it was. `destroy` frees pages in mtrs of at most
-//! `DESTROY_BATCH` frees each, the meta page last. Inside a transaction
-//! (`crate::txn`) the `create`, `insert` and `delete` mtrs also carry the
-//! `Undo` record for the change; rollback applies inverses through
-//! `insert_logged`/`delete_logged`, whose mtrs carry a `Clr` instead.
+//! `DESTROY_BATCH` frees each, the meta page last. Given a transaction
+//! (`crate::txn`), the `create`, `insert` and `delete` mtrs also append
+//! the change's undo record to the transaction's undo log, so the change
+//! and its undo are atomic; with `None` they are redo-only. Rollback
+//! applies inverses inside its own mtrs through `put_in`/`delete_in`.
 //! Reads use plain read guards; every write goes through the mtr passed to
 //! the private helpers.
+//!
+//! # Versioned records
+//!
+//! A table's clustered tree holds versioned records (`crate::mvcc`):
+//! `put_version` and `delete_mark` write them, with `Version` undo
+//! records; `get_row` and `rows` return the row bytes of the version a
+//! `ReadMode` sees. Unversioned trees (the catalog, secondary indexes)
+//! use the raw `insert`/`delete`/`get`/`range`. The two families must not
+//! be mixed on one tree.
 //! Node pages use their first `PAGE_USABLE` bytes (the rest is the page LSN).
 //!
 //! # Guard discipline
@@ -53,31 +63,52 @@
 //!
 //! # Scans and concurrent mutation
 //!
-//! A `RangeIter` does not borrow the tree, so the tree may be modified while
-//! a scan is open (even from inside the scan loop). That is memory-safe: the
-//! iterator never trusts a page id across `next` calls. Each time its buffer
-//! of copied entries runs dry it re-seeks from the root to the key just past
-//! the last one it returned, so it can never follow a link into a page that
-//! has since been freed or reused. The output stays strictly ascending, never
-//! repeats a key, and never goes back below the last returned key. Keys
-//! strictly after the last returned key reflect the tree as it is when each
-//! leaf is loaded: entries already copied out of a leaf are returned even if
-//! deleted meanwhile, and inserts behind the cursor are not seen.
+//! A `RangeIter` (or `RowIter`) does not borrow the tree, so the tree may be
+//! modified while a scan is open (from another thread, or even from inside
+//! the scan loop). The iterator never trusts a page id across `next` calls.
+//! Each time its buffer of copied entries runs dry it takes the tree latch
+//! shared, re-seeks from the root to the key just past the last one it
+//! copied, fills the buffer from the leaf there (following `aux` while it
+//! still holds the latch, past leaves with nothing to return), and drops
+//! the latch. So it never follows a link into a page that has since been
+//! freed or reused, and never holds the latch while the caller runs. The
+//! output stays strictly ascending, never repeats a key, and never goes
+//! back below the last copied key. Keys strictly after it reflect the tree
+//! as it is when each batch is filled: entries already copied are returned
+//! even if deleted meanwhile, and inserts behind the cursor are not seen.
+//! A `RowIter` resolves each copied record to the version its `ReadMode`
+//! sees while it still holds the latch (see `crate::mvcc` for why that
+//! matters), so its output is exactly the snapshot's rows, whatever
+//! writers and rollbacks do meanwhile.
 //!
-//! Concurrency: single writer (`insert`/`delete` take `&mut self`); latch
-//! crabbing for concurrent writers is deferred to Milestone 5.
+//! # Concurrency
+//!
+//! Each tree has one latch (`BufferPool::tree_latch`, an `RwLock<()>` by
+//! meta page), fetched once by `create`/`open`, so every handle on a tree
+//! shares it. Every read (`get`, `get_row`, each `RangeIter`/`RowIter`
+//! batch, `check_invariants`) holds it shared for that one operation;
+//! every write (`insert`, `delete`, `put_version`, `delete_mark`,
+//! `destroy`) holds it exclusively for the whole operation, splits and
+//! merges included, and so does each rollback step on the tree
+//! (`crate::txn::undo_to`, around `put_in`/`delete_in`, which take no
+//! latch themselves). The latch comes before the checkpoint gate in the
+//! lock order, so it is taken before the operation's mtr. Writers on one
+//! tree are serialized; the latch is not reentrant, so no operation calls
+//! another public one on the same tree.
 
 pub(crate) mod node;
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
 use crate::mtr::Mtr;
+use crate::mvcc::{self, ReadMode};
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
-use crate::wal::{Lsn, Record, UndoOp};
+use crate::txn::Txn;
+use crate::undo::{RollPtr, UndoOp};
 use node::{MAX_ENTRY, MAX_KEY, NodeKind};
 
 /// Bytes 8..16 of a meta page: marks it as a B+tree meta page.
@@ -111,11 +142,14 @@ enum Step {
 pub struct BTree {
     pool: Arc<BufferPool>,
     meta: PageId,
+    /// The tree's latch, shared with every other handle on it.
+    latch: Arc<RwLock<()>>,
 }
 
 impl BTree {
-    /// Allocates a meta page and an empty leaf root.
-    pub fn create(pool: Arc<BufferPool>) -> Result<BTree> {
+    /// Allocates a meta page and an empty leaf root. With a transaction,
+    /// the same mtr appends its `CreateTree` undo record.
+    pub fn create(pool: Arc<BufferPool>, txn: Option<&Txn>) -> Result<BTree> {
         let meta_id = {
             let mtr = pool.mtr();
             let mut meta = mtr.new_page()?;
@@ -128,18 +162,21 @@ impl BTree {
             meta[8..16].copy_from_slice(&META_TAG);
             let meta_id = meta.page_id();
             drop(meta);
-            let undo = pool.undo_txn().map(|(txn, prev)| Record::Undo {
-                txn,
-                prev,
-                tree: meta_id,
-                op: UndoOp::CreateTree,
-            });
-            pool.commit_logged(mtr, undo)?;
+            let step = match txn {
+                Some(t) => Some(t.log_undo(&mtr, meta_id, UndoOp::CreateTree)?),
+                None => None,
+            };
+            mtr.commit()?;
+            if let (Some(t), Some(step)) = (txn, step) {
+                t.logged(step);
+            }
             meta_id
         };
+        let latch = pool.tree_latch(meta_id);
         Ok(BTree {
             pool,
             meta: meta_id,
+            latch,
         })
     }
 
@@ -154,7 +191,8 @@ impl BTree {
                 )));
             }
         }
-        let tree = BTree { pool, meta };
+        let latch = pool.tree_latch(meta);
+        let tree = BTree { pool, meta, latch };
         tree.root()?;
         Ok(tree)
     }
@@ -164,12 +202,24 @@ impl BTree {
         self.meta
     }
 
+    /// Takes the tree's latch shared (also for purge, around `lookup`).
+    pub(crate) fn shared(&self) -> RwLockReadGuard<'_, ()> {
+        self.latch.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the tree's latch exclusively (also for purge, around
+    /// `lookup` and `delete_in`).
+    pub(crate) fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+        self.latch.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Frees every page of the tree, the meta page included. All page ids
     /// are collected first (one guard at a time), then freed with no guard
     /// held, in mtrs of at most `DESTROY_BATCH` frees, the meta page last.
     /// Fails with `Corrupt` on a cycle or a page reached twice, before
     /// anything is freed. A failure partway leaks the pages not yet freed.
     pub fn destroy(self) -> Result<()> {
+        let _x = self.exclusive();
         let mut seen = HashSet::from([self.meta]);
         let mut order = Vec::new();
         let mut stack = vec![(self.root()?, 0usize)];
@@ -200,8 +250,15 @@ impl BTree {
         Ok(())
     }
 
-    /// Looks up `key`.
+    /// Looks up `key` (the raw value: for a versioned tree, the latest
+    /// record with its header).
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _s = self.shared();
+        self.lookup(key)
+    }
+
+    /// `get` without the latch: the caller holds it.
+    pub(crate) fn lookup(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut page = self.root()?;
         for _ in 0..MAX_DEPTH {
             let g = self.pool.fetch_read(page)?;
@@ -218,22 +275,45 @@ impl BTree {
         Err(too_deep())
     }
 
-    /// Inserts or replaces `key`, returning the previous value if any.
-    /// Inside a transaction the mtr also logs `Undo { op: Put }`.
-    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.insert_logged(key, value, None)?.0)
-    }
-
-    /// `insert` whose mtr carries `clr` as its transaction record, logging no
-    /// `Undo` (rollback applying an inverse); with `None`, the ambient
-    /// transaction's `Undo`, if any. Also returns the transaction record's
-    /// LSN.
-    pub(crate) fn insert_logged(
+    /// Inserts or replaces `key`, returning the previous value if any. With
+    /// a transaction, the same mtr appends the `Put` undo record; with
+    /// `None` the change is redo-only.
+    pub fn insert(
         &mut self,
+        txn: Option<&Txn>,
         key: &[u8],
         value: &[u8],
-        clr: Option<Record>,
-    ) -> Result<(Option<Vec<u8>>, Option<Lsn>)> {
+    ) -> Result<Option<Vec<u8>>> {
+        let _x = self.exclusive();
+        let mtr = self.pool.mtr();
+        let old = self.put_in(&mtr, key, value)?;
+        let step = match txn {
+            Some(t) => Some(t.log_undo(
+                &mtr,
+                self.meta,
+                UndoOp::Put {
+                    key: key.to_vec(),
+                    old: old.clone(),
+                },
+            )?),
+            None => None,
+        };
+        mtr.commit()?;
+        if let (Some(t), Some(step)) = (txn, step) {
+            t.logged(step);
+        }
+        Ok(old)
+    }
+
+    /// The change `insert` makes, inside the caller's `mtr`, logging no
+    /// undo (also rollback's inverse of a removal). The caller holds the
+    /// tree's exclusive latch.
+    pub(crate) fn put_in(
+        &self,
+        mtr: &Mtr<'_>,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
         // Validate before touching any page: inside the tree a failed node
         // insert means "split needed", never "too large".
         if key.len() > MAX_KEY {
@@ -249,70 +329,55 @@ impl BTree {
                 max: MAX_ENTRY,
             });
         }
-        let mtr = self.pool.mtr();
         let root = self.root()?;
-        let (old, split) = self.insert_into(&mtr, root, key, value, 0)?;
+        let (old, split) = self.insert_into(mtr, root, key, value, 0)?;
         if let Some((sep, right)) = split {
-            self.grow_root(&mtr, root, &sep, right)?;
+            self.grow_root(mtr, root, &sep, right)?;
         }
-        let rec = clr.or_else(|| {
-            self.undo_record(UndoOp::Put {
-                key: key.to_vec(),
-                old: old.clone(),
-            })
-        });
-        let lsn = self.pool.commit_logged(mtr, rec)?;
-        Ok((old, lsn))
+        Ok(old)
     }
 
     /// Removes `key`, returning its value if it was present. Underfull nodes
     /// on the path are merged with a sibling when the result fits a page.
-    /// Inside a transaction a delete that removed the key also logs
-    /// `Undo { op: Del }`; deleting a missing key logs nothing.
-    pub fn delete(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.delete_logged(key, None)?.0)
-    }
-
-    /// `delete` whose mtr carries `clr` as its transaction record, logging no
-    /// `Undo`, even if the key is missing; with `None`, the ambient
-    /// transaction's `Undo` if a key was removed. Also returns the
-    /// transaction record's LSN.
-    pub(crate) fn delete_logged(
-        &mut self,
-        key: &[u8],
-        clr: Option<Record>,
-    ) -> Result<(Option<Vec<u8>>, Option<Lsn>)> {
+    /// With a transaction, a delete that removed the key also appends the
+    /// `Del` undo record in the same mtr; deleting a missing key logs
+    /// nothing.
+    pub fn delete(&mut self, txn: Option<&Txn>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _x = self.exclusive();
         let mtr = self.pool.mtr();
-        let mut old = None;
-        // A key that is too long can never have been inserted.
-        if key.len() <= MAX_KEY {
-            let root = self.root()?;
-            old = self.delete_from(&mtr, root, key, 0)?.0;
-            if old.is_some() {
-                self.collapse_root(&mtr)?;
-            }
-        }
-        let rec = clr.or_else(|| {
-            old.as_ref().and_then(|v| {
-                self.undo_record(UndoOp::Del {
+        let old = self.delete_in(&mtr, key)?;
+        let step = match (txn, &old) {
+            (Some(t), Some(v)) => Some(t.log_undo(
+                &mtr,
+                self.meta,
+                UndoOp::Del {
                     key: key.to_vec(),
                     old: v.clone(),
-                })
-            })
-        });
-        let lsn = self.pool.commit_logged(mtr, rec)?;
-        Ok((old, lsn))
+                },
+            )?),
+            _ => None,
+        };
+        mtr.commit()?;
+        if let (Some(t), Some(step)) = (txn, step) {
+            t.logged(step);
+        }
+        Ok(old)
     }
 
-    /// The ambient transaction's `Undo` record for `op` on this tree, or
-    /// `None` outside a transaction.
-    fn undo_record(&self, op: UndoOp) -> Option<Record> {
-        self.pool.undo_txn().map(|(txn, prev)| Record::Undo {
-            txn,
-            prev,
-            tree: self.meta,
-            op,
-        })
+    /// The change `delete` makes, inside the caller's `mtr`, logging no
+    /// undo (also rollback's inverse of an insert). The caller holds the
+    /// tree's exclusive latch.
+    pub(crate) fn delete_in(&self, mtr: &Mtr<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        // A key that is too long can never have been inserted.
+        if key.len() > MAX_KEY {
+            return Ok(None);
+        }
+        let root = self.root()?;
+        let old = self.delete_from(mtr, root, key, 0)?.0;
+        if old.is_some() {
+            self.collapse_root(mtr)?;
+        }
+        Ok(old)
     }
 
     /// Iterates the entries with keys within `start..end` in ascending order.
@@ -320,6 +385,16 @@ impl BTree {
     /// are copied, so the iterator borrows neither them nor the tree; see the
     /// module docs for what a scan sees if the tree changes meanwhile.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<RangeIter> {
+        self.scan(start, end, None)
+    }
+
+    /// `range`, resolving each record through `mode` when it is `Some`.
+    fn scan(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        mode: Option<ReadMode>,
+    ) -> Result<RangeIter> {
         let start = start.map(<[u8]>::to_vec);
         let end = end.map(<[u8]>::to_vec);
         let empty = match (&start, &end) {
@@ -335,6 +410,8 @@ impl BTree {
         Ok(RangeIter {
             pool: Arc::clone(&self.pool),
             meta: self.meta,
+            latch: Arc::clone(&self.latch),
+            mode,
             lower: start,
             end,
             buf: VecDeque::new(),
@@ -345,6 +422,101 @@ impl BTree {
     /// Iterates every entry in ascending key order.
     pub fn iter(&self) -> Result<RangeIter> {
         self.range(Bound::Unbounded, Bound::Unbounded)
+    }
+
+    /// Versioned tree: writes `row` as the new latest version of `key`, by
+    /// `txn`. One mtr appends the `Version { old }` undo record (`old`: the
+    /// previous latest record, if any) and writes the record, whose roll
+    /// pointer names that undo record (`RollPtr::NONE` if there was no
+    /// previous record). Fails with `EntryTooLarge` if the key, or key +
+    /// header + row, is too large; nothing changes then.
+    pub fn put_version(&mut self, txn: &Txn, key: &[u8], row: &[u8]) -> Result<()> {
+        if key.len() > MAX_KEY {
+            return Err(Error::EntryTooLarge {
+                size: key.len(),
+                max: MAX_KEY,
+            });
+        }
+        let _x = self.exclusive();
+        let old = self.lookup(key)?;
+        if let Some(old) = &old {
+            mvcc::decode_version(old)?;
+        }
+        self.write_version(txn, key, old, row, false)
+    }
+
+    /// Versioned tree: delete-marks the latest version of `key`, by `txn`:
+    /// a new version with the same row bytes and the delete mark, written
+    /// as `put_version` does. Returns false, changing nothing, if `key`
+    /// has no record or its latest version is already delete-marked.
+    pub fn delete_mark(&mut self, txn: &Txn, key: &[u8]) -> Result<bool> {
+        if key.len() > MAX_KEY {
+            return Ok(false);
+        }
+        let _x = self.exclusive();
+        let Some(old) = self.lookup(key)? else {
+            return Ok(false);
+        };
+        let v = mvcc::decode_version(&old)?;
+        if v.deleted {
+            return Ok(false);
+        }
+        let row = v.row.to_vec();
+        self.write_version(txn, key, Some(old), &row, true)?;
+        Ok(true)
+    }
+
+    /// The mtr behind `put_version` and `delete_mark`; the caller holds
+    /// the exclusive latch.
+    fn write_version(
+        &self,
+        txn: &Txn,
+        key: &[u8],
+        old: Option<Vec<u8>>,
+        row: &[u8],
+        deleted: bool,
+    ) -> Result<()> {
+        let mtr = self.pool.mtr();
+        let chained = old.is_some();
+        let step = txn.log_undo(
+            &mtr,
+            self.meta,
+            UndoOp::Version {
+                key: key.to_vec(),
+                old,
+            },
+        )?;
+        let roll_ptr = if chained {
+            step.roll_ptr()
+        } else {
+            RollPtr::NONE
+        };
+        let rec = mvcc::encode_version(step.txn_id(), roll_ptr, deleted, row);
+        self.put_in(&mtr, key, &rec)?;
+        mtr.commit()?;
+        txn.logged(step);
+        Ok(())
+    }
+
+    /// Versioned tree: the row bytes of the version of `key` that `mode`
+    /// sees, `None` if there is none or it is delete-marked. The version
+    /// is resolved under the shared latch.
+    pub fn get_row(&self, key: &[u8], mode: &ReadMode) -> Result<Option<Vec<u8>>> {
+        let _s = self.shared();
+        match self.lookup(key)? {
+            Some(latest) => mvcc::visible(&self.pool, &latest, mode),
+            None => Ok(None),
+        }
+    }
+
+    /// Versioned tree: iterates `(key, row bytes)` of the rows `mode` sees
+    /// with keys within `start..end`, ascending, as `range` does. Each
+    /// batch's versions are resolved before the latch is dropped (see the
+    /// module docs).
+    pub fn rows(&self, start: Bound<&[u8]>, end: Bound<&[u8]>, mode: ReadMode) -> Result<RowIter> {
+        Ok(RowIter {
+            inner: self.scan(start, end, Some(mode))?,
+        })
     }
 
     /// Testing aid, not part of the stable API: walks the whole tree and
@@ -367,8 +539,10 @@ impl BTree {
         self.walk()
     }
 
-    /// Depth-first, left-to-right walk behind `check_invariants`.
+    /// Depth-first, left-to-right walk behind `check_invariants`, under
+    /// the shared latch.
     fn walk(&self) -> Result<u64> {
+        let _s = self.shared();
         /// A node to visit and the key range `[lo, hi)` its parent allows
         /// (`None` = unbounded on that side).
         struct Visit {
@@ -829,17 +1003,21 @@ impl BTree {
 /// Iterator returned by `BTree::range` and `BTree::iter`, yielding
 /// `(key, value)` pairs in ascending key order.
 ///
-/// It copies out one leaf's matching entries at a time and holds no page
-/// guard between `next` calls. When the copied entries run out it re-seeks
-/// from the root to the first key after the last one returned, rather than
-/// following the leaf's `aux` link across calls, so it is safe to modify the
-/// tree during the scan (see the module docs for what the scan then sees).
+/// It copies out one leaf's matching entries at a time, under the tree's
+/// shared latch, and holds no latch or page guard between `next` calls.
+/// When the copied entries run out it re-seeks from the root to the first
+/// key after the last one copied, rather than following the leaf's `aux`
+/// link across calls, so it is safe to modify the tree during the scan (see
+/// the module docs for what the scan then sees).
 /// An error is yielded once, after which the iterator ends.
 pub struct RangeIter {
     pool: Arc<BufferPool>,
     meta: PageId,
-    /// Where the next refill starts: the range's start bound until the first
-    /// buffer of entries has been returned, then `Excluded(last key)`.
+    latch: Arc<RwLock<()>>,
+    /// For a `RowIter`: how each record is resolved to a row.
+    mode: Option<ReadMode>,
+    /// Where the next refill starts: the range's start bound until the
+    /// first entry has been copied, then `Excluded(last copied key)`.
     lower: Bound<Vec<u8>>,
     end: Bound<Vec<u8>>,
     buf: VecDeque<(Vec<u8>, Vec<u8>)>,
@@ -849,19 +1027,23 @@ pub struct RangeIter {
 }
 
 impl RangeIter {
-    /// Seeks from the root to the leaf where `lower` falls and copies its
-    /// qualifying entries into `buf`. A leaf with none (emptied by deletes,
-    /// or ending just before `lower`) is skipped by following `aux` within
-    /// this call, one guard at a time, at most `page_count` hops. Sets `done`
-    /// on reaching the end bound or the last leaf.
+    /// Under the shared latch: seeks from the root to the leaf where `lower`
+    /// falls and copies its qualifying entries into `buf` (resolved through
+    /// `mode`, if set). A leaf with nothing to return (emptied by deletes,
+    /// ending just before `lower`, or holding no visible row) is skipped by
+    /// following `aux` within this call, one guard at a time, at most
+    /// `page_count` hops. Sets `done` on reaching the end bound or the last
+    /// leaf.
     fn refill(&mut self) -> Result<()> {
-        // A separate handle, so a guard can be held while `self` is mutated.
+        // Separate handles, so a guard can be held while `self` is mutated.
         let pool = Arc::clone(&self.pool);
+        let latch = Arc::clone(&self.latch);
+        let _s = latch.read().unwrap_or_else(PoisonError::into_inner);
         let mut page = seek_leaf(&pool, self.meta, &self.lower)?;
         let max_hops = pool.page_count();
         let mut hops = 0;
         loop {
-            let next = {
+            let (next, batch) = {
                 let g = pool.fetch_read(page)?;
                 node::validate(&g)?;
                 if node::kind(&g)? != NodeKind::Leaf {
@@ -869,9 +1051,22 @@ impl RangeIter {
                         "leaf chain reaches non-leaf page {page:?}"
                     )));
                 }
-                self.copy_entries(page, &g)?;
-                node::aux(&g)
+                (node::aux(&g), self.copy_entries(page, &g)?)
             };
+            if let Some((last, _)) = batch.last() {
+                self.lower = Bound::Excluded(last.clone());
+            }
+            // Resolved with no page guard held, but still under the latch.
+            for (key, value) in batch {
+                match &self.mode {
+                    None => self.buf.push_back((key, value)),
+                    Some(mode) => {
+                        if let Some(row) = mvcc::visible(&pool, &value, mode)? {
+                            self.buf.push_back((key, row));
+                        }
+                    }
+                }
+            }
             if next == PageId::HEADER {
                 // The last leaf covers every key above it.
                 self.done = true;
@@ -887,11 +1082,12 @@ impl RangeIter {
         }
     }
 
-    /// Appends the entries of leaf `g` (page `page`) that are above `lower`
-    /// and within `end` to `buf`, setting `done` at the first one past `end`.
+    /// Copies out the entries of leaf `g` (page `page`) that are above
+    /// `lower` and within `end`, setting `done` at the first one past `end`.
     /// Fails if they are not strictly ascending from `lower`, so the scan's
     /// output is strictly ascending (and finite) even over a corrupt file.
-    fn copy_entries(&mut self, page: PageId, g: &PageBuf) -> Result<()> {
+    fn copy_entries(&mut self, page: PageId, g: &PageBuf) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
         let from = match &self.lower {
             Bound::Unbounded => 0,
             Bound::Included(k) => node::search(g, k).unwrap_or_else(|i| i),
@@ -922,11 +1118,10 @@ impl RangeIter {
                 self.done = true;
                 break;
             }
-            self.buf
-                .push_back((key.to_vec(), node::value_at(g, i).to_vec()));
+            out.push((key.to_vec(), node::value_at(g, i).to_vec()));
             prev = Some(key);
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -936,10 +1131,6 @@ impl Iterator for RangeIter {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(entry) = self.buf.pop_front() {
-                if self.buf.is_empty() {
-                    // The next refill resumes strictly after this key.
-                    self.lower = Bound::Excluded(entry.0.clone());
-                }
                 return Some(Ok(entry));
             }
             if self.done {
@@ -955,6 +1146,23 @@ impl Iterator for RangeIter {
 }
 
 impl std::iter::FusedIterator for RangeIter {}
+
+/// Iterator returned by `BTree::rows`: `(key, row bytes)` of the rows its
+/// `ReadMode` sees, in ascending key order. Behaves as `RangeIter` does
+/// (see the module docs), resolving versions as it fills each batch.
+pub struct RowIter {
+    inner: RangeIter,
+}
+
+impl Iterator for RowIter {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+}
+
+impl std::iter::FusedIterator for RowIter {}
 
 /// Reads the root id from meta page `meta`.
 fn read_root(pool: &BufferPool, meta: PageId) -> Result<PageId> {
@@ -1072,7 +1280,7 @@ mod tests {
 
     fn tree(path: &std::path::Path, capacity: usize) -> BTree {
         let pool = os_pool(path, capacity);
-        BTree::create(pool).unwrap()
+        BTree::create(pool, None).unwrap()
     }
 
     /// Tiny 64-bit LCG (Knuth's MMIX constants); returns the high bits.
@@ -1100,8 +1308,8 @@ mod tests {
     fn insert_then_get() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        assert_eq!(t.insert(b"b", b"2").unwrap(), None);
-        assert_eq!(t.insert(b"a", b"1").unwrap(), None);
+        assert_eq!(t.insert(None, b"b", b"2").unwrap(), None);
+        assert_eq!(t.insert(None, b"a", b"1").unwrap(), None);
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
         assert_eq!(t.get(b"b").unwrap(), Some(b"2".to_vec()));
         assert_eq!(t.get(b"c").unwrap(), None);
@@ -1111,8 +1319,8 @@ mod tests {
     fn upsert_returns_old_value() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        assert_eq!(t.insert(b"k", b"v1").unwrap(), None);
-        assert_eq!(t.insert(b"k", b"v2").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(t.insert(None, b"k", b"v1").unwrap(), None);
+        assert_eq!(t.insert(None, b"k", b"v2").unwrap(), Some(b"v1".to_vec()));
         assert_eq!(t.get(b"k").unwrap(), Some(b"v2".to_vec()));
     }
 
@@ -1120,9 +1328,9 @@ mod tests {
     fn empty_key_and_value_allowed() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        assert_eq!(t.insert(b"", b"").unwrap(), None);
+        assert_eq!(t.insert(None, b"", b"").unwrap(), None);
         assert_eq!(t.get(b"").unwrap(), Some(Vec::new()));
-        assert_eq!(t.insert(b"", b"x").unwrap(), Some(Vec::new()));
+        assert_eq!(t.insert(None, b"", b"x").unwrap(), Some(Vec::new()));
         assert_eq!(t.get(b"").unwrap(), Some(b"x".to_vec()));
     }
 
@@ -1137,7 +1345,7 @@ mod tests {
         };
         for i in 0..20_000u32 {
             let key = format!("key{i:08}");
-            assert_eq!(t.insert(key.as_bytes(), &value(i)).unwrap(), None);
+            assert_eq!(t.insert(None, key.as_bytes(), &value(i)).unwrap(), None);
         }
         for i in 0..20_000u32 {
             let key = format!("key{i:08}");
@@ -1161,7 +1369,7 @@ mod tests {
         let value = |i: u32| format!("value-{i}-").repeat(5).into_bytes();
         for &i in &order {
             let key = format!("rand{i:06}");
-            assert_eq!(t.insert(key.as_bytes(), &value(i)).unwrap(), None);
+            assert_eq!(t.insert(None, key.as_bytes(), &value(i)).unwrap(), None);
         }
         for i in 0..5_000u32 {
             let key = format!("rand{i:06}");
@@ -1175,11 +1383,12 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..300u32 {
-            t.insert(format!("k{i:04}").as_bytes(), b"small").unwrap();
+            t.insert(None, format!("k{i:04}").as_bytes(), b"small")
+                .unwrap();
         }
         for i in 0..300u32 {
             let big = vec![(i % 256) as u8; 1000];
-            let old = t.insert(format!("k{i:04}").as_bytes(), &big).unwrap();
+            let old = t.insert(None, format!("k{i:04}").as_bytes(), &big).unwrap();
             assert_eq!(old, Some(b"small".to_vec()));
         }
         for i in 0..300u32 {
@@ -1192,19 +1401,19 @@ mod tests {
     fn rejects_oversized_entries() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        t.insert(b"a", b"1").unwrap();
+        t.insert(None, b"a", b"1").unwrap();
         assert!(matches!(
-            t.insert(&[0u8; 1025], b""),
+            t.insert(None, &[0u8; 1025], b""),
             Err(Error::EntryTooLarge {
                 size: 1025,
                 max: 1024
             })
         ));
         assert!(matches!(
-            t.insert(&[0u8; 10], &[0u8; 3991]),
+            t.insert(None, &[0u8; 10], &[0u8; 4008]),
             Err(Error::EntryTooLarge {
-                size: 4001,
-                max: 4000
+                size: 4018,
+                max: 4017
             })
         ));
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
@@ -1237,12 +1446,12 @@ mod tests {
     fn delete_returns_old_value_and_removes() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        t.insert(b"a", b"1").unwrap();
-        t.insert(b"b", b"2").unwrap();
-        t.insert(b"c", b"3").unwrap();
-        assert_eq!(t.delete(b"b").unwrap(), Some(b"2".to_vec()));
+        t.insert(None, b"a", b"1").unwrap();
+        t.insert(None, b"b", b"2").unwrap();
+        t.insert(None, b"c", b"3").unwrap();
+        assert_eq!(t.delete(None, b"b").unwrap(), Some(b"2".to_vec()));
         assert_eq!(t.get(b"b").unwrap(), None);
-        assert_eq!(t.delete(b"b").unwrap(), None);
+        assert_eq!(t.delete(None, b"b").unwrap(), None);
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
         assert_eq!(t.get(b"c").unwrap(), Some(b"3".to_vec()));
         assert_eq!(keys(t.iter().unwrap()), vec![b"a".to_vec(), b"c".to_vec()]);
@@ -1250,14 +1459,14 @@ mod tests {
         // Multi-level: delete every even key, then every odd one, so leaves
         // and internal nodes merge and the root collapses back to a leaf.
         for i in 0..5_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         assert_eq!(root_kind(&t), NodeKind::Internal);
         for i in (0..5_000u32).step_by(2) {
             let key = format!("key{i:08}");
             assert_eq!(
-                t.delete(key.as_bytes()).unwrap(),
+                t.delete(None, key.as_bytes()).unwrap(),
                 Some(big_value(i)),
                 "{key}"
             );
@@ -1270,7 +1479,7 @@ mod tests {
         for i in (1..5_000u32).step_by(2) {
             let key = format!("key{i:08}");
             assert_eq!(
-                t.delete(key.as_bytes()).unwrap(),
+                t.delete(None, key.as_bytes()).unwrap(),
                 Some(big_value(i)),
                 "{key}"
             );
@@ -1293,7 +1502,7 @@ mod tests {
             key
         };
         for i in 0..2_000u32 {
-            t.insert(&long_key(i), &i.to_le_bytes()).unwrap();
+            t.insert(None, &long_key(i), &i.to_le_bytes()).unwrap();
         }
         let depth = {
             let (mut page, mut depth) = (t.root().unwrap(), 1);
@@ -1316,7 +1525,7 @@ mod tests {
         let (gone, kept) = order.split_at(1_500);
         for &i in gone {
             assert_eq!(
-                t.delete(&long_key(i)).unwrap(),
+                t.delete(None, &long_key(i)).unwrap(),
                 Some(i.to_le_bytes().to_vec())
             );
         }
@@ -1329,13 +1538,13 @@ mod tests {
         }
         for &i in kept {
             assert_eq!(
-                t.delete(&long_key(i)).unwrap(),
+                t.delete(None, &long_key(i)).unwrap(),
                 Some(i.to_le_bytes().to_vec())
             );
         }
         assert_eq!(t.iter().unwrap().count(), 0);
         // Still usable afterwards.
-        t.insert(b"again", b"1").unwrap();
+        t.insert(None, b"again", b"1").unwrap();
         assert_eq!(keys(t.iter().unwrap()), vec![b"again".to_vec()]);
     }
 
@@ -1343,11 +1552,11 @@ mod tests {
     fn delete_missing_is_none() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        assert_eq!(t.delete(b"nope").unwrap(), None);
-        t.insert(b"a", b"1").unwrap();
-        assert_eq!(t.delete(b"b").unwrap(), None);
-        assert_eq!(t.delete(b"").unwrap(), None);
-        assert_eq!(t.delete(&[0u8; 2000]).unwrap(), None);
+        assert_eq!(t.delete(None, b"nope").unwrap(), None);
+        t.insert(None, b"a", b"1").unwrap();
+        assert_eq!(t.delete(None, b"b").unwrap(), None);
+        assert_eq!(t.delete(None, b"").unwrap(), None);
+        assert_eq!(t.delete(None, &[0u8; 2000]).unwrap(), None);
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
     }
 
@@ -1356,7 +1565,7 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..100u32 {
-            t.insert(format!("k{i:02}").as_bytes(), &i.to_le_bytes())
+            t.insert(None, format!("k{i:02}").as_bytes(), &i.to_le_bytes())
                 .unwrap();
         }
         let names = |r: std::ops::Range<u32>| -> Vec<Vec<u8>> {
@@ -1386,7 +1595,7 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..20_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         let mut n = 0u32;
@@ -1412,7 +1621,7 @@ mod tests {
         assert_eq!(count(t.iter().unwrap()), 0);
         assert_eq!(count(t.range(k("a"), k("z")).unwrap()), 0);
         for i in 0..100u32 {
-            t.insert(format!("k{i:02}").as_bytes(), b"v").unwrap();
+            t.insert(None, format!("k{i:02}").as_bytes(), b"v").unwrap();
         }
         assert_eq!(count(t.range(k("k50"), k("k10")).unwrap()), 0);
         assert_eq!(count(t.range(x("k50"), x("k10")).unwrap()), 0);
@@ -1428,13 +1637,13 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..20_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         for i in 0..20_000u32 {
             let key = format!("key{i:08}");
             assert_eq!(
-                t.delete(key.as_bytes()).unwrap(),
+                t.delete(None, key.as_bytes()).unwrap(),
                 Some(big_value(i)),
                 "{key}"
             );
@@ -1444,7 +1653,7 @@ mod tests {
         // Freed pages stay in the file, so this is the first peak.
         let peak = t.pool.page_count();
         for i in 0..20_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         t.pool.flush_all().unwrap();
@@ -1466,7 +1675,7 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..20_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         let mut n = 0u32;
@@ -1474,7 +1683,7 @@ mod tests {
             let (key, value) = entry.unwrap();
             assert_eq!(key, format!("key{n:08}").into_bytes(), "entry {n}");
             assert_eq!(value, big_value(n));
-            assert_eq!(t.delete(&key).unwrap(), Some(value), "delete {n}");
+            assert_eq!(t.delete(None, &key).unwrap(), Some(value), "delete {n}");
             n += 1;
         }
         assert_eq!(n, 20_000);
@@ -1494,17 +1703,17 @@ mod tests {
         let a = |i: u32| format!("a{i:06}").into_bytes();
         let low = |i: u32| format!("0{i:06}").into_bytes();
         for i in 0..10_000u32 {
-            t.insert(&a(i), &big_value(i)).unwrap();
+            t.insert(None, &a(i), &big_value(i)).unwrap();
         }
         let mut it = t.iter().unwrap();
         let mut got: Vec<Vec<u8>> = (0..100).map(|_| it.next().unwrap().unwrap().0).collect();
         assert_eq!(got.last(), Some(&a(99)));
         for i in 5_000..10_000u32 {
-            assert_eq!(t.delete(&a(i)).unwrap(), Some(big_value(i)));
+            assert_eq!(t.delete(None, &a(i)).unwrap(), Some(big_value(i)));
         }
         let before = t.pool.page_count();
         for i in 0..1_000u32 {
-            t.insert(&low(i), &big_value(i)).unwrap();
+            t.insert(None, &low(i), &big_value(i)).unwrap();
         }
         let after = t.pool.page_count();
         assert!(
@@ -1528,16 +1737,16 @@ mod tests {
     fn destroy_frees_all_pages() {
         let (_g, p) = tmp();
         let pool = os_pool(&p, 16);
-        let mut a = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut a = BTree::create(Arc::clone(&pool), None).unwrap();
         for i in 0..2_000u32 {
-            a.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            a.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         let before = pool.page_count();
         a.destroy().unwrap();
-        let mut b = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut b = BTree::create(Arc::clone(&pool), None).unwrap();
         for i in 0..2_000u32 {
-            b.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            b.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         assert_eq!(pool.page_count(), before, "freed pages were not reused");
@@ -1547,8 +1756,8 @@ mod tests {
     fn open_checks_meta_tag() {
         let (_g, p) = tmp();
         let pool = os_pool(&p, 16);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        t.insert(b"a", b"1").unwrap();
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        t.insert(None, b"a", b"1").unwrap();
         let root = t.root().unwrap();
         let reopened = BTree::open(Arc::clone(&pool), t.meta_page()).unwrap();
         assert_eq!(reopened.get(b"a").unwrap(), Some(b"1".to_vec()));
@@ -1570,7 +1779,7 @@ mod tests {
     fn three_leaf_tree(capacity: usize, path: &std::path::Path) -> BTree {
         let mut t = tree(path, capacity);
         for i in 0..31u32 {
-            t.insert(format!("k{i:02}").as_bytes(), &[i as u8; 1000])
+            t.insert(None, format!("k{i:02}").as_bytes(), &[i as u8; 1000])
                 .unwrap();
         }
         assert_eq!(t.reachable_pages().unwrap(), 5, "meta, root, A, B, C");
@@ -1589,7 +1798,10 @@ mod tests {
         let mut t = three_leaf_tree(16, &p);
         for i in 9..14u32 {
             let key = format!("k{i:02}");
-            assert_eq!(t.delete(key.as_bytes()).unwrap(), Some(vec![i as u8; 1000]));
+            assert_eq!(
+                t.delete(None, key.as_bytes()).unwrap(),
+                Some(vec![i as u8; 1000])
+            );
         }
         assert_eq!(t.reachable_pages().unwrap(), 4, "B merged into A");
         t.check_invariants().unwrap();
@@ -1627,7 +1839,10 @@ mod tests {
             .collect();
         for i in 9..14u32 {
             let key = format!("k{i:02}");
-            assert_eq!(t.delete(key.as_bytes()).unwrap(), Some(vec![i as u8; 1000]));
+            assert_eq!(
+                t.delete(None, key.as_bytes()).unwrap(),
+                Some(vec![i as u8; 1000])
+            );
         }
         assert_eq!(t.reachable_pages().unwrap(), 5, "merge skipped");
         t.check_invariants().unwrap();
@@ -1639,7 +1854,7 @@ mod tests {
         mtr.commit().unwrap();
         // With frames free again, the next underfull delete merges (B at 3
         // entries now fits with C, so the right pair is taken).
-        assert_eq!(t.delete(b"k14").unwrap(), Some(vec![14u8; 1000]));
+        assert_eq!(t.delete(None, b"k14").unwrap(), Some(vec![14u8; 1000]));
         assert_eq!(t.reachable_pages().unwrap(), 4, "B merged with a sibling");
         t.check_invariants().unwrap();
         let want: Vec<Vec<u8>> = (0..9u32)
@@ -1653,8 +1868,8 @@ mod tests {
     fn check_invariants_detects_unsorted_leaf() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        t.insert(b"a", b"1").unwrap();
-        t.insert(b"b", b"2").unwrap();
+        t.insert(None, b"a", b"1").unwrap();
+        t.insert(None, b"b", b"2").unwrap();
         t.check_invariants().unwrap();
         let root = t.root().unwrap();
         {
@@ -1674,17 +1889,133 @@ mod tests {
         assert!(matches!(items.last(), Some(Err(Error::Corrupt(_)))));
     }
 
+    #[test]
+    fn max_row_still_fits() {
+        let d = SimDisk::new(11);
+        let pool = sim_pool(&d, 64);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        // The engine's limit: key + row = 4000 bytes, plus the header.
+        let key = vec![b'k'; 1000];
+        let row = vec![7u8; 3000];
+        t.put_version(&txn, &key, &row).unwrap();
+        t.put_version(&txn, &key, &row).unwrap(); // over an old version
+        for i in 0..20u8 {
+            t.put_version(&txn, &[i; 1000], &row).unwrap(); // splits
+        }
+        txn.commit().unwrap();
+        assert_eq!(t.get_row(&key, &ReadMode::Latest).unwrap(), Some(row));
+        assert!(matches!(
+            t.put_version(&pool.begin(), &key, &[0u8; 3001]),
+            Err(Error::EntryTooLarge { .. })
+        ));
+        t.check_invariants().unwrap();
+    }
+
+    /// Review Focus 1: a snapshot scan while a writer splits the leaves
+    /// it walks (inserting between every pair of keys), updates rows the
+    /// scan must read through their undo, then rolls everything back
+    /// (merging the leaves again and freeing those undo records). The
+    /// scan sees exactly the original rows, in order, once each.
+    #[test]
+    fn scan_during_writer_splits_and_rollback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ROWS: u32 = 2000;
+        const REPS: u32 = 8;
+        let d = SimDisk::new(12);
+        let pool = sim_pool(&d, 256);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let key = |i: u32| format!("k{i:06}").into_bytes();
+        let orig = |i: u32| big_value(i);
+        let setup = pool.begin();
+        for i in 0..ROWS {
+            t.put_version(&setup, &key(2 * i), &orig(i)).unwrap();
+        }
+        setup.commit().unwrap();
+        let want: Vec<(Vec<u8>, Vec<u8>)> = (0..ROWS).map(|i| (key(2 * i), orig(i))).collect();
+        for rep in 0..REPS {
+            let writer = pool.begin();
+            if rep % 2 == 1 {
+                // The writer is active (and listed) when the view is made.
+                t.put_version(&writer, &key(1), b"early").unwrap();
+            }
+            let mode = ReadMode::Snapshot(pool.begin().snapshot(pool.read_view()));
+            let done = AtomicBool::new(false);
+            let reader_tree = BTree::open(Arc::clone(&pool), t.meta_page()).unwrap();
+            std::thread::scope(|s| {
+                let reader = s.spawn(|| {
+                    let mut scans = 0;
+                    loop {
+                        let finished = done.load(Ordering::Acquire);
+                        let got: Vec<(Vec<u8>, Vec<u8>)> = reader_tree
+                            .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())
+                            .unwrap()
+                            .map(|r| r.unwrap())
+                            .collect();
+                        assert!(got == want, "rep {rep} scan {scans} saw other rows");
+                        scans += 1;
+                        if finished {
+                            return scans;
+                        }
+                    }
+                });
+                for i in 0..ROWS {
+                    t.put_version(&writer, &key(2 * i + 1), &big_value(i + 7))
+                        .unwrap();
+                    if i % 10 == 0 {
+                        t.put_version(&writer, &key(2 * i), b"changed").unwrap();
+                    }
+                    if i % 50 == 0 {
+                        assert!(t.delete_mark(&writer, &key(2 * i + 2)).unwrap());
+                    }
+                }
+                writer.rollback().unwrap();
+                done.store(true, Ordering::Release);
+                assert!(reader.join().unwrap() >= 1);
+            });
+            t.check_invariants().unwrap();
+            let latest: Vec<(Vec<u8>, Vec<u8>)> = t
+                .rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(latest == want, "rep {rep}: the rollback restored every row");
+        }
+    }
+
+    /// Raw reads take the latch shared, so they run alongside each other
+    /// and wait for a writer.
+    #[test]
+    fn tree_latch_is_shared_by_handles() {
+        let d = SimDisk::new(13);
+        let pool = sim_pool(&d, 64);
+        let t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let u = BTree::open(Arc::clone(&pool), t.meta_page()).unwrap();
+        assert!(Arc::ptr_eq(&t.latch, &u.latch));
+        assert!(Arc::ptr_eq(&t.latch, &pool.tree_latch(t.meta_page())));
+        let other = BTree::create(Arc::clone(&pool), None).unwrap();
+        assert!(!Arc::ptr_eq(&t.latch, &other.latch));
+        let held = t.latch.write().unwrap();
+        std::thread::scope(|s| {
+            let r = s.spawn(|| u.get(b"a").unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!r.is_finished(), "a read waits for the exclusive latch");
+            drop(held);
+            assert_eq!(r.join().unwrap(), None);
+        });
+    }
+
     /// A write failure while a split evicts a page makes the insert fail as a
     /// whole: the mtr rolls back, so the tree is exactly as before.
     #[test]
     fn insert_failure_midsplit_leaves_tree_intact() {
         let d = SimDisk::new(3);
         let pool = sim_pool(&d, crate::buffer::MIN_CAPACITY);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
         let key = |i: u32| format!("key{i:08}").into_bytes();
         let mut n = 0u32;
         while n < 3_000 {
-            t.insert(&key(n), &big_value(n)).unwrap();
+            t.insert(None, &key(n), &big_value(n)).unwrap();
             n += 1;
         }
         // From now on every disk write fails: the next insert that needs a
@@ -1692,7 +2023,7 @@ mod tests {
         // descent path cached, so that is a split's `new_page`.
         d.set_fail_after(Some(0));
         let failed = loop {
-            match t.insert(&key(n), &big_value(n)) {
+            match t.insert(None, &key(n), &big_value(n)) {
                 Ok(_) => n += 1,
                 Err(Error::Io(_)) => break n,
                 Err(e) => panic!("unexpected error {e}"),
@@ -1707,7 +2038,7 @@ mod tests {
         }
         // The failed insert was a split: retried, it adds pages.
         let pages = t.reachable_pages().unwrap();
-        t.insert(&key(failed), &big_value(failed)).unwrap();
+        t.insert(None, &key(failed), &big_value(failed)).unwrap();
         assert!(
             t.reachable_pages().unwrap() > pages,
             "the failed insert split"

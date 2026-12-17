@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rustql_sql::DataType;
-use rustql_storage::{BTree, BufferPool, PageId};
+use rustql_storage::{BTree, BufferPool, PageId, Txn};
 
 use crate::encoding::{decode_row, encode_row};
 use crate::error::{Error, Result};
@@ -287,7 +287,7 @@ pub struct Catalog {
 impl Catalog {
     pub fn create(pool: Arc<BufferPool>) -> Result<Catalog> {
         Ok(Catalog {
-            tree: BTree::create(pool)?,
+            tree: BTree::create(pool, None)?,
         })
     }
 
@@ -308,23 +308,34 @@ impl Catalog {
         }
     }
 
-    pub fn put(&mut self, def: &TableDef) -> Result<()> {
+    pub fn put(&mut self, txn: Option<&Txn>, def: &TableDef) -> Result<()> {
         self.tree
-            .insert(def.name.to_ascii_lowercase().as_bytes(), &def.encode())?;
+            .insert(txn, def.name.to_ascii_lowercase().as_bytes(), &def.encode())?;
         Ok(())
     }
 
     /// Test helper: stores raw entry bytes (e.g. a v1-encoded definition).
     #[cfg(test)]
-    pub(crate) fn put_raw(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn put_raw(&mut self, txn: Option<&Txn>, name: &str, bytes: &[u8]) -> Result<()> {
         self.tree
-            .insert(name.to_ascii_lowercase().as_bytes(), bytes)?;
+            .insert(txn, name.to_ascii_lowercase().as_bytes(), bytes)?;
         Ok(())
     }
 
-    pub fn remove(&mut self, name: &str) -> Result<()> {
-        self.tree.delete(name.to_ascii_lowercase().as_bytes())?;
+    pub fn remove(&mut self, txn: Option<&Txn>, name: &str) -> Result<()> {
+        self.tree
+            .delete(txn, name.to_ascii_lowercase().as_bytes())?;
         Ok(())
+    }
+
+    /// Every table definition, in name order.
+    pub fn tables(&self) -> Result<Vec<TableDef>> {
+        let mut defs = Vec::new();
+        for entry in self.tree.iter()? {
+            let (_, bytes) = entry?;
+            defs.push(TableDef::decode(&bytes)?);
+        }
+        Ok(defs)
     }
 
     /// Lowercased table names in sorted order.

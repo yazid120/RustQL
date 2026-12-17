@@ -231,6 +231,29 @@ pub struct Delete {
     pub selection: Option<Expr>,
 }
 
+/// A transaction isolation level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsolationLevel {
+    /// One read view per transaction, made at its first consistent read.
+    #[default]
+    RepeatableRead,
+    /// A new read view for each statement.
+    ReadCommitted,
+    /// Parsed, but refused by the engine (ERROR 1235).
+    ReadUncommitted,
+    /// Parsed, but refused by the engine (ERROR 1235).
+    Serializable,
+}
+
+/// How long a `SET TRANSACTION ISOLATION LEVEL` lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolationScope {
+    /// `SET SESSION TRANSACTION ...`: every later transaction of the session.
+    Session,
+    /// `SET TRANSACTION ...`: the next transaction only.
+    Next,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTable),
@@ -259,4 +282,9 @@ pub enum Statement {
     Rollback,
     /// `SET autocommit = 0|1|ON|OFF`.
     SetAutocommit(bool),
+    /// `SET [SESSION] TRANSACTION ISOLATION LEVEL <level>`.
+    SetIsolation {
+        scope: IsolationScope,
+        level: IsolationLevel,
+    },
 }

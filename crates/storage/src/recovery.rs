@@ -1,30 +1,34 @@
-//! Crash recovery (ARIES-style, simplified), run by `BufferPool::open_with`
-//! between opening the log and the final checkpoint.
+//! Crash recovery, run by `BufferPool::open_with`. The log is redo-only:
+//! transaction state lives in pages (`crate::undo`), which redo restores
+//! like any other.
 //!
 //! 1. **Analysis.** `scan` the log file. Every record is inside an mtr group
 //!    that ends with `MtrEnd`, so only records of complete groups are
 //!    history. The log is cut durably (`truncate_to`) just past the last
-//!    `MtrEnd`, dropping a group whose end never reached the file. From the
-//!    complete groups only, the transaction table is rebuilt: a transaction
-//!    with `Begin` but no `Commit` or `Abort` is a loser, and its last LSN is
-//!    its last transaction record. The highest transaction id seen anywhere in
-//!    the log is tracked too.
+//!    `MtrEnd`, dropping a group whose end never reached the file. The
+//!    highest transaction id in a complete group's `Commit` is tracked, so
+//!    the header's `next_txn_id` can be raised past it.
 //! 2. **Redo.** Every complete group is replayed in log order through
-//!    `BufferPool::redo_group` (no logging).
-//! 3. **Undo.** Each loser, newest first, is rolled back with the rollback
-//!    walk (`undo_chain`), which logs CLRs, then gets an `Abort`, which is
-//!    flushed. Only then are the trees whose `CreateTree` was undone
-//!    destroyed. A crash during this pass is recovered by the next open: the
-//!    CLRs tell the walk where it got to.
+//!    `BufferPool::redo_group` (no logging). `Commit` records need no
+//!    action: the commit's slot and history changes are in its pages.
+//! 3. **Rollback** (`rollback_active`, run once the header is validated).
+//!    Every slot still taken in the transaction-system page belongs to a
+//!    transaction that never ended. Each is rolled back from its undo log
+//!    exactly as `Txn::rollback` would (`txn::undo_to`, then
+//!    `txn::finish_rollback`), and the trees whose creation it undid are
+//!    destroyed. Every step is an ordinary logged mtr that also shortens
+//!    the log in the slot, so a crash during this pass is recovered by the
+//!    next open: it rolls back what is left.
 //!
-//! The caller then validates or bootstraps the header and checkpoints.
+//! The caller then checkpoints.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::buffer::BufferPool;
 use crate::error::Result;
-use crate::txn::txn_of;
+use crate::page::PageId;
+use crate::txn;
+use crate::undo;
 use crate::wal::{Lsn, Record};
 
 /// What analysis found in the log.
@@ -32,64 +36,47 @@ pub(crate) struct Analysis {
     /// Complete mtr groups in log order: their records (without the
     /// `MtrEnd`) and the `MtrEnd`'s LSN.
     pub(crate) groups: Vec<(Vec<(Lsn, Record)>, Lsn)>,
-    /// Loser transactions and their last LSN, newest first.
-    pub(crate) losers: Vec<(u64, Lsn)>,
-    /// The highest transaction id in any record (0 if none).
+    /// The highest transaction id in a complete group's `Commit` (0 if
+    /// none).
     pub(crate) max_txn: u64,
     /// The LSN just past the last complete group.
     pub(crate) keep_end: Lsn,
 }
 
-/// Splits the scanned records into complete groups and rebuilds the
-/// transaction table from them. `log_end` is the LSN just past the last
-/// scanned record.
+/// Splits the scanned records into complete groups. `log_end` is the LSN
+/// just past the last scanned record.
 pub(crate) fn analyze(recs: Vec<(Lsn, Record)>, log_end: Lsn) -> Analysis {
     let mut keep_end = recs.first().map_or(log_end, |r| r.0);
     let mut groups = Vec::new();
     let mut cur: Vec<(Lsn, Record)> = Vec::new();
     let mut max_txn = 0;
-    let mut table: HashMap<u64, Lsn> = HashMap::new();
     let mut it = recs.into_iter().peekable();
     while let Some((lsn, rec)) = it.next() {
-        if let Some(t) = txn_of(&rec) {
-            max_txn = max_txn.max(t);
-        }
         if rec != Record::MtrEnd {
             cur.push((lsn, rec));
             continue;
         }
         keep_end = it.peek().map_or(log_end, |r| r.0);
-        // The group is complete: its transaction record is history.
-        for (l, r) in &cur {
-            match *r {
-                Record::Begin { txn } | Record::Undo { txn, .. } | Record::Clr { txn, .. } => {
-                    table.insert(txn, *l);
-                }
-                Record::Commit { txn, .. } | Record::Abort { txn, .. } => {
-                    table.remove(&txn);
-                }
-                _ => {}
+        for (_, r) in &cur {
+            if let Record::Commit { txn } = *r {
+                max_txn = max_txn.max(txn);
             }
         }
         groups.push((std::mem::take(&mut cur), lsn));
     }
-    let mut losers: Vec<(u64, Lsn)> = table.into_iter().collect();
-    losers.sort_by_key(|&(_, last)| std::cmp::Reverse(last));
     Analysis {
         groups,
-        losers,
         max_txn,
         keep_end,
     }
 }
 
-/// Analysis, redo and undo (see the module docs). Returns the highest
-/// transaction id seen in the log.
+/// Analysis and redo (see the module docs). Returns the highest
+/// transaction id committed in the log.
 pub(crate) fn recover(pool: &Arc<BufferPool>) -> Result<u64> {
     let wal = pool.wal();
     let Analysis {
         groups,
-        losers,
         max_txn,
         keep_end,
     } = analyze(wal.scan()?, wal.end_lsn());
@@ -99,24 +86,20 @@ pub(crate) fn recover(pool: &Arc<BufferPool>) -> Result<u64> {
     for (recs, end) in &groups {
         pool.redo_group(recs, *end)?;
     }
-    drop(groups);
-    undo_losers(pool, &losers)?;
     Ok(max_txn)
 }
 
-/// Rolls back each crashed transaction `(id, last LSN)` in turn, without
-/// making it the pool's active transaction: CLRs, then a durable `Abort`,
-/// then the trees it created are destroyed.
-pub(crate) fn undo_losers(pool: &Arc<BufferPool>, losers: &[(u64, Lsn)]) -> Result<()> {
-    for &(txn, last) in losers {
+/// Rolls back every transaction still holding a slot (see the module
+/// docs), in slot order.
+pub(crate) fn rollback_active(pool: &Arc<BufferPool>) -> Result<()> {
+    let sys = pool.trx_sys();
+    if sys == PageId::HEADER {
+        return Ok(()); // not bootstrapped: nothing can be active
+    }
+    for (slot, id, mut log) in undo::active_slots(pool, sys)? {
         let mut created = Vec::new();
-        let last = pool.undo_chain(txn, last, 0, &mut created)?;
-        let mtr = pool.mtr();
-        mtr.set_txn_record(Record::Abort { txn, prev: last });
-        let (_, end) = mtr.commit_lsns()?;
-        // The Abort is durable before any undone tree is destroyed: a crash
-        // in between leaks its pages rather than undoing on freed pages.
-        pool.wal().flush_to(end + 1)?;
+        txn::undo_to(pool, id, slot, &mut log, 0, &mut created)?;
+        txn::finish_rollback(pool, slot, log)?;
         pool.destroy_trees(created)?;
     }
     Ok(())
@@ -126,7 +109,6 @@ pub(crate) fn undo_losers(pool: &Arc<BufferPool>, losers: &[(u64, Lsn)]) -> Resu
 mod tests {
     use std::sync::Arc;
 
-    use super::undo_losers;
     use crate::btree::BTree;
     use crate::buffer::{BufferPool, StorageOptions};
     use crate::disk::{HDR_NEXT_TXN, HDR_PAGE_COUNT, MAGIC, read_u64};
@@ -134,7 +116,9 @@ mod tests {
     use crate::io::{FileIo, SimDisk};
     use crate::page::{PAGE_SIZE, PageId, page_lsn};
     use crate::test_util::tmp;
-    use crate::wal::{Lsn, Record, Wal, log_path};
+    use crate::txn::Txn;
+    use crate::undo;
+    use crate::wal::{Lsn, Record, log_path};
 
     const FRAMES: usize = 32;
 
@@ -160,7 +144,11 @@ mod tests {
     /// Power loss: the pool writes nothing more (its `Drop` fails), then
     /// unsynced writes are partly lost.
     fn crash(disk: &SimDisk, pool: Arc<BufferPool>) {
-        assert_eq!(Arc::strong_count(&pool), 1, "drop every tree first");
+        assert_eq!(
+            Arc::strong_count(&pool),
+            1,
+            "drop every tree and transaction first"
+        );
         disk.set_fail_after(Some(0));
         drop(pool);
         disk.set_fail_after(None);
@@ -183,16 +171,26 @@ mod tests {
         t.iter().unwrap().map(|r| r.unwrap()).collect()
     }
 
-    /// Creates a tree (outside any transaction), names it in the root
-    /// pointer and commits keys `0..n` into it.
+    /// Creates a tree (redo-only), names it in the root pointer and
+    /// commits keys `0..n` into it.
     fn base_tree(pool: &Arc<BufferPool>, n: u32) -> BTree {
-        let mut t = BTree::create(Arc::clone(pool)).unwrap();
+        let mut t = BTree::create(Arc::clone(pool), None).unwrap();
         pool.set_root_pointer(t.meta_page().0).unwrap();
-        pool.begin().unwrap();
+        let txn = pool.begin();
         for i in 0..n {
-            t.insert(&key(i), &value(i, b'a', 100)).unwrap();
+            t.insert(Some(&txn), &key(i), &value(i, b'a', 100)).unwrap();
         }
-        pool.commit().unwrap();
+        txn.commit().unwrap();
+        t
+    }
+
+    /// `base_tree` with redo-only inserts: no undo history.
+    fn plain_tree(pool: &Arc<BufferPool>, n: u32) -> BTree {
+        let mut t = BTree::create(Arc::clone(pool), None).unwrap();
+        pool.set_root_pointer(t.meta_page().0).unwrap();
+        for i in 0..n {
+            t.insert(None, &key(i), &value(i, b'a', 100)).unwrap();
+        }
         t
     }
 
@@ -204,6 +202,10 @@ mod tests {
 
     fn wal_len(disk: &SimDisk) -> u64 {
         disk.file("wal").len().unwrap()
+    }
+
+    fn slots(pool: &BufferPool) -> Vec<(usize, u64, undo::UndoLog)> {
+        undo::active_slots(pool, pool.trx_sys()).unwrap()
     }
 
     /// Makes the whole log durable, crashes, then cuts the log file just
@@ -235,6 +237,27 @@ mod tests {
         out
     }
 
+    /// A big transaction on the root tree (stolen pages, a created tree),
+    /// left open.
+    fn big_txn(pool: &Arc<BufferPool>, t: &mut BTree, n: u32) -> Txn {
+        let txn = pool.begin();
+        for i in n..n + 2000 {
+            t.insert(Some(&txn), &key(i), &value(i, b'b', 200)).unwrap();
+        }
+        for i in (0..n).step_by(2) {
+            t.delete(Some(&txn), &key(i)).unwrap();
+        }
+        for i in (1..n).step_by(3) {
+            t.insert(Some(&txn), &key(i), &value(i, b'z', 150)).unwrap();
+        }
+        let mut t2 = BTree::create(Arc::clone(pool), Some(&txn)).unwrap();
+        for i in 0..300 {
+            t2.insert(Some(&txn), &key(i), &value(i, b'c', 200))
+                .unwrap();
+        }
+        txn
+    }
+
     #[test]
     fn committed_survives_crash() {
         let disk = SimDisk::new(1);
@@ -254,36 +277,23 @@ mod tests {
         let mut t = base_tree(&pool, 300);
         let want = contents(&t);
         let size = pool.page_count();
-        pool.begin().unwrap();
-        for i in 300..3300 {
-            t.insert(&key(i), &value(i, b'b', 200)).unwrap();
-        }
-        for i in (0..300).step_by(3) {
-            t.delete(&key(i)).unwrap();
-        }
-        for i in (1..300).step_by(3) {
-            t.insert(&key(i), &value(i, b'z', 150)).unwrap();
-        }
-        let mut t2 = BTree::create(Arc::clone(&pool)).unwrap();
-        for i in 0..500 {
-            t2.insert(&key(i), &value(i, b'c', 200)).unwrap();
-        }
+        let txn = big_txn(&pool, &mut t, 300);
         assert!(
             pool.page_count() - size > FRAMES as u64,
             "more pages than frames: some were stolen"
         );
-        drop((t, t2));
+        drop(t);
+        txn.abandon();
         crash(&disk, pool);
 
         let pool = open(&disk);
-        assert!(!pool.in_txn());
         assert_eq!(contents(&root_tree(&pool)), want);
-        // The tree the loser created was destroyed: a tree of the same
-        // size fits in its freed pages.
+        assert!(slots(&pool).is_empty(), "the slot was freed");
+        // Every page the loser took is free again: its tree, its undo log.
         let before = pool.page_count();
-        let mut t3 = BTree::create(Arc::clone(&pool)).unwrap();
-        for i in 0..500 {
-            t3.insert(&key(i), &value(i, b'c', 200)).unwrap();
+        let mut t3 = BTree::create(Arc::clone(&pool), None).unwrap();
+        for i in 0..300 {
+            t3.insert(None, &key(i), &value(i, b'c', 200)).unwrap();
         }
         assert_eq!(pool.page_count(), before);
     }
@@ -295,7 +305,7 @@ mod tests {
         let mut t = base_tree(&pool, 20);
         let mut ends = Vec::new(); // LSN just past each insert's group
         for i in 20..400 {
-            t.insert(&key(i), &value(i, b'b', 100)).unwrap();
+            t.insert(None, &key(i), &value(i, b'b', 100)).unwrap();
             ends.push((i, pool.wal().end_lsn()));
         }
         // The last group with several page records (a split): keep only its
@@ -325,30 +335,31 @@ mod tests {
         assert_eq!(contents(&root_tree(&pool)), want, "and again");
     }
 
-    /// Review item (b): a loser's last LSN comes from complete groups only.
+    /// A transaction's last write is an incomplete group: its tree change
+    /// and its undo record (one mtr) are both ignored, and the rest is
+    /// rolled back.
     #[test]
-    fn incomplete_group_not_part_of_a_loser() {
+    fn incomplete_group_of_a_loser_ignored() {
         let disk = SimDisk::new(4);
         let pool = open(&disk);
         let mut t = base_tree(&pool, 20);
         let want = contents(&t);
-        pool.begin().unwrap();
+        let txn = pool.begin();
         for i in 20..400 {
-            t.insert(&key(i), &value(i, b'b', 100)).unwrap();
+            t.insert(Some(&txn), &key(i), &value(i, b'b', 100)).unwrap();
         }
-        // The last split's group starts with the loser's Undo record: keep
-        // only that record.
         let g = groups(&pool)
             .into_iter()
             .rev()
             .find(|g| g.len() >= 5)
             .expect("an insert split a page");
-        assert!(matches!(g[0].1, Record::Undo { .. }));
         drop(t);
+        txn.abandon();
         crash_and_cut_log(&disk, pool, g[1].0);
 
         let pool = open(&disk);
         assert_eq!(contents(&root_tree(&pool)), want);
+        assert!(slots(&pool).is_empty());
     }
 
     #[test]
@@ -358,13 +369,14 @@ mod tests {
         let mut t = base_tree(&pool, 20);
         pool.checkpoint().unwrap();
         let start = pool.wal().end_lsn();
-        pool.begin().unwrap();
+        let txn = pool.begin();
         for i in 0..20 {
-            t.insert(&key(i), &value(i, b'n', 120)).unwrap();
+            t.insert(Some(&txn), &key(i), &value(i, b'n', 120)).unwrap();
         }
-        pool.commit().unwrap();
+        txn.commit().unwrap();
         let want = contents(&t);
-        // The leaf: the page imaged by the updates.
+        // The leaf: the first page imaged by the updates (the tree change
+        // comes before the undo record's pages in each mtr).
         let leaf = groups(&pool)
             .into_iter()
             .flatten()
@@ -399,25 +411,18 @@ mod tests {
         let pool = open(&disk);
         let mut t = base_tree(&pool, 300);
         let want = contents(&t);
-        pool.begin().unwrap();
-        for i in 300..2300 {
-            t.insert(&key(i), &value(i, b'b', 200)).unwrap();
-        }
-        for i in (0..300).step_by(2) {
-            t.delete(&key(i)).unwrap();
-        }
-        let mut t2 = BTree::create(Arc::clone(&pool)).unwrap();
-        for i in 0..300 {
-            t2.insert(&key(i), &value(i, b'c', 200)).unwrap();
-        }
-        drop((t, t2));
+        let txn = big_txn(&pool, &mut t, 300);
+        drop(t);
+        txn.abandon();
         crash(&disk, pool);
         (disk, want)
     }
 
+    /// Recovery's rollback fails partway (an I/O error, then a power loss)
+    /// and the next open finishes it.
     #[test]
     fn crash_during_undo_then_reopen() {
-        let (mut failed, mut mid_undo) = (0, 0);
+        let mut failed = 0;
         for n in (0..600).step_by(20) {
             let (disk, want) = crashed_loser(6);
             disk.set_fail_after(Some(n));
@@ -428,107 +433,55 @@ mod tests {
                 Err(_) => {
                     failed += 1;
                     disk.crash();
-                    let wal = Wal::open(Box::new(disk.file("wal"))).unwrap();
-                    let recs = wal.scan().unwrap();
-                    let clr = recs.iter().any(|(_, r)| matches!(r, Record::Clr { .. }));
-                    let abort = recs.iter().any(|(_, r)| matches!(r, Record::Abort { .. }));
-                    if clr && !abort {
-                        mid_undo += 1;
-                    }
                 }
             }
             for _ in 0..2 {
                 let pool = open(&disk);
                 assert_eq!(contents(&root_tree(&pool)), want, "fail after {n}");
+                assert!(slots(&pool).is_empty(), "fail after {n}");
                 crash(&disk, pool);
             }
         }
         assert!(failed > 0, "some opens failed");
-        assert!(mid_undo > 0, "some failed between CLRs");
     }
 
-    /// Review item (c): undone `CreateTree`s are destroyed only once the
-    /// loser's `Abort` is durable.
+    /// `Txn::rollback` fails partway (an injected I/O error); after a power
+    /// loss, recovery rolls back the rest.
     #[test]
-    fn created_tree_destroyed_after_durable_abort() {
-        let disk = SimDisk::new(7);
-        let pool = open(&disk);
-        let size = pool.page_count();
-        pool.begin().unwrap();
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        for i in 0..400 {
-            t.insert(&key(i), &value(i, b'c', 200)).unwrap();
+    fn rollback_resumes_after_failure() {
+        let (mut failed, mut midway) = (0, 0);
+        for n in (0..400).step_by(40) {
+            let disk = SimDisk::new(16);
+            let pool = open(&disk);
+            let mut t = base_tree(&pool, 300);
+            let want = contents(&t);
+            let txn = big_txn(&pool, &mut t, 300);
+            let total = slots(&pool)[0].2.count;
+            disk.set_fail_after(Some(n));
+            let r = txn.rollback();
+            disk.set_fail_after(None);
+            if r.is_err() {
+                failed += 1;
+                // The slot names what is left to undo.
+                if let Ok(s) = undo::active_slots(&pool, pool.trx_sys())
+                    && s.len() == 1
+                    && s[0].2.count > 0
+                    && s[0].2.count < total
+                {
+                    midway += 1;
+                }
+            }
+            drop(t);
+            crash(&disk, pool);
+            for _ in 0..2 {
+                let pool = open(&disk);
+                assert_eq!(contents(&root_tree(&pool)), want, "fail after {n}");
+                assert!(slots(&pool).is_empty(), "fail after {n}");
+                crash(&disk, pool);
+            }
         }
-        drop(t);
-        let grown = pool.page_count();
-        let (id, last) = pool.abandon_txn().expect("active");
-        let flushed = pool.wal().end_lsn();
-        pool.wal().flush_to(flushed).unwrap();
-        undo_losers(&pool, &[(id, last)]).unwrap();
-        // The file (not the buffer) holds the Abort ...
-        let in_file = pool.wal().scan().unwrap();
-        let abort = in_file
-            .iter()
-            .find(|(_, r)| matches!(r, Record::Abort { txn, .. } if *txn == id))
-            .map(|x| x.0)
-            .expect("the Abort is durable");
-        // ... and every page change after it is the destroy (no CLR).
-        let after: Vec<_> = groups(&pool)
-            .into_iter()
-            .flatten()
-            .filter(|(l, _)| *l > abort)
-            .collect();
-        assert!(
-            after
-                .iter()
-                .any(|(_, r)| matches!(r, Record::PageDiff { .. }))
-        );
-        assert!(after.iter().all(|(_, r)| crate::txn::txn_of(r).is_none()));
-        // The pages are free again.
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        for i in 0..400 {
-            t.insert(&key(i), &value(i, b'c', 200)).unwrap();
-        }
-        assert_eq!(pool.page_count(), grown);
-        assert!(grown > size);
-    }
-
-    /// Recovery's undo runs with no active transaction: the inverses log
-    /// only CLRs (and then the Abort), never an `Undo`.
-    #[test]
-    fn recovery_undo_logs_no_undo_records() {
-        let disk = SimDisk::new(15);
-        let pool = open(&disk);
-        let mut t = base_tree(&pool, 200);
-        let want = contents(&t);
-        pool.begin().unwrap();
-        for i in 200..600 {
-            t.insert(&key(i), &value(i, b'b', 150)).unwrap();
-        }
-        for i in (0..200).step_by(2) {
-            t.delete(&key(i)).unwrap();
-        }
-        for i in (1..200).step_by(2) {
-            t.insert(&key(i), &value(i, b'z', 90)).unwrap();
-        }
-        let (id, last) = pool.abandon_txn().expect("active");
-        let start = pool.wal().end_lsn();
-        undo_losers(&pool, &[(id, last)]).unwrap();
-        let txn_recs: Vec<Record> = groups(&pool)
-            .into_iter()
-            .flatten()
-            .filter(|(l, r)| *l >= start && crate::txn::txn_of(r).is_some())
-            .map(|x| x.1)
-            .collect();
-        let clrs = txn_recs
-            .iter()
-            .filter(|r| matches!(r, Record::Clr { .. }))
-            .count();
-        assert_eq!(clrs, 400 + 100 + 100, "one CLR per undone change");
-        assert_eq!(txn_recs.len(), clrs + 1, "only CLRs and the Abort");
-        assert!(matches!(txn_recs.last(), Some(Record::Abort { txn, .. }) if *txn == id));
-        assert_eq!(contents(&t), want);
-        t.check_invariants().unwrap();
+        assert!(failed > 0, "some rollbacks failed");
+        assert!(midway > 0, "some failed partway");
     }
 
     #[test]
@@ -546,32 +499,56 @@ mod tests {
         assert_eq!(contents(&root_tree(&pool)), want);
     }
 
-    /// Review item (a): no checkpoint (log truncation) while a transaction
-    /// is active; commit checkpoints once the log is past the threshold.
+    /// A checkpoint no longer waits for transactions: their undo is in
+    /// pages, which it writes like any other.
     #[test]
-    fn checkpoint_waits_for_transaction_end() {
+    fn checkpoint_during_open_txn_then_crash() {
         let disk = SimDisk::new(9);
+        let pool = open(&disk);
+        let mut t = plain_tree(&pool, 50);
+        let want = contents(&t);
+        let txn = pool.begin();
+        for i in 50..800 {
+            t.insert(Some(&txn), &key(i), &value(i, b'b', 150)).unwrap();
+        }
+        for i in (0..50).step_by(2) {
+            t.delete(Some(&txn), &key(i)).unwrap();
+        }
+        pool.checkpoint().unwrap();
+        assert_eq!(wal_len(&disk), 32, "the log was emptied");
+        for i in (1..50).step_by(2) {
+            t.insert(Some(&txn), &key(i), &value(i, b'z', 90)).unwrap();
+        }
+        drop(t);
+        txn.abandon();
+        crash(&disk, pool);
+
+        let pool = open(&disk);
+        assert_eq!(contents(&root_tree(&pool)), want);
+        assert!(slots(&pool).is_empty());
+        assert_eq!(
+            undo::history_head(&pool, pool.trx_sys()).unwrap(),
+            None,
+            "the history list is empty"
+        );
+    }
+
+    /// A commit checkpoints once the log is past the threshold.
+    #[test]
+    fn commit_checkpoints_past_threshold() {
+        let disk = SimDisk::new(10);
         let o = StorageOptions {
             checkpoint_bytes: 64 * 1024,
             ..opts()
         };
         let pool = try_open_opts(&disk, o).unwrap();
         let mut t = base_tree(&pool, 10);
-        let want = contents(&t);
-        pool.begin().unwrap();
+        let txn = pool.begin();
         for i in 10..1500 {
-            t.insert(&key(i), &value(i, b'b', 150)).unwrap();
+            t.insert(Some(&txn), &key(i), &value(i, b'b', 150)).unwrap();
         }
         assert!(pool.wal().size() > 64 * 1024);
-        assert!(matches!(pool.checkpoint(), Err(Error::Transaction(_))));
-        // The Begin is still in the log, so the rollback can reach it.
-        pool.rollback().unwrap();
-        assert_eq!(contents(&t), want);
-        pool.begin().unwrap();
-        for i in 10..1500 {
-            t.insert(&key(i), &value(i, b'b', 150)).unwrap();
-        }
-        pool.commit().unwrap();
+        txn.commit().unwrap();
         assert_eq!(pool.wal().size(), 32, "commit checkpointed");
         assert_eq!(wal_len(&disk), 32);
         let want = contents(&t);
@@ -581,20 +558,24 @@ mod tests {
         assert_eq!(contents(&root_tree(&pool)), want);
     }
 
+    /// `close` with a transaction still open (abandoned) checkpoints it as
+    /// it is; the next open rolls it back.
     #[test]
-    fn close_rolls_back_and_checkpoints() {
-        let disk = SimDisk::new(10);
+    fn open_txn_at_close_rolled_back_on_reopen() {
+        let disk = SimDisk::new(11);
         let pool = open(&disk);
         let mut t = base_tree(&pool, 50);
         let want = contents(&t);
-        pool.begin().unwrap();
-        t.insert(b"zzz", b"1").unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"zzz", b"1").unwrap();
         drop(t);
+        txn.abandon();
         pool.close().unwrap();
         assert_eq!(wal_len(&disk), 32);
         disk.crash();
         let pool = open(&disk);
         assert_eq!(contents(&root_tree(&pool)), want);
+        assert!(slots(&pool).is_empty());
     }
 
     #[test]
@@ -630,7 +611,8 @@ mod tests {
     fn empty_data_file_bootstraps() {
         let disk = SimDisk::new(11);
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 1);
+        // The header and the transaction-system page.
+        assert_eq!(pool.page_count(), 2);
         assert_eq!(pool.root_pointer(), 0);
         drop(pool);
         disk.crash();
@@ -638,31 +620,33 @@ mod tests {
         let mut raw = [0u8; PAGE_SIZE];
         disk.file("data").read_at(0, &mut raw).unwrap();
         assert_eq!(raw[..8], MAGIC);
-        assert_eq!(read_u64(&raw, HDR_PAGE_COUNT), 1);
+        assert_eq!(read_u64(&raw, HDR_PAGE_COUNT), 2);
         assert_eq!(read_u64(&raw, HDR_NEXT_TXN), 1);
         assert_eq!(wal_len(&disk), 32);
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 1);
+        assert_eq!(pool.page_count(), 2);
     }
 
     #[test]
     fn zero_header_in_non_empty_file_bootstraps() {
         // Two and a half zero pages: the file's pages are counted (and left
-        // unused), so every later open's length check passes.
+        // unused), so every later open's length check passes. The
+        // transaction-system page comes after them.
         let disk = SimDisk::new(12);
         let mut f = disk.file("data");
         f.write_at(0, &[0u8; 2 * PAGE_SIZE + PAGE_SIZE / 2])
             .unwrap();
         f.sync().unwrap();
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 3);
+        assert_eq!(pool.page_count(), 4);
+        assert_eq!(pool.trx_sys(), PageId(3));
         // Reopen right after the bootstrap: clean close, then a crash.
         pool.close().unwrap();
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 3);
+        assert_eq!(pool.page_count(), 4);
         crash(&disk, pool);
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 3);
+        assert_eq!(pool.page_count(), 4);
         let t = base_tree(&pool, 10);
         let want = contents(&t);
         drop(t);
@@ -687,7 +671,7 @@ mod tests {
                 }
             }
             let pool = open(&disk);
-            assert_eq!(pool.page_count(), 1, "fail after {n}");
+            assert_eq!(pool.page_count(), 2, "fail after {n}");
             let t = base_tree(&pool, 10);
             let want = contents(&t);
             drop(t);
@@ -702,18 +686,22 @@ mod tests {
     fn next_txn_id_passes_every_id_in_the_log() {
         let disk = SimDisk::new(13);
         let pool = open(&disk);
-        let t = base_tree(&pool, 5);
-        // A complete group with a Begin whose header bump is missing.
+        let mut t = base_tree(&pool, 5);
+        // A complete group with a Commit whose transaction's id bump is
+        // missing.
         let wal = pool.wal();
-        wal.append(&[Record::Begin { txn: 40 }, Record::MtrEnd])
+        wal.append(&[Record::Commit { txn: 40 }, Record::MtrEnd])
             .unwrap();
         wal.flush_to(wal.end_lsn()).unwrap();
         drop(t);
         crash(&disk, pool);
         let pool = open(&disk);
-        pool.begin().unwrap();
-        let (id, _) = pool.undo_txn().unwrap();
+        t = root_tree(&pool);
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"x", b"1").unwrap();
+        let id = txn.id().unwrap();
         assert!(id > 40, "got {id}");
+        txn.commit().unwrap();
     }
 
     /// Ruling R4: after a log I/O failure the pool refuses work until it is
@@ -724,12 +712,15 @@ mod tests {
         let pool = open(&disk);
         let mut t = base_tree(&pool, 10);
         let want = contents(&t);
-        pool.begin().unwrap();
-        t.insert(b"new", b"1").unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"new", b"1").unwrap();
         disk.set_fail_after(Some(0));
-        assert!(pool.commit().is_err());
+        assert!(txn.commit().is_err());
         disk.set_fail_after(None);
-        assert!(matches!(t.insert(b"more", b"2"), Err(Error::WalPoisoned)));
+        assert!(matches!(
+            t.insert(None, b"more", b"2"),
+            Err(Error::WalPoisoned)
+        ));
         assert!(pool.checkpoint().is_err());
         drop(t);
         crash(&disk, pool);

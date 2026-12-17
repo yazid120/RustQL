@@ -3,13 +3,14 @@
 use rustql_sql::{Expr, JoinKind, Literal, Select};
 
 use crate::catalog::TableDef;
-use crate::database::{Database, QueryResult};
+use crate::database::QueryResult;
 use crate::error::Result;
 use crate::query::aggregate::map_expr;
 use crate::query::plan::{Bound1, IndexChoice, Plan, plan_select};
+use crate::session::Exec;
 use crate::value::Value;
 
-impl Database {
+impl Exec<'_> {
     /// Plans a `SELECT` without running it; one text row per line of the plan tree.
     pub(crate) fn explain(&self, sel: &Select) -> Result<QueryResult> {
         let planned = plan_select(self, sel)?;
@@ -360,6 +361,7 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::Database;
     use crate::test_util::tmp;
     use rustql_sql::{Statement, parse};
 
@@ -367,7 +369,7 @@ mod tests {
         let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
             panic!("expected select");
         };
-        explain_lines(&plan_select(db, &sel).unwrap().plan)
+        explain_lines(&plan_select(&db.shared, &sel).unwrap().plan)
     }
 
     #[test]

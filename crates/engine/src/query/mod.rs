@@ -10,20 +10,23 @@ pub(crate) mod plan;
 
 use rustql_sql::Select;
 
-use crate::database::{Database, QueryResult};
+use crate::database::QueryResult;
 use crate::error::Result;
 use crate::query::exec::build;
 use crate::query::plan::{Planned, plan_select};
+use crate::session::Exec;
 
-impl Database {
-    /// Plans and runs a `SELECT`, collecting the top operator's rows.
-    pub(crate) fn select(&self, sel: &Select) -> Result<QueryResult> {
+impl Exec<'_> {
+    /// Plans and runs a `SELECT`, collecting the top operator's rows. A
+    /// consistent read: it reads through the transaction's read view.
+    pub(crate) fn select(&mut self, sel: &Select) -> Result<QueryResult> {
         let Planned {
             plan,
             headers,
             visible,
         } = plan_select(self, sel)?;
-        let mut top = build(&plan, self)?;
+        let mode = self.read_mode();
+        let mut top = build(&plan, self, &mode)?;
         let mut rows = Vec::new();
         while let Some(mut row) = top.next()? {
             row.truncate(visible);

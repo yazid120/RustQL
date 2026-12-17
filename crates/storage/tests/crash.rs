@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rustql_storage::{
-    BTree, BufferPool, Error, FlushPolicy, PageId, Result, SimDisk, StorageOptions,
+    BTree, BufferPool, Error, FlushPolicy, PageId, Result, SimDisk, StorageOptions, Txn,
 };
 
 const MAX_TXNS: usize = 60;
@@ -143,10 +143,12 @@ fn try_open(p: &Params, disk: &SimDisk) -> Result<Arc<BufferPool>> {
     )
 }
 
-/// Power loss: the pool writes nothing more (its `Drop` flush fails), then
-/// the disk keeps only synced data plus a random part of the rest.
-fn power_loss(disk: &SimDisk, pool: Arc<BufferPool>, tree: Option<BTree>) {
+/// Power loss: the pool writes nothing more (its `Drop` flush fails, and
+/// so does the best-effort rollback of a transaction left open), then the
+/// disk keeps only synced data plus a random part of the rest.
+fn power_loss(disk: &SimDisk, pool: Arc<BufferPool>, tree: Option<BTree>, txn: Option<Txn>) {
     disk.set_fail_after(Some(0));
+    drop(txn);
     drop(tree);
     drop(pool);
     disk.crash();
@@ -158,8 +160,6 @@ fn power_loss(disk: &SimDisk, pool: Arc<BufferPool>, tree: Option<BTree>) {
 enum FailedIn {
     /// Nowhere: power was lost after the last transaction.
     Nothing,
-    /// In `begin()`.
-    Begin,
     /// In an insert or delete (page eviction I/O).
     Op,
     /// Inside `rollback()`.
@@ -174,6 +174,7 @@ fn run_ops(
     p: &Params,
     rng: &mut Rng,
     tree: &mut BTree,
+    txn: &Txn,
     view: &mut Model,
     log: &mut Vec<String>,
 ) -> Result<()> {
@@ -185,7 +186,7 @@ fn run_ops(
                 let k = key(rng.below(p.keys as usize) as u32);
                 let v = value(p, rng);
                 log.push(format!("insert {} ({} bytes)", show(&k), v.len()));
-                let got = tree.insert(&k, &v)?;
+                let got = tree.insert(Some(txn), &k, &v)?;
                 assert_eq!(got, view.insert(k, v), "insert result ({})", log.join("; "));
             }
             1 => {
@@ -193,7 +194,7 @@ fn run_ops(
                 let k = pick_existing(p, rng, view);
                 let v = value(p, rng);
                 log.push(format!("overwrite {} ({} bytes)", show(&k), v.len()));
-                let got = tree.insert(&k, &v)?;
+                let got = tree.insert(Some(txn), &k, &v)?;
                 assert_eq!(
                     got,
                     view.insert(k, v),
@@ -209,7 +210,7 @@ fn run_ops(
                     pick_existing(p, rng, view)
                 };
                 log.push(format!("delete {}", show(&k)));
-                let got = tree.delete(&k)?;
+                let got = tree.delete(Some(txn), &k)?;
                 assert_eq!(got, view.remove(&k), "delete result ({})", log.join("; "));
             }
         }
@@ -295,7 +296,6 @@ fn injected(seed: u64, e: &Error, log: &[String]) {
 struct Stats {
     seeds: usize,
     no_failure: usize,
-    failed_in_begin: usize,
     failed_in_op: usize,
     failed_in_commit: usize,
     failed_in_rollback: usize,
@@ -313,16 +313,16 @@ fn run_seed(p: &Params, seed: u64, stats: &mut Stats) {
     // before any failure point, so it must exist after every recovery.
     let mut model = Model::new();
     let mut tree = {
-        pool.begin().expect("begin");
-        let mut t = BTree::create(Arc::clone(&pool)).expect("create tree");
+        let txn = pool.begin();
+        let mut t = BTree::create(Arc::clone(&pool), Some(&txn)).expect("create tree");
         pool.set_root_pointer(t.meta_page().0)
             .expect("set root pointer");
         for i in 0..p.preload {
             let v = value(p, &mut rng);
-            t.insert(&key(i), &v).expect("preload");
+            t.insert(Some(&txn), &key(i), &v).expect("preload");
             model.insert(key(i), v);
         }
-        pool.commit().expect("commit tree creation");
+        txn.commit().expect("commit tree creation");
         t
     };
 
@@ -333,23 +333,23 @@ fn run_seed(p: &Params, seed: u64, stats: &mut Stats) {
     let mut in_flight: Option<Model> = None;
     let mut failed = FailedIn::Nothing;
     let mut log: Vec<String> = Vec::new();
+    // A transaction an operation failed in: still open at the power loss.
+    let mut open_txn: Option<Txn> = None;
     for t in 0..txns {
         log.clear();
         log.push(format!("txn {t}"));
         let mut view = model.clone();
-        if let Err(e) = pool.begin() {
-            injected(seed, &e, &log);
-            failed = FailedIn::Begin;
-            break;
-        }
-        if let Err(e) = run_ops(p, &mut rng, &mut tree, &mut view, &mut log) {
+        // `begin` does no I/O: it cannot fail.
+        let txn = pool.begin();
+        if let Err(e) = run_ops(p, &mut rng, &mut tree, &txn, &mut view, &mut log) {
             injected(seed, &e, &log);
             failed = FailedIn::Op;
+            open_txn = Some(txn);
             break;
         }
         if rng.below(100) < COMMIT_PERCENT {
             log.push("commit".to_string());
-            match pool.commit() {
+            match txn.commit() {
                 Ok(()) => {
                     model = view;
                     stats.committed += 1;
@@ -363,7 +363,7 @@ fn run_seed(p: &Params, seed: u64, stats: &mut Stats) {
             }
         } else {
             log.push("rollback".to_string());
-            if let Err(e) = pool.rollback() {
+            if let Err(e) = txn.rollback() {
                 injected(seed, &e, &log);
                 failed = FailedIn::Rollback;
                 break;
@@ -372,7 +372,6 @@ fn run_seed(p: &Params, seed: u64, stats: &mut Stats) {
     }
     match failed {
         FailedIn::Nothing => stats.no_failure += 1,
-        FailedIn::Begin => stats.failed_in_begin += 1,
         FailedIn::Op => stats.failed_in_op += 1,
         FailedIn::Commit => stats.failed_in_commit += 1,
         FailedIn::Rollback => stats.failed_in_rollback += 1,
@@ -382,7 +381,7 @@ fn run_seed(p: &Params, seed: u64, stats: &mut Stats) {
         log.join("; ")
     );
 
-    power_loss(&disk, pool, Some(tree));
+    power_loss(&disk, pool, Some(tree), open_txn);
 
     // A crash during recovery, then another power loss.
     if rng.below(100) < RECOVERY_CRASH_PERCENT {
@@ -400,7 +399,7 @@ fn run_seed(p: &Params, seed: u64, stats: &mut Stats) {
                 if in_flight.take().is_some_and(|alt| alt == got) {
                     model = got;
                 }
-                power_loss(&disk, pool, Some(tree));
+                power_loss(&disk, pool, Some(tree), None);
             }
             Err(e) => {
                 injected(seed, &e, &["recovery".to_string()]);
@@ -417,10 +416,10 @@ fn run_seed(p: &Params, seed: u64, stats: &mut Stats) {
     // The recovered database keeps working.
     let mut tree = tree;
     let got = contents(&tree).expect("iter");
-    pool.begin().expect("begin after recovery");
-    tree.insert(b"after", b"recovery")
+    let txn = pool.begin();
+    tree.insert(Some(&txn), b"after", b"recovery")
         .expect("insert after recovery");
-    pool.commit().expect("commit after recovery");
+    txn.commit().expect("commit after recovery");
     tree.check_invariants().expect("invariants after recovery");
     let mut want = got;
     want.insert(b"after".to_vec(), b"recovery".to_vec());
@@ -459,11 +458,10 @@ fn run_all(name: &str, p: &Params) -> Stats {
         }
     }
     eprintln!(
-        "{name}: {} seeds: I/O failed in begin {}, in an insert or delete {}, \
+        "{name}: {} seeds: I/O failed in an insert or delete {}, \
          in commit {}, in rollback {}, never {}; {} commits; \
          {} crashed recoveries attempted, {} struck",
         seeds.len(),
-        stats.failed_in_begin,
         stats.failed_in_op,
         stats.failed_in_commit,
         stats.failed_in_rollback,

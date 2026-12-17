@@ -1,20 +1,22 @@
 //! Helpers for secondary index keys: entry encoding, exact literal
 //! conversion and byte ranges for index scans.
 
+use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
 use rustql_sql::DataType;
-use rustql_storage::BTree;
+use rustql_storage::{BTree, IndexKeys, PageId, ReadMode};
 
 use crate::catalog::{IndexDef, TableDef};
+#[cfg(test)]
 use crate::database::Database;
+use crate::database::Shared;
 use crate::ddl::{MAX_KEY, key_size};
 use crate::dml::duplicate_entry;
-#[cfg(test)]
-use crate::encoding::decode_row;
-use crate::encoding::{TAG_NULL, encode_key};
+use crate::encoding::{TAG_NULL, decode_row, encode_key};
 use crate::error::{Error, Result};
+use crate::session::Exec;
 use crate::types::coerce;
 use crate::value::{Value, parse_date, parse_datetime};
 
@@ -257,46 +259,107 @@ pub(crate) fn unique_violation(idx: &IndexDef, row: &[Value]) -> Error {
     duplicate_entry(&index_values(idx, row), &idx.name)
 }
 
-pub(crate) fn open_tree(db: &Database, idx: &IndexDef) -> Result<BTree> {
+pub(crate) fn open_tree(db: &Shared, idx: &IndexDef) -> Result<BTree> {
     Ok(BTree::open(Arc::clone(&db.pool), idx.tree_meta)?)
 }
 
-/// Adds the row's entry to every index of `def`; `ck` is the key the row is
-/// stored under in the table tree.
-pub(crate) fn insert_entries(
-    db: &Database,
+/// Bytes of the version header in front of the row in a table record
+/// (`rustql_storage`'s `VERSION_HDR`): `trx_id` u64, `roll_ptr` u64, then
+/// flags u8 whose bit 0 is the delete mark.
+const VERSION_HDR: usize = 17;
+const FLAG_DELETED: u8 = 1;
+
+/// The row bytes of the latest record of `key` in the table tree `table`,
+/// delete-marked or not, and whether it is delete-marked.
+pub(crate) fn latest_record(table: &BTree, key: &[u8]) -> Result<Option<(bool, Vec<u8>)>> {
+    let Some(rec) = table.get(key)? else {
+        return Ok(None);
+    };
+    match rec.get(..VERSION_HDR) {
+        Some(hdr) if hdr[VERSION_HDR - 1] & !FLAG_DELETED == 0 => Ok(Some((
+            hdr[VERSION_HDR - 1] & FLAG_DELETED != 0,
+            rec[VERSION_HDR..].to_vec(),
+        ))),
+        _ => Err(Error::Storage(rustql_storage::Error::Corrupt(
+            "malformed versioned record header".to_string(),
+        ))),
+    }
+}
+
+/// Adds, with undo, the entry of `row` (stored under `ck`) to every index
+/// of `def`, except those `old` (the version it replaces under the same
+/// `ck`, if any) already has.
+pub(crate) fn add_entries(
+    db: &Exec<'_>,
     def: &TableDef,
     row: &[Value],
     ck: &[u8],
+    old: Option<&[Value]>,
 ) -> Result<()> {
+    let txn = db.txn()?;
     for idx in &def.indexes {
-        open_tree(db, idx)?.insert(&entry_key(idx, row, ck), ck)?;
+        let key = entry_key(idx, row, ck);
+        if old.is_some_and(|o| entry_key(idx, o, ck) == key) {
+            continue;
+        }
+        open_tree(db, idx)?.insert(Some(txn), &key, ck)?;
     }
     Ok(())
 }
 
-/// Removes the row's entry from every index of `def`.
-pub(crate) fn delete_entries(
-    db: &Database,
+/// Leaves in place the entries of `old`, a version of the row stored under
+/// `ck`, that `new` (its new latest version, `None` if delete-marked) no
+/// longer has, noting each for purge (`Txn::leave_entry`). Call it only
+/// after this transaction's version write of `ck`: logged before, purge
+/// would keep the entry forever.
+pub(crate) fn leave_entries(
+    db: &Exec<'_>,
     def: &TableDef,
-    row: &[Value],
+    old: &[Value],
     ck: &[u8],
+    new: Option<&[Value]>,
 ) -> Result<()> {
+    let txn = db.txn()?;
     for idx in &def.indexes {
-        open_tree(db, idx)?.delete(&entry_key(idx, row, ck))?;
+        let key = entry_key(idx, old, ck);
+        if new.is_some_and(|n| entry_key(idx, n, ck) == key) {
+            continue;
+        }
+        txn.leave_entry(idx.tree_meta, def.tree_meta, ck, &key)?;
     }
     Ok(())
 }
 
-/// True if a stored entry with these (non-NULL) values exists whose clustered
-/// key is not ignored.
+/// The row an entry `key` of index `idx` (clustered key `ck`) leads to, as
+/// `mode` sees it: `None` if the row is absent or delete-marked for `mode`,
+/// or if its values no longer match the entry (a stale entry).
+pub(crate) fn entry_row(
+    table: &BTree,
+    types: &[DataType],
+    idx: &IndexDef,
+    key: &[u8],
+    ck: &[u8],
+    mode: &ReadMode,
+) -> Result<Option<Vec<Value>>> {
+    let Some(bytes) = table.get_row(ck, mode)? else {
+        return Ok(None);
+    };
+    let row = decode_row(&bytes, types)?;
+    Ok((entry_key(idx, &row, ck) == key).then_some(row))
+}
+
+/// True if a live row (latest version) other than those `ignore` names
+/// holds these (non-NULL) values in `idx`. Stale entries don't count.
 pub(crate) fn unique_conflict(
-    db: &Database,
+    db: &Shared,
+    def: &TableDef,
     idx: &IndexDef,
     values: &[Value],
     ignore: &dyn Fn(&[u8]) -> bool,
 ) -> Result<bool> {
     let tree = open_tree(db, idx)?;
+    let table = db.tree(def)?;
+    let types: Vec<DataType> = def.columns.iter().map(|c| c.ty.clone()).collect();
     let p = encode_key(values);
     let end = match prefix_successor(&p) {
         Some(s) => Bound::Excluded(s),
@@ -306,61 +369,112 @@ pub(crate) fn unique_conflict(
         Bound::Included(p.as_slice()),
         end.as_ref().map(Vec::as_slice),
     )? {
-        let (_, ck) = entry?;
-        if !ignore(&ck) {
+        let (key, ck) = entry?;
+        if !ignore(&ck) && entry_row(&table, &types, idx, &key, &ck, &ReadMode::Latest)?.is_some() {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Test helper: every row has exactly one entry per index (key = entry key,
-/// value = clustered key), every entry's clustered key fetches a row whose
-/// values match, and unique indexes hold no repeated non-NULL values.
+/// Purge's view of the secondary indexes (`IndexKeys`): maps an index
+/// tree's meta page to its definition and table column types, from one
+/// catalog scan made at the first entry a purge call asks for.
+pub(crate) struct CatalogKeys<'a> {
+    db: &'a Shared,
+    indexes: Option<HashMap<PageId, (IndexDef, Vec<DataType>)>>,
+}
+
+impl<'a> CatalogKeys<'a> {
+    pub(crate) fn new(db: &'a Shared) -> CatalogKeys<'a> {
+        CatalogKeys { db, indexes: None }
+    }
+
+    fn load(&self) -> Result<HashMap<PageId, (IndexDef, Vec<DataType>)>> {
+        let mut map = HashMap::new();
+        for def in self.db.catalog().tables()? {
+            let types: Vec<DataType> = def.columns.iter().map(|c| c.ty.clone()).collect();
+            for idx in def.indexes {
+                map.insert(idx.tree_meta, (idx, types.clone()));
+            }
+        }
+        Ok(map)
+    }
+}
+
+fn to_storage(e: Error) -> rustql_storage::Error {
+    match e {
+        Error::Storage(e) => e,
+        other => rustql_storage::Error::Corrupt(other.to_string()),
+    }
+}
+
+impl IndexKeys for CatalogKeys<'_> {
+    fn entry_key(
+        &mut self,
+        index: PageId,
+        row: &[u8],
+        row_key: &[u8],
+    ) -> rustql_storage::Result<Vec<u8>> {
+        if self.indexes.is_none() {
+            self.indexes = Some(self.load().map_err(to_storage)?);
+        }
+        let Some((idx, types)) = self.indexes.as_ref().and_then(|m| m.get(&index)) else {
+            return Err(rustql_storage::Error::Corrupt(format!(
+                "purge: no index has meta page {}",
+                index.0
+            )));
+        };
+        let row = decode_row(row, types).map_err(to_storage)?;
+        Ok(entry_key(idx, &row, row_key))
+    }
+}
+
+/// Test helper: every live row (latest version) has exactly one entry per
+/// index (key = entry key, value = clustered key) that leads back to it,
+/// and unique indexes hold no repeated non-NULL values among live rows.
+/// Other entries must be stale: their row is gone, delete-marked, or has
+/// other values now.
 #[cfg(test)]
 pub(crate) fn check_indexes(db: &Database, table: &str) -> Result<()> {
     use std::collections::HashSet;
 
+    let db = &db.shared;
     let bad = |msg: String| Error::sql(1105, format!("index check: {msg}"));
     let def = db.lookup(table)?;
     let tree = db.tree(&def)?;
     let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
     let mut rows = Vec::new();
-    for entry in tree.iter()? {
+    for entry in tree.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)? {
         let (ck, bytes) = entry?;
         rows.push((ck, decode_row(&bytes, &types)?));
     }
     for idx in &def.indexes {
         let itree = open_tree(db, idx)?;
-        let mut entries = Vec::new();
+        let mut live: HashSet<Vec<u8>> = HashSet::new();
         for entry in itree.iter()? {
-            entries.push(entry?);
-        }
-        if entries.len() != rows.len() {
-            return Err(bad(format!(
-                "index '{}' has {} entries for {} rows",
-                idx.name,
-                entries.len(),
-                rows.len()
-            )));
-        }
-        let mut keys: HashSet<&[u8]> = HashSet::new();
-        for (key, ck) in &entries {
-            keys.insert(key.as_slice());
-            let Some(bytes) = tree.get(ck)? else {
-                return Err(bad(format!("index '{}' entry without row", idx.name)));
-            };
-            let row = decode_row(&bytes, &types)?;
-            if entry_key(idx, &row, ck) != *key {
+            let (key, ck) = entry?;
+            if !key.ends_with(&ck) {
                 return Err(bad(format!(
-                    "index '{}' entry does not match row",
+                    "index '{}' entry value is not its clustered key",
                     idx.name
                 )));
             }
+            if entry_row(&tree, &types, idx, &key, &ck, &ReadMode::Latest)?.is_some() {
+                live.insert(key);
+            }
+        }
+        if live.len() != rows.len() {
+            return Err(bad(format!(
+                "index '{}' has {} live entries for {} rows",
+                idx.name,
+                live.len(),
+                rows.len()
+            )));
         }
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         for (ck, row) in &rows {
-            if !keys.contains(entry_key(idx, row, ck).as_slice()) {
+            if !live.contains(entry_key(idx, row, ck).as_slice()) {
                 return Err(bad(format!("index '{}' misses a row", idx.name)));
             }
             let values = index_values(idx, row);
@@ -375,7 +489,6 @@ pub(crate) fn check_indexes(db: &Database, table: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustql_storage::PageId;
 
     fn idx(columns: Vec<usize>) -> IndexDef {
         IndexDef {

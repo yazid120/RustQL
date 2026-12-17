@@ -19,18 +19,22 @@
 //! - `SELECT id, u, v FROM t ORDER BY id` must equal the model, or the model
 //!   plus the in-flight unit when the failure struck inside its commit (the
 //!   database then reports itself broken: see `struck_in_commit`);
-//! - `check_indexes` must pass and the database must keep working.
+//! - open must have purged the whole history (no delete-marked record or
+//!   stale index entry left), `check_indexes` must pass and the database
+//!   must keep working.
 //!
 //! `RUSTQL_CRASH_SEEDS` sets the number of seeds (default 100);
 //! `RUSTQL_CRASH_SEED` runs that single seed. Each failure names its seed.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
-use rustql_storage::{FlushPolicy, SimDisk, StorageOptions};
+use rustql_storage::{FlushPolicy, ReadMode, SimDisk, StorageOptions};
 
 use crate::database::{Database, QueryResult};
 use crate::error::Error;
-use crate::index::check_indexes;
+use crate::index::{check_indexes, open_tree};
+use crate::session::Session;
 use crate::test_util::{Lcg, open_sim, power_loss, tmp, try_open_sim};
 use crate::value::Value;
 
@@ -217,7 +221,7 @@ fn is_injected(e: &Error) -> bool {
 /// breaks the database; a statement that failed before its commit is rolled
 /// back and leaves the database usable, unless that rollback failed too
 /// (then the unit is absent all the same, so allowing it is only weaker).
-fn struck_in_commit(db: &mut Database) -> bool {
+fn struck_in_commit(db: &mut Session<'_>) -> bool {
     matches!(db.execute("SELECT id FROM t WHERE id = -1"), Err(e) if e.to_string() == BROKEN)
 }
 
@@ -244,6 +248,9 @@ struct Stats {
     in_flight_allowed: usize,
     in_flight_present: usize,
     committed_units: usize,
+    /// Seeds that had history, a delete-marked record and a stale index
+    /// entry before the crash.
+    history_seen: usize,
 }
 
 fn sim_opts() -> StorageOptions {
@@ -267,7 +274,7 @@ enum Struck {
 /// Runs `sql`: `Ok` if it succeeded, or failed with 1062, as the model
 /// predicts; `Err` on an injected failure. Panics on any other outcome.
 fn step(
-    db: &mut Database,
+    db: &mut Session<'_>,
     sql: &str,
     should_succeed: bool,
     log: &[String],
@@ -289,7 +296,7 @@ fn step(
 /// must match `view`. `Err` on an injected failure.
 fn scan(
     rng: &mut Lcg,
-    db: &mut Database,
+    db: &mut Session<'_>,
     view: &Model,
     log: &[String],
 ) -> std::result::Result<(), ()> {
@@ -318,6 +325,13 @@ fn scan(
 }
 
 fn run_seed(seed: u64, stats: &mut Stats) {
+    run_seed_with(seed, stats, 1);
+}
+
+/// `run_seed` over `nsess` sessions: unit `i` runs on session `i % nsess`.
+/// With two, the other session reads while a block is open: it must see
+/// the committed model only (no dirty read).
+fn run_seed_with(seed: u64, stats: &mut Stats, nsess: usize) {
     let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED);
     let disk = SimDisk::new(seed);
     let mut db = try_open_sim(&disk, sim_opts())
@@ -345,6 +359,7 @@ fn run_seed(seed: u64, stats: &mut Stats) {
         }
     }
 
+    let mut sess: Vec<Session<'_>> = (0..nsess).map(|_| db.session()).collect();
     let units = 1 + rng.next(MAX_UNITS);
     let fail_after = rng.next(OPS_PER_UNIT * units);
     disk.set_fail_after(Some(fail_after));
@@ -356,9 +371,10 @@ fn run_seed(seed: u64, stats: &mut Stats) {
         log.clear();
         log.push(format!("unit {unit}"));
         let mut view = model.clone();
+        let k = unit as usize % nsess;
         if eviction && rng.next(5) == 0 {
             log.push("scan".to_string());
-            if scan(&mut rng, &mut db, &view, &log).is_err() {
+            if scan(&mut rng, &mut sess[k], &view, &log).is_err() {
                 failed = FailedIn::Read;
                 break;
             }
@@ -367,9 +383,9 @@ fn run_seed(seed: u64, stats: &mut Stats) {
         if rng.next(10) < 6 {
             let (sql, ok) = statement(&mut rng, &mut view);
             log.push(sql.clone());
-            if let Err(struck) = step(&mut db, &sql, ok, &log) {
+            if let Err(struck) = step(&mut sess[k], &sql, ok, &log) {
                 failed = FailedIn::Autocommit;
-                if ok && struck == Struck::Here && struck_in_commit(&mut db) {
+                if ok && struck == Struck::Here && struck_in_commit(&mut sess[k]) {
                     in_flight = Some(view);
                 }
                 break;
@@ -381,14 +397,14 @@ fn run_seed(seed: u64, stats: &mut Stats) {
             continue;
         }
         log.push("BEGIN".to_string());
-        if step(&mut db, "BEGIN", true, &log).is_err() {
+        if step(&mut sess[k], "BEGIN", true, &log).is_err() {
             failed = FailedIn::Block;
             break;
         }
         for _ in 0..1 + rng.next(MAX_BLOCK_STATEMENTS) {
             if eviction && rng.next(4) == 0 {
                 log.push("scan".to_string());
-                if scan(&mut rng, &mut db, &view, &log).is_err() {
+                if scan(&mut rng, &mut sess[k], &view, &log).is_err() {
                     failed = FailedIn::Block;
                     break 'units;
                 }
@@ -397,9 +413,26 @@ fn run_seed(seed: u64, stats: &mut Stats) {
             let before = view.clone();
             let (sql, ok) = statement(&mut rng, &mut view);
             log.push(sql.clone());
-            if step(&mut db, &sql, ok, &log).is_err() {
+            if step(&mut sess[k], &sql, ok, &log).is_err() {
                 failed = FailedIn::Block;
                 break 'units;
+            }
+            if nsess == 2 {
+                // The other session sees the committed rows only.
+                log.push("other session count".to_string());
+                match sess[1 - k].execute("SELECT COUNT(*) FROM t") {
+                    Ok(r) => assert_eq!(
+                        rows(r),
+                        vec![vec![Value::Int(model.len() as i64)]],
+                        "dirty or stale read ({})",
+                        log.join("; ")
+                    ),
+                    Err(e) if is_injected(&e) => {
+                        failed = FailedIn::Block;
+                        break 'units;
+                    }
+                    Err(e) => panic!("{e} ({})", log.join("; ")),
+                }
             }
             if !ok {
                 assert_eq!(view, before);
@@ -407,7 +440,7 @@ fn run_seed(seed: u64, stats: &mut Stats) {
         }
         if rng.next(4) < 3 {
             log.push("COMMIT".to_string());
-            match step(&mut db, "COMMIT", true, &log) {
+            match step(&mut sess[k], "COMMIT", true, &log) {
                 Ok(()) => {}
                 Err(Struck::Earlier) => {
                     failed = FailedIn::Block;
@@ -416,7 +449,7 @@ fn run_seed(seed: u64, stats: &mut Stats) {
                 Err(Struck::Here) => {
                     failed = FailedIn::Commit;
                     // A failed COMMIT always breaks the database.
-                    assert!(struck_in_commit(&mut db), "{}", log.join("; "));
+                    assert!(struck_in_commit(&mut sess[k]), "{}", log.join("; "));
                     in_flight = Some(view);
                     break;
                 }
@@ -425,7 +458,7 @@ fn run_seed(seed: u64, stats: &mut Stats) {
             stats.committed_units += 1;
         } else {
             log.push("ROLLBACK".to_string());
-            if step(&mut db, "ROLLBACK", true, &log).is_err() {
+            if step(&mut sess[k], "ROLLBACK", true, &log).is_err() {
                 failed = FailedIn::Rollback;
                 break;
             }
@@ -440,9 +473,13 @@ fn run_seed(seed: u64, stats: &mut Stats) {
         log.join("; ")
     );
 
+    // The sessions die with the power: their rollbacks fail.
+    disk.set_fail_after(Some(0));
+    drop(sess);
     power_loss(&disk, db);
     let mut db = try_open_sim(&disk, sim_opts()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
     assert!(!db.in_transaction(), "{ctx}");
+    assert_fully_purged(&db, "t", &ctx);
     let got = q(&mut db, "SELECT id, u, v FROM t ORDER BY id");
     let alt = in_flight.as_ref().map(expected);
     if got != expected(&model) {
@@ -467,6 +504,27 @@ fn run_seed(seed: u64, stats: &mut Stats) {
     );
     check_indexes(&db, "t").unwrap_or_else(|e| panic!("{ctx}: after recovery: {e}"));
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
+}
+
+/// Open purges the whole history after recovery: no undo log is left, and
+/// with it no delete-marked record and no stale index entry.
+fn assert_fully_purged(db: &Database, table: &str, ctx: &str) {
+    assert_eq!(db.shared.pool.history_len().unwrap(), 0, "{ctx}: history");
+    let def = db.shared.lookup(table).unwrap();
+    let tree = db.shared.tree(&def).unwrap();
+    let live = tree
+        .rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)
+        .unwrap()
+        .count();
+    assert_eq!(
+        tree.iter().unwrap().count(),
+        live,
+        "{ctx}: delete-marked records left"
+    );
+    for idx in &def.indexes {
+        let entries = open_tree(&db.shared, idx).unwrap().iter().unwrap().count();
+        assert_eq!(entries, live, "{ctx}: stale entries left in '{}'", idx.name);
+    }
 }
 
 /// The seeds to run: `RUSTQL_CRASH_SEED` alone, or `0..RUSTQL_CRASH_SEEDS`
@@ -515,6 +573,262 @@ fn sql_random_crashes_match_model() {
         assert!(
             stats.in_flight_present > 0,
             "no seed recovered the in-flight unit"
+        );
+    }
+}
+
+#[test]
+fn two_session_crash_injection() {
+    let seeds = seeds(SEEDS);
+    let mut stats = Stats::default();
+    for &seed in &seeds {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_seed_with(seed, &mut stats, 2)
+        }));
+        if let Err(panic) = r {
+            eprintln!(
+                "two-session crash test: seed {seed} failed (rerun with RUSTQL_CRASH_SEED={seed})"
+            );
+            std::panic::resume_unwind(panic);
+        }
+    }
+    eprintln!(
+        "two-session crash test: {} seeds; failed in {:?}; {} committed units",
+        seeds.len(),
+        stats.failed,
+        stats.committed_units,
+    );
+}
+
+/// Seeds for `crash_with_history_then_reopen_purges`.
+const HISTORY_SEEDS: u64 = 60;
+
+/// Session `w` commits updates and deletes on an indexed table, then leaves
+/// a transaction open; session `r` holds an RR view throughout, so purge
+/// cannot reclaim the history. The power is lost at a seeded point. After
+/// the reopen: the open transaction's changes are gone, the committed ones
+/// present, no history is left, every tree passes `check_invariants` and
+/// index scans equal table scans.
+fn run_history_seed(seed: u64, stats: &mut Stats) {
+    let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xC0DE);
+    let disk = SimDisk::new(seed);
+    let mut db = try_open_sim(&disk, sim_opts())
+        .unwrap_or_else(|e| panic!("seed {seed}: initial open: {e}"));
+    run(
+        &mut db,
+        "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(20), KEY (v))",
+    );
+    let mut model = Model::new();
+    for id in 0..(IDS as i64 / 2) {
+        run(
+            &mut db,
+            &format!("INSERT INTO t VALUES ({id}, {id}, 'v{}')", id as u64 % VS),
+        );
+        model.insert(id, (Some(id), Some(format!("v{}", id as u64 % VS))));
+    }
+    let mut r = db.session();
+    let mut w = db.session();
+    run_s(&mut r, "BEGIN; SELECT COUNT(*) FROM t");
+    // `r`'s view is made by this first read and kept until its transaction
+    // ends (REPEATABLE READ), so the count stays `at_view` whatever `w`
+    // commits afterwards.
+    let at_view = model.len() as i64;
+
+    // Committed while `r` holds its view, so purge cannot reclaim it: a
+    // DELETE leaves a delete-marked record, an UPDATE of the indexed `v`
+    // a stale index entry.
+    for sql in [
+        "DELETE FROM t WHERE id = 0",
+        "DELETE FROM t WHERE id = 1",
+        "UPDATE t SET v = 'v7' WHERE v = 'v2'",
+    ] {
+        run_s(&mut w, sql);
+    }
+    model.remove(&0);
+    model.remove(&1);
+    for (_, v) in model.values_mut() {
+        if v.as_deref() == Some("v2") {
+            *v = Some("v7".to_string());
+        }
+    }
+    assert!(
+        db.shared.pool.history_len().unwrap() > 0,
+        "seed {seed}: no history"
+    );
+    let def = db.shared.lookup("t").unwrap();
+    let live = model.len();
+    assert!(
+        db.shared.tree(&def).unwrap().iter().unwrap().count() > live,
+        "seed {seed}: no delete-marked record"
+    );
+    for idx in &def.indexes {
+        assert!(
+            open_tree(&db.shared, idx).unwrap().iter().unwrap().count() > live,
+            "seed {seed}: no stale entry in '{}'",
+            idx.name
+        );
+    }
+    stats.history_seen += 1;
+
+    let units = 2 + rng.next(10);
+    disk.set_fail_after(Some(rng.next(OPS_PER_UNIT * (units + 3))));
+    let mut log: Vec<String> = Vec::new();
+    let mut in_flight: Option<Model> = None;
+    let mut failed = false;
+    for unit in 0..units + 1 {
+        log.clear();
+        log.push(format!("unit {unit}"));
+        let mut view = model.clone();
+        let open_txn = unit == units;
+        if open_txn {
+            log.push("BEGIN".to_string());
+            if step(&mut w, "BEGIN", true, &log).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        let (sql, ok) = if open_txn {
+            // An UPDATE known to succeed (no unique column changes).
+            let id = *view
+                .keys()
+                .nth(rng.next(view.len() as u64) as usize)
+                .unwrap();
+            view.get_mut(&id).unwrap().1 = Some("open".to_string());
+            (format!("UPDATE t SET v = 'open' WHERE id = {id}"), true)
+        } else {
+            statement(&mut rng, &mut view)
+        };
+        log.push(sql.clone());
+        if let Err(struck) = step(&mut w, &sql, ok, &log) {
+            failed = true;
+            if !open_txn && ok && struck == Struck::Here && struck_in_commit(&mut w) {
+                in_flight = Some(view);
+            }
+            break;
+        }
+        if ok && !open_txn {
+            model = view;
+            stats.committed_units += 1;
+        }
+        // The reader's snapshot does not move.
+        log.push("reader count".to_string());
+        match r.execute("SELECT COUNT(*) FROM t") {
+            Ok(res) => assert_eq!(
+                rows(res),
+                vec![vec![Value::Int(at_view)]],
+                "reader's view moved ({})",
+                log.join("; ")
+            ),
+            Err(e) if is_injected(&e) => {
+                failed = true;
+                break;
+            }
+            Err(e) => panic!("{e} ({})", log.join("; ")),
+        }
+    }
+    *stats.failed.entry(format!("{failed}")).or_default() += 1;
+    if !failed {
+        // Disarmed: an eviction write of this check must not meet the
+        // injected failure (the power loss below arms it again).
+        disk.set_fail_after(None);
+        // The open transaction's change is there before the crash.
+        assert_eq!(
+            rows(
+                w.execute("SELECT COUNT(*) FROM t WHERE v = 'open'")
+                    .unwrap()
+            ),
+            vec![vec![Value::Int(1)]],
+            "seed {seed}: open txn's change missing"
+        );
+    }
+    let ctx = format!("seed {seed} (failed {failed}, last: {})", log.join("; "));
+
+    disk.set_fail_after(Some(0));
+    drop((r, w));
+    power_loss(&disk, db);
+    let mut db = try_open_sim(&disk, sim_opts()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
+    assert!(!db.in_transaction(), "{ctx}");
+    assert_fully_purged(&db, "t", &ctx);
+    let got = q(&mut db, "SELECT id, u, v FROM t ORDER BY id");
+    if got != expected(&model) {
+        assert_eq!(
+            Some(&got),
+            in_flight.as_ref().map(expected).as_ref(),
+            "{ctx}: recovered rows match neither the model nor the model plus the in-flight unit"
+        );
+    }
+    check_indexes(&db, "t").unwrap_or_else(|e| panic!("{ctx}: {e}"));
+    let def = db.shared.lookup("t").unwrap();
+    db.shared.tree(&def).unwrap().check_invariants().unwrap();
+    for idx in &def.indexes {
+        open_tree(&db.shared, idx)
+            .unwrap()
+            .check_invariants()
+            .unwrap();
+    }
+    // Index scans equal table scans.
+    for v in 0..VS {
+        let by_index = q(&mut db, &format!("SELECT id FROM t WHERE v = 'v{v}'"));
+        let by_table: Vec<Vec<Value>> = got
+            .iter()
+            .filter(|row| row[2] == t(&format!("v{v}")))
+            .map(|row| vec![row[0].clone()])
+            .collect();
+        assert_eq!(sorted(by_index), sorted(by_table), "{ctx}: v{v}");
+    }
+    for u in [0, 5, 17, 39] {
+        let by_index = q(&mut db, &format!("SELECT id FROM t WHERE u = {u}"));
+        let by_table: Vec<Vec<Value>> = got
+            .iter()
+            .filter(|row| row[1] == Value::Int(u))
+            .map(|row| vec![row[0].clone()])
+            .collect();
+        assert_eq!(by_index, by_table, "{ctx}: u = {u}");
+    }
+    db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
+}
+
+fn sorted(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    rows.sort_by_key(|r| format!("{:?}", r[0]));
+    rows
+}
+
+fn run_s(s: &mut Session<'_>, sql: &str) {
+    if let Err(e) = s.execute(sql) {
+        panic!("{sql}: {e}");
+    }
+}
+
+#[test]
+fn crash_with_history_then_reopen_purges() {
+    let seeds = seeds(HISTORY_SEEDS);
+    let mut stats = Stats::default();
+    for &seed in &seeds {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_history_seed(seed, &mut stats)
+        }));
+        if let Err(panic) = r {
+            eprintln!(
+                "history crash test: seed {seed} failed (rerun with RUSTQL_CRASH_SEED={seed})"
+            );
+            std::panic::resume_unwind(panic);
+        }
+    }
+    eprintln!(
+        "history crash test: {} seeds; failed {:?}; {} committed units",
+        seeds.len(),
+        stats.failed,
+        stats.committed_units,
+    );
+    assert_eq!(stats.history_seen, seeds.len(), "every seed had history");
+    if seeds.len() >= 50 {
+        assert!(
+            stats.failed.get("false").copied().unwrap_or(0) > 0,
+            "no seed reached the end with its transaction open"
+        );
+        assert!(
+            stats.failed.get("true").copied().unwrap_or(0) > 0,
+            "no seed's I/O failure struck"
         );
     }
 }

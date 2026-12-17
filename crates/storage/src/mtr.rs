@@ -31,11 +31,17 @@
 //! a guard drop holds its frame lock, then takes the `imaged` and pool
 //! mutexes; `commit` takes the WAL mutex alone (inside `append`), then frame
 //! locks one at a time, then the pool mutex.
+//!
+//! An mtr holds the pool's checkpoint gate shared from creation until it
+//! commits or drops, so a checkpoint (which takes the gate exclusively)
+//! waits for every mtr in progress. The gate is not reentrant against a
+//! waiting checkpoint: a thread never opens an mtr while it holds one, nor
+//! checkpoints while it holds one.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::{PoisonError, RwLockWriteGuard};
+use std::sync::{PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_FREE_HEAD, HDR_PAGE_COUNT, HDR_ROOT, read_u64};
@@ -71,6 +77,10 @@ pub struct Mtr<'a> {
     pool: &'a BufferPool,
     state: RefCell<State>,
     committed: Cell<bool>,
+    /// The pool's checkpoint gate, held shared for the mtr's life: a
+    /// checkpoint (which takes it exclusively) never sees an mtr in
+    /// progress.
+    _gate: RwLockReadGuard<'a, ()>,
 }
 
 impl<'a> Mtr<'a> {
@@ -79,7 +89,13 @@ impl<'a> Mtr<'a> {
             pool,
             state: RefCell::new(State::default()),
             committed: Cell::new(false),
+            _gate: pool.gate.read().unwrap_or_else(PoisonError::into_inner),
         }
+    }
+
+    /// The pool this mtr changes.
+    pub(crate) fn pool(&self) -> &'a BufferPool {
+        self.pool
     }
 
     /// Pins page `id` and returns an exclusive, logged guard on its bytes.
@@ -208,9 +224,9 @@ impl<'a> Mtr<'a> {
         Ok(())
     }
 
-    /// Sets the group's transaction record (`Begin`, `Undo`, `Clr`, `Commit`
-    /// or `Abort`), appended before the page records. At most one per mtr: a
-    /// second call replaces the first.
+    /// Sets the group's transaction record (a `Commit`), appended before
+    /// the page records. At most one per mtr: a second call replaces the
+    /// first.
     pub fn set_txn_record(&self, rec: Record) {
         self.state.borrow_mut().txn = Some(rec);
     }
@@ -459,12 +475,15 @@ mod tests {
     fn bootstrap_writes_header_through_log() {
         let d = SimDisk::new(1);
         let pool = sim_pool(&d, 32);
-        assert_eq!(pool.page_count(), 1);
+        // The header and the transaction-system page.
+        assert_eq!(pool.page_count(), 2);
         assert_eq!(pool.root_pointer(), 0);
         let h = page(&pool, PageId::HEADER);
         assert_eq!(&h[0..8], b"RUSTQL\0\x01");
-        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 3);
         assert_eq!(u64::from_le_bytes(h[36..44].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(h[44..52].try_into().unwrap()), 1);
+        assert_eq!(pool.trx_sys(), PageId(1));
         // The bootstrap mtr stamped the header; the open's checkpoint then
         // emptied the log past it.
         assert!(page_lsn(&h) > 0);
@@ -596,18 +615,18 @@ mod tests {
         let id = alloc(&pool, 1, 3)[0];
         let start = pool.wal().end_lsn();
         let mtr = pool.mtr();
-        mtr.set_txn_record(Record::Begin { txn: 9 });
+        mtr.set_txn_record(Record::Commit { txn: 8 });
         mtr.fetch_write(id).unwrap()[0] = 0xEE;
         mtr.commit().unwrap();
         let mtr = pool.mtr();
-        mtr.set_txn_record(Record::Commit { txn: 9, prev: 0 });
+        mtr.set_txn_record(Record::Commit { txn: 9 });
         let end = mtr.commit().unwrap();
         let recs: Vec<Record> = log_from(&pool, start).into_iter().map(|(_, r)| r).collect();
         assert_eq!(recs.len(), 5);
-        assert_eq!(recs[0], Record::Begin { txn: 9 });
+        assert_eq!(recs[0], Record::Commit { txn: 8 });
         assert!(matches!(&recs[1], Record::PageDiff { page, .. } if *page == id));
         assert_eq!(recs[2], Record::MtrEnd);
-        assert_eq!(recs[3], Record::Commit { txn: 9, prev: 0 });
+        assert_eq!(recs[3], Record::Commit { txn: 9 });
         assert_eq!(recs[4], Record::MtrEnd);
         assert_eq!(log_from(&pool, end)[0], (end, Record::MtrEnd));
     }

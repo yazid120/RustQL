@@ -29,7 +29,7 @@ fn new_tree(file: &TempFile) -> BTree {
         ..StorageOptions::default()
     };
     let pool = BufferPool::open(&file.0, opts).expect("open pool");
-    BTree::create(pool).expect("create tree")
+    BTree::create(pool, None).expect("create tree")
 }
 
 /// xorshift64* pseudo-random stream.
@@ -62,7 +62,7 @@ fn main() {
     let mut tree = new_tree(&file);
     let t = Instant::now();
     for i in 0..N {
-        tree.insert(&i.to_be_bytes(), &value).expect("insert");
+        tree.insert(None, &i.to_be_bytes(), &value).expect("insert");
     }
     report("insert_sequential_100k", t);
     drop(tree);
@@ -75,7 +75,7 @@ fn main() {
     let mut rng = Rng(seed);
     let t = Instant::now();
     for _ in 0..N {
-        tree.insert(&rng.next().to_be_bytes(), &value)
+        tree.insert(None, &rng.next().to_be_bytes(), &value)
             .expect("insert");
     }
     report("insert_random_100k", t);

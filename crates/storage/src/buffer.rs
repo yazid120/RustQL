@@ -4,10 +4,10 @@
 //! Every page change goes through a mini-transaction (`mtr()`, see
 //! `crate::mtr`): the pool itself only offers read access. The header page
 //! (page 0: magic, version, `page_count`, `free_list_head`, `root_pointer`,
-//! `next_txn_id`) is cached like any other page and changed only through
-//! mtrs. The pool mirrors `page_count` and `root_pointer` under its mutex,
-//! refreshed whenever the header's bytes change, so bounds checks never need
-//! the header's frame lock.
+//! `next_txn_id`, `trx_sys`) is cached like any other page and changed only
+//! through mtrs. The pool mirrors `page_count`, `root_pointer` and `trx_sys`
+//! under its mutex, refreshed whenever the header's bytes change, so bounds
+//! checks never need the header's frame lock.
 //!
 //! # WAL rule
 //!
@@ -20,9 +20,16 @@
 //!
 //! Locks: the `inner` mutex (page table, frame metadata, clock hand,
 //! `DiskManager`, header mirror), one `RwLock` per frame holding the page
-//! bytes, the WAL's own mutex, and the `imaged` set's and `txn` mutexes
-//! (leaves: nothing is acquired while holding them). The order is frame lock, then pool mutex,
-//! then WAL mutex; the WAL never takes a pool or frame lock.
+//! bytes, the WAL's own mutex, and the `imaged` set's and flush policy's
+//! mutexes (leaves: nothing is acquired while holding them). The order is
+//! frame lock, then pool mutex, then WAL mutex; the WAL never takes a pool
+//! or frame lock. Before all of them comes the checkpoint gate (an
+//! `RwLock<()>`): every mtr holds it shared for its life, and `checkpoint`
+//! takes it exclusively, so a checkpoint never runs with an mtr in
+//! progress. Before the gate come the tree latches (`tree_latch`, one
+//! `RwLock<()>` per tree: B+tree reads hold it shared, writes and rollback
+//! steps exclusively). The latch registry's mutex and the transaction
+//! system's (`crate::txn::TxnSys`) are leaves.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
 //!   released, and only then is the frame lock acquired. The pool never
@@ -61,18 +68,20 @@ use std::ops::Deref;
 use std::path::Path;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    Weak,
 };
 
 use crate::disk::{
     DiskManager, FORMAT_VERSION, HDR_FREE_HEAD, HDR_NEXT_TXN, HDR_PAGE_COUNT, HDR_ROOT,
-    HDR_VERSION, MAGIC, read_u32, read_u64,
+    HDR_TRX_SYS, HDR_VERSION, MAGIC, read_u32, read_u64,
 };
 use crate::error::{Error, Result};
 use crate::io::{FileIo, OsFile};
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 use crate::recovery;
-use crate::txn::{FlushPolicy, TxnManager};
+use crate::txn::{FlushPolicy, TxnSys};
+use crate::undo;
 use crate::wal::{Lsn, Record, Wal, log_path};
 
 pub(crate) type Frame = RwLock<Box<PageBuf>>;
@@ -98,6 +107,8 @@ struct Inner {
     page_count: u64,
     /// Mirror of the header page's `root_pointer`.
     root_pointer: u64,
+    /// Mirror of the header page's `trx_sys`.
+    trx_sys: PageId,
 }
 
 /// The smallest number of frames a pool is given. An mtr pins every page it
@@ -114,8 +125,15 @@ pub struct BufferPool {
     /// Pages logged in full since the last checkpoint: their next change is
     /// logged as a `PageDiff`. Cleared by a checkpoint.
     pub(crate) imaged: Mutex<HashSet<PageId>>,
-    /// The active transaction (see `crate::txn`). A leaf lock.
-    pub(crate) txn: Mutex<TxnManager>,
+    /// How a commit makes its record durable (see `crate::txn`). A leaf
+    /// lock.
+    pub(crate) flush: Mutex<FlushPolicy>,
+    /// The checkpoint gate: mtrs hold it shared, `checkpoint` exclusively.
+    pub(crate) gate: RwLock<()>,
+    /// The latch of each open tree, by meta page (a leaf lock).
+    latches: Mutex<HashMap<PageId, Weak<RwLock<()>>>>,
+    /// Active transaction ids and read views (see `crate::txn`).
+    pub(crate) txns: Mutex<TxnSys>,
     /// A commit checkpoints once the log is larger than this.
     checkpoint_bytes: u64,
 }
@@ -158,14 +176,16 @@ impl BufferPool {
     ///    one whose header was never written, passes).
     /// 2. Open the log, writing a fresh header if it is empty. A missing
     ///    log means the last shutdown was clean.
-    /// 3. Recovery (`crate::recovery`): analysis, redo of every complete mtr
-    ///    group, undo of the transactions that never ended. Redo can rebuild
-    ///    the header page from its image.
-    /// 4. Validate the header (`page_count`, `free_list_head`) against the
-    ///    file, or bootstrap it in a logged mtr if it is still all zeros (a
-    ///    brand-new database). `next_txn_id` is raised past every
-    ///    transaction id in the log.
-    /// 5. Checkpoint: everything is on disk and the log is empty.
+    /// 3. Recovery's redo (`crate::recovery`): every complete mtr group is
+    ///    replayed. Redo can rebuild the header page from its image.
+    /// 4. Validate the header (`page_count`, `free_list_head`, `trx_sys`)
+    ///    against the file, or bootstrap it in a logged mtr if it is still
+    ///    all zeros (a brand-new database). `next_txn_id` is raised past
+    ///    every transaction id in the log.
+    /// 5. Recovery's rollback: every transaction still holding a slot in
+    ///    the transaction-system page is rolled back from its undo log.
+    ///    Then the in-memory transaction system starts at `next_txn_id`.
+    /// 6. Checkpoint: everything is on disk and the log is empty.
     pub fn open_with(
         data: Box<dyn FileIo>,
         log: Box<dyn FileIo>,
@@ -181,9 +201,10 @@ impl BufferPool {
     ) -> Result<Arc<BufferPool>> {
         let wal = Arc::new(Wal::open(log)?);
         let pool = Arc::new(BufferPool::build(disk, wal, &opts));
-        pool.set_flush_policy(opts.flush);
         let max_txn = recovery::recover(&pool)?;
         pool.finish_header(max_txn)?;
+        recovery::rollback_active(&pool)?;
+        pool.init_txn_sys()?;
         pool.checkpoint()?;
         Ok(pool)
     }
@@ -198,6 +219,7 @@ impl BufferPool {
         let meta = (0..capacity).map(|_| FrameMeta::default()).collect();
         let page_count = disk.initial_page_count();
         let root_pointer = disk.initial_root_pointer();
+        let trx_sys = disk.initial_trx_sys();
         BufferPool {
             inner: Mutex::new(Inner {
                 page_table: HashMap::new(),
@@ -206,11 +228,15 @@ impl BufferPool {
                 disk,
                 page_count,
                 root_pointer,
+                trx_sys,
             }),
             frames,
             wal,
             imaged: Mutex::new(HashSet::new()),
-            txn: Mutex::new(TxnManager::default()),
+            flush: Mutex::new(opts.flush),
+            gate: RwLock::new(()),
+            latches: Mutex::new(HashMap::new()),
+            txns: Mutex::new(TxnSys::default()),
             checkpoint_bytes: opts.checkpoint_bytes,
         }
     }
@@ -218,7 +244,7 @@ impl BufferPool {
     /// Open step 4: bootstraps an all-zero header page, or validates it;
     /// then makes sure `next_txn_id` is above `max_txn`.
     fn finish_header(&self, max_txn: u64) -> Result<()> {
-        let (zero, magic, version, count, free, next) = {
+        let (zero, magic, version, count, free, next, sys) = {
             let h = self.fetch_read(PageId::HEADER)?;
             (
                 h[..PAGE_USABLE].iter().all(|&b| b == 0),
@@ -227,6 +253,7 @@ impl BufferPool {
                 read_u64(&h[..], HDR_PAGE_COUNT),
                 read_u64(&h[..], HDR_FREE_HEAD),
                 read_u64(&h[..], HDR_NEXT_TXN),
+                read_u64(&h[..], HDR_TRX_SYS),
             )
         };
         if zero {
@@ -248,6 +275,11 @@ impl BufferPool {
                 "free list head {free} out of range (page count {count})"
             )));
         }
+        if sys == 0 || sys >= count {
+            return Err(Error::Corrupt(format!(
+                "transaction-system page {sys} out of range (page count {count})"
+            )));
+        }
         let len = self.lock_inner().disk.len()?;
         if len > count * PAGE_SIZE as u64 {
             return Err(Error::Corrupt(format!(
@@ -266,7 +298,7 @@ impl BufferPool {
     /// Initialises the header page of a new database through a logged mtr
     /// (a `PageImage`, so a crash before the next checkpoint redoes it),
     /// counting `page_count` pages: the header plus any pages already in the
-    /// file.
+    /// file. The same mtr creates the transaction-system page.
     fn bootstrap(&self, next_txn: u64, page_count: u64) -> Result<()> {
         let mtr = self.mtr();
         {
@@ -279,6 +311,9 @@ impl BufferPool {
             h[HDR_ROOT..HDR_ROOT + 8].copy_from_slice(&0u64.to_le_bytes());
             h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&next_txn.max(1).to_le_bytes());
         }
+        let sys = undo::create_trx_sys(&mtr)?;
+        mtr.fetch_write(PageId::HEADER)?[HDR_TRX_SYS..HDR_TRX_SYS + 8]
+            .copy_from_slice(&sys.0.to_le_bytes());
         mtr.commit()?;
         Ok(())
     }
@@ -286,15 +321,13 @@ impl BufferPool {
     /// A sharp checkpoint: makes the log durable, writes and syncs every
     /// dirty page, then empties the log (its `base_lsn` becomes the end
     /// LSN) and clears the `imaged` set, so each page's next change is
-    /// logged in full. Refused while a transaction is active: the log must
-    /// keep every record its rollback may read. The caller must hold no
+    /// logged in full. It takes the checkpoint gate exclusively, so it
+    /// waits for every mtr in progress and none starts until it is done.
+    /// Open transactions don't matter: their undo is in pages, which the
+    /// checkpoint writes like any other. The calling thread must hold no
     /// page guard or open mtr.
     pub fn checkpoint(&self) -> Result<()> {
-        if self.in_txn() {
-            return Err(Error::Transaction(
-                "cannot checkpoint while a transaction is active".to_string(),
-            ));
-        }
+        let _gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
         self.wal.flush_to(self.wal.end_lsn())?;
         self.flush_all()?;
         if self.lock_inner().meta.iter().any(|m| m.dirty) {
@@ -310,13 +343,26 @@ impl BufferPool {
         Ok(())
     }
 
-    /// Checkpoints if the log has grown past `checkpoint_bytes` and no
-    /// transaction is active. Run after each commit.
+    /// Checkpoints if the log has grown past `checkpoint_bytes`. Run after
+    /// each commit.
     pub(crate) fn maybe_checkpoint(&self) -> Result<()> {
-        if !self.in_txn() && self.wal.size() > self.checkpoint_bytes {
+        if self.wal.size() > self.checkpoint_bytes {
             self.checkpoint()?;
         }
         Ok(())
+    }
+
+    /// The latch of the tree with meta page `meta`: one per tree, shared
+    /// by every handle on it while any is alive (see `crate::btree`).
+    pub fn tree_latch(&self, meta: PageId) -> Arc<RwLock<()>> {
+        let mut map = self.latches.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(latch) = map.get(&meta).and_then(Weak::upgrade) {
+            return latch;
+        }
+        map.retain(|_, w| w.strong_count() > 0);
+        let latch = Arc::new(RwLock::new(()));
+        map.insert(meta, Arc::downgrade(&latch));
+        latch
     }
 
     /// The log this pool writes to.
@@ -403,15 +449,13 @@ impl BufferPool {
         self.lock_inner().disk.sync()
     }
 
-    /// Closes the pool cleanly: rolls back an open transaction, then
-    /// checkpoints, reporting any error (dropping the pool only flushes
-    /// pages, and can only ignore failures). After a successful close the
-    /// log is empty, so the next open has nothing to recover. Other handles
-    /// to the pool must not be in use.
+    /// Closes the pool cleanly: checkpoints, reporting any error (dropping
+    /// the pool only flushes pages, and can only ignore failures). After a
+    /// successful close the log is empty, so the next open has nothing to
+    /// redo. Every transaction should be committed or rolled back first:
+    /// one still open keeps its slot, and the next open rolls it back.
+    /// Other handles to the pool must not be in use.
     pub fn close(self: Arc<Self>) -> Result<()> {
-        if self.in_txn() {
-            self.rollback()?;
-        }
         // On success, `Drop` then finds nothing dirty.
         self.checkpoint()
     }
@@ -424,6 +468,11 @@ impl BufferPool {
     /// The opaque root pointer stored in the file header (0 if never set).
     pub fn root_pointer(&self) -> u64 {
         self.lock_inner().root_pointer
+    }
+
+    /// The transaction-system page (see `crate::undo`).
+    pub(crate) fn trx_sys(&self) -> PageId {
+        self.lock_inner().trx_sys
     }
 
     /// Sets the header's root pointer in a one-step mtr.
@@ -547,6 +596,7 @@ impl BufferPool {
         let mut inner = self.lock_inner();
         inner.page_count = read_u64(buf, HDR_PAGE_COUNT);
         inner.root_pointer = read_u64(buf, HDR_ROOT);
+        inner.trx_sys = PageId(read_u64(buf, HDR_TRX_SYS));
     }
 
     /// Pins on page `id`, or 0 if it is not cached.
@@ -848,8 +898,9 @@ mod tests {
         }
         assert!(matches!(mtr.new_page(), Err(Error::PoolExhausted)));
         drop(mtr);
-        assert_eq!(pool.page_count(), 1);
-        assert_eq!(fill_pages(&pool, 1), vec![PageId(1)]);
+        // The header and the transaction-system page.
+        assert_eq!(pool.page_count(), 2);
+        assert_eq!(fill_pages(&pool, 1), vec![PageId(2)]);
     }
 
     #[test]
@@ -889,9 +940,10 @@ mod tests {
             pool.close().unwrap();
         }
         let pool = os_pool(&p, MIN_CAPACITY);
-        assert_eq!(pool.page_count(), 4);
+        // The header, the transaction-system page and three pages.
+        assert_eq!(pool.page_count(), 5);
         assert_eq!(pool.root_pointer(), 42);
-        let g = pool.fetch_read(PageId(3)).unwrap();
+        let g = pool.fetch_read(PageId(4)).unwrap();
         assert_eq!(usable(&g), &[2u8; PAGE_USABLE][..]);
     }
 
@@ -900,8 +952,8 @@ mod tests {
         let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
         fill_pages(&pool, 2);
         assert!(matches!(
-            pool.fetch_read(PageId(3)),
-            Err(Error::PageOutOfBounds(PageId(3)))
+            pool.fetch_read(PageId(4)),
+            Err(Error::PageOutOfBounds(PageId(4)))
         ));
         assert!(pool.fetch_read(PageId::HEADER).is_ok());
     }

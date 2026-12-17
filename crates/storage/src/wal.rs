@@ -22,14 +22,6 @@ const HEADER_LEN: u64 = 32;
 const FRAME_FIXED: usize = 17;
 const IMAGE_LEN: usize = PAGE_SIZE - 8;
 
-/// Logical undo information for a key-value change.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UndoOp {
-    Put { key: Vec<u8>, old: Option<Vec<u8>> },
-    Del { key: Vec<u8>, old: Vec<u8> },
-    CreateTree,
-}
-
 /// One log record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
@@ -42,59 +34,20 @@ pub enum Record {
         bytes: Box<[u8; IMAGE_LEN]>,
     },
     MtrEnd,
-    Begin {
-        txn: u64,
-    },
-    Undo {
-        txn: u64,
-        prev: Lsn,
-        tree: PageId,
-        op: UndoOp,
-    },
-    Clr {
-        txn: u64,
-        prev: Lsn,
-        undo_next: Lsn,
-    },
+    /// The transaction record of a commit's mtr (see `crate::txn`): the
+    /// log is redo-only, and this is the only transaction record.
     Commit {
         txn: u64,
-        prev: Lsn,
-    },
-    Abort {
-        txn: u64,
-        prev: Lsn,
     },
 }
 
-fn put_u64(out: &mut Vec<u8>, v: u64) {
+pub(crate) fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_le_bytes());
     out.extend_from_slice(b);
-}
-
-fn encode_op(out: &mut Vec<u8>, op: &UndoOp) {
-    match op {
-        UndoOp::Put { key, old } => {
-            out.push(0);
-            put_bytes(out, key);
-            match old {
-                Some(v) => {
-                    out.push(1);
-                    put_bytes(out, v);
-                }
-                None => out.push(0),
-            }
-        }
-        UndoOp::Del { key, old } => {
-            out.push(1);
-            put_bytes(out, key);
-            put_bytes(out, old);
-        }
-        UndoOp::CreateTree => out.push(2),
-    }
 }
 
 /// Encodes a record's kind byte and body.
@@ -116,41 +69,9 @@ fn encode_body(rec: &Record) -> (u8, Vec<u8>) {
             2
         }
         Record::MtrEnd => 3,
-        Record::Begin { txn } => {
+        Record::Commit { txn } => {
             put_u64(&mut b, *txn);
-            4
-        }
-        Record::Undo {
-            txn,
-            prev,
-            tree,
-            op,
-        } => {
-            put_u64(&mut b, *txn);
-            put_u64(&mut b, *prev);
-            put_u64(&mut b, tree.0);
-            encode_op(&mut b, op);
-            5
-        }
-        Record::Clr {
-            txn,
-            prev,
-            undo_next,
-        } => {
-            put_u64(&mut b, *txn);
-            put_u64(&mut b, *prev);
-            put_u64(&mut b, *undo_next);
-            6
-        }
-        Record::Commit { txn, prev } => {
-            put_u64(&mut b, *txn);
-            put_u64(&mut b, *prev);
             7
-        }
-        Record::Abort { txn, prev } => {
-            put_u64(&mut b, *txn);
-            put_u64(&mut b, *prev);
-            8
         }
     };
     (kind, b)
@@ -191,54 +112,41 @@ fn parse_frame(data: &[u8], lsn: Lsn) -> Option<(Record, usize)> {
 
 /// Bounds-checked reader over a record body; every getter yields `None` on
 /// truncation so a malformed body ends the scan instead of panicking.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn new(buf: &'a [u8]) -> Reader<'a> {
+        Reader { buf, pos: 0 }
+    }
+    /// True once every byte has been read.
+    pub(crate) fn done(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         let s = self.buf.get(self.pos..end)?;
         self.pos = end;
         Some(s)
     }
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Option<u16> {
+    pub(crate) fn u16(&mut self) -> Option<u16> {
         Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
     }
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
-    fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
-    fn bytes(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn bytes(&mut self) -> Option<Vec<u8>> {
         let n = self.u32()? as usize;
         Some(self.take(n)?.to_vec())
     }
-}
-
-fn decode_op(r: &mut Reader) -> Option<UndoOp> {
-    Some(match r.u8()? {
-        0 => {
-            let key = r.bytes()?;
-            let old = match r.u8()? {
-                0 => None,
-                1 => Some(r.bytes()?),
-                _ => return None,
-            };
-            UndoOp::Put { key, old }
-        }
-        1 => UndoOp::Del {
-            key: r.bytes()?,
-            old: r.bytes()?,
-        },
-        2 => UndoOp::CreateTree,
-        _ => return None,
-    })
 }
 
 fn decode_body(kind: u8, body: &[u8]) -> Option<Record> {
@@ -265,26 +173,8 @@ fn decode_body(kind: u8, body: &[u8]) -> Option<Record> {
             Record::PageImage { page, bytes }
         }
         3 => Record::MtrEnd,
-        4 => Record::Begin { txn: r.u64()? },
-        5 => Record::Undo {
-            txn: r.u64()?,
-            prev: r.u64()?,
-            tree: PageId(r.u64()?),
-            op: decode_op(&mut r)?,
-        },
-        6 => Record::Clr {
-            txn: r.u64()?,
-            prev: r.u64()?,
-            undo_next: r.u64()?,
-        },
-        7 => Record::Commit {
-            txn: r.u64()?,
-            prev: r.u64()?,
-        },
-        8 => Record::Abort {
-            txn: r.u64()?,
-            prev: r.u64()?,
-        },
+        // Kinds 4, 5, 6 and 8 were M4's Begin, Undo, Clr and Abort.
+        7 => Record::Commit { txn: r.u64()? },
         _ => return None,
     };
     (r.pos == body.len()).then_some(rec)
@@ -596,7 +486,7 @@ mod tests {
 
     fn samples() -> Vec<Record> {
         vec![
-            Record::Begin { txn: 7 },
+            Record::Commit { txn: 7 },
             Record::PageDiff {
                 page: PageId(3),
                 ranges: vec![(0, vec![1, 2, 3]), (500, vec![9; 40]), (9, vec![])],
@@ -605,47 +495,14 @@ mod tests {
                 page: PageId(4),
                 bytes: Box::new([0xAB; PAGE_SIZE - 8]),
             },
+            Record::PageDiff {
+                page: PageId(1),
+                ranges: vec![(16, vec![7; 100])],
+            },
             Record::MtrEnd,
-            Record::Undo {
-                txn: 7,
-                prev: 12,
-                tree: PageId(1),
-                op: UndoOp::Put {
-                    key: b"k".to_vec(),
-                    old: Some(b"v".to_vec()),
-                },
-            },
-            Record::Undo {
-                txn: 7,
-                prev: 13,
-                tree: PageId(1),
-                op: UndoOp::Put {
-                    key: b"k".to_vec(),
-                    old: None,
-                },
-            },
-            Record::Undo {
-                txn: 7,
-                prev: 14,
-                tree: PageId(2),
-                op: UndoOp::Del {
-                    key: b"a".to_vec(),
-                    old: b"b".to_vec(),
-                },
-            },
-            Record::Undo {
-                txn: 7,
-                prev: 15,
-                tree: PageId(2),
-                op: UndoOp::CreateTree,
-            },
-            Record::Clr {
-                txn: 7,
-                prev: 16,
-                undo_next: 5,
-            },
-            Record::Commit { txn: 7, prev: 17 },
-            Record::Abort { txn: 8, prev: 0 },
+            Record::Commit { txn: 7 },
+            Record::MtrEnd,
+            Record::Commit { txn: u64::MAX },
         ]
     }
 
@@ -674,7 +531,7 @@ mod tests {
         let wal = new_wal(&disk);
         assert_eq!(wal.end_lsn(), 0);
         let l = wal
-            .append(&[Record::MtrEnd, Record::Begin { txn: 1 }])
+            .append(&[Record::MtrEnd, Record::Commit { txn: 1 }])
             .unwrap();
         assert_eq!(l[0], 0);
         assert_eq!(l[1], 17); // 4 + 4 + 8 + 1 + empty body
@@ -689,7 +546,7 @@ mod tests {
         let disk = SimDisk::new(1);
         let wal = new_wal(&disk);
         let l = wal
-            .append(&[Record::Begin { txn: 1 }, Record::Commit { txn: 1, prev: 0 }])
+            .append(&[Record::Commit { txn: 1 }, Record::Commit { txn: 2 }])
             .unwrap();
         wal.flush_to(wal.end_lsn()).unwrap();
         let full = wal.end_lsn();
@@ -707,9 +564,9 @@ mod tests {
         let wal = new_wal(&disk);
         let l = wal
             .append(&[
-                Record::Begin { txn: 1 },
-                Record::Begin { txn: 2 },
-                Record::Begin { txn: 3 },
+                Record::Commit { txn: 1 },
+                Record::Commit { txn: 2 },
+                Record::Commit { txn: 3 },
             ])
             .unwrap();
         wal.flush_to(wal.end_lsn()).unwrap();
@@ -764,7 +621,7 @@ mod tests {
         for seed in 0..20 {
             let disk = SimDisk::new(seed);
             let wal = new_wal(&disk);
-            let a = Record::Begin { txn: 1 };
+            let a = Record::Commit { txn: 1 };
             let b = Record::PageDiff {
                 page: PageId(1),
                 ranges: vec![(0, vec![0xEE; 300])],
@@ -786,8 +643,8 @@ mod tests {
     fn truncate_inside_unflushed_buffer() {
         let disk = SimDisk::new(3);
         let wal = new_wal(&disk);
-        let a = Record::Begin { txn: 1 };
-        let b = Record::Begin { txn: 2 };
+        let a = Record::Commit { txn: 1 };
+        let b = Record::Commit { txn: 2 };
         let c = Record::MtrEnd;
         let l = wal.append(&[a.clone(), b]).unwrap();
         wal.truncate_to(l[1]).unwrap();
@@ -807,7 +664,7 @@ mod tests {
             let recs = samples();
             wal.append(&recs).unwrap();
             wal.flush_to(wal.end_lsn()).unwrap();
-            wal.append(&[Record::Begin { txn: 99 }]).unwrap(); // unflushed
+            wal.append(&[Record::Commit { txn: 99 }]).unwrap(); // unflushed
             disk.crash();
             let wal = new_wal(&disk);
             let got: Vec<Record> = wal.scan().unwrap().into_iter().map(|x| x.1).collect();

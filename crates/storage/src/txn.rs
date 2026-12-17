@@ -1,78 +1,131 @@
-//! Transactions: logical undo through the log, savepoints, and the queue of
-//! trees to drop at commit.
+//! Transactions: the explicit `Txn` handle, undo through undo-log pages
+//! (`crate::undo`), savepoints, and the queue of trees to drop at commit.
 //!
-//! # The ambient transaction
+//! # The handle
 //!
-//! There is a single writer, so the pool holds at most one active
-//! transaction (`TxnManager`). The B+tree asks the pool for it
-//! (`undo_txn`): while one is active every `insert`, every `delete` that
-//! removed a key, and `create` put an `Undo` record in their own mtr, so
-//! the change and its undo information are atomic in the log. Without a
-//! transaction the tree logs redo only (bootstrapping, storage tests).
+//! `BufferPool::begin` returns a `Txn` and does no I/O. A transaction that
+//! never writes stays in memory, as in InnoDB: it has no id, no slot in the
+//! transaction-system page and no undo log, and its commit or rollback
+//! writes nothing.
 //!
-//! # The `prev` chain
+//! # Writes
 //!
-//! `begin` bumps the header's `next_txn_id` in an mtr whose transaction
-//! record is `Begin { txn }`; the transaction's `last_lsn` starts at that
-//! record's LSN. Every later record of the transaction (`Undo`, `Clr`,
-//! `Commit`, `Abort`) carries `prev` = the `last_lsn` before it, and
-//! `last_lsn` then becomes its own LSN (the group's first record, not its
-//! `MtrEnd`).
+//! B+tree writes take the transaction explicitly (`Option<&Txn>`; `None`
+//! is redo-only). With a transaction, the write's own mtr also calls
+//! `log_undo`, so the change and its undo record are atomic in the redo
+//! log:
 //!
-//! # The rollback walk (`undo_chain`)
+//! - at the transaction's first write, it takes its id from the pool's
+//!   in-memory counter (`TxnSys::next`, started from the header's
+//!   `next_txn_id` at open) and the mtr stores the next one in the
+//!   header; it then appends the record (which creates the log's first
+//!   page) and claims a free slot naming the log;
+//! - every later write appends the record and stores the log's new end in
+//!   the slot. The slot always names the log's last record: that is where
+//!   recovery's rollback starts.
 //!
-//! Starting at a transaction's last LSN, `cur`, and while `cur > stop`:
+//! `log_undo` works on a copy of the transaction's state; `logged` stores
+//! it back once the mtr has committed. A failed mtr restores its pages, so
+//! the copy is simply dropped and the handle stays as it was.
 //!
-//! - `Undo { prev, tree, op }`: apply the inverse of `op` as an ordinary
-//!   B+tree operation that logs no `Undo` (undo logging is suppressed for
-//!   it) but carries `Clr { prev: last, undo_next: prev }` as its
-//!   transaction record, so the undo step and its CLR are one mtr. Then
-//!   `cur = prev`. The inverses: `Put { old: None }` deletes the key,
-//!   `Put { old: Some(v) }` and `Del { old: v }` put `v` back, and
-//!   `CreateTree` queues the tree to be destroyed and logs its CLR in a
-//!   page-less group (no undo step frees a tree's pages itself).
-//! - `Clr { undo_next }`: already compensated; `cur = undo_next`.
-//! - `Begin`: the start of the transaction; the walk ends.
-//! - anything else, or a record of another transaction: `Corrupt`.
+//! # Commit
 //!
-//! So the walk ends at the first of: `cur <= stop`, or reaching `Begin`.
-//! A full rollback (and recovery undoing a loser, given its last LSN) uses
-//! `stop = 0` and ends at `Begin`; `rollback_to(sp)` uses `stop = sp.0`.
-//! Because the first `Undo`'s `prev` is the `Begin` LSN, a savepoint taken
-//! right after `begin` equals that LSN and stops the walk there as well.
-//! Every step advances `last_lsn`, so a walk that fails partway can simply
-//! be run again: the CLRs written so far make it skip the work already
-//! undone.
+//! One mtr frees the slot and appends the log to the tail of the history
+//! list, carrying `Record::Commit { txn }`. Making the log durable through
+//! it (per the `FlushPolicy`) is the commit's durability point. The trees
+//! queued for dropping are then destroyed, and the pool checkpoints if its
+//! log has grown too large.
 //!
-//! # Dropping trees
+//! # Rollback
 //!
-//! `drop_tree_at_commit` queues a tree, tagged with the transaction's
-//! `last_lsn`; `commit` destroys the queue once `Commit` is durable. A full
-//! rollback discards the queue (the drops never happened), and
-//! `rollback_to(sp)` discards the entries tagged after `sp`. A tree whose
-//! `CreateTree` is undone is destroyed after the `Abort` (full rollback) or
-//! the last `Clr` (partial rollback) is flushed. A crash in between leaks
-//! the pages; they are unreachable, not corrupt.
+//! `undo_to` walks the log backwards, one mtr per record. Each mtr pops the
+//! last record (`undo::pop`, which frees a page the pop empties), applies
+//! the record's inverse to its tree, logging no undo, and stores the
+//! shorter log in the slot. The inverses:
+//!
+//! - `Put { old: None }` and `Version { old: None }` delete the key;
+//! - `Put { old: Some(v) }`, `Version { old: Some(v) }` and `Del { old: v }`
+//!   put `v` back;
+//! - `CreateTree` queues the tree to be destroyed after the rollback (no
+//!   undo step frees a tree's pages itself);
+//! - `LeftEntry` (bookkeeping for purge) does nothing.
+//!
+//! A rollback interrupted at any point (an I/O error, a crash) leaves a
+//! shorter but consistent log in the slot, so it can simply be run again:
+//! this replaces M4's compensation log records. A full rollback ends with
+//! one mtr that frees the slot and the log's first page (the only page an
+//! emptied log keeps), then flushes the log, then destroys the trees whose
+//! creation it undid. A crash before they are destroyed leaks their pages;
+//! they are unreachable, not corrupt.
+//!
+//! # Savepoints and the drop queue
+//!
+//! A `Savepoint` is the transaction's undo record count when it was taken;
+//! `rollback_to(sp)` pops records until the count is back to it.
+//! `drop_tree_at_commit` queues a tree, tagged with the record count; a
+//! full rollback discards the queue (the drops never happened), and
+//! `rollback_to(sp)` discards the entries tagged after `sp`.
+//!
+//! # Recovery
+//!
+//! After redo, every slot still taken belongs to a transaction that never
+//! ended: `crate::recovery` rolls each one back with `undo_to` and
+//! `finish_rollback`, as a full rollback would.
+//!
+//! # The transaction system
+//!
+//! The pool keeps, under one mutex (`TxnSys`, a leaf lock), the ids of the
+//! active writing transactions, the next id to be assigned, and a `Weak`
+//! to every read view it made (for purge). The invariant, relative to view
+//! creation: **an id is in `active` from the moment it is allocated**, so
+//! any view whose `high` exceeds it lists it as active until it commits or
+//! rolls back. `log_undo` allocates the id (bumping `next`) and inserts it
+//! into `active` in one hold of the mutex, then arms an `ActiveId` guard.
+//! The id leaves `active` once the commit mtr has committed or a full
+//! rollback has finished. If the first write fails at any later point, the
+//! guard takes the id back out of `active`; the id stays burned (`next`
+//! never goes back, though the failed mtr restores the header's copy), so
+//! no later transaction gets it while views that count it as committed
+//! exist. After a reopen the header's value may reuse a burned id: no
+//! version carries it and no view survives a restart. A rollback that
+//! fails leaves its id active: its versions stay in the trees until the
+//! next open rolls them back.
+//!
+//! A committing id leaves `active` before the commit is made durable
+//! (`make_durable`, the log fsync under `FlushPolicy::Sync`), so a view
+//! made in between counts the transaction as committed and reads its
+//! versions although a crash could still lose it: visible before durable,
+//! as in InnoDB. A transaction that acted on what it read commits later in
+//! the log, so a crash that loses the first loses it too; only a client
+//! outside the database can see the difference.
 //!
 //! # Locking
 //!
-//! The `TxnManager` mutex is a leaf: nothing else is locked while it is
-//! held, and it is never held across a B+tree or log call.
+//! A `Txn`'s state mutex is a leaf: nothing else is locked while it is
+//! held, and it is never held across an mtr, B+tree or log call. The id
+//! lives in an `Arc<AtomicU64>` (0 until the first write) so that a
+//! `Snapshot` can share it. Each rollback step takes the exclusive latch
+//! of the record's tree before its mtr (latch, then checkpoint gate), so
+//! no reader is walking a version chain through the record it removes.
 
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::btree::BTree;
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_NEXT_TXN, read_u64};
 use crate::error::{Error, Result};
 use crate::mtr::Mtr;
+use crate::mvcc::{ReadView, Snapshot};
 use crate::page::PageId;
-use crate::wal::{Lsn, Record, UndoOp};
+use crate::undo::{self, RollPtr, UndoLog, UndoOp, UndoRec};
+use crate::wal::{Lsn, Record};
 
-/// A point inside the active transaction to roll back to: its last LSN when
-/// the savepoint was taken.
+/// A point inside a transaction to roll back to: its undo record count
+/// when the savepoint was taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Savepoint(pub(crate) Lsn);
+pub struct Savepoint(pub(crate) u64);
 
 /// How `commit` makes its `Commit` record last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,272 +138,194 @@ pub enum FlushPolicy {
     NoSync,
 }
 
-struct Active {
-    id: u64,
-    last_lsn: Lsn,
-    /// Trees to destroy at commit, each tagged with `last_lsn` when queued.
-    drops: Vec<(Lsn, PageId)>,
-}
-
-/// The single active transaction, if any, and the flush policy.
 #[derive(Default)]
-pub(crate) struct TxnManager {
-    active: Option<Active>,
-    policy: FlushPolicy,
+struct State {
+    /// The transaction-table slot, from the first write on.
+    slot: Option<usize>,
+    /// The undo log, from the first write on.
+    log: Option<UndoLog>,
+    /// Trees to destroy at commit, each tagged with the undo record count
+    /// when queued.
+    drops: Vec<(u64, PageId)>,
+    /// Committed, rolled back or abandoned: `Drop` does nothing.
+    done: bool,
 }
 
-fn no_txn() -> Error {
-    Error::Transaction("no transaction is active".to_string())
+/// A transaction (see the module docs). `Send`; finish it with `commit` or
+/// `rollback`. Dropping an unfinished `Txn` rolls it back as well as it
+/// can, ignoring errors.
+pub struct Txn {
+    pool: Arc<BufferPool>,
+    /// The transaction id, 0 until the first write.
+    id: Arc<AtomicU64>,
+    state: Mutex<State>,
 }
 
-pub(crate) fn txn_of(rec: &Record) -> Option<u64> {
-    match rec {
-        Record::Begin { txn }
-        | Record::Undo { txn, .. }
-        | Record::Clr { txn, .. }
-        | Record::Commit { txn, .. }
-        | Record::Abort { txn, .. } => Some(*txn),
-        _ => None,
+/// The pool's in-memory transaction system (see the module docs). Behind
+/// `BufferPool::txns`, a leaf mutex.
+#[derive(Default)]
+pub(crate) struct TxnSys {
+    /// Ids of the transactions that have written and not yet ended.
+    active: BTreeSet<u64>,
+    /// The next id to be assigned: above every id handed out, burned ones
+    /// included. Never decreases.
+    next: u64,
+    /// Every read view made, for purge; dead ones are pruned as views are
+    /// made.
+    views: Vec<Weak<ReadView>>,
+}
+
+/// What a write's mtr did to its transaction, stored by `Txn::logged` once
+/// that mtr has committed.
+pub(crate) struct UndoStep {
+    id: u64,
+    slot: usize,
+    log: UndoLog,
+    /// Set when this step allocated the id: dropped without `logged` (the
+    /// mtr failed), it takes the id back out of the active set.
+    fresh: Option<ActiveId>,
+}
+
+/// A freshly allocated id in the active set, taken back out on drop
+/// unless `keep` was called (the first write committed).
+struct ActiveId {
+    pool: Option<Arc<BufferPool>>,
+    id: u64,
+}
+
+impl ActiveId {
+    fn keep(mut self) {
+        self.pool = None;
+    }
+}
+
+impl Drop for ActiveId {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.txns().active.remove(&self.id);
+        }
+    }
+}
+
+/// The test hook's type.
+#[cfg(test)]
+pub(crate) type FirstWriteHook = std::cell::RefCell<Option<Box<dyn Fn(u64)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: called with the new id at points of a first write
+    /// between the id's allocation and the end of `log_undo`.
+    pub(crate) static FIRST_WRITE_HOOK: FirstWriteHook =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn first_write_hook(id: u64) {
+    FIRST_WRITE_HOOK.with(|h| {
+        if let Some(f) = &*h.borrow() {
+            f(id);
+        }
+    });
+}
+
+impl UndoStep {
+    /// The transaction id the record was written under.
+    pub(crate) fn txn_id(&self) -> u64 {
+        self.id
+    }
+
+    /// Where the record just appended is.
+    pub(crate) fn roll_ptr(&self) -> RollPtr {
+        self.log.last
     }
 }
 
 impl BufferPool {
-    fn txn_state(&self) -> MutexGuard<'_, TxnManager> {
-        self.txn.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Sets how `commit` makes its record durable (default `Sync`).
     pub fn set_flush_policy(&self, policy: FlushPolicy) {
-        self.txn_state().policy = policy;
+        *self.flush.lock().unwrap_or_else(PoisonError::into_inner) = policy;
     }
 
-    /// Whether a transaction is active.
-    pub fn in_txn(&self) -> bool {
-        self.txn_state().active.is_some()
-    }
-
-    /// Starts a transaction. Fails if one is already active.
-    pub fn begin(&self) -> Result<()> {
-        if self.in_txn() {
-            return Err(Error::Transaction(
-                "a transaction is already active".to_string(),
-            ));
+    /// Starts a transaction. Does no I/O: the transaction gets its id, slot
+    /// and undo log at its first write.
+    pub fn begin(self: &Arc<Self>) -> Txn {
+        Txn {
+            pool: Arc::clone(self),
+            id: Arc::new(AtomicU64::new(0)),
+            state: Mutex::new(State::default()),
         }
-        let mtr = self.mtr();
-        let id = {
-            let mut h = mtr.fetch_write(PageId::HEADER)?;
-            let id = read_u64(&h[..], HDR_NEXT_TXN);
-            h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&(id + 1).to_le_bytes());
-            id
-        };
-        mtr.set_txn_record(Record::Begin { txn: id });
-        let (lsn, _) = mtr.commit_lsns()?;
-        self.txn_state().active = Some(Active {
-            id,
-            last_lsn: lsn.expect("the Begin record was set"),
-            drops: Vec::new(),
-        });
+    }
+
+    pub(crate) fn txns(&self) -> MutexGuard<'_, TxnSys> {
+        self.txns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the next id to be assigned from the header, once recovery is
+    /// done (open step 5).
+    pub(crate) fn init_txn_sys(&self) -> Result<()> {
+        let next = read_u64(&self.fetch_read(PageId::HEADER)?[..], HDR_NEXT_TXN);
+        let mut sys = self.txns();
+        sys.next = sys.next.max(next);
         Ok(())
     }
 
-    /// The active transaction's current position. Without a transaction it
-    /// is `Savepoint(0)`, which `rollback_to` refuses anyway.
-    pub fn savepoint(&self) -> Savepoint {
-        Savepoint(self.txn_state().active.as_ref().map_or(0, |a| a.last_lsn))
-    }
-
-    /// Queues the tree with meta page `meta` to be destroyed once the active
-    /// transaction commits. Its pages stay intact (and readable) until then;
-    /// a rollback past this call cancels it. Call it after the undoable
-    /// change that unlinks the tree (e.g. the catalog delete), so a
-    /// savepoint taken before that change cancels the drop too. Without an
-    /// active transaction the request is ignored.
-    pub fn drop_tree_at_commit(&self, meta: PageId) {
-        let mut st = self.txn_state();
-        debug_assert!(
-            st.active.is_some(),
-            "drop_tree_at_commit outside a transaction"
-        );
-        if let Some(a) = st.active.as_mut()
-            && !a.drops.iter().any(|&(_, m)| m == meta)
-        {
-            let tag = a.last_lsn;
-            a.drops.push((tag, meta));
-        }
-    }
-
-    /// Commits: logs `Commit` and makes it durable (per the flush policy),
-    /// ends the transaction, then destroys the trees queued for dropping.
-    /// The transaction is over once `Commit` is durable, so a failure while
-    /// destroying trees leaks their pages but still reports the error.
-    /// Finally, with no transaction active any more, it checkpoints if the
-    /// log has grown past `StorageOptions::checkpoint_bytes`.
-    pub fn commit(self: &Arc<Self>) -> Result<()> {
-        let (id, last) = self.active_ids()?;
-        let mtr = self.mtr();
-        mtr.set_txn_record(Record::Commit {
-            txn: id,
-            prev: last,
+    /// A read view of the transactions committed now, registered with the
+    /// pool (weakly: dropping the last `Arc` unregisters it).
+    pub fn read_view(&self) -> Arc<ReadView> {
+        let mut sys = self.txns();
+        let active: Vec<u64> = sys.active.iter().copied().collect();
+        let high = sys.next;
+        let view = Arc::new(ReadView {
+            low: active.first().copied().unwrap_or(high),
+            high,
+            active,
         });
-        let (_, end) = mtr.commit_lsns()?;
-        self.make_durable(end + 1)?;
-        let drops = self
-            .txn_state()
-            .active
-            .take()
-            .map(|a| a.drops)
-            .unwrap_or_default();
-        let destroyed = self.destroy_trees(drops.into_iter().map(|(_, m)| m));
-        self.maybe_checkpoint()?;
-        destroyed
+        sys.views.retain(|w| w.strong_count() > 0);
+        sys.views.push(Arc::downgrade(&view));
+        view
     }
 
-    /// Rolls the active transaction back entirely: undoes every change,
-    /// logs `Abort` and flushes it, ends the transaction (cancelling its
-    /// queued drops), then destroys the trees it created.
-    pub fn rollback(self: &Arc<Self>) -> Result<()> {
-        let (id, last) = self.active_ids()?;
-        let mut created = Vec::new();
-        let last = self.undo_chain(id, last, 0, &mut created)?;
-        let mtr = self.mtr();
-        mtr.set_txn_record(Record::Abort {
-            txn: id,
-            prev: last,
-        });
-        let (_, end) = mtr.commit_lsns()?;
-        self.make_durable(end + 1)?;
-        self.txn_state().active = None;
-        self.destroy_trees(created)
+    /// The read views still alive.
+    pub(crate) fn live_views(&self) -> Vec<Arc<ReadView>> {
+        self.txns().views.iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// Undoes the active transaction's changes made after `sp`, keeping the
-    /// transaction open. Drops queued after `sp` are cancelled. The log is
-    /// then flushed (per the flush policy) through the last `Clr` before the
-    /// trees created after `sp` are destroyed. A savepoint at or past the
-    /// transaction's last LSN undoes nothing.
-    pub fn rollback_to(self: &Arc<Self>, sp: Savepoint) -> Result<()> {
-        let (id, last) = self.active_ids()?;
-        if sp.0 >= last {
-            return Ok(());
+    /// Purge's horizon: whether the changes of transaction `trx`, which has
+    /// committed (its log is in the history list), are visible to every
+    /// live read view, so none needs anything older than them. A view made
+    /// after this returns true sees `trx` too: `trx` is no longer active,
+    /// and `high` only grows. An id still in `active` is never purgeable
+    /// (a commit between its commit mtr and leaving `active`; the caller
+    /// runs no writer alongside purge, so this is only a guard).
+    pub(crate) fn purgeable(&self, trx: u64) -> bool {
+        if self.txns().active.contains(&trx) {
+            return false;
         }
-        let mut created = Vec::new();
-        self.undo_chain(id, last, sp.0, &mut created)?;
-        if let Some(a) = self.txn_state().active.as_mut() {
-            a.drops.retain(|&(tag, _)| tag <= sp.0);
-        }
-        self.make_durable(self.wal().end_lsn())?;
-        self.destroy_trees(created)
+        self.live_views().iter().all(|v| v.sees(trx, 0))
     }
 
-    /// The active transaction's id and last LSN, for the B+tree's `Undo`
-    /// records. `None` without a transaction: the tree then logs no undo.
-    pub(crate) fn undo_txn(&self) -> Option<(u64, Lsn)> {
-        self.txn_state().active.as_ref().map(|a| (a.id, a.last_lsn))
+    /// The number of committed logs in the history list, awaiting purge.
+    pub fn history_len(&self) -> Result<usize> {
+        undo::history_len(self, self.trx_sys())
     }
 
-    /// Commits `mtr` with `rec` (an `Undo` or `Clr`) as its transaction
-    /// record, if any, and returns that record's LSN. If `rec` belongs to
-    /// the active transaction, its `last_lsn` becomes that LSN.
-    pub(crate) fn commit_logged(&self, mtr: Mtr<'_>, rec: Option<Record>) -> Result<Option<Lsn>> {
-        let Some(rec) = rec else {
-            mtr.commit()?;
-            return Ok(None);
-        };
-        let txn = txn_of(&rec);
-        mtr.set_txn_record(rec);
-        let (lsn, _) = mtr.commit_lsns()?;
-        let lsn = lsn.expect("a transaction record was set");
-        if let Some(a) = self.txn_state().active.as_mut()
-            && Some(a.id) == txn
-        {
-            a.last_lsn = lsn;
-        }
-        Ok(Some(lsn))
+    /// Whether the history list holds any committed log (it reads only the
+    /// list's head, unlike `history_len`, which walks the list).
+    pub fn has_history(&self) -> Result<bool> {
+        Ok(undo::history_head(self, self.trx_sys())?.is_some())
     }
 
-    /// The rollback walk (see the module docs): undoes transaction `txn`
-    /// backwards from `last` (its last LSN) while the current LSN is above
-    /// `stop`, or until its `Begin`. Trees whose creation is undone are
-    /// added to `created` (once each). Returns the transaction's new last
-    /// LSN (its last `Clr`, or `last` if nothing was undone).
-    pub(crate) fn undo_chain(
-        self: &Arc<Self>,
-        txn: u64,
-        mut last: Lsn,
-        stop: Lsn,
-        created: &mut Vec<PageId>,
-    ) -> Result<Lsn> {
-        let mut cur = last;
-        while cur > stop {
-            let rec = self.wal().read_at(cur)?;
-            if txn_of(&rec) != Some(txn) {
-                return Err(Error::Corrupt(format!(
-                    "lsn {cur} in the undo chain of transaction {txn} is not one of its records"
-                )));
-            }
-            match rec {
-                Record::Undo { prev, tree, op, .. } => {
-                    let clr = Record::Clr {
-                        txn,
-                        prev: last,
-                        undo_next: prev,
-                    };
-                    last = self.apply_inverse(tree, op, clr, created)?;
-                    cur = prev;
-                }
-                Record::Clr { undo_next, .. } => cur = undo_next,
-                Record::Begin { .. } => break,
-                _ => {
-                    return Err(Error::Corrupt(format!(
-                        "lsn {cur} in the undo chain of transaction {txn} is past its end"
-                    )));
-                }
-            }
-        }
-        Ok(last)
-    }
-
-    /// Applies the inverse of `op` on `tree` in one mtr carrying `clr`;
-    /// returns the `Clr`'s LSN.
-    fn apply_inverse(
-        self: &Arc<Self>,
-        tree: PageId,
-        op: UndoOp,
-        clr: Record,
-        created: &mut Vec<PageId>,
-    ) -> Result<Lsn> {
-        let lsn = match op {
-            UndoOp::CreateTree => {
-                if !created.contains(&tree) {
-                    created.push(tree);
-                }
-                self.commit_logged(self.mtr(), Some(clr))?
-            }
-            UndoOp::Put { key, old: None } => {
-                BTree::open(Arc::clone(self), tree)?
-                    .delete_logged(&key, Some(clr))?
-                    .1
-            }
-            UndoOp::Put {
-                key,
-                old: Some(old),
-            }
-            | UndoOp::Del { key, old } => {
-                BTree::open(Arc::clone(self), tree)?
-                    .insert_logged(&key, &old, Some(clr))?
-                    .1
-            }
-        };
-        Ok(lsn.expect("the Clr was set"))
-    }
-
-    fn active_ids(&self) -> Result<(u64, Lsn)> {
-        self.undo_txn().ok_or_else(no_txn)
+    /// Testing aid, not part of the stable API: the pages held by the undo
+    /// logs of committed transactions in the history list, which stay
+    /// allocated until purge frees them.
+    #[doc(hidden)]
+    pub fn history_pages(&self) -> Result<u64> {
+        undo::history_pages(self, self.trx_sys())
     }
 
     /// Makes the log last through `lsn` per the flush policy.
-    fn make_durable(&self, lsn: Lsn) -> Result<()> {
-        let policy = self.txn_state().policy;
+    pub(crate) fn make_durable(&self, lsn: Lsn) -> Result<()> {
+        let policy = *self.flush.lock().unwrap_or_else(PoisonError::into_inner);
         match policy {
             FlushPolicy::Sync => self.wal().flush_to(lsn),
             FlushPolicy::NoSync => self.wal().write_to(lsn),
@@ -372,26 +347,387 @@ impl BufferPool {
         }
         first
     }
+}
 
-    /// Testing aid: forgets the active transaction without ending it, as a
-    /// crash would; returns its id and last LSN.
-    #[cfg(test)]
-    pub(crate) fn abandon_txn(&self) -> Option<(u64, Lsn)> {
-        self.txn_state().active.take().map(|a| (a.id, a.last_lsn))
+impl Txn {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The transaction id: `None` until the first write.
+    pub fn id(&self) -> Option<u64> {
+        match self.id.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    /// A snapshot of `view` for this transaction: besides what `view`
+    /// sees, it sees this transaction's own writes, even if the first of
+    /// them comes after the view was made.
+    pub fn snapshot(&self, view: Arc<ReadView>) -> Snapshot {
+        Snapshot {
+            view,
+            own: Arc::clone(&self.id),
+        }
+    }
+
+    /// Notes, for purge, that secondary-index entry `entry` of tree `index`
+    /// was left in place for the row `row_key` of table `table`: appends a
+    /// `LeftEntry` undo record in its own mtr. It counts as a write (the
+    /// transaction gets its id, slot and log if it had none); rollback
+    /// ignores the record.
+    pub fn leave_entry(
+        &self,
+        index: PageId,
+        table: PageId,
+        row_key: &[u8],
+        entry: &[u8],
+    ) -> Result<()> {
+        let mtr = self.pool.mtr();
+        let op = UndoOp::LeftEntry {
+            table,
+            row_key: row_key.to_vec(),
+            entry: entry.to_vec(),
+        };
+        let step = self.log_undo(&mtr, index, op)?;
+        mtr.commit()?;
+        self.logged(step);
+        Ok(())
+    }
+
+    /// Whether the transaction has written anything.
+    pub fn has_writes(&self) -> bool {
+        self.lock().slot.is_some()
+    }
+
+    /// The transaction's current position, for `rollback_to`.
+    pub fn savepoint(&self) -> Savepoint {
+        Savepoint(self.lock().log.map_or(0, |l| l.count))
+    }
+
+    /// Queues the tree with meta page `meta` to be destroyed once the
+    /// transaction commits. Its pages stay intact (and readable) until then;
+    /// a rollback past this call cancels it. Call it after the undoable
+    /// change that unlinks the tree (e.g. the catalog delete), so a
+    /// savepoint taken before that change cancels the drop too.
+    pub fn drop_tree_at_commit(&self, meta: PageId) {
+        let mut st = self.lock();
+        if !st.drops.iter().any(|&(_, m)| m == meta) {
+            let tag = st.log.map_or(0, |l| l.count);
+            st.drops.push((tag, meta));
+        }
+    }
+
+    /// Inside `mtr`: appends the undo record for `op` on `tree` to this
+    /// transaction's log, first taking an id, a slot and a log if this is
+    /// its first write, and stores the log's new end in the slot. The
+    /// returned step is applied with `logged` once `mtr` has committed.
+    pub(crate) fn log_undo(&self, mtr: &Mtr<'_>, tree: PageId, op: UndoOp) -> Result<UndoStep> {
+        debug_assert!(
+            std::ptr::eq(mtr.pool(), &*self.pool),
+            "the mtr belongs to the transaction's pool"
+        );
+        let (slot, mut log) = {
+            let st = self.lock();
+            debug_assert!(!st.done, "write in a finished transaction");
+            (st.slot, st.log)
+        };
+        let mut id = self.id.load(Ordering::Acquire);
+        let mut fresh = None;
+        if id == 0 {
+            // Ids come from the in-memory counter, which never goes back:
+            // if this mtr fails, the header's bump is undone but the id
+            // stays burned, so no later transaction reuses it. The id joins
+            // `active` in the same mutex hold that allocates it, so no view
+            // has `high` past it without listing it (see the module docs);
+            // the guard takes it back out if anything below fails.
+            let mut h = mtr.fetch_write(PageId::HEADER)?;
+            let stored = read_u64(&h[..], HDR_NEXT_TXN);
+            id = {
+                let mut sys = self.pool.txns();
+                let id = sys.next.max(stored);
+                sys.next = id + 1;
+                sys.active.insert(id);
+                id
+            };
+            fresh = Some(ActiveId {
+                pool: Some(Arc::clone(&self.pool)),
+                id,
+            });
+            h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&(id + 1).to_le_bytes());
+            drop(h);
+            #[cfg(test)]
+            first_write_hook(id);
+        }
+        let rec = UndoRec {
+            txn: id,
+            tree,
+            prev: RollPtr::NONE,
+            op,
+        };
+        undo::append(mtr, &mut log, &rec)?;
+        let log = log.expect("append creates the log");
+        let sys = self.pool.trx_sys();
+        let slot = match slot {
+            Some(s) => {
+                undo::update_slot(mtr, sys, s, log)?;
+                s
+            }
+            None => undo::claim_slot(mtr, sys, id, log)?,
+        };
+        #[cfg(test)]
+        if fresh.is_some() {
+            first_write_hook(id);
+        }
+        Ok(UndoStep {
+            id,
+            slot,
+            log,
+            fresh,
+        })
+    }
+
+    /// Stores what `log_undo` did, now that its mtr has committed.
+    pub(crate) fn logged(&self, mut step: UndoStep) {
+        if let Some(a) = step.fresh.take() {
+            a.keep(); // the id stays active until the end
+        }
+        let mut st = self.lock();
+        st.slot = Some(step.slot);
+        st.log = Some(step.log);
+        self.id.store(step.id, Ordering::Release);
+    }
+
+    /// Commits: one mtr frees the slot and moves the undo log to the
+    /// history list, carrying `Commit`; the log is made durable through it
+    /// (per the flush policy). Then the trees queued for dropping are
+    /// destroyed: the transaction is over once `Commit` is logged, so a
+    /// failure there leaks their pages but still reports the error. Finally
+    /// it checkpoints if the log has grown past
+    /// `StorageOptions::checkpoint_bytes`. A transaction that never wrote
+    /// (and dropped nothing) commits with no I/O.
+    pub fn commit(self) -> Result<()> {
+        let (slot, log, drops) = {
+            let st = self.lock();
+            (st.slot, st.log, st.drops.clone())
+        };
+        let (Some(slot), Some(log)) = (slot, log) else {
+            self.lock().done = true;
+            if drops.is_empty() {
+                return Ok(());
+            }
+            let destroyed = self.pool.destroy_trees(drops.into_iter().map(|(_, m)| m));
+            self.pool.maybe_checkpoint()?;
+            return destroyed;
+        };
+        let id = self.id.load(Ordering::Acquire);
+        let sys = self.pool.trx_sys();
+        let mtr = self.pool.mtr();
+        undo::free_slot(&mtr, sys, slot)?;
+        undo::history_push(&mtr, sys, id, log)?;
+        mtr.set_txn_record(Record::Commit { txn: id });
+        let end = mtr.commit()?;
+        // Logged: from here on the transaction is committed or, if the log
+        // never reaches the disk, lost whole. Never roll it back.
+        self.lock().done = true;
+        self.pool.txns().active.remove(&id);
+        self.pool.make_durable(end + 1)?;
+        let destroyed = self.pool.destroy_trees(drops.into_iter().map(|(_, m)| m));
+        self.pool.maybe_checkpoint()?;
+        destroyed
+    }
+
+    /// Rolls the transaction back entirely (see the module docs) and
+    /// cancels its queued drops. On error the transaction is left partly
+    /// rolled back, its slot still taken; the next open finishes the job.
+    pub fn rollback(self) -> Result<()> {
+        let r = self.rollback_all();
+        self.lock().done = true;
+        r
+    }
+
+    fn rollback_all(&self) -> Result<()> {
+        let (slot, log) = {
+            let mut st = self.lock();
+            st.drops.clear();
+            (st.slot, st.log)
+        };
+        let (Some(slot), Some(mut log)) = (slot, log) else {
+            return Ok(());
+        };
+        let id = self.id.load(Ordering::Acquire);
+        let mut created = Vec::new();
+        let r = undo_to(&self.pool, id, slot, &mut log, 0, &mut created);
+        self.lock().log = Some(log);
+        r?;
+        finish_rollback(&self.pool, slot, log)?;
+        {
+            let mut st = self.lock();
+            st.slot = None;
+            st.log = None;
+        }
+        // No version of this transaction is left in any tree.
+        self.pool.txns().active.remove(&id);
+        self.pool.destroy_trees(created)
+    }
+
+    /// Undoes the changes made after `sp`, keeping the transaction open.
+    /// Drops queued after `sp` are cancelled. If it undid the creation of
+    /// trees, the log is made durable (per the flush policy) before they
+    /// are destroyed. A savepoint at or past the current position undoes
+    /// nothing.
+    pub fn rollback_to(&self, sp: Savepoint) -> Result<()> {
+        let (slot, log) = {
+            let st = self.lock();
+            (st.slot, st.log)
+        };
+        let mut created = Vec::new();
+        if let (Some(slot), Some(mut log)) = (slot, log)
+            && log.count > sp.0
+        {
+            let id = self.id.load(Ordering::Acquire);
+            let r = undo_to(&self.pool, id, slot, &mut log, sp.0, &mut created);
+            self.lock().log = Some(log);
+            r?;
+        }
+        self.lock().drops.retain(|&(tag, _)| tag <= sp.0);
+        if created.is_empty() {
+            return Ok(());
+        }
+        self.pool.make_durable(self.pool.wal().end_lsn())?;
+        self.pool.destroy_trees(created)
+    }
+
+    /// Forgets the transaction without rolling it back, as a crash would:
+    /// its slot stays taken, and the next open rolls it back. For a
+    /// database that must not touch its files any more.
+    pub fn abandon(self) {
+        self.lock().done = true;
+    }
+}
+
+impl Drop for Txn {
+    /// Best effort: rolls back an unfinished transaction, ignoring errors.
+    fn drop(&mut self) {
+        if !self.lock().done {
+            let _ = self.rollback_all();
+            self.lock().done = true;
+        }
+    }
+}
+
+/// Pops and undoes the records of transaction `txn`'s `log` (in slot
+/// `slot`) until it holds `stop` records, one mtr per record (see the
+/// module docs), each under the exclusive latch of the record's tree.
+/// `log` is updated after each committed step, so on error it names what
+/// is left. The meta pages of trees whose creation was undone
+/// are added to `created` (once each).
+pub(crate) fn undo_to(
+    pool: &Arc<BufferPool>,
+    txn: u64,
+    slot: usize,
+    log: &mut UndoLog,
+    stop: u64,
+    created: &mut Vec<PageId>,
+) -> Result<()> {
+    let sys = pool.trx_sys();
+    while log.count > stop {
+        // The latch comes before the mtr (and its checkpoint gate), so the
+        // record is read first to learn its tree. Only this thread changes
+        // the log, so the pop below takes the same record.
+        let tree = undo::read(pool, log.last)?.tree;
+        let latch = pool.tree_latch(tree);
+        let _x = latch.write().unwrap_or_else(PoisonError::into_inner);
+        let mut l = *log;
+        let mtr = pool.mtr();
+        let rec = undo::pop(&mtr, &mut l)?;
+        if rec.tree != tree {
+            return Err(Error::Corrupt(
+                "undo record changed under its rollback".to_string(),
+            ));
+        }
+        if rec.txn != txn {
+            return Err(Error::Corrupt(format!(
+                "undo log of transaction {txn} holds a record of transaction {}",
+                rec.txn
+            )));
+        }
+        let made = apply_inverse(pool, &mtr, rec.tree, rec.op)?;
+        undo::update_slot(&mtr, sys, slot, l)?;
+        mtr.commit()?;
+        *log = l;
+        if let Some(meta) = made
+            && !created.contains(&meta)
+        {
+            created.push(meta);
+        }
+    }
+    Ok(())
+}
+
+/// Applies the inverse of `op` on `tree` inside `mtr`, logging no undo.
+/// Returns `tree` if `op` created it (it is destroyed after the rollback).
+fn apply_inverse(
+    pool: &Arc<BufferPool>,
+    mtr: &Mtr<'_>,
+    tree: PageId,
+    op: UndoOp,
+) -> Result<Option<PageId>> {
+    match op {
+        UndoOp::CreateTree => return Ok(Some(tree)),
+        // Bookkeeping for purge: nothing to undo.
+        UndoOp::LeftEntry { .. } => {}
+        UndoOp::Put { key, old: None } | UndoOp::Version { key, old: None } => {
+            BTree::open(Arc::clone(pool), tree)?.delete_in(mtr, &key)?;
+        }
+        UndoOp::Put {
+            key,
+            old: Some(old),
+        }
+        | UndoOp::Version {
+            key,
+            old: Some(old),
+        }
+        | UndoOp::Del { key, old } => {
+            BTree::open(Arc::clone(pool), tree)?.put_in(mtr, &key, &old)?;
+        }
+    }
+    Ok(None)
+}
+
+/// Ends a full rollback whose `log` is now empty: one mtr frees slot `slot`
+/// and the log's first page (the only page an emptied log keeps), then the
+/// log is made durable through it.
+pub(crate) fn finish_rollback(pool: &BufferPool, slot: usize, log: UndoLog) -> Result<()> {
+    if log.count != 0 || !log.last.is_none() {
+        return Err(Error::Corrupt(format!(
+            "undo log at page {} is not empty after its rollback",
+            log.first.0
+        )));
+    }
+    let mtr = pool.mtr();
+    undo::free_slot(&mtr, pool.trx_sys(), slot)?;
+    mtr.free_page(log.first)?;
+    let end = mtr.commit()?;
+    pool.make_durable(end + 1)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    use super::Txn;
     use crate::btree::BTree;
     use crate::buffer::BufferPool;
+    use crate::disk::{HDR_FREE_HEAD, HDR_NEXT_TXN, read_u64};
     use crate::io::SimDisk;
     use crate::page::PageId;
     use crate::test_util::sim_pool;
-    use crate::txn::{FlushPolicy, Savepoint};
-    use crate::wal::{Lsn, Record, UndoOp};
+    use crate::txn::FlushPolicy;
+    use crate::undo::{self, UndoOp};
+    use crate::wal::Record;
 
     fn setup(seed: u64) -> (SimDisk, Arc<BufferPool>) {
         let disk = SimDisk::new(seed);
@@ -399,30 +735,14 @@ mod tests {
         (disk, pool)
     }
 
-    fn contents(t: &BTree) -> Vec<(Vec<u8>, Vec<u8>)> {
+    type Kvs = Vec<(Vec<u8>, Vec<u8>)>;
+
+    fn contents(t: &BTree) -> Kvs {
         t.iter().unwrap().map(|r| r.unwrap()).collect()
     }
 
     fn kv(k: &str, v: &str) -> (Vec<u8>, Vec<u8>) {
         (k.as_bytes().to_vec(), v.as_bytes().to_vec())
-    }
-
-    /// Every record in the log from `from` on, after flushing it.
-    fn log_from(pool: &BufferPool, from: Lsn) -> Vec<(Lsn, Record)> {
-        let wal = pool.wal();
-        wal.flush_to(wal.end_lsn()).unwrap();
-        wal.scan()
-            .unwrap()
-            .into_iter()
-            .filter(|(l, _)| *l >= from)
-            .collect()
-    }
-
-    fn is_txn_record(r: &Record) -> bool {
-        !matches!(
-            r,
-            Record::PageDiff { .. } | Record::PageImage { .. } | Record::MtrEnd
-        )
     }
 
     fn value(i: u32, len: usize) -> Vec<u8> {
@@ -431,402 +751,380 @@ mod tests {
         v
     }
 
+    fn key(i: u32) -> Vec<u8> {
+        format!("k{i:05}").into_bytes()
+    }
+
+    fn next_txn_id(pool: &BufferPool) -> u64 {
+        read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_NEXT_TXN)
+    }
+
+    fn slots(pool: &BufferPool) -> Vec<(usize, u64, undo::UndoLog)> {
+        undo::active_slots(pool, pool.trx_sys()).unwrap()
+    }
+
+    /// The pages on the free list.
+    fn free_pages(pool: &BufferPool) -> BTreeSet<PageId> {
+        let mut out = BTreeSet::new();
+        let mut id = read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_FREE_HEAD);
+        while id != 0 {
+            assert!(out.insert(PageId(id)), "free list loops");
+            id = read_u64(&pool.fetch_read(PageId(id)).unwrap()[..], 0);
+        }
+        out
+    }
+
+    /// A versioned-style change: puts `key = value` in `tree` and logs a
+    /// `Version` record whose old record is `old`, in one mtr.
+    fn versioned(txn: &Txn, tree: &BTree, key: &[u8], value: &[u8], old: Option<&[u8]>) {
+        let pool = &txn.pool;
+        let mtr = pool.mtr();
+        tree.put_in(&mtr, key, value).unwrap();
+        let op = UndoOp::Version {
+            key: key.to_vec(),
+            old: old.map(<[u8]>::to_vec),
+        };
+        let step = txn.log_undo(&mtr, tree.meta_page(), op).unwrap();
+        mtr.commit().unwrap();
+        txn.logged(step);
+    }
+
+    /// Logs a `LeftEntry` record (no tree change) in its own mtr.
+    fn left_entry(txn: &Txn, tree: &BTree) {
+        let mtr = txn.pool.mtr();
+        let op = UndoOp::LeftEntry {
+            table: PageId(1),
+            row_key: b"row".to_vec(),
+            entry: b"entry".to_vec(),
+        };
+        let step = txn.log_undo(&mtr, tree.meta_page(), op).unwrap();
+        mtr.commit().unwrap();
+        txn.logged(step);
+    }
+
     #[test]
-    fn commit_keeps_changes() {
+    fn read_only_txn_does_no_io() {
         let (_disk, pool) = setup(1);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        t.insert(b"a", b"0").unwrap();
-        assert!(!pool.in_txn());
-        pool.begin().unwrap();
-        assert!(pool.in_txn());
-        assert!(pool.begin().is_err(), "a second begin is refused");
-        t.insert(b"a", b"1").unwrap();
-        t.insert(b"b", b"2").unwrap();
-        pool.commit().unwrap();
-        assert!(!pool.in_txn());
-        assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "2")]);
-        // The commit record is durable without any further flush.
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        t.insert(None, b"a", b"1").unwrap();
+        let end = pool.wal().end_lsn();
+        let next = next_txn_id(&pool);
+        let txn = pool.begin();
+        assert_eq!(txn.id(), None);
+        assert!(!txn.has_writes());
+        assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
+        // Deleting a missing key is not a write.
+        assert_eq!(t.delete(Some(&txn), b"zz").unwrap(), None);
+        let sp = txn.savepoint();
+        txn.rollback_to(sp).unwrap();
+        assert_eq!(txn.id(), None);
+        txn.commit().unwrap();
+        let txn = pool.begin();
+        txn.rollback().unwrap();
+        drop(pool.begin());
+        assert_eq!(pool.wal().end_lsn(), end, "nothing was logged");
+        assert_eq!(next_txn_id(&pool), next, "no id was taken");
+        assert!(slots(&pool).is_empty());
+    }
+
+    #[test]
+    fn first_write_assigns_id_and_slot() {
+        let (_disk, pool) = setup(2);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let n = next_txn_id(&pool);
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"a", b"1").unwrap();
+        assert_eq!(txn.id(), Some(n));
+        assert!(txn.has_writes());
+        assert_eq!(next_txn_id(&pool), n + 1);
+        let s = slots(&pool);
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].1, s[0].2.count), (n, 1));
+        t.insert(Some(&txn), b"b", b"2").unwrap();
+        assert_eq!(txn.id(), Some(n), "the id is kept");
+        assert_eq!(slots(&pool)[0].2.count, 2, "the slot follows the log");
+        // A second writer gets the next id and another slot.
+        let txn2 = pool.begin();
+        t.insert(Some(&txn2), b"c", b"3").unwrap();
+        assert_eq!(txn2.id(), Some(n + 1));
+        let ids: Vec<u64> = slots(&pool).iter().map(|s| s.1).collect();
+        assert_eq!(ids, vec![n, n + 1]);
+        txn2.commit().unwrap();
+        txn.commit().unwrap();
+        assert!(slots(&pool).is_empty());
+        assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "2"), kv("c", "3")]);
+    }
+
+    #[test]
+    fn commit_moves_log_to_history() {
+        let (_disk, pool) = setup(3);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let sys = pool.trx_sys();
+        assert_eq!(undo::history_head(&pool, sys).unwrap(), None);
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"a", b"1").unwrap();
+        t.insert(Some(&txn), b"a", b"2").unwrap();
+        let id = txn.id().unwrap();
+        let log = slots(&pool)[0].2;
+        txn.commit().unwrap();
+        assert!(slots(&pool).is_empty());
+        assert_eq!(undo::history_head(&pool, sys).unwrap(), Some((id, log)));
+        assert_eq!(pool.history_pages().unwrap(), 1);
+        // The Commit record is durable without any further flush.
         let wal = pool.wal();
-        let durable = wal.durable_lsn();
         let commit = wal
             .scan()
             .unwrap()
             .into_iter()
-            .find(|(_, r)| matches!(r, Record::Commit { .. }))
+            .find(|(_, r)| *r == Record::Commit { txn: id })
             .expect("commit record in the file");
-        assert!(commit.0 < durable);
-        assert!(pool.commit().is_err(), "no transaction to commit");
-        assert!(pool.rollback().is_err(), "no transaction to roll back");
+        assert!(commit.0 < wal.durable_lsn());
+        assert_eq!(contents(&t), vec![kv("a", "2")]);
     }
 
     #[test]
-    fn rollback_undoes_insert_update_delete() {
-        let (_disk, pool) = setup(2);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        t.insert(b"k1", b"v1").unwrap();
-        t.insert(b"k2", b"v2").unwrap();
-        let start = pool.wal().end_lsn();
-        pool.begin().unwrap();
-        t.insert(b"k3", b"v3").unwrap();
-        t.insert(b"k1", b"changed").unwrap();
-        assert_eq!(t.delete(b"k2").unwrap(), Some(b"v2".to_vec()));
-        assert_eq!(t.delete(b"k9").unwrap(), None);
-        t.insert(b"k3", b"v3b").unwrap();
-        pool.rollback().unwrap();
-        assert!(!pool.in_txn());
-        assert_eq!(contents(&t), vec![kv("k1", "v1"), kv("k2", "v2")]);
-        let recs: Vec<Record> = log_from(&pool, start)
-            .into_iter()
-            .map(|x| x.1)
-            .filter(is_txn_record)
-            .collect();
-        let undos = recs
-            .iter()
-            .filter(|r| matches!(r, Record::Undo { .. }))
-            .count();
-        let clrs = recs
-            .iter()
-            .filter(|r| matches!(r, Record::Clr { .. }))
-            .count();
-        assert_eq!(undos, 4, "the missing-key delete logs nothing");
-        assert_eq!(clrs, 4);
-        assert!(matches!(recs.last(), Some(Record::Abort { .. })));
+    fn rollback_restores_every_op() {
+        let (_disk, pool) = setup(4);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let mut u = BTree::create(Arc::clone(&pool), None).unwrap();
+        for k in ["a", "b", "c", "v"] {
+            t.insert(None, k.as_bytes(), b"0").unwrap();
+        }
+        u.insert(None, b"x", b"1").unwrap();
+        let (before_t, before_u) = (contents(&t), contents(&u));
+        let free_before = free_pages(&pool);
+        let size = pool.page_count();
+
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"a", b"1").unwrap(); // over an existing key
+        t.insert(Some(&txn), b"d", b"1").unwrap(); // fresh
+        assert_eq!(t.delete(Some(&txn), b"b").unwrap(), Some(b"0".to_vec()));
+        assert_eq!(t.delete(Some(&txn), b"zz").unwrap(), None);
+        u.insert(Some(&txn), b"y", b"1").unwrap();
+        versioned(&txn, &t, b"v", b"new", Some(b"0"));
+        versioned(&txn, &t, b"w", b"new", None);
+        left_entry(&txn, &t);
+        let mut n = BTree::create(Arc::clone(&pool), Some(&txn)).unwrap();
+        for i in 0..600 {
+            n.insert(Some(&txn), &key(i), &value(i, 200)).unwrap();
+        }
+        t.insert(Some(&txn), b"a", b"2").unwrap();
+        assert!(t.delete(Some(&txn), b"c").unwrap().is_some());
+        let grown = pool.page_count();
+        assert!(grown > size + 10, "the new tree and the log span pages");
+        drop(n);
+        txn.rollback().unwrap();
+
+        assert_eq!(contents(&t), before_t);
+        assert_eq!(contents(&u), before_u);
+        t.check_invariants().unwrap();
+        u.check_invariants().unwrap();
+        assert!(slots(&pool).is_empty(), "no slot is in use");
+        // Every page the transaction took (the new tree's and the undo
+        // log's) is free again.
+        let free_after = free_pages(&pool);
+        let taken = grown - size;
+        assert!(free_before.is_subset(&free_after));
+        assert_eq!(free_after.len() as u64, free_before.len() as u64 + taken);
+        assert_eq!(pool.page_count(), grown);
     }
 
     #[test]
     fn rollback_after_splits_and_merges() {
-        let (_disk, pool) = setup(3);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
+        let (_disk, pool) = setup(5);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
         for i in 0..300u32 {
-            t.insert(format!("p{i:05}").as_bytes(), &value(i, 100))
+            t.insert(None, format!("p{i:05}").as_bytes(), &value(i, 100))
                 .unwrap();
         }
         let before = contents(&t);
-        pool.begin().unwrap();
+        let txn = pool.begin();
         for i in 0..3000u32 {
-            t.insert(format!("k{i:05}").as_bytes(), &value(i, 200))
-                .unwrap();
+            t.insert(Some(&txn), &key(i), &value(i, 200)).unwrap();
         }
         for i in (0..3000u32).step_by(2) {
-            assert!(t.delete(format!("k{i:05}").as_bytes()).unwrap().is_some());
+            assert!(t.delete(Some(&txn), &key(i)).unwrap().is_some());
         }
         for i in (0..300u32).step_by(2) {
-            assert!(t.delete(format!("p{i:05}").as_bytes()).unwrap().is_some());
+            let k = format!("p{i:05}");
+            assert!(t.delete(Some(&txn), k.as_bytes()).unwrap().is_some());
         }
         for i in (1..300u32).step_by(4) {
-            t.insert(format!("p{i:05}").as_bytes(), &value(i + 7, 150))
+            let k = format!("p{i:05}");
+            t.insert(Some(&txn), k.as_bytes(), &value(i + 7, 150))
                 .unwrap();
         }
         t.check_invariants().unwrap();
-        pool.rollback().unwrap();
+        txn.rollback().unwrap();
         t.check_invariants().unwrap();
         assert_eq!(contents(&t), before);
     }
 
     #[test]
     fn rollback_to_savepoint_keeps_earlier_work() {
-        let (_disk, pool) = setup(4);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        t.insert(b"a", b"0").unwrap();
-        pool.begin().unwrap();
-        let sp0 = pool.savepoint();
-        pool.rollback_to(sp0).unwrap(); // nothing to undo
-        t.insert(b"a", b"1").unwrap();
-        t.insert(b"b", b"1").unwrap();
-        let sp = pool.savepoint();
-        t.insert(b"a", b"2").unwrap();
-        t.insert(b"c", b"2").unwrap();
-        t.delete(b"b").unwrap();
-        pool.rollback_to(sp).unwrap();
-        assert!(pool.in_txn());
+        let (_disk, pool) = setup(6);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        t.insert(None, b"a", b"0").unwrap();
+        let txn = pool.begin();
+        let sp0 = txn.savepoint();
+        assert_eq!(sp0.0, 0);
+        txn.rollback_to(sp0).unwrap(); // nothing to undo
+        t.insert(Some(&txn), b"a", b"1").unwrap();
+        t.insert(Some(&txn), b"b", b"1").unwrap();
+        let sp = txn.savepoint();
+        assert_eq!(sp.0, 2, "a savepoint is the record count");
+        t.insert(Some(&txn), b"a", b"2").unwrap();
+        t.insert(Some(&txn), b"c", b"2").unwrap();
+        t.delete(Some(&txn), b"b").unwrap();
+        txn.rollback_to(sp).unwrap();
+        assert_eq!(txn.savepoint(), sp);
+        assert_eq!(slots(&pool)[0].2.count, 2, "the slot follows");
         assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "1")]);
         // Rolling back to the same savepoint again is a no-op.
-        pool.rollback_to(sp).unwrap();
+        txn.rollback_to(sp).unwrap();
         assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "1")]);
-        t.insert(b"d", b"3").unwrap();
-        pool.commit().unwrap();
+        t.insert(Some(&txn), b"d", b"3").unwrap();
+        let sp2 = txn.savepoint();
+        t.delete(Some(&txn), b"a").unwrap();
+        txn.rollback_to(sp2).unwrap();
+        txn.commit().unwrap();
         assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "1"), kv("d", "3")]);
-    }
 
-    #[test]
-    fn full_rollback_after_partial_skips_compensated_work() {
-        let (_disk, pool) = setup(5);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        t.insert(b"a", b"0").unwrap();
-        pool.begin().unwrap();
-        t.insert(b"a", b"1").unwrap();
-        let sp = pool.savepoint();
-        t.insert(b"a", b"2").unwrap();
-        t.insert(b"b", b"2").unwrap();
-        pool.rollback_to(sp).unwrap();
-        t.insert(b"c", b"3").unwrap();
-        let sp2 = pool.savepoint();
-        t.delete(b"a").unwrap();
-        pool.rollback_to(sp2).unwrap();
-        pool.rollback().unwrap();
-        assert_eq!(contents(&t), vec![kv("a", "0")]);
-    }
-
-    #[test]
-    fn created_tree_rolled_back_is_freed() {
-        let (_disk, pool) = setup(6);
-        let fill = |t: &mut BTree| {
-            for i in 0..400u32 {
-                t.insert(format!("k{i:05}").as_bytes(), &value(i, 200))
-                    .unwrap();
-            }
-        };
-        pool.begin().unwrap();
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        fill(&mut t);
-        let grown = pool.page_count();
-        assert!(grown > 10, "the tree spans many pages");
-        let meta = t.meta_page();
-        drop(t);
-        pool.rollback().unwrap();
-        assert_eq!(pool.page_count(), grown);
-        pool.begin().unwrap();
-        let mut t2 = BTree::create(Arc::clone(&pool)).unwrap();
-        fill(&mut t2);
-        pool.commit().unwrap();
-        assert_eq!(
-            pool.page_count(),
-            grown,
-            "the rolled-back pages were reused"
-        );
-        t2.check_invariants().unwrap();
-        assert_eq!(contents(&t2).len(), 400);
-        let _ = meta;
+        // A full rollback after a partial one undoes the rest.
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"e", b"4").unwrap();
+        let sp = txn.savepoint();
+        t.insert(Some(&txn), b"a", b"5").unwrap();
+        txn.rollback_to(sp).unwrap();
+        t.delete(Some(&txn), b"b").unwrap();
+        txn.rollback().unwrap();
+        assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "1"), kv("d", "3")]);
+        assert!(slots(&pool).is_empty());
     }
 
     #[test]
     fn rollback_to_savepoint_frees_tree_created_after_it() {
         let (_disk, pool) = setup(7);
-        let mut keep = BTree::create(Arc::clone(&pool)).unwrap();
-        pool.begin().unwrap();
-        keep.insert(b"x", b"1").unwrap();
-        let sp = pool.savepoint();
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut keep = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        keep.insert(Some(&txn), b"x", b"1").unwrap();
+        let sp = txn.savepoint();
+        let mut t = BTree::create(Arc::clone(&pool), Some(&txn)).unwrap();
         for i in 0..100u32 {
-            t.insert(format!("k{i:05}").as_bytes(), &value(i, 200))
-                .unwrap();
+            t.insert(Some(&txn), &key(i), &value(i, 200)).unwrap();
         }
+        let pages = t.reachable_pages().unwrap();
         drop(t);
-        let grown = pool.page_count();
-        pool.rollback_to(sp).unwrap();
-        let mut t2 = BTree::create(Arc::clone(&pool)).unwrap();
-        for i in 0..100u32 {
-            t2.insert(format!("k{i:05}").as_bytes(), &value(i, 200))
-                .unwrap();
-        }
-        pool.commit().unwrap();
-        assert_eq!(pool.page_count(), grown);
+        let free_before = free_pages(&pool).len() as u64;
+        txn.rollback_to(sp).unwrap();
+        // The tree's pages and the log's emptied pages are free.
+        assert!(free_pages(&pool).len() as u64 >= free_before + pages);
+        txn.commit().unwrap();
         assert_eq!(contents(&keep), vec![kv("x", "1")]);
     }
 
     #[test]
-    fn drop_queue_runs_only_after_commit() {
+    fn drop_queue_respects_savepoints() {
         let (_disk, pool) = setup(8);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
         for i in 0..200u32 {
-            t.insert(format!("k{i:05}").as_bytes(), &value(i, 200))
-                .unwrap();
+            t.insert(None, &key(i), &value(i, 200)).unwrap();
         }
-        let size = pool.page_count();
-        pool.begin().unwrap();
-        pool.drop_tree_at_commit(t.meta_page());
-        assert_eq!(t.get(b"k00007").unwrap(), Some(value(7, 200)));
-        assert_eq!(contents(&t).len(), 200, "still readable before commit");
-        pool.commit().unwrap();
-        drop(t);
-        // Every page went back to the free list: a same-sized tree fits.
-        let mut t2 = BTree::create(Arc::clone(&pool)).unwrap();
-        for i in 0..200u32 {
-            t2.insert(format!("k{i:05}").as_bytes(), &value(i, 200))
-                .unwrap();
-        }
-        assert_eq!(pool.page_count(), size);
-    }
+        let meta = t.meta_page();
 
-    #[test]
-    fn rolled_back_drop_keeps_tree() {
-        let (_disk, pool) = setup(9);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        t.insert(b"a", b"1").unwrap();
-        let size = pool.page_count();
-        pool.begin().unwrap();
-        pool.drop_tree_at_commit(t.meta_page());
-        pool.rollback().unwrap();
-        assert_eq!(contents(&t), vec![kv("a", "1")]);
-        let sp_test = {
-            pool.begin().unwrap();
-            t.insert(b"b", b"2").unwrap();
-            let sp = pool.savepoint();
-            t.delete(b"a").unwrap();
-            pool.drop_tree_at_commit(t.meta_page());
-            sp
-        };
-        pool.rollback_to(sp_test).unwrap(); // cancels the drop too
-        pool.commit().unwrap();
-        assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "2")]);
-        assert_eq!(pool.page_count(), size);
+        // A full rollback cancels the drop.
+        let txn = pool.begin();
+        txn.drop_tree_at_commit(meta);
+        txn.rollback().unwrap();
+        assert_eq!(contents(&t).len(), 200);
+
+        // A drop queued after the savepoint is cancelled by rolling back
+        // to it.
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"b", b"2").unwrap();
+        let sp = txn.savepoint();
+        t.delete(Some(&txn), &key(0)).unwrap();
+        txn.drop_tree_at_commit(meta);
+        txn.rollback_to(sp).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(contents(&t).len(), 201);
         t.check_invariants().unwrap();
+
+        // A drop queued at the savepoint's position survives it, and runs
+        // only after the commit.
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"c", b"3").unwrap();
+        txn.drop_tree_at_commit(meta);
+        let sp = txn.savepoint();
+        t.insert(Some(&txn), b"d", b"4").unwrap();
+        txn.rollback_to(sp).unwrap();
+        assert_eq!(t.get(&key(7)).unwrap(), Some(value(7, 200)));
+        assert_eq!(contents(&t).len(), 202, "still readable before commit");
+        let pages = t.reachable_pages().unwrap();
+        let free_before = free_pages(&pool).len() as u64;
+        txn.commit().unwrap();
+        drop(t);
+        assert_eq!(free_pages(&pool).len() as u64, free_before + pages);
+
+        // A transaction that only drops (no write) still drops at commit.
+        let mut t2 = BTree::create(Arc::clone(&pool), None).unwrap();
+        t2.insert(None, b"a", b"1").unwrap();
+        let free_before = free_pages(&pool).len() as u64;
+        let txn = pool.begin();
+        txn.drop_tree_at_commit(t2.meta_page());
+        txn.drop_tree_at_commit(t2.meta_page()); // queued once
+        txn.commit().unwrap();
+        assert_eq!(free_pages(&pool).len() as u64, free_before + 2);
     }
 
     #[test]
-    fn undo_records_chain_through_prev() {
-        let (_disk, pool) = setup(10);
-        let start = pool.wal().end_lsn();
-        pool.begin().unwrap();
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        t.insert(b"a", b"1").unwrap();
-        t.insert(b"b", b"2").unwrap();
-        t.insert(b"a", b"3").unwrap();
-        t.delete(b"b").unwrap();
-        t.delete(b"zz").unwrap(); // missing: no record
-        pool.commit().unwrap();
-        let recs: Vec<(Lsn, Record)> = log_from(&pool, start)
-            .into_iter()
-            .filter(|(_, r)| is_txn_record(r))
-            .collect();
-        assert_eq!(recs.len(), 7, "{recs:?}");
-        let Record::Begin { txn } = recs[0].1 else {
-            panic!("first record is Begin: {:?}", recs[0]);
-        };
-        let ops: Vec<UndoOp> = recs[1..6]
-            .iter()
-            .enumerate()
-            .map(|(i, (_, r))| match r {
-                Record::Undo {
-                    txn: t2,
-                    prev,
-                    tree,
-                    op,
-                } => {
-                    assert_eq!(*t2, txn);
-                    assert_eq!(*prev, recs[i].0, "prev is the previous record's LSN");
-                    assert_eq!(*tree, t.meta_page());
-                    op.clone()
-                }
-                other => panic!("expected Undo, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            ops,
-            vec![
-                UndoOp::CreateTree,
-                UndoOp::Put {
-                    key: b"a".to_vec(),
-                    old: None
-                },
-                UndoOp::Put {
-                    key: b"b".to_vec(),
-                    old: None
-                },
-                UndoOp::Put {
-                    key: b"a".to_vec(),
-                    old: Some(b"1".to_vec())
-                },
-                UndoOp::Del {
-                    key: b"b".to_vec(),
-                    old: b"2".to_vec()
-                },
-            ]
-        );
-        assert_eq!(
-            recs[6].1,
-            Record::Commit {
-                txn,
-                prev: recs[5].0
-            }
-        );
-        // The next transaction gets the next id.
-        pool.begin().unwrap();
-        pool.commit().unwrap();
-        let next = log_from(&pool, start)
-            .into_iter()
-            .filter_map(|(_, r)| match r {
-                Record::Begin { txn } => Some(txn),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(next, vec![txn, txn + 1]);
+    fn dropped_txn_rolls_back() {
+        let (_disk, pool) = setup(9);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        t.insert(None, b"a", b"0").unwrap();
+        {
+            let txn = pool.begin();
+            t.insert(Some(&txn), b"a", b"1").unwrap();
+            t.insert(Some(&txn), b"b", b"1").unwrap();
+        }
+        assert_eq!(contents(&t), vec![kv("a", "0")]);
+        assert!(slots(&pool).is_empty());
+        // An abandoned one keeps its slot, as after a crash.
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"c", b"1").unwrap();
+        txn.abandon();
+        assert_eq!(slots(&pool).len(), 1);
+        assert_eq!(contents(&t), vec![kv("a", "0"), kv("c", "1")]);
     }
 
     #[test]
-    fn clrs_point_past_the_undone_record() {
-        let (_disk, pool) = setup(11);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        let start = pool.wal().end_lsn();
-        pool.begin().unwrap();
-        t.insert(b"a", b"1").unwrap();
-        t.insert(b"b", b"2").unwrap();
-        pool.rollback().unwrap();
-        let recs: Vec<(Lsn, Record)> = log_from(&pool, start)
-            .into_iter()
-            .filter(|(_, r)| is_txn_record(r))
-            .collect();
-        // Begin, Undo a, Undo b, Clr(b), Clr(a), Abort.
-        assert_eq!(recs.len(), 6, "{recs:?}");
-        let (begin, undo_a, undo_b) = (recs[0].0, recs[1].0, recs[2].0);
-        match recs[3].1 {
-            Record::Clr {
-                prev, undo_next, ..
-            } => {
-                assert_eq!(prev, undo_b);
-                assert_eq!(undo_next, undo_a);
-            }
-            ref r => panic!("{r:?}"),
-        }
-        match recs[4].1 {
-            Record::Clr {
-                prev, undo_next, ..
-            } => {
-                assert_eq!(prev, recs[3].0);
-                assert_eq!(undo_next, begin);
-            }
-            ref r => panic!("{r:?}"),
-        }
-        assert!(matches!(recs[5].1, Record::Abort { prev, .. } if prev == recs[4].0));
-        let _ = Savepoint(0);
+    fn txn_is_send() {
+        fn send<T: Send>() {}
+        send::<Txn>();
     }
 
     #[test]
     fn no_sync_commit_writes_without_sync() {
         let (_disk, pool) = setup(12);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
         pool.set_flush_policy(FlushPolicy::NoSync);
         let durable = pool.wal().durable_lsn();
-        pool.begin().unwrap();
-        t.insert(b"a", b"1").unwrap();
-        pool.commit().unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"a", b"1").unwrap();
+        let id = txn.id().unwrap();
+        txn.commit().unwrap();
         assert_eq!(pool.wal().durable_lsn(), durable, "no sync happened");
         let in_file = pool.wal().scan().unwrap();
         assert!(
             in_file
                 .iter()
-                .any(|(_, r)| matches!(r, Record::Commit { .. })),
+                .any(|(_, r)| *r == Record::Commit { txn: id }),
             "the commit record was written to the file"
         );
         pool.set_flush_policy(FlushPolicy::Sync);
-        pool.begin().unwrap();
-        t.insert(b"b", b"1").unwrap();
-        pool.commit().unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"b", b"1").unwrap();
+        txn.commit().unwrap();
         assert!(pool.wal().durable_lsn() > durable);
-    }
-
-    #[test]
-    fn read_at_reads_buffer_and_file() {
-        let (_disk, pool) = setup(13);
-        let wal = pool.wal();
-        let recs = [Record::Begin { txn: 5 }, Record::Commit { txn: 5, prev: 3 }];
-        let l = wal.append(&recs[..1]).unwrap();
-        wal.flush_to(wal.end_lsn()).unwrap();
-        let l2 = wal.append(&recs[1..]).unwrap();
-        assert_eq!(wal.read_at(l[0]).unwrap(), recs[0]);
-        assert_eq!(wal.read_at(l2[0]).unwrap(), recs[1]);
-        assert!(wal.read_at(l2[0] + 1).is_err());
-        assert!(wal.read_at(wal.end_lsn()).is_err());
-        let _ = PageId(0);
     }
 }
