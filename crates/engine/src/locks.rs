@@ -160,7 +160,6 @@ impl WriteLock {
     }
 
     /// Takes the lock for `owner` if nobody else holds it, without waiting.
-    #[allow(dead_code)] // Purge after commit uses it (Task 6).
     pub(crate) fn try_lock(&self, owner: u64) -> bool {
         let mut h = self.lock_holder();
         match *h {

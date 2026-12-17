@@ -1,5 +1,5 @@
 //! Multi-session tests: session state, the schema lock and the write lock.
-//! Reads still see the latest records here; consistent reads come later.
+//! Then consistent reads, versioned writes and purge.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -9,6 +9,7 @@ use crate::database::{Database, QueryResult};
 use crate::session::Session;
 use crate::test_util::{TempPath, open_sim, tmp};
 use crate::value::Value;
+use rustql_sql::IsolationLevel;
 
 const TIMEOUT_1205: &str = "ERROR 1205: Lock wait timeout exceeded; try restarting transaction";
 const BROKEN: &str =
@@ -251,4 +252,445 @@ fn database_is_sync_and_session_is_send() {
     fn send<T: Send>() {}
     sync::<Database>();
     send::<Session<'static>>();
+}
+
+// ---- Consistent reads, versioned writes and purge ----
+
+fn query(s: &mut Session<'_>, sql: &str) -> Vec<Vec<Value>> {
+    match s.execute(sql) {
+        Ok(mut r) => match r.pop() {
+            Some(QueryResult::Rows { rows, .. }) => rows,
+            other => panic!("{sql}: expected rows, got {other:?}"),
+        },
+        Err(e) => panic!("{sql}: {e}"),
+    }
+}
+
+fn affected(s: &mut Session<'_>, sql: &str) -> u64 {
+    match s.execute(sql) {
+        Ok(mut r) => match r.pop() {
+            Some(QueryResult::Affected { rows }) => rows,
+            other => panic!("{sql}: expected a count, got {other:?}"),
+        },
+        Err(e) => panic!("{sql}: {e}"),
+    }
+}
+
+fn history_len(db: &Database) -> usize {
+    db.shared.pool.history_len().unwrap()
+}
+
+/// Physical entries of `t`'s index `name` (stale ones included).
+fn index_entries(db: &Database, name: &str) -> usize {
+    let def = db.shared.lookup("t").unwrap();
+    let idx = def
+        .indexes
+        .iter()
+        .find(|i| i.name == name)
+        .expect("the index");
+    crate::index::open_tree(&db.shared, idx)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .count()
+}
+
+/// Physical records of table `t` (delete-marked ones included).
+fn table_records(db: &Database) -> usize {
+    let def = db.shared.lookup("t").unwrap();
+    db.shared.tree(&def).unwrap().iter().unwrap().count()
+}
+
+/// M4's `autocommit_off_opens_a_transaction`, rewritten to MySQL's rule:
+/// with autocommit off, any statement (a SELECT too) opens a transaction.
+#[test]
+fn autocommit_off_select_opens_transaction() {
+    let (_g, mut db) = setup();
+    let ids = |db: &mut Database| -> Vec<Vec<Value>> {
+        match db.execute("SELECT id FROM t").unwrap().pop() {
+            Some(QueryResult::Rows { rows, .. }) => rows,
+            other => panic!("expected rows, got {other:?}"),
+        }
+    };
+    let ints = |v: &[i64]| -> Vec<Vec<Value>> { v.iter().map(|&i| vec![Value::Int(i)]).collect() };
+    db.execute("SET autocommit = 0").unwrap();
+    db.execute("SELECT 1 FROM t").unwrap();
+    assert!(db.in_transaction());
+    db.execute("COMMIT").unwrap();
+    assert!(!db.in_transaction());
+    db.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    assert!(db.in_transaction());
+    // A failed statement keeps the transaction and the earlier rows.
+    assert!(db.execute("INSERT INTO t VALUES (2, 2), (1, 1)").is_err());
+    assert!(db.in_transaction());
+    assert_eq!(ids(&mut db), ints(&[1]));
+    db.execute("COMMIT").unwrap();
+    assert!(!db.in_transaction());
+    db.execute("INSERT INTO t VALUES (3, 3); ROLLBACK").unwrap();
+    // DDL commits; the next statement opens a new transaction.
+    db.execute("INSERT INTO t VALUES (4, 4); CREATE TABLE u (a INT)")
+        .unwrap();
+    assert!(!db.in_transaction());
+    db.execute("INSERT INTO t VALUES (5, 5); SET autocommit = 1")
+        .unwrap();
+    assert!(!db.in_transaction());
+    db.execute("INSERT INTO t VALUES (6, 6); ROLLBACK").unwrap();
+    assert_eq!(ids(&mut db), ints(&[1, 4, 5, 6]));
+
+    // The SELECTs of one autocommit-off transaction share a snapshot.
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut a, "SET autocommit = 0");
+    assert_eq!(ids_of(&mut a), [1, 4, 5, 6]);
+    run(&mut b, "INSERT INTO t VALUES (7, 7)");
+    assert_eq!(ids_of(&mut a), [1, 4, 5, 6]);
+    run(&mut a, "COMMIT");
+    assert_eq!(ids_of(&mut a), [1, 4, 5, 6, 7]);
+    run(&mut a, "COMMIT");
+}
+
+fn ids_of(s: &mut Session<'_>) -> Vec<i64> {
+    ids(s)
+}
+
+#[test]
+fn two_sessions_snapshot_isolation() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut b, "INSERT INTO t VALUES (1, 1)");
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), [1]);
+    run(&mut b, "INSERT INTO t VALUES (2, 2)");
+    assert_eq!(ids(&mut b), [1, 2]);
+    assert_eq!(ids(&mut a), [1]);
+    assert_eq!(
+        query(&mut a, "SELECT v FROM t WHERE id = 2"),
+        Vec::<Vec<Value>>::new()
+    );
+    run(&mut a, "COMMIT");
+    assert_eq!(ids(&mut a), [1, 2]);
+}
+
+#[test]
+fn no_dirty_reads() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut b, "BEGIN; INSERT INTO t VALUES (1, 1)");
+    assert_eq!(ids(&mut b), [1]);
+    assert!(ids(&mut a).is_empty());
+    run(&mut a, "BEGIN");
+    assert!(ids(&mut a).is_empty());
+    run(&mut b, "ROLLBACK");
+    assert!(ids(&mut a).is_empty());
+    run(&mut a, "COMMIT");
+    assert!(ids(&mut a).is_empty());
+    assert!(ids(&mut db.session()).is_empty());
+}
+
+#[test]
+fn deleted_row_visible_to_older_view() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut b, "INSERT INTO t VALUES (1, 10), (2, 20)");
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), [1, 2]);
+    run(&mut b, "DELETE FROM t WHERE id = 1");
+    assert_eq!(ids(&mut b), [2]);
+    db.purge().unwrap();
+    assert_eq!(ids(&mut a), [1, 2]);
+    assert_eq!(
+        query(&mut a, "SELECT v FROM t WHERE id = 1"),
+        [[Value::Int(10)]]
+    );
+    run(&mut a, "COMMIT");
+    assert_eq!(ids(&mut a), [2]);
+    db.purge().unwrap();
+    assert_eq!(history_len(&db), 0);
+    assert_eq!(table_records(&db), 1);
+}
+
+#[test]
+fn rr_vs_rc() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut b, "INSERT INTO t VALUES (1, 1)");
+
+    a.set_isolation_for_test(IsolationLevel::ReadCommitted);
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), [1]);
+    run(&mut b, "INSERT INTO t VALUES (2, 2)");
+    assert_eq!(ids(&mut a), [1, 2]);
+    run(&mut a, "COMMIT");
+
+    a.set_isolation_for_test(IsolationLevel::RepeatableRead);
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), [1, 2]);
+    run(&mut b, "INSERT INTO t VALUES (3, 3)");
+    assert_eq!(ids(&mut a), [1, 2]);
+    run(&mut a, "COMMIT");
+    assert_eq!(ids(&mut a), [1, 2, 3]);
+}
+
+#[test]
+fn update_under_rr_touches_rows_snapshot_missed() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut b, "INSERT INTO t VALUES (1, 1), (2, 2)");
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), [1, 2]);
+    run(&mut b, "INSERT INTO t VALUES (3, 3), (4, 4), (5, 5)");
+    assert_eq!(ids(&mut a), [1, 2]);
+    // A current read: the UPDATE finds B's rows too.
+    assert_eq!(affected(&mut a, "UPDATE t SET v = 0"), 5);
+    run(&mut a, "COMMIT");
+    assert_eq!(
+        query(&mut b, "SELECT COUNT(*) FROM t WHERE v = 0"),
+        [[Value::Int(5)]]
+    );
+}
+
+#[test]
+fn session_readers_parallel_with_writer() {
+    let (_g, db) = setup();
+    let mut s = db.session();
+    let values: Vec<String> = (1..=10).map(|i| format!("({i}, 100)")).collect();
+    run(
+        &mut s,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    );
+    let sum_sql = "SELECT SUM(v) FROM t";
+    let expected = query(&mut s, sum_sql);
+    drop(s);
+    let writing = AtomicBool::new(true);
+    thread::scope(|sc| {
+        let readers: Vec<_> = (0..4)
+            .map(|r| {
+                let (db, writing, expected) = (&db, &writing, &expected);
+                sc.spawn(move || {
+                    let mut s = db.session();
+                    let mut reads = 0;
+                    while writing.load(Ordering::SeqCst) || reads < 20 {
+                        if r % 2 == 0 {
+                            assert_eq!(&query(&mut s, sum_sql), expected);
+                        } else {
+                            // Two reads in one REPEATABLE READ transaction.
+                            run(&mut s, "BEGIN");
+                            assert_eq!(&query(&mut s, sum_sql), expected);
+                            assert_eq!(&query(&mut s, sum_sql), expected);
+                            run(&mut s, "COMMIT");
+                        }
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        let mut w = db.session();
+        let mut rng = crate::test_util::Lcg(7);
+        for _ in 0..100 {
+            let from = rng.next(10) + 1;
+            let to = rng.next(10) + 1;
+            let k = rng.next(30) + 1;
+            run(
+                &mut w,
+                &format!(
+                    "BEGIN; UPDATE t SET v = v - {k} WHERE id = {from}; \
+                     UPDATE t SET v = v + {k} WHERE id = {to}; COMMIT"
+                ),
+            );
+        }
+        writing.store(false, Ordering::SeqCst);
+        for r in readers {
+            assert!(r.join().unwrap() >= 20);
+        }
+    });
+    assert_eq!(query(&mut db.session(), sum_sql), expected);
+}
+
+#[test]
+fn index_scan_no_stale_no_duplicates() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    let mut c = db.session();
+    let values: Vec<String> = (1..=20).map(|i| format!("({i}, {i})")).collect();
+    run(
+        &mut a,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    );
+    run(&mut a, "CREATE INDEX ix ON t (v)");
+    let explain = query(
+        &mut a,
+        "EXPLAIN SELECT id, v FROM t WHERE v BETWEEN 0 AND 10000",
+    );
+    let plan: Vec<String> = explain.iter().map(|r| r[0].to_string()).collect();
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("Index range scan on t using ix")),
+        "{plan:?}"
+    );
+    // C's view keeps the old versions, so the old entries stay.
+    run(&mut c, "BEGIN");
+    assert_eq!(query(&mut c, "SELECT COUNT(*) FROM t").len(), 1);
+    for _ in 0..4 {
+        assert_eq!(affected(&mut a, "UPDATE t SET v = v + 100"), 20);
+    }
+    let current: Vec<Vec<Value>> = (1..=20)
+        .map(|i| vec![Value::Int(i), Value::Int(i + 400)])
+        .collect();
+    let original: Vec<Vec<Value>> = (1..=20)
+        .map(|i| vec![Value::Int(i), Value::Int(i)])
+        .collect();
+    let all = "SELECT id, v FROM t WHERE v BETWEEN 0 AND 10000 ORDER BY id";
+    let check = |a: &mut Session<'_>| {
+        assert_eq!(query(a, all), current);
+        assert!(query(a, "SELECT id FROM t WHERE v BETWEEN 1 AND 20").is_empty());
+        assert_eq!(
+            query(a, "SELECT id FROM t WHERE v BETWEEN 401 AND 403"),
+            [[Value::Int(1)], [Value::Int(2)], [Value::Int(3)]]
+        );
+    };
+    check(&mut a);
+    assert!(index_entries(&db, "ix") > 20);
+    // The old view reads the old versions through their old entries only.
+    assert_eq!(query(&mut c, all), original);
+    assert!(query(&mut c, "SELECT id FROM t WHERE v BETWEEN 401 AND 420").is_empty());
+    run(&mut c, "COMMIT");
+    db.purge().unwrap();
+    check(&mut a);
+    assert_eq!(index_entries(&db, "ix"), 20);
+    crate::index::check_indexes(&db, "t").unwrap();
+}
+
+#[test]
+fn unique_checks_latest_version() {
+    let (_g, db) = setup();
+    let mut s = db.session();
+    let mut view = db.session();
+    run(&mut s, "CREATE TABLE u (id INT PRIMARY KEY, e INT UNIQUE)");
+    run(&mut s, "INSERT INTO u VALUES (1, 10)");
+    // An open view keeps every stale entry and delete-marked row around.
+    run(&mut view, "BEGIN");
+    assert_eq!(query(&mut view, "SELECT id, e FROM u").len(), 1);
+    run(
+        &mut s,
+        "BEGIN; DELETE FROM u WHERE id = 1; INSERT INTO u VALUES (2, 10); COMMIT",
+    );
+    assert_eq!(
+        err(&mut s, "INSERT INTO u VALUES (3, 10)"),
+        "ERROR 1062: Duplicate entry '10' for key 'e'"
+    );
+    // The entry (10, 2) is stale once row 2 moves to 11.
+    run(&mut s, "UPDATE u SET e = 11 WHERE id = 2");
+    run(&mut s, "INSERT INTO u VALUES (4, 10)");
+    assert_eq!(
+        err(&mut s, "UPDATE u SET e = 10 WHERE id = 2"),
+        "ERROR 1062: Duplicate entry '10' for key 'e'"
+    );
+    // A primary key deleted and reinserted in one transaction.
+    run(
+        &mut s,
+        "BEGIN; DELETE FROM u WHERE id = 4; INSERT INTO u VALUES (4, 12); COMMIT",
+    );
+    assert_eq!(
+        err(&mut s, "INSERT INTO u VALUES (4, 13)"),
+        "ERROR 1062: Duplicate entry '4' for key 'PRIMARY'"
+    );
+    assert_eq!(
+        query(&mut s, "SELECT id, e FROM u ORDER BY id"),
+        [
+            [Value::Int(2), Value::Int(11)],
+            [Value::Int(4), Value::Int(12)]
+        ]
+    );
+    assert_eq!(
+        query(&mut view, "SELECT id, e FROM u"),
+        [[Value::Int(1), Value::Int(10)]]
+    );
+    run(&mut view, "COMMIT");
+    crate::index::check_indexes(&db, "u").unwrap();
+    db.purge().unwrap();
+    crate::index::check_indexes(&db, "u").unwrap();
+}
+
+/// Review Focus 3.
+#[test]
+fn failed_statement_inside_snapshot_txn() {
+    let (_g, db) = setup();
+    let mut s = db.session();
+    run(&mut s, "BEGIN; INSERT INTO t VALUES (1, 1)");
+    assert_eq!(ids(&mut s), [1]);
+    assert_eq!(
+        err(&mut s, "INSERT INTO t VALUES (2, 2), (3, 3), (1, 9)"),
+        "ERROR 1062: Duplicate entry '1' for key 'PRIMARY'"
+    );
+    assert!(s.in_transaction());
+    assert_eq!(ids(&mut s), [1]);
+    assert_eq!(query(&mut s, "SELECT v FROM t"), [[Value::Int(1)]]);
+    run(&mut s, "COMMIT");
+    assert_eq!(ids(&mut db.session()), [1]);
+}
+
+#[test]
+fn ddl_purges_history() {
+    let (_g, db) = setup();
+    let mut s = db.session();
+    let mut view = db.session();
+    let values: Vec<String> = (1..=30).map(|i| format!("({i}, {i})")).collect();
+    run(
+        &mut s,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    );
+    run(&mut view, "BEGIN");
+    assert_eq!(ids(&mut view).len(), 30);
+    for k in 1..=20 {
+        run(&mut s, &format!("DELETE FROM t WHERE id = {k}"));
+    }
+    run(&mut view, "COMMIT");
+    assert!(history_len(&db) > 0);
+    assert!(table_records(&db) > 10);
+    run(&mut s, "CREATE INDEX ix ON t (v)");
+    assert_eq!(history_len(&db), 0);
+    assert_eq!(table_records(&db), 10);
+    assert_eq!(index_entries(&db, "ix"), 10);
+    crate::index::check_indexes(&db, "t").unwrap();
+}
+
+#[test]
+fn row_limit_unchanged() {
+    let (_g, db) = setup();
+    let mut s = db.session();
+    run(&mut s, "CREATE TABLE r (a TEXT, b TEXT)");
+    // Key 6 bytes + row (2 count + 1 bitmap + 4 length + n) = n + 13.
+    let fits = "x".repeat(3987);
+    let over = "x".repeat(3988);
+    run(&mut s, &format!("INSERT INTO r (a) VALUES ('{fits}')"));
+    let e = err(&mut s, &format!("INSERT INTO r (a) VALUES ('{over}')"));
+    assert_eq!(
+        e,
+        "ERROR 1118: Row size too large. The maximum row size for the used table type is 4000 bytes"
+    );
+    assert_eq!(err(&mut s, &format!("UPDATE r SET b = '{over}'")), e);
+    // A 4000-byte row gets a new version over an old one.
+    let other = "y".repeat(3987);
+    assert_eq!(affected(&mut s, &format!("UPDATE r SET a = '{other}'")), 1);
+    assert_eq!(
+        query(&mut s, "SELECT a FROM r"),
+        [[Value::Text(other.clone())]]
+    );
+    run(&mut s, "DELETE FROM r");
+    assert!(query(&mut s, "SELECT a FROM r").is_empty());
+}
+
+#[test]
+fn too_many_transactions_is_1637() {
+    let e = crate::Error::from(rustql_storage::Error::TooManyTransactions);
+    assert_eq!(
+        e.to_string(),
+        "ERROR 1637: Too many active concurrent transactions"
+    );
 }

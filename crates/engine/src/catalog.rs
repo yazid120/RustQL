@@ -328,6 +328,16 @@ impl Catalog {
         Ok(())
     }
 
+    /// Every table definition, in name order.
+    pub fn tables(&self) -> Result<Vec<TableDef>> {
+        let mut defs = Vec::new();
+        for entry in self.tree.iter()? {
+            let (_, bytes) = entry?;
+            defs.push(TableDef::decode(&bytes)?);
+        }
+        Ok(defs)
+    }
+
     /// Lowercased table names in sorted order.
     pub fn list(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();

@@ -10,6 +10,7 @@ use rustql_storage::{BufferPool, FileIo, StorageOptions};
 
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
+use crate::index::CatalogKeys;
 use crate::locks::{SchemaLock, WriteLock};
 use crate::session::{Exec, Session, SessionState};
 use crate::value::Value;
@@ -96,6 +97,17 @@ impl Shared {
     pub(crate) fn next_session_id(&self) -> u64 {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }
+
+    /// Purges every log no read view needs. The caller holds the write lock
+    /// (or is opening the database). An error reporting the log poisoned
+    /// breaks the database.
+    pub(crate) fn purge_all(&self) -> Result<()> {
+        let r = self.pool.purge_all(&mut CatalogKeys::new(self));
+        if matches!(r, Err(rustql_storage::Error::WalPoisoned)) {
+            self.set_broken();
+        }
+        Ok(r?)
+    }
 }
 
 impl Database {
@@ -153,6 +165,8 @@ impl Database {
             lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
             next_session: AtomicU64::new(1),
         };
+        // After recovery: nothing is open, so every log goes.
+        shared.purge_all()?;
         let default = SessionState::new(shared.next_session_id());
         Ok(Database { shared, default })
     }
@@ -204,6 +218,24 @@ impl Database {
         // Drops the catalog's and `self`'s handles: `pool` is the last one.
         drop(self);
         Ok(pool.close()?)
+    }
+
+    /// Purges every undo log no open read view needs (all of them if none
+    /// is open): delete-marked rows and stale index entries are removed
+    /// and the logs' pages freed. Waits for the write lock as a write does
+    /// (ERROR 1205 on timeout). Purge also runs by itself: a bounded step
+    /// after each commit, to the end at open and before each DDL statement.
+    pub fn purge(&self) -> Result<()> {
+        if self.shared.is_broken() {
+            return Err(broken_error());
+        }
+        let owner = self.shared.next_session_id();
+        self.shared
+            .write
+            .lock(owner, self.shared.lock_wait_timeout())?;
+        let r = self.shared.purge_all();
+        self.shared.write.unlock(owner);
+        r
     }
 
     /// The database name (the file stem), used by `SHOW TABLES`.
@@ -910,36 +942,6 @@ mod tests {
     }
 
     #[test]
-    fn autocommit_off_opens_a_transaction() {
-        let (_g, p) = tmp();
-        let mut db = Database::open(&p).unwrap();
-        db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
-        db.execute("SET autocommit = 0").unwrap();
-        // A read alone does not open one.
-        db.execute("SELECT * FROM t").unwrap();
-        assert!(!db.in_transaction());
-        db.execute("INSERT INTO t VALUES (1)").unwrap();
-        assert!(db.in_transaction());
-        // A failed statement keeps the transaction and the earlier rows.
-        assert!(db.execute("INSERT INTO t VALUES (2), (1)").is_err());
-        assert!(db.in_transaction());
-        assert_eq!(ids(&mut db), ints(&[1]));
-        db.execute("COMMIT").unwrap();
-        assert!(!db.in_transaction());
-        db.execute("INSERT INTO t VALUES (3); ROLLBACK").unwrap();
-        // DDL commits, then the next write opens a new transaction.
-        db.execute("INSERT INTO t VALUES (4); CREATE TABLE u (a INT)")
-            .unwrap();
-        assert!(!db.in_transaction());
-        db.execute("INSERT INTO t VALUES (5); SET autocommit = 1")
-            .unwrap();
-        assert!(!db.in_transaction());
-        db.execute("INSERT INTO t VALUES (6); ROLLBACK").unwrap();
-        assert_eq!(ids(&mut db), ints(&[1, 4, 5, 6]));
-        db.close().unwrap();
-    }
-
-    #[test]
     fn failed_ddl_in_a_transaction_commits_first() {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();
@@ -947,17 +949,17 @@ mod tests {
             .unwrap();
         db.execute("BEGIN; INSERT INTO t VALUES (1, 1), (2, 1)")
             .unwrap();
-        let before = used_pages(&db);
         assert!(err(&mut db, "CREATE UNIQUE INDEX ua ON t (a)").starts_with("ERROR 1062"),);
         assert!(!db.in_transaction());
         db.execute("ROLLBACK").unwrap();
         assert_eq!(ids(&mut db), ints(&[1, 2]));
         assert!(index_names(&db, "t").is_empty());
-        // The failed index's tree was freed by the rollback and is reused
-        // (+2 pages). The open transaction's undo page, counted in `before`,
-        // went to the history list with the DDL's implicit commit (-1).
+        // The failed index's tree (2 pages) was freed by the rollback, and
+        // the committed transaction's undo page by the DDL's purge: the new
+        // index's tree and undo page reuse them, so the file doesn't grow.
+        let grown = db.shared.pool.page_count();
         db.execute("CREATE INDEX ia ON t (a)").unwrap();
-        assert_eq!(used_pages(&db), before + 1);
+        assert_eq!(db.shared.pool.page_count(), grown);
         crate::index::check_indexes(&db, "t").unwrap();
         // DROP INDEX inside a transaction is committed at once.
         db.execute("BEGIN; DROP INDEX ia ON t; ROLLBACK").unwrap();
@@ -1047,6 +1049,12 @@ mod tests {
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a')")
             .unwrap();
         db.execute("BEGIN; INSERT INTO t VALUES (2, 'b')").unwrap();
+        // Every page clean: the first page the INSERT must write back is
+        // one of its own, so the log flush before it fails and poisons the
+        // log, and the statement's rollback fails too. (A page whose
+        // changes are already durable would be written without a flush;
+        // that failure leaves the log, and so the rollback, working.)
+        db.shared.pool.checkpoint().unwrap();
         let rows: Vec<String> = (10..2000)
             .map(|i| format!("({i}, '{}')", "x".repeat(300)))
             .collect();

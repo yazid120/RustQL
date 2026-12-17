@@ -231,6 +231,16 @@ pub struct Delete {
     pub selection: Option<Expr>,
 }
 
+/// A transaction isolation level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsolationLevel {
+    /// One read view per transaction, made at its first consistent read.
+    #[default]
+    RepeatableRead,
+    /// A new read view for each statement.
+    ReadCommitted,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTable),

@@ -1,7 +1,9 @@
 //! DDL statements: CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE.
 
+use std::ops::Bound;
+
 use rustql_sql::{CreateIndex, CreateTable, DataType, Expr, Literal, UnaryOp};
-use rustql_storage::{BTree, PageId};
+use rustql_storage::{BTree, PageId, ReadMode};
 
 use crate::catalog::{Column, IndexDef, TableDef};
 use crate::database::{QueryResult, Shared};
@@ -305,14 +307,19 @@ impl Exec<'_> {
 
     /// Writes one entry per existing row into the new index tree; a UNIQUE
     /// index fails with 1062 on the second row sharing non-NULL values.
+    /// Reads the latest versions: DDL runs after a full purge with no other
+    /// transaction open, so they are every row there is, and no
+    /// delete-marked record is left.
     fn fill_index(&self, def: &TableDef, idx: &IndexDef, tree: &mut BTree) -> Result<()> {
         let table = self.tree(def)?;
         let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
-        for entry in table.iter()? {
+        for entry in table.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)? {
             let (ck, bytes) = entry?;
             let row = decode_row(&bytes, &types)?;
             let values = index_values(idx, &row);
-            if idx.unique && !has_null(&values) && unique_conflict(self, idx, &values, &|_| false)?
+            if idx.unique
+                && !has_null(&values)
+                && unique_conflict(self, def, idx, &values, &|_| false)?
             {
                 return Err(unique_violation(idx, &row));
             }

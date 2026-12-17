@@ -17,14 +17,16 @@ use crate::query::plan::{Planned, plan_select};
 use crate::session::Exec;
 
 impl Exec<'_> {
-    /// Plans and runs a `SELECT`, collecting the top operator's rows.
-    pub(crate) fn select(&self, sel: &Select) -> Result<QueryResult> {
+    /// Plans and runs a `SELECT`, collecting the top operator's rows. A
+    /// consistent read: it reads through the transaction's read view.
+    pub(crate) fn select(&mut self, sel: &Select) -> Result<QueryResult> {
         let Planned {
             plan,
             headers,
             visible,
         } = plan_select(self, sel)?;
-        let mut top = build(&plan, self)?;
+        let mode = self.read_mode();
+        let mut top = build(&plan, self, &mode)?;
         let mut rows = Vec::new();
         while let Some(mut row) = top.next()? {
             row.truncate(visible);

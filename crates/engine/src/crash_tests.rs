@@ -19,18 +19,21 @@
 //! - `SELECT id, u, v FROM t ORDER BY id` must equal the model, or the model
 //!   plus the in-flight unit when the failure struck inside its commit (the
 //!   database then reports itself broken: see `struck_in_commit`);
-//! - `check_indexes` must pass and the database must keep working.
+//! - open must have purged the whole history (no delete-marked record or
+//!   stale index entry left), `check_indexes` must pass and the database
+//!   must keep working.
 //!
 //! `RUSTQL_CRASH_SEEDS` sets the number of seeds (default 100);
 //! `RUSTQL_CRASH_SEED` runs that single seed. Each failure names its seed.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
-use rustql_storage::{FlushPolicy, SimDisk, StorageOptions};
+use rustql_storage::{FlushPolicy, ReadMode, SimDisk, StorageOptions};
 
 use crate::database::{Database, QueryResult};
 use crate::error::Error;
-use crate::index::check_indexes;
+use crate::index::{check_indexes, open_tree};
 use crate::test_util::{Lcg, open_sim, power_loss, tmp, try_open_sim};
 use crate::value::Value;
 
@@ -443,6 +446,7 @@ fn run_seed(seed: u64, stats: &mut Stats) {
     power_loss(&disk, db);
     let mut db = try_open_sim(&disk, sim_opts()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
     assert!(!db.in_transaction(), "{ctx}");
+    assert_fully_purged(&db, "t", &ctx);
     let got = q(&mut db, "SELECT id, u, v FROM t ORDER BY id");
     let alt = in_flight.as_ref().map(expected);
     if got != expected(&model) {
@@ -467,6 +471,27 @@ fn run_seed(seed: u64, stats: &mut Stats) {
     );
     check_indexes(&db, "t").unwrap_or_else(|e| panic!("{ctx}: after recovery: {e}"));
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
+}
+
+/// Open purges the whole history after recovery: no undo log is left, and
+/// with it no delete-marked record and no stale index entry.
+fn assert_fully_purged(db: &Database, table: &str, ctx: &str) {
+    assert_eq!(db.shared.pool.history_len().unwrap(), 0, "{ctx}: history");
+    let def = db.shared.lookup(table).unwrap();
+    let tree = db.shared.tree(&def).unwrap();
+    let live = tree
+        .rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)
+        .unwrap()
+        .count();
+    assert_eq!(
+        tree.iter().unwrap().count(),
+        live,
+        "{ctx}: delete-marked records left"
+    );
+    for idx in &def.indexes {
+        let entries = open_tree(&db.shared, idx).unwrap().iter().unwrap().count();
+        assert_eq!(entries, live, "{ctx}: stale entries left in '{}'", idx.name);
+    }
 }
 
 /// The seeds to run: `RUSTQL_CRASH_SEED` alone, or `0..RUSTQL_CRASH_SEEDS`

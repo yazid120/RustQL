@@ -4,16 +4,17 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
+use std::ops::Bound;
 
 use rustql_sql::{DataType, Expr, JoinKind};
-use rustql_storage::{BTree, RangeIter};
+use rustql_storage::{BTree, ReadMode};
 
-use crate::catalog::TableDef;
+use crate::catalog::{IndexDef, TableDef};
 use crate::database::Shared;
 use crate::encoding::decode_row;
 use crate::error::{Error, Result};
 use crate::eval::{Scope, eval, is_true};
-use crate::index::{KeyRange, exact, key_range, open_tree};
+use crate::index::{KeyRange, entry_row, exact, key_range, open_tree};
 use crate::query::aggregate::AggState;
 use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::{IndexChoice, Plan, table_scope};
@@ -27,12 +28,14 @@ pub(crate) trait Operator {
     fn next(&mut self) -> Result<Option<Row>>;
 }
 
-/// Turns a plan into a tree of operators.
-pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
+/// Turns a plan into a tree of operators that read tables through `mode`.
+pub(crate) fn build(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<Box<dyn Operator>> {
     Ok(match plan {
         Plan::SingleRow => Box::new(SingleRow { done: false }),
         Plan::TableScan { table, .. } => Box::new(TableScan {
-            iter: db.tree(table)?.iter()?,
+            iter: db
+                .tree(table)?
+                .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())?,
             types: table.columns.iter().map(|c| c.ty.clone()).collect(),
         }),
         Plan::IndexScan {
@@ -49,7 +52,7 @@ pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
                 lower.as_ref().map(|b| (&b.value, b.inclusive)),
                 upper.as_ref().map(|b| (&b.value, b.inclusive)),
             );
-            let reader = IndexReader::open(db, table, *index)?;
+            let reader = IndexReader::open(db, table, *index, mode)?;
             Box::new(IndexScan {
                 iter: reader.range(&range)?,
                 reader,
@@ -74,8 +77,8 @@ pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
                 .filter(|t| t.len() == keys.len())
                 .ok_or_else(|| Error::sql(1105, "Unknown error: lookup on a missing index"))?;
             Box::new(IndexNestedLoopJoin {
-                left: build(left, db)?,
-                reader: IndexReader::open(db, table, *index)?,
+                left: build(left, db, mode)?,
+                reader: IndexReader::open(db, table, *index, mode)?,
                 keys: keys.clone(),
                 key_types,
                 left_scope: left.scope(),
@@ -90,7 +93,7 @@ pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
             })
         }
         Plan::Filter { input, cond } => Box::new(Filter {
-            input: build(input, db)?,
+            input: build(input, db, mode)?,
             cond: cond.clone(),
             scope: input.scope(),
         }),
@@ -100,8 +103,8 @@ pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
             kind,
             cond,
         } => Box::new(NestedLoopJoin {
-            left: build(left, db)?,
-            right: Some(build(right, db)?),
+            left: build(left, db, mode)?,
+            right: Some(build(right, db, mode)?),
             right_rows: Vec::new(),
             left_join: *kind == JoinKind::Left,
             cond: cond.clone(),
@@ -116,8 +119,8 @@ pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
             keys,
             residual,
         } => Box::new(HashJoin {
-            left: build(left, db)?,
-            right: Some(build(right, db)?),
+            left: build(left, db, mode)?,
+            right: Some(build(right, db, mode)?),
             table: HashMap::new(),
             left_join: *kind == JoinKind::Left,
             left_keys: keys.iter().map(|(l, _)| l.clone()).collect(),
@@ -130,23 +133,23 @@ pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
             current: None,
         }),
         Plan::Project { input, exprs } => Box::new(Project {
-            input: build(input, db)?,
+            input: build(input, db, mode)?,
             exprs: exprs.clone(),
             scope: input.scope(),
         }),
         Plan::Aggregate { input, group, aggs } => Box::new(Aggregate {
-            input: Some(build(input, db)?),
+            input: Some(build(input, db, mode)?),
             group: group.clone(),
             aggs: aggs.clone(),
             scope: input.scope(),
             groups: BTreeMap::new().into_iter(),
         }),
         Plan::Distinct { input } => Box::new(Distinct {
-            input: build(input, db)?,
+            input: build(input, db, mode)?,
             seen: HashSet::new(),
         }),
         Plan::Sort { input, keys } => Box::new(Sort {
-            input: Some(build(input, db)?),
+            input: Some(build(input, db, mode)?),
             keys: keys.clone(),
             scope: input.scope(),
             sorted: Vec::new().into_iter(),
@@ -156,7 +159,7 @@ pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
             count,
             offset,
         } => Box::new(Limit {
-            input: build(input, db)?,
+            input: build(input, db, mode)?,
             count: *count,
             offset: *offset,
             emitted: 0,
@@ -212,7 +215,7 @@ impl Operator for SingleRow {
 
 /// Every row of a table in key order, decoded as it is pulled.
 struct TableScan {
-    iter: RangeIter,
+    iter: rustql_storage::RowIter,
     types: Vec<DataType>,
 }
 
@@ -228,67 +231,82 @@ impl Operator for TableScan {
     }
 }
 
-/// Reads a table's rows through one of its indexes. Over the table tree (`fetch`
-/// is `None`) entries are rows; over a secondary index each entry's value is a
-/// clustered key whose row is fetched from `fetch`.
+/// `(key, value)` entries of a tree, in key order.
+type Entries = Box<dyn Iterator<Item = rustql_storage::Result<(Vec<u8>, Vec<u8>)>>>;
+
+/// Reads a table's rows, as its `ReadMode` sees them, through one of its
+/// indexes. Over the table tree (`secondary` is `None`) entries are rows.
+/// Over a secondary index each entry's value is a clustered key; its row
+/// is kept only if it exists for the mode and its values still match the
+/// entry, so stale entries (left behind by updates and deletes until purge)
+/// find nothing and each row comes back at most once.
 struct IndexReader {
-    tree: BTree,
-    fetch: Option<BTree>,
+    table: BTree,
+    secondary: Option<(IndexDef, BTree)>,
+    mode: ReadMode,
     types: Vec<DataType>,
 }
 
 impl IndexReader {
-    fn open(db: &Shared, table: &TableDef, index: IndexChoice) -> Result<IndexReader> {
-        let table_tree = db.tree(table)?;
-        let (tree, fetch) = match index {
-            IndexChoice::Primary => (table_tree, None),
+    fn open(
+        db: &Shared,
+        table: &TableDef,
+        index: IndexChoice,
+        mode: &ReadMode,
+    ) -> Result<IndexReader> {
+        let secondary = match index {
+            IndexChoice::Primary => None,
             IndexChoice::Secondary(i) => {
                 let idx = table.indexes.get(i).ok_or_else(|| {
                     Error::sql(1105, "Unknown error: index scan on a missing index")
                 })?;
-                (open_tree(db, idx)?, Some(table_tree))
+                Some((idx.clone(), open_tree(db, idx)?))
             }
         };
         Ok(IndexReader {
-            tree,
-            fetch,
+            table: db.tree(table)?,
+            secondary,
+            mode: mode.clone(),
             types: table.columns.iter().map(|c| c.ty.clone()).collect(),
         })
     }
 
     /// The entries of a key range, in key order; `row` turns each into its row.
-    fn range(&self, range: &KeyRange) -> Result<RangeIter> {
-        Ok(self.tree.range(
+    fn range(&self, range: &KeyRange) -> Result<Entries> {
+        let (lower, upper) = (
             range.lower.as_ref().map(Vec::as_slice),
             range.upper.as_ref().map(Vec::as_slice),
-        )?)
+        );
+        Ok(match &self.secondary {
+            None => Box::new(self.table.rows(lower, upper, self.mode.clone())?),
+            Some((_, tree)) => Box::new(tree.range(lower, upper)?),
+        })
     }
 
-    /// The row of one entry of `range`.
-    fn row(&self, entry: rustql_storage::Result<(Vec<u8>, Vec<u8>)>) -> Result<Row> {
-        let (_, value) = entry?;
-        let bytes = match &self.fetch {
-            None => value,
-            Some(table) => table
-                .get(&value)?
-                .ok_or_else(|| Error::sql(1105, "Unknown error: index entry without row"))?,
-        };
-        decode_row(&bytes, &self.types)
+    /// The row of one entry of `range`, `None` for a stale entry.
+    fn row(&self, entry: rustql_storage::Result<(Vec<u8>, Vec<u8>)>) -> Result<Option<Row>> {
+        let (key, value) = entry?;
+        match &self.secondary {
+            None => Ok(Some(decode_row(&value, &self.types)?)),
+            Some((idx, _)) => entry_row(&self.table, &self.types, idx, &key, &value, &self.mode),
+        }
     }
 }
 
 /// The rows of a key range, in key order, decoded as they are pulled.
 struct IndexScan {
     reader: IndexReader,
-    iter: RangeIter,
+    iter: Entries,
 }
 
 impl Operator for IndexScan {
     fn next(&mut self) -> Result<Option<Row>> {
-        match self.iter.next() {
-            None => Ok(None),
-            Some(entry) => self.reader.row(entry).map(Some),
+        for entry in self.iter.by_ref() {
+            if let Some(row) = self.reader.row(entry)? {
+                return Ok(Some(row));
+            }
         }
+        Ok(None)
     }
 }
 
@@ -514,7 +532,9 @@ impl IndexNestedLoopJoin {
         }
         let mut rows = Vec::new();
         for entry in self.reader.range(&key_range(&values, None, None))? {
-            let row = self.reader.row(entry)?;
+            let Some(row) = self.reader.row(entry)? else {
+                continue;
+            };
             if passes(self.right_filter.as_ref(), &self.right_scope, &row)? {
                 rows.push(row);
             }
