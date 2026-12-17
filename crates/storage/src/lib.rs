@@ -7,6 +7,8 @@ pub mod mtr;
 pub mod page;
 mod recovery;
 pub mod txn;
+#[cfg_attr(not(test), allow(dead_code))]
+mod undo;
 pub mod wal;
 
 mod btree;
@@ -23,4 +25,5 @@ pub use io::{FileIo, OsFile, SimDisk, SimFile};
 pub use mtr::{Mtr, MtrGuard};
 pub use page::{PAGE_LSN_OFFSET, PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 pub use txn::{FlushPolicy, Savepoint};
-pub use wal::{Lsn, Record, UndoOp, Wal, log_path};
+pub use undo::UndoOp;
+pub use wal::{Lsn, Record, Wal, log_path};

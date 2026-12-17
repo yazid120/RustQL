@@ -326,12 +326,18 @@ impl BufferPool {
                 }
                 self.commit_logged(self.mtr(), Some(clr))?
             }
-            UndoOp::Put { key, old: None } => {
+            // Bookkeeping for purge: nothing to undo.
+            UndoOp::LeftEntry { .. } => self.commit_logged(self.mtr(), Some(clr))?,
+            UndoOp::Put { key, old: None } | UndoOp::Version { key, old: None } => {
                 BTree::open(Arc::clone(self), tree)?
                     .delete_logged(&key, Some(clr))?
                     .1
             }
             UndoOp::Put {
+                key,
+                old: Some(old),
+            }
+            | UndoOp::Version {
                 key,
                 old: Some(old),
             }

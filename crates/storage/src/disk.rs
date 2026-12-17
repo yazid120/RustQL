@@ -7,14 +7,16 @@ use crate::page::{PAGE_SIZE, PageBuf, PageId};
 /// Header page layout (page 0), all integers little-endian. The header is an
 /// ordinary page cached by the buffer pool; these offsets are shared with it.
 pub(crate) const MAGIC: [u8; 8] = *b"RUSTQL\0\x01";
-pub(crate) const FORMAT_VERSION: u32 = 2;
+pub(crate) const FORMAT_VERSION: u32 = 3;
 pub(crate) const HDR_VERSION: usize = 8;
 pub(crate) const HDR_PAGE_COUNT: usize = 12;
 pub(crate) const HDR_FREE_HEAD: usize = 20;
 pub(crate) const HDR_ROOT: usize = 28;
 pub(crate) const HDR_NEXT_TXN: usize = 36;
+/// The transaction-system page id (see `crate::undo`).
+pub(crate) const HDR_TRX_SYS: usize = 44;
 /// Bytes of the header page holding fields.
-const HDR_LEN: usize = 44;
+const HDR_LEN: usize = 52;
 
 /// Raw page I/O over one data file. Page `id` lives at `id * PAGE_SIZE`.
 ///
@@ -62,6 +64,11 @@ impl DiskManager {
         read_u64(&self.head, HDR_ROOT)
     }
 
+    /// `trx_sys` as stored on disk when the file was opened.
+    pub(crate) fn initial_trx_sys(&self) -> PageId {
+        PageId(read_u64(&self.head, HDR_TRX_SYS))
+    }
+
     /// Reads page `id` into `buf`. Bytes past the end of the file read as
     /// zeros: such a page was allocated but never written.
     pub fn read_page(&mut self, id: PageId, buf: &mut PageBuf) -> Result<()> {
@@ -98,7 +105,7 @@ fn check_format(head: &[u8; HDR_LEN]) -> Result<()> {
     }
     match read_u32(head, HDR_VERSION) {
         FORMAT_VERSION => Ok(()),
-        1 => Err(Error::OldFormat(1)),
+        v @ (1 | 2) => Err(Error::OldFormat(v)),
         v => Err(Error::Corrupt(format!("unsupported format version {v}"))),
     }
 }

@@ -459,12 +459,15 @@ mod tests {
     fn bootstrap_writes_header_through_log() {
         let d = SimDisk::new(1);
         let pool = sim_pool(&d, 32);
-        assert_eq!(pool.page_count(), 1);
+        // The header and the transaction-system page.
+        assert_eq!(pool.page_count(), 2);
         assert_eq!(pool.root_pointer(), 0);
         let h = page(&pool, PageId::HEADER);
         assert_eq!(&h[0..8], b"RUSTQL\0\x01");
-        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 3);
         assert_eq!(u64::from_le_bytes(h[36..44].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(h[44..52].try_into().unwrap()), 1);
+        assert_eq!(pool.trx_sys(), PageId(1));
         // The bootstrap mtr stamped the header; the open's checkpoint then
         // emptied the log past it.
         assert!(page_lsn(&h) > 0);

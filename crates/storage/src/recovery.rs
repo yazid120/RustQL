@@ -630,7 +630,8 @@ mod tests {
     fn empty_data_file_bootstraps() {
         let disk = SimDisk::new(11);
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 1);
+        // The header and the transaction-system page.
+        assert_eq!(pool.page_count(), 2);
         assert_eq!(pool.root_pointer(), 0);
         drop(pool);
         disk.crash();
@@ -638,31 +639,33 @@ mod tests {
         let mut raw = [0u8; PAGE_SIZE];
         disk.file("data").read_at(0, &mut raw).unwrap();
         assert_eq!(raw[..8], MAGIC);
-        assert_eq!(read_u64(&raw, HDR_PAGE_COUNT), 1);
+        assert_eq!(read_u64(&raw, HDR_PAGE_COUNT), 2);
         assert_eq!(read_u64(&raw, HDR_NEXT_TXN), 1);
         assert_eq!(wal_len(&disk), 32);
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 1);
+        assert_eq!(pool.page_count(), 2);
     }
 
     #[test]
     fn zero_header_in_non_empty_file_bootstraps() {
         // Two and a half zero pages: the file's pages are counted (and left
-        // unused), so every later open's length check passes.
+        // unused), so every later open's length check passes. The
+        // transaction-system page comes after them.
         let disk = SimDisk::new(12);
         let mut f = disk.file("data");
         f.write_at(0, &[0u8; 2 * PAGE_SIZE + PAGE_SIZE / 2])
             .unwrap();
         f.sync().unwrap();
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 3);
+        assert_eq!(pool.page_count(), 4);
+        assert_eq!(pool.trx_sys(), PageId(3));
         // Reopen right after the bootstrap: clean close, then a crash.
         pool.close().unwrap();
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 3);
+        assert_eq!(pool.page_count(), 4);
         crash(&disk, pool);
         let pool = open(&disk);
-        assert_eq!(pool.page_count(), 3);
+        assert_eq!(pool.page_count(), 4);
         let t = base_tree(&pool, 10);
         let want = contents(&t);
         drop(t);
@@ -687,7 +690,7 @@ mod tests {
                 }
             }
             let pool = open(&disk);
-            assert_eq!(pool.page_count(), 1, "fail after {n}");
+            assert_eq!(pool.page_count(), 2, "fail after {n}");
             let t = base_tree(&pool, 10);
             let want = contents(&t);
             drop(t);

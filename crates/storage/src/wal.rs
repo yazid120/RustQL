@@ -12,6 +12,9 @@ use crate::crc::crc32;
 use crate::error::{Error, Result};
 use crate::io::FileIo;
 use crate::page::{PAGE_SIZE, PageId};
+use crate::undo::{decode_op, encode_op};
+
+pub use crate::undo::UndoOp;
 
 /// Log sequence number: a byte position in the logical, ever-growing log.
 pub type Lsn = u64;
@@ -21,14 +24,6 @@ const HEADER_LEN: u64 = 32;
 /// len + crc + lsn + kind.
 const FRAME_FIXED: usize = 17;
 const IMAGE_LEN: usize = PAGE_SIZE - 8;
-
-/// Logical undo information for a key-value change.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UndoOp {
-    Put { key: Vec<u8>, old: Option<Vec<u8>> },
-    Del { key: Vec<u8>, old: Vec<u8> },
-    CreateTree,
-}
 
 /// One log record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,35 +61,13 @@ pub enum Record {
     },
 }
 
-fn put_u64(out: &mut Vec<u8>, v: u64) {
+pub(crate) fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_le_bytes());
     out.extend_from_slice(b);
-}
-
-fn encode_op(out: &mut Vec<u8>, op: &UndoOp) {
-    match op {
-        UndoOp::Put { key, old } => {
-            out.push(0);
-            put_bytes(out, key);
-            match old {
-                Some(v) => {
-                    out.push(1);
-                    put_bytes(out, v);
-                }
-                None => out.push(0),
-            }
-        }
-        UndoOp::Del { key, old } => {
-            out.push(1);
-            put_bytes(out, key);
-            put_bytes(out, old);
-        }
-        UndoOp::CreateTree => out.push(2),
-    }
 }
 
 /// Encodes a record's kind byte and body.
@@ -191,54 +164,41 @@ fn parse_frame(data: &[u8], lsn: Lsn) -> Option<(Record, usize)> {
 
 /// Bounds-checked reader over a record body; every getter yields `None` on
 /// truncation so a malformed body ends the scan instead of panicking.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn new(buf: &'a [u8]) -> Reader<'a> {
+        Reader { buf, pos: 0 }
+    }
+    /// True once every byte has been read.
+    pub(crate) fn done(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         let s = self.buf.get(self.pos..end)?;
         self.pos = end;
         Some(s)
     }
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Option<u16> {
+    pub(crate) fn u16(&mut self) -> Option<u16> {
         Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
     }
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
-    fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
-    fn bytes(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn bytes(&mut self) -> Option<Vec<u8>> {
         let n = self.u32()? as usize;
         Some(self.take(n)?.to_vec())
     }
-}
-
-fn decode_op(r: &mut Reader) -> Option<UndoOp> {
-    Some(match r.u8()? {
-        0 => {
-            let key = r.bytes()?;
-            let old = match r.u8()? {
-                0 => None,
-                1 => Some(r.bytes()?),
-                _ => return None,
-            };
-            UndoOp::Put { key, old }
-        }
-        1 => UndoOp::Del {
-            key: r.bytes()?,
-            old: r.bytes()?,
-        },
-        2 => UndoOp::CreateTree,
-        _ => return None,
-    })
 }
 
 fn decode_body(kind: u8, body: &[u8]) -> Option<Record> {

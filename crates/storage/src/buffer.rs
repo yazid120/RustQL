@@ -4,10 +4,10 @@
 //! Every page change goes through a mini-transaction (`mtr()`, see
 //! `crate::mtr`): the pool itself only offers read access. The header page
 //! (page 0: magic, version, `page_count`, `free_list_head`, `root_pointer`,
-//! `next_txn_id`) is cached like any other page and changed only through
-//! mtrs. The pool mirrors `page_count` and `root_pointer` under its mutex,
-//! refreshed whenever the header's bytes change, so bounds checks never need
-//! the header's frame lock.
+//! `next_txn_id`, `trx_sys`) is cached like any other page and changed only
+//! through mtrs. The pool mirrors `page_count`, `root_pointer` and `trx_sys`
+//! under its mutex, refreshed whenever the header's bytes change, so bounds
+//! checks never need the header's frame lock.
 //!
 //! # WAL rule
 //!
@@ -65,7 +65,7 @@ use std::sync::{
 
 use crate::disk::{
     DiskManager, FORMAT_VERSION, HDR_FREE_HEAD, HDR_NEXT_TXN, HDR_PAGE_COUNT, HDR_ROOT,
-    HDR_VERSION, MAGIC, read_u32, read_u64,
+    HDR_TRX_SYS, HDR_VERSION, MAGIC, read_u32, read_u64,
 };
 use crate::error::{Error, Result};
 use crate::io::{FileIo, OsFile};
@@ -73,6 +73,7 @@ use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 use crate::recovery;
 use crate::txn::{FlushPolicy, TxnManager};
+use crate::undo;
 use crate::wal::{Lsn, Record, Wal, log_path};
 
 pub(crate) type Frame = RwLock<Box<PageBuf>>;
@@ -98,6 +99,8 @@ struct Inner {
     page_count: u64,
     /// Mirror of the header page's `root_pointer`.
     root_pointer: u64,
+    /// Mirror of the header page's `trx_sys`.
+    trx_sys: PageId,
 }
 
 /// The smallest number of frames a pool is given. An mtr pins every page it
@@ -198,6 +201,7 @@ impl BufferPool {
         let meta = (0..capacity).map(|_| FrameMeta::default()).collect();
         let page_count = disk.initial_page_count();
         let root_pointer = disk.initial_root_pointer();
+        let trx_sys = disk.initial_trx_sys();
         BufferPool {
             inner: Mutex::new(Inner {
                 page_table: HashMap::new(),
@@ -206,6 +210,7 @@ impl BufferPool {
                 disk,
                 page_count,
                 root_pointer,
+                trx_sys,
             }),
             frames,
             wal,
@@ -218,7 +223,7 @@ impl BufferPool {
     /// Open step 4: bootstraps an all-zero header page, or validates it;
     /// then makes sure `next_txn_id` is above `max_txn`.
     fn finish_header(&self, max_txn: u64) -> Result<()> {
-        let (zero, magic, version, count, free, next) = {
+        let (zero, magic, version, count, free, next, sys) = {
             let h = self.fetch_read(PageId::HEADER)?;
             (
                 h[..PAGE_USABLE].iter().all(|&b| b == 0),
@@ -227,6 +232,7 @@ impl BufferPool {
                 read_u64(&h[..], HDR_PAGE_COUNT),
                 read_u64(&h[..], HDR_FREE_HEAD),
                 read_u64(&h[..], HDR_NEXT_TXN),
+                read_u64(&h[..], HDR_TRX_SYS),
             )
         };
         if zero {
@@ -248,6 +254,11 @@ impl BufferPool {
                 "free list head {free} out of range (page count {count})"
             )));
         }
+        if sys == 0 || sys >= count {
+            return Err(Error::Corrupt(format!(
+                "transaction-system page {sys} out of range (page count {count})"
+            )));
+        }
         let len = self.lock_inner().disk.len()?;
         if len > count * PAGE_SIZE as u64 {
             return Err(Error::Corrupt(format!(
@@ -266,7 +277,7 @@ impl BufferPool {
     /// Initialises the header page of a new database through a logged mtr
     /// (a `PageImage`, so a crash before the next checkpoint redoes it),
     /// counting `page_count` pages: the header plus any pages already in the
-    /// file.
+    /// file. The same mtr creates the transaction-system page.
     fn bootstrap(&self, next_txn: u64, page_count: u64) -> Result<()> {
         let mtr = self.mtr();
         {
@@ -279,6 +290,9 @@ impl BufferPool {
             h[HDR_ROOT..HDR_ROOT + 8].copy_from_slice(&0u64.to_le_bytes());
             h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&next_txn.max(1).to_le_bytes());
         }
+        let sys = undo::create_trx_sys(&mtr)?;
+        mtr.fetch_write(PageId::HEADER)?[HDR_TRX_SYS..HDR_TRX_SYS + 8]
+            .copy_from_slice(&sys.0.to_le_bytes());
         mtr.commit()?;
         Ok(())
     }
@@ -426,6 +440,12 @@ impl BufferPool {
         self.lock_inner().root_pointer
     }
 
+    /// The transaction-system page (see `crate::undo`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn trx_sys(&self) -> PageId {
+        self.lock_inner().trx_sys
+    }
+
     /// Sets the header's root pointer in a one-step mtr.
     pub fn set_root_pointer(&self, v: u64) -> Result<()> {
         let mtr = self.mtr();
@@ -547,6 +567,7 @@ impl BufferPool {
         let mut inner = self.lock_inner();
         inner.page_count = read_u64(buf, HDR_PAGE_COUNT);
         inner.root_pointer = read_u64(buf, HDR_ROOT);
+        inner.trx_sys = PageId(read_u64(buf, HDR_TRX_SYS));
     }
 
     /// Pins on page `id`, or 0 if it is not cached.
@@ -848,8 +869,9 @@ mod tests {
         }
         assert!(matches!(mtr.new_page(), Err(Error::PoolExhausted)));
         drop(mtr);
-        assert_eq!(pool.page_count(), 1);
-        assert_eq!(fill_pages(&pool, 1), vec![PageId(1)]);
+        // The header and the transaction-system page.
+        assert_eq!(pool.page_count(), 2);
+        assert_eq!(fill_pages(&pool, 1), vec![PageId(2)]);
     }
 
     #[test]
@@ -889,9 +911,10 @@ mod tests {
             pool.close().unwrap();
         }
         let pool = os_pool(&p, MIN_CAPACITY);
-        assert_eq!(pool.page_count(), 4);
+        // The header, the transaction-system page and three pages.
+        assert_eq!(pool.page_count(), 5);
         assert_eq!(pool.root_pointer(), 42);
-        let g = pool.fetch_read(PageId(3)).unwrap();
+        let g = pool.fetch_read(PageId(4)).unwrap();
         assert_eq!(usable(&g), &[2u8; PAGE_USABLE][..]);
     }
 
@@ -900,8 +923,8 @@ mod tests {
         let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
         fill_pages(&pool, 2);
         assert!(matches!(
-            pool.fetch_read(PageId(3)),
-            Err(Error::PageOutOfBounds(PageId(3)))
+            pool.fetch_read(PageId(4)),
+            Err(Error::PageOutOfBounds(PageId(4)))
         ));
         assert!(pool.fetch_read(PageId::HEADER).is_ok());
     }
