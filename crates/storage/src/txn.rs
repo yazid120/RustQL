@@ -76,18 +76,20 @@
 //!
 //! The pool keeps, under one mutex (`TxnSys`, a leaf lock), the ids of the
 //! active writing transactions, the next id to be assigned, and a `Weak`
-//! to every read view it made (for purge). An id joins the active set when
-//! `log_undo` assigns it (still inside the first write's mtr, so before the
-//! version it writes can be seen: the tree's latch is held until the write
-//! returns), and leaves it once the commit mtr has committed or a full
-//! rollback has finished. If the first write's mtr fails, the id is taken
-//! back out (`UndoStep`'s `Drop`) and stays burned: the counter never goes
-//! back, though the failed mtr restores the header's copy, so no later
-//! transaction gets that id while views that count it as committed exist.
-//! (After a reopen the header's value may reuse a burned id; no version
-//! carries it and no view survives a restart.) A rollback that fails leaves its id
-//! active: its versions stay in the trees until the next open rolls them
-//! back.
+//! to every read view it made (for purge). The invariant, relative to view
+//! creation: **an id is in `active` from the moment it is allocated**, so
+//! any view whose `high` exceeds it lists it as active until it commits or
+//! rolls back. `log_undo` allocates the id (bumping `next`) and inserts it
+//! into `active` in one hold of the mutex, then arms an `ActiveId` guard.
+//! The id leaves `active` once the commit mtr has committed or a full
+//! rollback has finished. If the first write fails at any later point, the
+//! guard takes the id back out of `active`; the id stays burned (`next`
+//! never goes back, though the failed mtr restores the header's copy), so
+//! no later transaction gets it while views that count it as committed
+//! exist. After a reopen the header's value may reuse a burned id: no
+//! version carries it and no view survives a restart. A rollback that
+//! fails leaves its id active: its versions stay in the trees until the
+//! next open rolls them back.
 //!
 //! # Locking
 //!
@@ -171,9 +173,51 @@ pub(crate) struct UndoStep {
     id: u64,
     slot: usize,
     log: UndoLog,
-    /// Set when this step assigned the id: dropped without `logged` (the
+    /// Set when this step allocated the id: dropped without `logged` (the
     /// mtr failed), it takes the id back out of the active set.
-    fresh: Option<Arc<BufferPool>>,
+    fresh: Option<ActiveId>,
+}
+
+/// A freshly allocated id in the active set, taken back out on drop
+/// unless `keep` was called (the first write committed).
+struct ActiveId {
+    pool: Option<Arc<BufferPool>>,
+    id: u64,
+}
+
+impl ActiveId {
+    fn keep(mut self) {
+        self.pool = None;
+    }
+}
+
+impl Drop for ActiveId {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.txns().active.remove(&self.id);
+        }
+    }
+}
+
+/// The test hook's type.
+#[cfg(test)]
+pub(crate) type FirstWriteHook = std::cell::RefCell<Option<Box<dyn Fn(u64)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: called with the new id at points of a first write
+    /// between the id's allocation and the end of `log_undo`.
+    pub(crate) static FIRST_WRITE_HOOK: FirstWriteHook =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn first_write_hook(id: u64) {
+    FIRST_WRITE_HOOK.with(|h| {
+        if let Some(f) = &*h.borrow() {
+            f(id);
+        }
+    });
 }
 
 impl UndoStep {
@@ -185,14 +229,6 @@ impl UndoStep {
     /// Where the record just appended is.
     pub(crate) fn roll_ptr(&self) -> RollPtr {
         self.log.last
-    }
-}
-
-impl Drop for UndoStep {
-    fn drop(&mut self) {
-        if let Some(pool) = self.fresh.take() {
-            pool.txns().active.remove(&self.id);
-        }
     }
 }
 
@@ -366,21 +402,31 @@ impl Txn {
             (st.slot, st.log)
         };
         let mut id = self.id.load(Ordering::Acquire);
-        let fresh = id == 0;
-        if fresh {
+        let mut fresh = None;
+        if id == 0 {
             // Ids come from the in-memory counter, which never goes back:
             // if this mtr fails, the header's bump is undone but the id
-            // stays burned, so no later transaction reuses it (a view made
-            // meanwhile, with `high` past it, would see its writes).
+            // stays burned, so no later transaction reuses it. The id joins
+            // `active` in the same mutex hold that allocates it, so no view
+            // has `high` past it without listing it (see the module docs);
+            // the guard takes it back out if anything below fails.
             let mut h = mtr.fetch_write(PageId::HEADER)?;
             let stored = read_u64(&h[..], HDR_NEXT_TXN);
             id = {
                 let mut sys = self.pool.txns();
                 let id = sys.next.max(stored);
                 sys.next = id + 1;
+                sys.active.insert(id);
                 id
             };
+            fresh = Some(ActiveId {
+                pool: Some(Arc::clone(&self.pool)),
+                id,
+            });
             h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&(id + 1).to_le_bytes());
+            drop(h);
+            #[cfg(test)]
+            first_write_hook(id);
         }
         let rec = UndoRec {
             txn: id,
@@ -398,11 +444,10 @@ impl Txn {
             }
             None => undo::claim_slot(mtr, sys, id, log)?,
         };
-        let fresh = fresh.then(|| {
-            let mut sys = self.pool.txns();
-            sys.active.insert(id);
-            Arc::clone(&self.pool)
-        });
+        #[cfg(test)]
+        if fresh.is_some() {
+            first_write_hook(id);
+        }
         Ok(UndoStep {
             id,
             slot,
@@ -413,7 +458,9 @@ impl Txn {
 
     /// Stores what `log_undo` did, now that its mtr has committed.
     pub(crate) fn logged(&self, mut step: UndoStep) {
-        step.fresh = None; // the id stays active until the end
+        if let Some(a) = step.fresh.take() {
+            a.keep(); // the id stays active until the end
+        }
         let mut st = self.lock();
         st.slot = Some(step.slot);
         st.log = Some(step.log);

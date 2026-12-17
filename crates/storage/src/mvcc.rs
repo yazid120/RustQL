@@ -498,6 +498,56 @@ mod tests {
         b.commit().unwrap();
     }
 
+    /// The invariant, pinned at every point of a first write between the
+    /// id's allocation and the end of its undo logging: a view made there
+    /// either has `high <= id` or lists the id as active, so it can never
+    /// see the write. Also for a first write that then fails.
+    #[test]
+    fn view_during_first_write_lists_the_id() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::txn::FIRST_WRITE_HOOK;
+
+        let (_d, pool, mut t) = setup(10);
+        commit_put(&pool, &mut t, b"k", b"old");
+        type Seen = Vec<(u64, Arc<ReadView>)>;
+        let views: Rc<RefCell<Seen>> = Rc::default();
+        {
+            let (pool, views) = (Arc::clone(&pool), Rc::clone(&views));
+            FIRST_WRITE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |id| {
+                    views.borrow_mut().push((id, pool.read_view()));
+                }));
+            });
+        }
+        let failed = pool.begin();
+        assert!(t.put_version(&failed, b"k", &[0; 4100]).is_err());
+        let writer = pool.begin();
+        t.put_version(&writer, b"k", b"dirty").unwrap();
+        let lone = pool.begin();
+        lone.leave_entry(t.meta_page(), t.meta_page(), b"k", b"e")
+            .unwrap();
+        FIRST_WRITE_HOOK.with(|h| *h.borrow_mut() = None);
+        let views = views.borrow();
+        assert_eq!(views.len(), 6, "two hook points per first write");
+        for (id, v) in views.iter() {
+            assert!(v.high > *id, "the id was allocated");
+            assert!(v.active.contains(id), "a view made mid-write lists {id}");
+            assert!(!v.sees(*id, 0));
+        }
+        let mode = |v: &Arc<ReadView>| ReadMode::Snapshot(pool.begin().snapshot(Arc::clone(v)));
+        for (_, v) in views.iter() {
+            assert_eq!(row(&t, b"k", &mode(v)), Some(b"old".to_vec()));
+        }
+        // The failed write's id left `active`, burned.
+        let failed_id = views[0].0;
+        assert!(!pool.read_view().active.contains(&failed_id));
+        assert!(writer.id().unwrap() > failed_id);
+        writer.rollback().unwrap();
+        lone.rollback().unwrap();
+    }
+
     #[test]
     fn active_set_follows_writers() {
         let (_d, pool, mut t) = setup(8);
