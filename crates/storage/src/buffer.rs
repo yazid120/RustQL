@@ -26,7 +26,10 @@
 //! or frame lock. Before all of them comes the checkpoint gate (an
 //! `RwLock<()>`): every mtr holds it shared for its life, and `checkpoint`
 //! takes it exclusively, so a checkpoint never runs with an mtr in
-//! progress.
+//! progress. Before the gate come the tree latches (`tree_latch`, one
+//! `RwLock<()>` per tree: B+tree reads hold it shared, writes and rollback
+//! steps exclusively). The latch registry's mutex and the transaction
+//! system's (`crate::txn::TxnSys`) are leaves.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
 //!   released, and only then is the frame lock acquired. The pool never
@@ -65,6 +68,7 @@ use std::ops::Deref;
 use std::path::Path;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    Weak,
 };
 
 use crate::disk::{
@@ -76,7 +80,7 @@ use crate::io::{FileIo, OsFile};
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 use crate::recovery;
-use crate::txn::FlushPolicy;
+use crate::txn::{FlushPolicy, TxnSys};
 use crate::undo;
 use crate::wal::{Lsn, Record, Wal, log_path};
 
@@ -126,6 +130,10 @@ pub struct BufferPool {
     pub(crate) flush: Mutex<FlushPolicy>,
     /// The checkpoint gate: mtrs hold it shared, `checkpoint` exclusively.
     pub(crate) gate: RwLock<()>,
+    /// The latch of each open tree, by meta page (a leaf lock).
+    latches: Mutex<HashMap<PageId, Weak<RwLock<()>>>>,
+    /// Active transaction ids and read views (see `crate::txn`).
+    pub(crate) txns: Mutex<TxnSys>,
     /// A commit checkpoints once the log is larger than this.
     checkpoint_bytes: u64,
 }
@@ -176,6 +184,7 @@ impl BufferPool {
     ///    every transaction id in the log.
     /// 5. Recovery's rollback: every transaction still holding a slot in
     ///    the transaction-system page is rolled back from its undo log.
+    ///    Then the in-memory transaction system starts at `next_txn_id`.
     /// 6. Checkpoint: everything is on disk and the log is empty.
     pub fn open_with(
         data: Box<dyn FileIo>,
@@ -195,6 +204,7 @@ impl BufferPool {
         let max_txn = recovery::recover(&pool)?;
         pool.finish_header(max_txn)?;
         recovery::rollback_active(&pool)?;
+        pool.init_txn_sys()?;
         pool.checkpoint()?;
         Ok(pool)
     }
@@ -225,6 +235,8 @@ impl BufferPool {
             imaged: Mutex::new(HashSet::new()),
             flush: Mutex::new(opts.flush),
             gate: RwLock::new(()),
+            latches: Mutex::new(HashMap::new()),
+            txns: Mutex::new(TxnSys::default()),
             checkpoint_bytes: opts.checkpoint_bytes,
         }
     }
@@ -338,6 +350,19 @@ impl BufferPool {
             self.checkpoint()?;
         }
         Ok(())
+    }
+
+    /// The latch of the tree with meta page `meta`: one per tree, shared
+    /// by every handle on it while any is alive (see `crate::btree`).
+    pub fn tree_latch(&self, meta: PageId) -> Arc<RwLock<()>> {
+        let mut map = self.latches.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(latch) = map.get(&meta).and_then(Weak::upgrade) {
+            return latch;
+        }
+        map.retain(|_, w| w.strong_count() > 0);
+        let latch = Arc::new(RwLock::new(()));
+        map.insert(meta, Arc::downgrade(&latch));
+        latch
     }
 
     /// The log this pool writes to.

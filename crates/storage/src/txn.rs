@@ -70,21 +70,38 @@
 //! ended: `crate::recovery` rolls each one back with `undo_to` and
 //! `finish_rollback`, as a full rollback would.
 //!
+//! # The transaction system
+//!
+//! The pool keeps, under one mutex (`TxnSys`, a leaf lock), the ids of the
+//! active writing transactions, the next id to be assigned, and a `Weak`
+//! to every read view it made (for purge). An id joins the active set when
+//! `log_undo` assigns it (still inside the first write's mtr, so before the
+//! version it writes can be seen: the tree's latch is held until the write
+//! returns), and leaves it once the commit mtr has committed or a full
+//! rollback has finished. If the first write's mtr fails, the id is taken
+//! back out (`UndoStep`'s `Drop`). A rollback that fails leaves its id
+//! active: its versions stay in the trees until the next open rolls them
+//! back.
+//!
 //! # Locking
 //!
 //! A `Txn`'s state mutex is a leaf: nothing else is locked while it is
 //! held, and it is never held across an mtr, B+tree or log call. The id
-//! lives in an `Arc<AtomicU64>` (0 until the first write) so that read
-//! views can share it.
+//! lives in an `Arc<AtomicU64>` (0 until the first write) so that a
+//! `Snapshot` can share it. Each rollback step takes the exclusive latch
+//! of the record's tree before its mtr (latch, then checkpoint gate), so
+//! no reader is walking a version chain through the record it removes.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::btree::BTree;
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_NEXT_TXN, read_u64};
 use crate::error::{Error, Result};
 use crate::mtr::Mtr;
+use crate::mvcc::{ReadView, Snapshot};
 use crate::page::PageId;
 use crate::undo::{self, RollPtr, UndoLog, UndoOp, UndoRec};
 use crate::wal::{Lsn, Record};
@@ -128,12 +145,48 @@ pub struct Txn {
     state: Mutex<State>,
 }
 
+/// The pool's in-memory transaction system (see the module docs). Behind
+/// `BufferPool::txns`, a leaf mutex.
+#[derive(Default)]
+pub(crate) struct TxnSys {
+    /// Ids of the transactions that have written and not yet ended.
+    active: BTreeSet<u64>,
+    /// The next id to be assigned (above every id handed out).
+    next: u64,
+    /// Every read view made, for purge; dead ones are pruned as views are
+    /// made.
+    views: Vec<Weak<ReadView>>,
+}
+
 /// What a write's mtr did to its transaction, stored by `Txn::logged` once
 /// that mtr has committed.
 pub(crate) struct UndoStep {
     id: u64,
     slot: usize,
     log: UndoLog,
+    /// Set when this step assigned the id: dropped without `logged` (the
+    /// mtr failed), it takes the id back out of the active set.
+    fresh: Option<Arc<BufferPool>>,
+}
+
+impl UndoStep {
+    /// The transaction id the record was written under.
+    pub(crate) fn txn_id(&self) -> u64 {
+        self.id
+    }
+
+    /// Where the record just appended is.
+    pub(crate) fn roll_ptr(&self) -> RollPtr {
+        self.log.last
+    }
+}
+
+impl Drop for UndoStep {
+    fn drop(&mut self) {
+        if let Some(pool) = self.fresh.take() {
+            pool.txns().active.remove(&self.id);
+        }
+    }
 }
 
 impl BufferPool {
@@ -150,6 +203,41 @@ impl BufferPool {
             id: Arc::new(AtomicU64::new(0)),
             state: Mutex::new(State::default()),
         }
+    }
+
+    pub(crate) fn txns(&self) -> MutexGuard<'_, TxnSys> {
+        self.txns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the next id to be assigned from the header, once recovery is
+    /// done (open step 5).
+    pub(crate) fn init_txn_sys(&self) -> Result<()> {
+        let next = read_u64(&self.fetch_read(PageId::HEADER)?[..], HDR_NEXT_TXN);
+        let mut sys = self.txns();
+        sys.next = sys.next.max(next);
+        Ok(())
+    }
+
+    /// A read view of the transactions committed now, registered with the
+    /// pool (weakly: dropping the last `Arc` unregisters it).
+    pub fn read_view(&self) -> Arc<ReadView> {
+        let mut sys = self.txns();
+        let active: Vec<u64> = sys.active.iter().copied().collect();
+        let high = sys.next;
+        let view = Arc::new(ReadView {
+            low: active.first().copied().unwrap_or(high),
+            high,
+            active,
+        });
+        sys.views.retain(|w| w.strong_count() > 0);
+        sys.views.push(Arc::downgrade(&view));
+        view
+    }
+
+    /// The read views still alive.
+    #[allow(dead_code)] // Purge (the next milestone step) uses it.
+    pub(crate) fn live_views(&self) -> Vec<Arc<ReadView>> {
+        self.txns().views.iter().filter_map(Weak::upgrade).collect()
     }
 
     /// Testing aid, not part of the stable API: the pages held by the undo
@@ -199,11 +287,38 @@ impl Txn {
         }
     }
 
-    /// The shared cell holding the id (0 until the first write), for read
-    /// views that must follow the transaction's later first write.
-    #[allow(dead_code)] // The read views of the next milestone step use it.
-    pub(crate) fn id_cell(&self) -> &Arc<AtomicU64> {
-        &self.id
+    /// A snapshot of `view` for this transaction: besides what `view`
+    /// sees, it sees this transaction's own writes, even if the first of
+    /// them comes after the view was made.
+    pub fn snapshot(&self, view: Arc<ReadView>) -> Snapshot {
+        Snapshot {
+            view,
+            own: Arc::clone(&self.id),
+        }
+    }
+
+    /// Notes, for purge, that secondary-index entry `entry` of tree `index`
+    /// was left in place for the row `row_key` of table `table`: appends a
+    /// `LeftEntry` undo record in its own mtr. It counts as a write (the
+    /// transaction gets its id, slot and log if it had none); rollback
+    /// ignores the record.
+    pub fn leave_entry(
+        &self,
+        index: PageId,
+        table: PageId,
+        row_key: &[u8],
+        entry: &[u8],
+    ) -> Result<()> {
+        let mtr = self.pool.mtr();
+        let op = UndoOp::LeftEntry {
+            table,
+            row_key: row_key.to_vec(),
+            entry: entry.to_vec(),
+        };
+        let step = self.log_undo(&mtr, index, op)?;
+        mtr.commit()?;
+        self.logged(step);
+        Ok(())
     }
 
     /// Whether the transaction has written anything.
@@ -244,7 +359,8 @@ impl Txn {
             (st.slot, st.log)
         };
         let mut id = self.id.load(Ordering::Acquire);
-        if id == 0 {
+        let fresh = id == 0;
+        if fresh {
             let mut h = mtr.fetch_write(PageId::HEADER)?;
             id = read_u64(&h[..], HDR_NEXT_TXN);
             h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&(id + 1).to_le_bytes());
@@ -265,11 +381,23 @@ impl Txn {
             }
             None => undo::claim_slot(mtr, sys, id, log)?,
         };
-        Ok(UndoStep { id, slot, log })
+        let fresh = fresh.then(|| {
+            let mut sys = self.pool.txns();
+            sys.active.insert(id);
+            sys.next = sys.next.max(id + 1);
+            Arc::clone(&self.pool)
+        });
+        Ok(UndoStep {
+            id,
+            slot,
+            log,
+            fresh,
+        })
     }
 
     /// Stores what `log_undo` did, now that its mtr has committed.
-    pub(crate) fn logged(&self, step: UndoStep) {
+    pub(crate) fn logged(&self, mut step: UndoStep) {
+        step.fresh = None; // the id stays active until the end
         let mut st = self.lock();
         st.slot = Some(step.slot);
         st.log = Some(step.log);
@@ -308,6 +436,7 @@ impl Txn {
         // Logged: from here on the transaction is committed or, if the log
         // never reaches the disk, lost whole. Never roll it back.
         self.lock().done = true;
+        self.pool.txns().active.remove(&id);
         self.pool.make_durable(end + 1)?;
         let destroyed = self.pool.destroy_trees(drops.into_iter().map(|(_, m)| m));
         self.pool.maybe_checkpoint()?;
@@ -343,6 +472,8 @@ impl Txn {
             st.slot = None;
             st.log = None;
         }
+        // No version of this transaction is left in any tree.
+        self.pool.txns().active.remove(&id);
         self.pool.destroy_trees(created)
     }
 
@@ -393,8 +524,9 @@ impl Drop for Txn {
 
 /// Pops and undoes the records of transaction `txn`'s `log` (in slot
 /// `slot`) until it holds `stop` records, one mtr per record (see the
-/// module docs). `log` is updated after each committed step, so on error
-/// it names what is left. The meta pages of trees whose creation was undone
+/// module docs), each under the exclusive latch of the record's tree.
+/// `log` is updated after each committed step, so on error it names what
+/// is left. The meta pages of trees whose creation was undone
 /// are added to `created` (once each).
 pub(crate) fn undo_to(
     pool: &Arc<BufferPool>,
@@ -406,9 +538,20 @@ pub(crate) fn undo_to(
 ) -> Result<()> {
     let sys = pool.trx_sys();
     while log.count > stop {
+        // The latch comes before the mtr (and its checkpoint gate), so the
+        // record is read first to learn its tree. Only this thread changes
+        // the log, so the pop below takes the same record.
+        let tree = undo::read(pool, log.last)?.tree;
+        let latch = pool.tree_latch(tree);
+        let _x = latch.write().unwrap_or_else(PoisonError::into_inner);
         let mut l = *log;
         let mtr = pool.mtr();
         let rec = undo::pop(&mtr, &mut l)?;
+        if rec.tree != tree {
+            return Err(Error::Corrupt(
+                "undo record changed under its rollback".to_string(),
+            ));
+        }
         if rec.txn != txn {
             return Err(Error::Corrupt(format!(
                 "undo log of transaction {txn} holds a record of transaction {}",

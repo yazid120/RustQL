@@ -25,6 +25,15 @@
 //! applies inverses inside its own mtrs through `put_in`/`delete_in`.
 //! Reads use plain read guards; every write goes through the mtr passed to
 //! the private helpers.
+//!
+//! # Versioned records
+//!
+//! A table's clustered tree holds versioned records (`crate::mvcc`):
+//! `put_version` and `delete_mark` write them, with `Version` undo
+//! records; `get_row` and `rows` return the row bytes of the version a
+//! `ReadMode` sees. Unversioned trees (the catalog, secondary indexes)
+//! use the raw `insert`/`delete`/`get`/`range`. The two families must not
+//! be mixed on one tree.
 //! Node pages use their first `PAGE_USABLE` bytes (the rest is the page LSN).
 //!
 //! # Guard discipline
@@ -54,32 +63,52 @@
 //!
 //! # Scans and concurrent mutation
 //!
-//! A `RangeIter` does not borrow the tree, so the tree may be modified while
-//! a scan is open (even from inside the scan loop). That is memory-safe: the
-//! iterator never trusts a page id across `next` calls. Each time its buffer
-//! of copied entries runs dry it re-seeks from the root to the key just past
-//! the last one it returned, so it can never follow a link into a page that
-//! has since been freed or reused. The output stays strictly ascending, never
-//! repeats a key, and never goes back below the last returned key. Keys
-//! strictly after the last returned key reflect the tree as it is when each
-//! leaf is loaded: entries already copied out of a leaf are returned even if
-//! deleted meanwhile, and inserts behind the cursor are not seen.
+//! A `RangeIter` (or `RowIter`) does not borrow the tree, so the tree may be
+//! modified while a scan is open (from another thread, or even from inside
+//! the scan loop). The iterator never trusts a page id across `next` calls.
+//! Each time its buffer of copied entries runs dry it takes the tree latch
+//! shared, re-seeks from the root to the key just past the last one it
+//! copied, fills the buffer from the leaf there (following `aux` while it
+//! still holds the latch, past leaves with nothing to return), and drops
+//! the latch. So it never follows a link into a page that has since been
+//! freed or reused, and never holds the latch while the caller runs. The
+//! output stays strictly ascending, never repeats a key, and never goes
+//! back below the last copied key. Keys strictly after it reflect the tree
+//! as it is when each batch is filled: entries already copied are returned
+//! even if deleted meanwhile, and inserts behind the cursor are not seen.
+//! A `RowIter` resolves each copied record to the version its `ReadMode`
+//! sees while it still holds the latch (see `crate::mvcc` for why that
+//! matters), so its output is exactly the snapshot's rows, whatever
+//! writers and rollbacks do meanwhile.
 //!
-//! Concurrency: single writer (`insert`/`delete` take `&mut self`); latch
-//! crabbing for concurrent writers is deferred to Milestone 5.
+//! # Concurrency
+//!
+//! Each tree has one latch (`BufferPool::tree_latch`, an `RwLock<()>` by
+//! meta page), fetched once by `create`/`open`, so every handle on a tree
+//! shares it. Every read (`get`, `get_row`, each `RangeIter`/`RowIter`
+//! batch, `check_invariants`) holds it shared for that one operation;
+//! every write (`insert`, `delete`, `put_version`, `delete_mark`,
+//! `destroy`) holds it exclusively for the whole operation, splits and
+//! merges included, and so does each rollback step on the tree
+//! (`crate::txn::undo_to`, around `put_in`/`delete_in`, which take no
+//! latch themselves). The latch comes before the checkpoint gate in the
+//! lock order, so it is taken before the operation's mtr. Writers on one
+//! tree are serialized; the latch is not reentrant, so no operation calls
+//! another public one on the same tree.
 
 pub(crate) mod node;
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
 use crate::mtr::Mtr;
+use crate::mvcc::{self, ReadMode};
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
 use crate::txn::Txn;
-use crate::undo::UndoOp;
+use crate::undo::{RollPtr, UndoOp};
 use node::{MAX_ENTRY, MAX_KEY, NodeKind};
 
 /// Bytes 8..16 of a meta page: marks it as a B+tree meta page.
@@ -113,6 +142,8 @@ enum Step {
 pub struct BTree {
     pool: Arc<BufferPool>,
     meta: PageId,
+    /// The tree's latch, shared with every other handle on it.
+    latch: Arc<RwLock<()>>,
 }
 
 impl BTree {
@@ -141,9 +172,11 @@ impl BTree {
             }
             meta_id
         };
+        let latch = pool.tree_latch(meta_id);
         Ok(BTree {
             pool,
             meta: meta_id,
+            latch,
         })
     }
 
@@ -158,7 +191,8 @@ impl BTree {
                 )));
             }
         }
-        let tree = BTree { pool, meta };
+        let latch = pool.tree_latch(meta);
+        let tree = BTree { pool, meta, latch };
         tree.root()?;
         Ok(tree)
     }
@@ -168,12 +202,21 @@ impl BTree {
         self.meta
     }
 
+    fn shared(&self) -> RwLockReadGuard<'_, ()> {
+        self.latch.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+        self.latch.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Frees every page of the tree, the meta page included. All page ids
     /// are collected first (one guard at a time), then freed with no guard
     /// held, in mtrs of at most `DESTROY_BATCH` frees, the meta page last.
     /// Fails with `Corrupt` on a cycle or a page reached twice, before
     /// anything is freed. A failure partway leaks the pages not yet freed.
     pub fn destroy(self) -> Result<()> {
+        let _x = self.exclusive();
         let mut seen = HashSet::from([self.meta]);
         let mut order = Vec::new();
         let mut stack = vec![(self.root()?, 0usize)];
@@ -204,8 +247,15 @@ impl BTree {
         Ok(())
     }
 
-    /// Looks up `key`.
+    /// Looks up `key` (the raw value: for a versioned tree, the latest
+    /// record with its header).
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _s = self.shared();
+        self.lookup(key)
+    }
+
+    /// `get` without the latch: the caller holds it.
+    fn lookup(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut page = self.root()?;
         for _ in 0..MAX_DEPTH {
             let g = self.pool.fetch_read(page)?;
@@ -231,6 +281,7 @@ impl BTree {
         key: &[u8],
         value: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        let _x = self.exclusive();
         let mtr = self.pool.mtr();
         let old = self.put_in(&mtr, key, value)?;
         let step = match txn {
@@ -252,7 +303,8 @@ impl BTree {
     }
 
     /// The change `insert` makes, inside the caller's `mtr`, logging no
-    /// undo (also rollback's inverse of a removal).
+    /// undo (also rollback's inverse of a removal). The caller holds the
+    /// tree's exclusive latch.
     pub(crate) fn put_in(
         &self,
         mtr: &Mtr<'_>,
@@ -288,6 +340,7 @@ impl BTree {
     /// `Del` undo record in the same mtr; deleting a missing key logs
     /// nothing.
     pub fn delete(&mut self, txn: Option<&Txn>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _x = self.exclusive();
         let mtr = self.pool.mtr();
         let old = self.delete_in(&mtr, key)?;
         let step = match (txn, &old) {
@@ -309,7 +362,8 @@ impl BTree {
     }
 
     /// The change `delete` makes, inside the caller's `mtr`, logging no
-    /// undo (also rollback's inverse of an insert).
+    /// undo (also rollback's inverse of an insert). The caller holds the
+    /// tree's exclusive latch.
     pub(crate) fn delete_in(&self, mtr: &Mtr<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
         // A key that is too long can never have been inserted.
         if key.len() > MAX_KEY {
@@ -328,6 +382,16 @@ impl BTree {
     /// are copied, so the iterator borrows neither them nor the tree; see the
     /// module docs for what a scan sees if the tree changes meanwhile.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<RangeIter> {
+        self.scan(start, end, None)
+    }
+
+    /// `range`, resolving each record through `mode` when it is `Some`.
+    fn scan(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        mode: Option<ReadMode>,
+    ) -> Result<RangeIter> {
         let start = start.map(<[u8]>::to_vec);
         let end = end.map(<[u8]>::to_vec);
         let empty = match (&start, &end) {
@@ -343,6 +407,8 @@ impl BTree {
         Ok(RangeIter {
             pool: Arc::clone(&self.pool),
             meta: self.meta,
+            latch: Arc::clone(&self.latch),
+            mode,
             lower: start,
             end,
             buf: VecDeque::new(),
@@ -353,6 +419,101 @@ impl BTree {
     /// Iterates every entry in ascending key order.
     pub fn iter(&self) -> Result<RangeIter> {
         self.range(Bound::Unbounded, Bound::Unbounded)
+    }
+
+    /// Versioned tree: writes `row` as the new latest version of `key`, by
+    /// `txn`. One mtr appends the `Version { old }` undo record (`old`: the
+    /// previous latest record, if any) and writes the record, whose roll
+    /// pointer names that undo record (`RollPtr::NONE` if there was no
+    /// previous record). Fails with `EntryTooLarge` if the key, or key +
+    /// header + row, is too large; nothing changes then.
+    pub fn put_version(&mut self, txn: &Txn, key: &[u8], row: &[u8]) -> Result<()> {
+        if key.len() > MAX_KEY {
+            return Err(Error::EntryTooLarge {
+                size: key.len(),
+                max: MAX_KEY,
+            });
+        }
+        let _x = self.exclusive();
+        let old = self.lookup(key)?;
+        if let Some(old) = &old {
+            mvcc::decode_version(old)?;
+        }
+        self.write_version(txn, key, old, row, false)
+    }
+
+    /// Versioned tree: delete-marks the latest version of `key`, by `txn`:
+    /// a new version with the same row bytes and the delete mark, written
+    /// as `put_version` does. Returns false, changing nothing, if `key`
+    /// has no record or its latest version is already delete-marked.
+    pub fn delete_mark(&mut self, txn: &Txn, key: &[u8]) -> Result<bool> {
+        if key.len() > MAX_KEY {
+            return Ok(false);
+        }
+        let _x = self.exclusive();
+        let Some(old) = self.lookup(key)? else {
+            return Ok(false);
+        };
+        let v = mvcc::decode_version(&old)?;
+        if v.deleted {
+            return Ok(false);
+        }
+        let row = v.row.to_vec();
+        self.write_version(txn, key, Some(old), &row, true)?;
+        Ok(true)
+    }
+
+    /// The mtr behind `put_version` and `delete_mark`; the caller holds
+    /// the exclusive latch.
+    fn write_version(
+        &self,
+        txn: &Txn,
+        key: &[u8],
+        old: Option<Vec<u8>>,
+        row: &[u8],
+        deleted: bool,
+    ) -> Result<()> {
+        let mtr = self.pool.mtr();
+        let chained = old.is_some();
+        let step = txn.log_undo(
+            &mtr,
+            self.meta,
+            UndoOp::Version {
+                key: key.to_vec(),
+                old,
+            },
+        )?;
+        let roll_ptr = if chained {
+            step.roll_ptr()
+        } else {
+            RollPtr::NONE
+        };
+        let rec = mvcc::encode_version(step.txn_id(), roll_ptr, deleted, row);
+        self.put_in(&mtr, key, &rec)?;
+        mtr.commit()?;
+        txn.logged(step);
+        Ok(())
+    }
+
+    /// Versioned tree: the row bytes of the version of `key` that `mode`
+    /// sees, `None` if there is none or it is delete-marked. The version
+    /// is resolved under the shared latch.
+    pub fn get_row(&self, key: &[u8], mode: &ReadMode) -> Result<Option<Vec<u8>>> {
+        let _s = self.shared();
+        match self.lookup(key)? {
+            Some(latest) => mvcc::visible(&self.pool, &latest, mode),
+            None => Ok(None),
+        }
+    }
+
+    /// Versioned tree: iterates `(key, row bytes)` of the rows `mode` sees
+    /// with keys within `start..end`, ascending, as `range` does. Each
+    /// batch's versions are resolved before the latch is dropped (see the
+    /// module docs).
+    pub fn rows(&self, start: Bound<&[u8]>, end: Bound<&[u8]>, mode: ReadMode) -> Result<RowIter> {
+        Ok(RowIter {
+            inner: self.scan(start, end, Some(mode))?,
+        })
     }
 
     /// Testing aid, not part of the stable API: walks the whole tree and
@@ -375,8 +536,10 @@ impl BTree {
         self.walk()
     }
 
-    /// Depth-first, left-to-right walk behind `check_invariants`.
+    /// Depth-first, left-to-right walk behind `check_invariants`, under
+    /// the shared latch.
     fn walk(&self) -> Result<u64> {
+        let _s = self.shared();
         /// A node to visit and the key range `[lo, hi)` its parent allows
         /// (`None` = unbounded on that side).
         struct Visit {
@@ -837,17 +1000,21 @@ impl BTree {
 /// Iterator returned by `BTree::range` and `BTree::iter`, yielding
 /// `(key, value)` pairs in ascending key order.
 ///
-/// It copies out one leaf's matching entries at a time and holds no page
-/// guard between `next` calls. When the copied entries run out it re-seeks
-/// from the root to the first key after the last one returned, rather than
-/// following the leaf's `aux` link across calls, so it is safe to modify the
-/// tree during the scan (see the module docs for what the scan then sees).
+/// It copies out one leaf's matching entries at a time, under the tree's
+/// shared latch, and holds no latch or page guard between `next` calls.
+/// When the copied entries run out it re-seeks from the root to the first
+/// key after the last one copied, rather than following the leaf's `aux`
+/// link across calls, so it is safe to modify the tree during the scan (see
+/// the module docs for what the scan then sees).
 /// An error is yielded once, after which the iterator ends.
 pub struct RangeIter {
     pool: Arc<BufferPool>,
     meta: PageId,
-    /// Where the next refill starts: the range's start bound until the first
-    /// buffer of entries has been returned, then `Excluded(last key)`.
+    latch: Arc<RwLock<()>>,
+    /// For a `RowIter`: how each record is resolved to a row.
+    mode: Option<ReadMode>,
+    /// Where the next refill starts: the range's start bound until the
+    /// first entry has been copied, then `Excluded(last copied key)`.
     lower: Bound<Vec<u8>>,
     end: Bound<Vec<u8>>,
     buf: VecDeque<(Vec<u8>, Vec<u8>)>,
@@ -857,19 +1024,23 @@ pub struct RangeIter {
 }
 
 impl RangeIter {
-    /// Seeks from the root to the leaf where `lower` falls and copies its
-    /// qualifying entries into `buf`. A leaf with none (emptied by deletes,
-    /// or ending just before `lower`) is skipped by following `aux` within
-    /// this call, one guard at a time, at most `page_count` hops. Sets `done`
-    /// on reaching the end bound or the last leaf.
+    /// Under the shared latch: seeks from the root to the leaf where `lower`
+    /// falls and copies its qualifying entries into `buf` (resolved through
+    /// `mode`, if set). A leaf with nothing to return (emptied by deletes,
+    /// ending just before `lower`, or holding no visible row) is skipped by
+    /// following `aux` within this call, one guard at a time, at most
+    /// `page_count` hops. Sets `done` on reaching the end bound or the last
+    /// leaf.
     fn refill(&mut self) -> Result<()> {
-        // A separate handle, so a guard can be held while `self` is mutated.
+        // Separate handles, so a guard can be held while `self` is mutated.
         let pool = Arc::clone(&self.pool);
+        let latch = Arc::clone(&self.latch);
+        let _s = latch.read().unwrap_or_else(PoisonError::into_inner);
         let mut page = seek_leaf(&pool, self.meta, &self.lower)?;
         let max_hops = pool.page_count();
         let mut hops = 0;
         loop {
-            let next = {
+            let (next, batch) = {
                 let g = pool.fetch_read(page)?;
                 node::validate(&g)?;
                 if node::kind(&g)? != NodeKind::Leaf {
@@ -877,9 +1048,22 @@ impl RangeIter {
                         "leaf chain reaches non-leaf page {page:?}"
                     )));
                 }
-                self.copy_entries(page, &g)?;
-                node::aux(&g)
+                (node::aux(&g), self.copy_entries(page, &g)?)
             };
+            if let Some((last, _)) = batch.last() {
+                self.lower = Bound::Excluded(last.clone());
+            }
+            // Resolved with no page guard held, but still under the latch.
+            for (key, value) in batch {
+                match &self.mode {
+                    None => self.buf.push_back((key, value)),
+                    Some(mode) => {
+                        if let Some(row) = mvcc::visible(&pool, &value, mode)? {
+                            self.buf.push_back((key, row));
+                        }
+                    }
+                }
+            }
             if next == PageId::HEADER {
                 // The last leaf covers every key above it.
                 self.done = true;
@@ -895,11 +1079,12 @@ impl RangeIter {
         }
     }
 
-    /// Appends the entries of leaf `g` (page `page`) that are above `lower`
-    /// and within `end` to `buf`, setting `done` at the first one past `end`.
+    /// Copies out the entries of leaf `g` (page `page`) that are above
+    /// `lower` and within `end`, setting `done` at the first one past `end`.
     /// Fails if they are not strictly ascending from `lower`, so the scan's
     /// output is strictly ascending (and finite) even over a corrupt file.
-    fn copy_entries(&mut self, page: PageId, g: &PageBuf) -> Result<()> {
+    fn copy_entries(&mut self, page: PageId, g: &PageBuf) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
         let from = match &self.lower {
             Bound::Unbounded => 0,
             Bound::Included(k) => node::search(g, k).unwrap_or_else(|i| i),
@@ -930,11 +1115,10 @@ impl RangeIter {
                 self.done = true;
                 break;
             }
-            self.buf
-                .push_back((key.to_vec(), node::value_at(g, i).to_vec()));
+            out.push((key.to_vec(), node::value_at(g, i).to_vec()));
             prev = Some(key);
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -944,10 +1128,6 @@ impl Iterator for RangeIter {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(entry) = self.buf.pop_front() {
-                if self.buf.is_empty() {
-                    // The next refill resumes strictly after this key.
-                    self.lower = Bound::Excluded(entry.0.clone());
-                }
                 return Some(Ok(entry));
             }
             if self.done {
@@ -963,6 +1143,23 @@ impl Iterator for RangeIter {
 }
 
 impl std::iter::FusedIterator for RangeIter {}
+
+/// Iterator returned by `BTree::rows`: `(key, row bytes)` of the rows its
+/// `ReadMode` sees, in ascending key order. Behaves as `RangeIter` does
+/// (see the module docs), resolving versions as it fills each batch.
+pub struct RowIter {
+    inner: RangeIter,
+}
+
+impl Iterator for RowIter {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+}
+
+impl std::iter::FusedIterator for RowIter {}
 
 /// Reads the root id from meta page `meta`.
 fn read_root(pool: &BufferPool, meta: PageId) -> Result<PageId> {
@@ -1210,10 +1407,10 @@ mod tests {
             })
         ));
         assert!(matches!(
-            t.insert(None, &[0u8; 10], &[0u8; 3991]),
+            t.insert(None, &[0u8; 10], &[0u8; 4008]),
             Err(Error::EntryTooLarge {
-                size: 4001,
-                max: 4000
+                size: 4018,
+                max: 4017
             })
         ));
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
@@ -1687,6 +1884,122 @@ mod tests {
         // The scan refuses to go backwards on the corrupt leaf.
         let items: Vec<Result<(Vec<u8>, Vec<u8>)>> = t.iter().unwrap().collect();
         assert!(matches!(items.last(), Some(Err(Error::Corrupt(_)))));
+    }
+
+    #[test]
+    fn max_row_still_fits() {
+        let d = SimDisk::new(11);
+        let pool = sim_pool(&d, 64);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        // The engine's limit: key + row = 4000 bytes, plus the header.
+        let key = vec![b'k'; 1000];
+        let row = vec![7u8; 3000];
+        t.put_version(&txn, &key, &row).unwrap();
+        t.put_version(&txn, &key, &row).unwrap(); // over an old version
+        for i in 0..20u8 {
+            t.put_version(&txn, &[i; 1000], &row).unwrap(); // splits
+        }
+        txn.commit().unwrap();
+        assert_eq!(t.get_row(&key, &ReadMode::Latest).unwrap(), Some(row));
+        assert!(matches!(
+            t.put_version(&pool.begin(), &key, &[0u8; 3001]),
+            Err(Error::EntryTooLarge { .. })
+        ));
+        t.check_invariants().unwrap();
+    }
+
+    /// Review Focus 1: a snapshot scan while a writer splits the leaves
+    /// it walks (inserting between every pair of keys), updates rows the
+    /// scan must read through their undo, then rolls everything back
+    /// (merging the leaves again and freeing those undo records). The
+    /// scan sees exactly the original rows, in order, once each.
+    #[test]
+    fn scan_during_writer_splits_and_rollback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ROWS: u32 = 2000;
+        const REPS: u32 = 8;
+        let d = SimDisk::new(12);
+        let pool = sim_pool(&d, 256);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let key = |i: u32| format!("k{i:06}").into_bytes();
+        let orig = |i: u32| big_value(i);
+        let setup = pool.begin();
+        for i in 0..ROWS {
+            t.put_version(&setup, &key(2 * i), &orig(i)).unwrap();
+        }
+        setup.commit().unwrap();
+        let want: Vec<(Vec<u8>, Vec<u8>)> = (0..ROWS).map(|i| (key(2 * i), orig(i))).collect();
+        for rep in 0..REPS {
+            let writer = pool.begin();
+            if rep % 2 == 1 {
+                // The writer is active (and listed) when the view is made.
+                t.put_version(&writer, &key(1), b"early").unwrap();
+            }
+            let mode = ReadMode::Snapshot(pool.begin().snapshot(pool.read_view()));
+            let done = AtomicBool::new(false);
+            let reader_tree = BTree::open(Arc::clone(&pool), t.meta_page()).unwrap();
+            std::thread::scope(|s| {
+                let reader = s.spawn(|| {
+                    let mut scans = 0;
+                    loop {
+                        let finished = done.load(Ordering::Acquire);
+                        let got: Vec<(Vec<u8>, Vec<u8>)> = reader_tree
+                            .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())
+                            .unwrap()
+                            .map(|r| r.unwrap())
+                            .collect();
+                        assert!(got == want, "rep {rep} scan {scans} saw other rows");
+                        scans += 1;
+                        if finished {
+                            return scans;
+                        }
+                    }
+                });
+                for i in 0..ROWS {
+                    t.put_version(&writer, &key(2 * i + 1), &big_value(i + 7))
+                        .unwrap();
+                    if i % 10 == 0 {
+                        t.put_version(&writer, &key(2 * i), b"changed").unwrap();
+                    }
+                    if i % 50 == 0 {
+                        assert!(t.delete_mark(&writer, &key(2 * i + 2)).unwrap());
+                    }
+                }
+                writer.rollback().unwrap();
+                done.store(true, Ordering::Release);
+                assert!(reader.join().unwrap() >= 1);
+            });
+            t.check_invariants().unwrap();
+            let latest: Vec<(Vec<u8>, Vec<u8>)> = t
+                .rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(latest == want, "rep {rep}: the rollback restored every row");
+        }
+    }
+
+    /// Raw reads take the latch shared, so they run alongside each other
+    /// and wait for a writer.
+    #[test]
+    fn tree_latch_is_shared_by_handles() {
+        let d = SimDisk::new(13);
+        let pool = sim_pool(&d, 64);
+        let t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let u = BTree::open(Arc::clone(&pool), t.meta_page()).unwrap();
+        assert!(Arc::ptr_eq(&t.latch, &u.latch));
+        assert!(Arc::ptr_eq(&t.latch, &pool.tree_latch(t.meta_page())));
+        let other = BTree::create(Arc::clone(&pool), None).unwrap();
+        assert!(!Arc::ptr_eq(&t.latch, &other.latch));
+        let held = t.latch.write().unwrap();
+        std::thread::scope(|s| {
+            let r = s.spawn(|| u.get(b"a").unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!r.is_finished(), "a read waits for the exclusive latch");
+            drop(held);
+            assert_eq!(r.join().unwrap(), None);
+        });
     }
 
     /// A write failure while a split evicts a page makes the insert fail as a

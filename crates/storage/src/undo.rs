@@ -270,8 +270,10 @@ fn decode_rec(buf: &PageBuf, ptr: RollPtr) -> Result<UndoRec> {
     if ptr.is_none() || off < UNDO_DATA || off + REC_FIXED > PAGE_USABLE {
         return Err(bad());
     }
+    // A record at or past `used` was popped: its bytes are stale.
+    let used = usize::from(read_u16(&buf[..], UNDO_USED)).min(PAGE_USABLE);
     let len = read_u32(buf, off) as usize;
-    if len < REC_FIXED || off + len > PAGE_USABLE {
+    if len < REC_FIXED || off + len > used {
         return Err(bad());
     }
     let mut r = Reader::new(&buf[off + 4..off + len]);
