@@ -174,20 +174,29 @@ impl<'a> Exec<'a> {
     /// long operator chain needs a deep stack. The work runs on a scoped worker
     /// thread with a 64 MB stack so the caller's stack size (Rust test threads
     /// default to 2 MiB) does not matter. A panic in the worker is resumed on the
-    /// caller's thread, as if the work had run there.
+    /// caller's thread, as if the work had run there, after `finish` has
+    /// rolled back the open transaction and released the session's locks:
+    /// a caller that catches the panic and keeps the session leaks neither.
     pub(crate) fn execute(mut self, sql: &str) -> Result<Vec<QueryResult>> {
-        std::thread::scope(|s| {
+        let joined = std::thread::scope(|s| {
             let worker = std::thread::Builder::new()
                 .stack_size(STATEMENT_STACK)
-                .spawn_scoped(s, || self.execute_here(sql))
-                .map_err(|e| {
-                    Error::sql(1105, format!("Unknown error: cannot start worker: {e}"))
-                })?;
-            match worker.join() {
-                Ok(r) => r,
-                Err(panic) => std::panic::resume_unwind(panic),
+                .spawn_scoped(s, || self.execute_here(sql));
+            match worker {
+                Ok(worker) => worker.join(),
+                Err(e) => Ok(Err(Error::sql(
+                    1105,
+                    format!("Unknown error: cannot start worker: {e}"),
+                ))),
             }
-        })
+        });
+        match joined {
+            Ok(r) => r,
+            Err(panic) => {
+                self.finish();
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
 
     fn execute_here(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
@@ -457,12 +466,22 @@ impl<'a> Exec<'a> {
     }
 
     /// The purge step after a commit: purges at most `PURGE_BATCH` logs if
-    /// the write lock is free (never waiting for it). An error doesn't fail
-    /// the statement, whose commit has succeeded; one reporting the log
-    /// poisoned breaks the database, as any such error does. Others are
-    /// dropped: the next purge retries the same log.
+    /// the history list is not empty and the write lock is free (never
+    /// waiting for it). An error doesn't fail the statement, whose commit
+    /// has succeeded; one reporting the log poisoned breaks the database,
+    /// as any such error does. Any other error is dropped silently, and the
+    /// next purge retries the same log: a persistent one (a corrupt undo
+    /// page, say) stalls purge for good, the history then grows without
+    /// bound, and DDL and `Database::open`, which run `purge_all`, fail
+    /// with it.
     fn purge_step(&mut self) {
-        if self.st.holds_write || self.is_broken() || !self.write.try_lock(self.st.id) {
+        if self.st.holds_write || self.is_broken() {
+            return;
+        }
+        // A read-only commit leaves the history as it was, often empty:
+        // don't take the write lock for nothing. An error here is left to
+        // the purge that next finds history.
+        if !matches!(self.pool.has_history(), Ok(true)) || !self.write.try_lock(self.st.id) {
             return;
         }
         let r = self

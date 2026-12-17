@@ -728,6 +728,9 @@ fn run_history_seed(seed: u64, stats: &mut Stats) {
     }
     *stats.failed.entry(format!("{failed}")).or_default() += 1;
     if !failed {
+        // Disarmed: an eviction write of this check must not meet the
+        // injected failure (the power loss below arms it again).
+        disk.set_fail_after(None);
         // The open transaction's change is there before the crash.
         assert_eq!(
             rows(

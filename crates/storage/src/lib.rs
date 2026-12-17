@@ -9,7 +9,6 @@ pub mod page;
 mod purge;
 mod recovery;
 pub mod txn;
-#[cfg_attr(not(test), allow(dead_code))]
 mod undo;
 pub mod wal;
 

@@ -150,6 +150,8 @@ How sessions share the storage, given no latch crabbing yet:
   named from the header (or the table page). Commit moves the transaction's undo log from
   its slot to the tail of the history list and frees the slot. Each log records its
   transaction's commit order number (`trx_no`, the next value of a persisted counter).
+  *(Dropped in the implementation: writers are serialized by the write lock, so the history
+  list's order is already commit order and purge needs no `trx_no`.)*
 - **Undo log.** A chain of pages owned by one transaction. Records are appended; each
   record knows where the previous one in the same log starts, so the log can be walked
   backwards. A record holds:

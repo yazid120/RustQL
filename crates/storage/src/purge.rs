@@ -394,6 +394,45 @@ mod tests {
         assert_eq!(entries(&db.ix), vec![entry(b"a", b"k")]);
     }
 
+    /// Purge looks at every version a view can still reach, not only the
+    /// latest: entry `a` is T3's left entry but T2's version, which V
+    /// reads, still has it.
+    #[test]
+    fn left_entry_kept_for_intermediate_version() {
+        let disk = SimDisk::new(6);
+        let mut db = setup(&disk);
+        commit_write(&mut db, b"k", Some(b"a"));
+        db.pool.purge_all(&mut FirstByte).unwrap();
+        // T1: a -> b, leaving entry a. T2: b -> a, leaving entry b.
+        commit_write(&mut db, b"k", Some(b"b"));
+        commit_write(&mut db, b"k", Some(b"a"));
+        // V sees T2, not T3.
+        let v = snap(&db.pool);
+        // T3: a -> c, leaving entry a.
+        commit_write(&mut db, b"k", Some(b"c"));
+        assert_eq!(db.pool.purge(10, &mut FirstByte).unwrap(), 2, "T1 and T2");
+        assert_eq!(db.pool.history_len().unwrap(), 1, "V needs T3's log");
+        assert_eq!(
+            entries(&db.ix),
+            vec![entry(b"a", b"k"), entry(b"c", b"k")],
+            "a is V's (T2's version), c the latest; b is gone"
+        );
+        // V finds the row through entry a: the entry's row key, read in V,
+        // has the indexed byte a.
+        let found: Vec<Vec<u8>> = entries(&db.ix)
+            .into_iter()
+            .filter(|e| e[0] == b'a')
+            .filter_map(|e| db.t.get_row(&e[1..], &v).unwrap())
+            .filter(|row| row[0] == b'a')
+            .collect();
+        assert_eq!(found, vec![b"a".to_vec()]);
+        drop(v);
+        db.pool.purge_all(&mut FirstByte).unwrap();
+        assert_eq!(db.pool.history_len().unwrap(), 0);
+        assert_eq!(entries(&db.ix), vec![entry(b"c", b"k")], "one per live row");
+        db.ix.check_invariants().unwrap();
+    }
+
     #[test]
     fn reinserted_key_not_removed() {
         let disk = SimDisk::new(4);

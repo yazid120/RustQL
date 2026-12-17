@@ -49,7 +49,8 @@ including the paragraphs marked "My call": they settle gaps the first draft had.
   record of at most `MAX_ENTRY` bytes plus a fixed header, so it fits one page. A record
   that doesn't fit in the current undo page starts a new page.
 - Lock order: schema lock → write lock → catalog mutex → tree latch → checkpoint gate →
-  pool mutex → frame lock → WAL mutex. The txn-system mutex is a leaf.
+  frame lock → pool mutex → WAL mutex (as `buffer.rs` documents; the pool never blocks on a
+  frame lock while holding its mutex). The txn-system mutex is a leaf.
 - Error texts, copied from MySQL with "MySQL" replaced by "RustQL":
   - 1205: `Lock wait timeout exceeded; try restarting transaction`;
   - 1235: `This version of RustQL doesn't yet support '<LEVEL>'`, where `<LEVEL>` is

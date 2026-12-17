@@ -91,6 +91,14 @@
 //! fails leaves its id active: its versions stay in the trees until the
 //! next open rolls them back.
 //!
+//! A committing id leaves `active` before the commit is made durable
+//! (`make_durable`, the log fsync under `FlushPolicy::Sync`), so a view
+//! made in between counts the transaction as committed and reads its
+//! versions although a crash could still lose it: visible before durable,
+//! as in InnoDB. A transaction that acted on what it read commits later in
+//! the log, so a crash that loses the first loses it too; only a client
+//! outside the database can see the difference.
+//!
 //! # Locking
 //!
 //! A `Txn`'s state mutex is a leaf: nothing else is locked while it is
@@ -299,6 +307,12 @@ impl BufferPool {
     /// The number of committed logs in the history list, awaiting purge.
     pub fn history_len(&self) -> Result<usize> {
         undo::history_len(self, self.trx_sys())
+    }
+
+    /// Whether the history list holds any committed log (it reads only the
+    /// list's head, unlike `history_len`, which walks the list).
+    pub fn has_history(&self) -> Result<bool> {
+        Ok(undo::history_head(self, self.trx_sys())?.is_some())
     }
 
     /// Testing aid, not part of the stable API: the pages held by the undo

@@ -1,7 +1,8 @@
 //! Multi-session tests: session state, the schema lock and the write lock.
 //! Then consistent reads, versioned writes and purge.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -622,9 +623,12 @@ fn unique_checks_latest_version() {
     crate::index::check_indexes(&db, "u").unwrap();
 }
 
-/// Review Focus 3.
+/// A statement that fails in its checks (phase 1), before writing
+/// anything, inside a transaction with a read view. Review Focus 3 proper,
+/// a failure partway through the writes, is
+/// `failed_update_mid_write_inside_snapshot_txn`.
 #[test]
-fn failed_statement_inside_snapshot_txn() {
+fn duplicate_key_inside_snapshot_txn() {
     let (_g, db) = setup();
     let mut s = db.session();
     run(&mut s, "BEGIN; INSERT INTO t VALUES (1, 1)");
@@ -638,6 +642,259 @@ fn failed_statement_inside_snapshot_txn() {
     assert_eq!(query(&mut s, "SELECT v FROM t"), [[Value::Int(1)]]);
     run(&mut s, "COMMIT");
     assert_eq!(ids(&mut db.session()), [1]);
+}
+
+/// A data file whose writes fail once: with `Some(n)` in `left`, its
+/// `n + 1`-th write from now fails and `left` goes back to `None`, so the
+/// next write (the statement's rollback, say) works again. Only page
+/// writes of the data file fail, never the log's, so the failure never
+/// poisons the log. `writes` counts the writes that reached the file.
+struct FailOnce {
+    file: rustql_storage::SimFile,
+    left: Arc<Mutex<Option<u64>>>,
+    writes: Arc<AtomicU64>,
+}
+
+impl rustql_storage::FileIo for FailOnce {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> rustql_storage::Result<usize> {
+        self.file.read_at(off, buf)
+    }
+
+    fn write_at(&mut self, off: u64, buf: &[u8]) -> rustql_storage::Result<()> {
+        {
+            let mut left = self.left.lock().unwrap();
+            match *left {
+                Some(0) => {
+                    *left = None;
+                    return Err(rustql_storage::Error::Io(std::io::Error::other(
+                        "injected page write failure",
+                    )));
+                }
+                Some(n) => *left = Some(n - 1),
+                None => {}
+            }
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.file.write_at(off, buf)
+    }
+
+    fn sync(&mut self) -> rustql_storage::Result<()> {
+        self.file.sync()
+    }
+
+    fn len(&mut self) -> rustql_storage::Result<u64> {
+        self.file.len()
+    }
+
+    fn set_len(&mut self, len: u64) -> rustql_storage::Result<()> {
+        self.file.set_len(len)
+    }
+}
+
+/// `failed_update_mid_write_inside_snapshot_txn` with its UPDATE's
+/// `fail_at`-th page write failing (`None`: none fails). Returns how many
+/// page writes the UPDATE made and whether it failed.
+fn mid_write_failure(fail_at: Option<u64>) -> (u64, bool) {
+    const ROWS: i64 = 1500;
+    let ctx = format!("fail at {fail_at:?}");
+    let disk = rustql_storage::SimDisk::new(1);
+    let left = Arc::new(Mutex::new(None));
+    let writes = Arc::new(AtomicU64::new(0));
+    let data = FailOnce {
+        file: disk.file("db"),
+        left: Arc::clone(&left),
+        writes: Arc::clone(&writes),
+    };
+    // 8 frames of 16 KiB: the table alone is about twice that, and the
+    // UPDATE's undo as much again, so its writes evict dirty pages (steal).
+    let opts = rustql_storage::StorageOptions {
+        frames: 8,
+        flush: rustql_storage::FlushPolicy::Sync,
+        checkpoint_bytes: 1 << 30,
+    };
+    let db = Database::open_on(Box::new(data), Box::new(disk.file("db.wal")), opts).unwrap();
+    let mut s = db.session();
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT, pad VARCHAR(200))",
+    );
+    run(&mut s, "CREATE INDEX ix ON t (v)");
+    let pad = "p".repeat(150);
+    for chunk in (1..=ROWS).collect::<Vec<_>>().chunks(200) {
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|i| format!("({i}, {i}, '{pad}')"))
+            .collect();
+        run(
+            &mut s,
+            &format!("INSERT INTO t VALUES {}", values.join(", ")),
+        );
+    }
+
+    // The transaction's view first, then statement A.
+    run(&mut s, "BEGIN");
+    assert_eq!(
+        query(&mut s, "SELECT COUNT(*) FROM t"),
+        [[Value::Int(ROWS)]]
+    );
+    run(
+        &mut s,
+        "UPDATE t SET v = -v WHERE id <= 5; DELETE FROM t WHERE id BETWEEN 6 AND 8; \
+         INSERT INTO t VALUES (100000, 5000, 'a')",
+    );
+    let mut want: Vec<Vec<Value>> = (1..=ROWS)
+        .filter(|i| !(6..=8).contains(i))
+        .map(|i| vec![Value::Int(i), Value::Int(if i <= 5 { -i } else { i })])
+        .collect();
+    want.push(vec![Value::Int(100000), Value::Int(5000)]);
+    let table_scan = "SELECT id, v FROM t ORDER BY id";
+    let index_scan = "SELECT id, v FROM t WHERE v BETWEEN -100000 AND 100000 ORDER BY id";
+    assert_eq!(query(&mut s, table_scan), want, "{ctx}");
+
+    // Every page clean: the UPDATE's checks (phase 1) only read, so every
+    // page write it makes evicts a page its writes (phase 2) dirtied.
+    db.shared.pool.checkpoint().unwrap();
+    let lsn = db.shared.pool.wal().end_lsn();
+    writes.store(0, Ordering::SeqCst);
+    *left.lock().unwrap() = fail_at;
+    let r = s.execute(&format!(
+        "UPDATE t SET v = v + 10000, pad = '{}'",
+        "q".repeat(150)
+    ));
+    let fired = left.lock().unwrap().is_none() && fail_at.is_some();
+    *left.lock().unwrap() = None;
+    let made = writes.load(Ordering::SeqCst);
+    let failed = match r {
+        Ok(_) => {
+            assert!(!fired, "{ctx}: the injected failure was swallowed");
+            false
+        }
+        Err(crate::Error::Storage(rustql_storage::Error::Io(_))) => {
+            assert!(fired, "{ctx}");
+            true
+        }
+        Err(e) => panic!("{ctx}: {e}"),
+    };
+    if !failed {
+        return (made, false);
+    }
+    // Phase 2 had begun: its mtrs (and the statement's rollback) logged.
+    assert!(
+        db.shared.pool.wal().end_lsn() > lsn,
+        "{ctx}: failed before writing"
+    );
+    assert!(made > 0 || fail_at == Some(0), "{ctx}");
+
+    // Only the statement failed: the transaction is open, the database
+    // works, and the session reads A's changes and none of the UPDATE's.
+    assert!(s.in_transaction(), "{ctx}");
+    assert_eq!(
+        query(&mut db.session(), "SELECT COUNT(*) FROM t"),
+        [[Value::Int(ROWS)]],
+        "{ctx}: another session reads the committed rows"
+    );
+    let plan: Vec<String> = query(&mut s, &format!("EXPLAIN {index_scan}"))
+        .iter()
+        .map(|r| r[0].to_string())
+        .collect();
+    assert!(plan.iter().any(|l| l.contains("using ix")), "{plan:?}");
+    assert_eq!(query(&mut s, table_scan), want, "{ctx}: table scan");
+    assert_eq!(query(&mut s, index_scan), want, "{ctx}: index scan");
+    assert!(
+        query(&mut s, "SELECT id FROM t WHERE v >= 10000").is_empty(),
+        "{ctx}: an entry of the failed UPDATE"
+    );
+    assert_eq!(
+        query(&mut s, "SELECT COUNT(*) FROM t WHERE pad = 'a'"),
+        [[Value::Int(1)]],
+        "{ctx}"
+    );
+    crate::index::check_indexes(&db, "t").unwrap_or_else(|e| panic!("{ctx}: {e}"));
+
+    run(&mut s, "COMMIT");
+    let mut fresh = db.session();
+    assert_eq!(query(&mut fresh, table_scan), want, "{ctx}: after commit");
+    assert_eq!(query(&mut fresh, index_scan), want, "{ctx}: after commit");
+    db.purge().unwrap();
+    assert_eq!(history_len(&db), 0, "{ctx}");
+    assert_eq!(table_records(&db), want.len(), "{ctx}");
+    assert_eq!(
+        index_entries(&db, "ix"),
+        want.len(),
+        "{ctx}: entries == live rows"
+    );
+    crate::index::check_indexes(&db, "t").unwrap_or_else(|e| panic!("{ctx}: {e}"));
+    drop((s, fresh));
+    db.close().unwrap();
+    (made, true)
+}
+
+/// Review Focus 3: inside a transaction that already has a read view, a
+/// statement fails partway through its writes (an I/O error on a page
+/// write that evicts a page it dirtied, after some of its versions, index
+/// entries and left-entry records were written). Its partial changes vanish
+/// from the session's own reads, the earlier statement's stay; after the
+/// commit and a purge everything agrees.
+#[test]
+fn failed_update_mid_write_inside_snapshot_txn() {
+    let (total, failed) = mid_write_failure(None);
+    assert!(!failed);
+    assert!(total >= 8, "the UPDATE evicts dirty pages ({total} writes)");
+    // The first write, the last, and points in between.
+    let mut points: Vec<u64> = (0..5).map(|k| k * (total - 1) / 4).collect();
+    points.dedup();
+    for n in points {
+        let (_, failed) = mid_write_failure(Some(n));
+        assert!(failed, "write {n} of {total} did not fail the UPDATE");
+    }
+}
+
+/// Purge keeps an index entry that an intermediate version still needs:
+/// T1 moves v 1 -> 2, T2 2 -> 1, then V's view (sees T2), then T3 1 -> 3.
+/// Purging T1 and T2 must keep entry 1 (T3's left entry, but T2's version
+/// has it), so V still finds the row through the index on v = 1.
+#[test]
+fn purge_keeps_entry_of_intermediate_version() {
+    let (_g, db) = setup();
+    let mut s = db.session();
+    let mut hold = db.session();
+    let mut view = db.session();
+    run(
+        &mut s,
+        "CREATE INDEX ix ON t (v); INSERT INTO t VALUES (1, 1)",
+    );
+    // Holds back the purge steps after T1, T2 and T3's commits.
+    run(&mut hold, "BEGIN");
+    assert_eq!(ids(&mut hold), [1]);
+    run(&mut s, "UPDATE t SET v = 2 WHERE id = 1");
+    run(&mut s, "UPDATE t SET v = 1 WHERE id = 1");
+    run(&mut view, "BEGIN");
+    assert_eq!(ids(&mut view), [1]);
+    run(&mut s, "UPDATE t SET v = 3 WHERE id = 1");
+    assert_eq!(history_len(&db), 3);
+    // Its commit's purge step purges T1 and T2 (all that is purgeable).
+    run(&mut hold, "COMMIT");
+    db.purge().unwrap();
+    assert_eq!(history_len(&db), 1, "V needs T3's log");
+    assert_eq!(index_entries(&db, "ix"), 2, "entries 1 (V's) and 3");
+    let by_index = "SELECT id, v FROM t WHERE v = 1";
+    let plan: Vec<String> = query(&mut view, &format!("EXPLAIN {by_index}"))
+        .iter()
+        .map(|r| r[0].to_string())
+        .collect();
+    assert!(plan.iter().any(|l| l.contains("using ix")), "{plan:?}");
+    assert_eq!(query(&mut view, by_index), [[Value::Int(1), Value::Int(1)]]);
+    assert!(query(&mut s, by_index).is_empty());
+    run(&mut view, "COMMIT");
+    db.purge().unwrap();
+    assert_eq!(history_len(&db), 0);
+    assert_eq!(table_records(&db), 1);
+    assert_eq!(index_entries(&db, "ix"), 1, "one entry per live row");
+    assert_eq!(
+        query(&mut s, "SELECT id, v FROM t WHERE v = 3"),
+        [[Value::Int(1), Value::Int(3)]]
+    );
+    crate::index::check_indexes(&db, "t").unwrap();
 }
 
 #[test]
