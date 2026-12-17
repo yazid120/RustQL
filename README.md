@@ -7,10 +7,10 @@ RustQL is a learning-focused, InnoDB-style relational database management system
 Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpowers/specs/2026-12-05-rustql-design.md).
 
 - [x] **Milestone 1: Storage foundation.** Disk manager, page format, buffer pool, B+tree insert/search/delete/range-scan with splits and merges.
-- [ ] Milestone 2: Basic SQL (lexer, parser, catalog, `CREATE/DROP TABLE`, `INSERT`, `SELECT ... WHERE`, `UPDATE`, `DELETE`, REPL).
-- [ ] Milestone 3: Query power (secondary indexes, joins, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXPLAIN`).
-- [ ] Milestone 4: Durability (WAL, checkpoints, crash recovery, transactions).
-- [ ] Milestone 5: Concurrency (MVCC, read views, row locks, deadlock detection).
+- [x] Milestone 2: Basic SQL (lexer, parser, catalog, `CREATE/DROP TABLE`, `INSERT`, `SELECT ... WHERE`, `UPDATE`, `DELETE`, REPL).
+- [x] Milestone 3: Query power (secondary indexes, joins, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXPLAIN`).
+- [x] Milestone 4: Durability (WAL, checkpoints, crash recovery, transactions).
+- [ ] Milestone 5: Concurrency (MVCC, read views, row locks, deadlock detection). 5a done: sessions, MVCC reads; 5b: row locks, deadlock detection.
 - [ ] Milestone 6: MySQL wire protocol.
 - [ ] Milestone 7: Advanced (cost-based optimizer, vectorized execution, benchmarks).
 
@@ -27,6 +27,14 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 - **DiskManager**: one file made of 16 KiB pages (`PAGE_SIZE`), page 0 is a header; allocates and reads/writes pages by `PageId`.
 - **BufferPool**: caches pages in a fixed set of frames (at least `MIN_CAPACITY` = 4) with read/write guards, evicts unpinned frames with the clock algorithm, writes dirty pages back. `close()` flushes and reports errors; dropping the pool flushes on a best-effort basis.
 - **BTree**: nodes use a slotted-page layout; leaves are linked; inserts split full nodes and deletes merge underfull nodes. `BTree::open` checks the meta page's tag. Range scans re-seek from the root whenever they move to the next leaf, so the tree may be modified during a scan. Limits: key up to 1024 bytes, key plus value up to 4000 bytes.
+
+## Concurrency
+
+- **Sessions.** `Database::session()` gives a connection with its own autocommit setting, transaction and isolation level; sessions can run statements from different threads. `Database::execute` uses the database's own default session.
+- **Isolation levels.** Plain `SELECT`s are consistent reads from a read view over versioned rows (an undo log of old versions). `REPEATABLE READ` (the default) takes one view at a transaction's first read; `READ COMMITTED` takes a new one for each statement. Set it with `SET [SESSION] TRANSACTION ISOLATION LEVEL ...`: with `SESSION` for every later transaction of the session, without it for the next transaction only (ERROR 1568 inside a transaction). `READ UNCOMMITTED` and `SERIALIZABLE` are refused (ERROR 1235). Writes (`UPDATE`, `DELETE`, the checks of `INSERT`) read the latest committed rows.
+- **Write lock.** Until row locks arrive (5b), one session at a time may write: a writing transaction holds a database-wide write lock until it ends, and DDL also takes the schema lock exclusive. Readers never wait. A wait longer than the lock-wait timeout (50 s by default, `Database::set_lock_wait_timeout`) fails with ERROR 1205.
+- **Purge.** Old row versions, delete-marked records and stale index entries are reclaimed by purge once no read view can need them: in small steps after commits, fully at open and before DDL, and on demand with `Database::purge`.
+- **File format v3.** MVCC changes the record and undo-log formats; files from earlier versions are refused at open and must be recreated.
 
 ## Build, test, bench
 

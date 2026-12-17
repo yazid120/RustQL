@@ -9,7 +9,6 @@ use crate::database::{Database, QueryResult};
 use crate::session::Session;
 use crate::test_util::{TempPath, open_sim, tmp};
 use crate::value::Value;
-use rustql_sql::IsolationLevel;
 
 const TIMEOUT_1205: &str = "ERROR 1205: Lock wait timeout exceeded; try restarting transaction";
 const BROKEN: &str =
@@ -419,14 +418,20 @@ fn rr_vs_rc() {
     let mut b = db.session();
     run(&mut b, "INSERT INTO t VALUES (1, 1)");
 
-    a.set_isolation_for_test(IsolationLevel::ReadCommitted);
+    run(
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    );
     run(&mut a, "BEGIN");
     assert_eq!(ids(&mut a), [1]);
     run(&mut b, "INSERT INTO t VALUES (2, 2)");
     assert_eq!(ids(&mut a), [1, 2]);
     run(&mut a, "COMMIT");
 
-    a.set_isolation_for_test(IsolationLevel::RepeatableRead);
+    run(
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+    );
     run(&mut a, "BEGIN");
     assert_eq!(ids(&mut a), [1, 2]);
     run(&mut b, "INSERT INTO t VALUES (3, 3)");
@@ -693,4 +698,98 @@ fn too_many_transactions_is_1637() {
         e.to_string(),
         "ERROR 1637: Too many active concurrent transactions"
     );
+}
+
+#[test]
+fn read_committed_sees_each_commit() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    );
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), Vec::<i64>::new());
+    run(&mut b, "INSERT INTO t VALUES (1, 1)");
+    assert_eq!(ids(&mut a), [1]);
+    run(&mut b, "INSERT INTO t VALUES (2, 2)");
+    assert_eq!(ids(&mut a), [1, 2]);
+    run(&mut a, "COMMIT");
+}
+
+#[test]
+fn next_txn_level_applies_once() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut a, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), Vec::<i64>::new());
+    run(&mut b, "INSERT INTO t VALUES (1, 1)");
+    assert_eq!(ids(&mut a), [1]);
+    run(&mut a, "COMMIT");
+    // The next transaction is back to the session level, REPEATABLE READ.
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), [1]);
+    run(&mut b, "INSERT INTO t VALUES (2, 2)");
+    assert_eq!(ids(&mut a), [1]);
+    run(&mut a, "COMMIT");
+    // The session form does not touch a transaction already open.
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), [1, 2]);
+    run(
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    );
+    run(&mut b, "INSERT INTO t VALUES (3, 3)");
+    assert_eq!(ids(&mut a), [1, 2]);
+    run(&mut a, "COMMIT");
+    run(&mut a, "BEGIN");
+    assert_eq!(ids(&mut a), [1, 2, 3]);
+    run(&mut b, "INSERT INTO t VALUES (4, 4)");
+    assert_eq!(ids(&mut a), [1, 2, 3, 4]);
+}
+
+#[test]
+fn serializable_refused_1235() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    for (sql, level) in [
+        (
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SERIALIZABLE",
+        ),
+        (
+            "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SERIALIZABLE",
+        ),
+        (
+            "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+            "READ UNCOMMITTED",
+        ),
+        (
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+            "READ UNCOMMITTED",
+        ),
+    ] {
+        assert_eq!(
+            err(&mut a, sql),
+            format!("ERROR 1235: This version of RustQL doesn't yet support '{level}'"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn next_level_inside_txn_1568() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    run(&mut a, "BEGIN");
+    assert_eq!(
+        err(&mut a, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+        "ERROR 1568: Transaction characteristics can't be changed while a transaction is in progress"
+    );
+    // The transaction stays open.
+    assert!(a.in_transaction());
 }

@@ -243,6 +243,12 @@ impl Parser<'_> {
     /// value is `0`, `1`, `ON` or `OFF` (else error 1231); any other name
     /// is error 1193 once its value has parsed.
     fn set(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("SESSION") {
+            return self.set_isolation(IsolationScope::Session);
+        }
+        if self.is_kw("TRANSACTION") {
+            return self.set_isolation(IsolationScope::Next);
+        }
         let name = match self.peek() {
             Tok::Word(w) | Tok::QuotedIdent(w) => w.clone(),
             _ => return Err(self.err()),
@@ -277,6 +283,28 @@ impl Parser<'_> {
                 col,
             ))
         }
+    }
+
+    /// `TRANSACTION ISOLATION LEVEL <level>` after `SET [SESSION]`.
+    fn set_isolation(&mut self, scope: IsolationScope) -> Result<Statement, ParseError> {
+        self.expect_kw("TRANSACTION")?;
+        self.expect_kw("ISOLATION")?;
+        self.expect_kw("LEVEL")?;
+        let level = if self.accept_kw("READ") {
+            if self.accept_kw("UNCOMMITTED") {
+                IsolationLevel::ReadUncommitted
+            } else {
+                self.expect_kw("COMMITTED")?;
+                IsolationLevel::ReadCommitted
+            }
+        } else if self.accept_kw("REPEATABLE") {
+            self.expect_kw("READ")?;
+            IsolationLevel::RepeatableRead
+        } else {
+            self.expect_kw("SERIALIZABLE")?;
+            IsolationLevel::Serializable
+        };
+        Ok(Statement::SetIsolation { scope, level })
     }
 
     fn where_clause(&mut self) -> Result<Option<Expr>, ParseError> {
@@ -1654,6 +1682,41 @@ mod tests {
         ] {
             let e = parse(sql).unwrap_err();
             assert_eq!((e.code, e.unsupported), (None, None), "{sql}");
+        }
+    }
+
+    #[test]
+    fn set_isolation() {
+        let levels = [
+            ("READ UNCOMMITTED", IsolationLevel::ReadUncommitted),
+            ("READ COMMITTED", IsolationLevel::ReadCommitted),
+            ("REPEATABLE READ", IsolationLevel::RepeatableRead),
+            ("SERIALIZABLE", IsolationLevel::Serializable),
+        ];
+        for (text, level) in levels {
+            for (prefix, scope) in [
+                ("SET SESSION", IsolationScope::Session),
+                ("SET", IsolationScope::Next),
+            ] {
+                let sql = format!("{prefix} TRANSACTION ISOLATION LEVEL {text}");
+                assert_eq!(
+                    parse(&sql).unwrap(),
+                    [Statement::SetIsolation { scope, level }],
+                    "{sql}"
+                );
+                let lower = sql.to_lowercase();
+                assert!(parse(&lower).is_ok(), "{lower}");
+            }
+        }
+        for sql in [
+            "SET TRANSACTION ISOLATION LEVEL READ",
+            "SET TRANSACTION ISOLATION LEVEL",
+            "SET TRANSACTION ISOLATION READ COMMITTED",
+            "SET SESSION ISOLATION LEVEL READ COMMITTED",
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED x",
+        ] {
+            assert!(parse(sql).is_err(), "{sql}");
         }
     }
 

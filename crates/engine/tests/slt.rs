@@ -21,16 +21,23 @@
 //! <rows as for `query`, in any order>
 //! ```
 //!
+//! A line `connection <name>` between records switches the following records to
+//! the session of that name, created at its first use; records before any such
+//! line run on `default`. Sessions share the database, so a record that would
+//! wait for another session's lock fails after the lock-wait timeout.
+//!
 //! NULL prints as `NULL` and the empty string as `(empty)`; every other value uses its
 //! `Display`. Rows are compared in the order the engine returns them, except under
 //! `query rowsort`: there the actual and the expected lines are both sorted (as
 //! formatted text) before comparing, for results whose order SQL does not define. A
 //! query with no expected lines expects an empty result.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use rustql_engine::{Database, FlushPolicy, QueryResult, StorageOptions, Value};
+use rustql_engine::{Database, FlushPolicy, QueryResult, Session, StorageOptions, Value};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -84,6 +91,8 @@ enum Kind {
 struct Record {
     /// 1-based line of the record's header.
     line: usize,
+    /// The connection it runs on.
+    conn: String,
     kind: Kind,
     sql: String,
     expected: Vec<String>,
@@ -93,9 +102,19 @@ fn parse_records(text: &str) -> Result<Vec<Record>, String> {
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut records = Vec::new();
     let mut i = 0;
+    let mut conn = "default".to_string();
     while i < lines.len() {
         let header = lines[i];
         if header.trim().is_empty() || header.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if let Some(name) = header.strip_prefix("connection ") {
+            let name = name.trim();
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                return Err(format!("line {}: bad connection name `{name}`", i + 1));
+            }
+            conn = name.to_string();
             i += 1;
             continue;
         }
@@ -135,6 +154,7 @@ fn parse_records(text: &str) -> Result<Vec<Record>, String> {
         }
         records.push(Record {
             line,
+            conn: conn.clone(),
             kind,
             sql: sql_lines.join("\n"),
             expected,
@@ -158,8 +178,8 @@ fn format_rows(rows: &[Vec<Value>]) -> Vec<String> {
 }
 
 /// Runs one record; `Err` carries the expected-versus-actual description.
-fn run_record(db: &mut Database, rec: &Record) -> Result<(), String> {
-    let outcome = db.execute(&rec.sql);
+fn run_record(session: &mut Session<'_>, rec: &Record) -> Result<(), String> {
+    let outcome = session.execute(&rec.sql);
     match &rec.kind {
         Kind::StatementOk => match outcome {
             Ok(_) => Ok(()),
@@ -223,13 +243,20 @@ fn run_file(path: &Path) -> Vec<String> {
     };
     // Declared first, so it is dropped last: the database closes before the file goes.
     let temp = TempDb::new(&name);
-    let mut db = match open_nosync(&temp.0) {
+    let db = match open_nosync(&temp.0) {
         Ok(db) => db,
         Err(e) => return vec![format!("{name}: cannot open database: {e}")],
     };
+    // Wait at most 5 s for a lock, so a record that blocks fails the file.
+    db.set_lock_wait_timeout(Duration::from_secs(5));
     let mut failures = Vec::new();
+    // Declared after `db`, so the sessions are dropped first.
+    let mut sessions: BTreeMap<String, Session<'_>> = BTreeMap::new();
     for rec in &records {
-        if let Err(why) = run_record(&mut db, rec) {
+        let session = sessions
+            .entry(rec.conn.clone())
+            .or_insert_with(|| db.session());
+        if let Err(why) = run_record(session, rec) {
             failures.push(format!(
                 "{name}:{}: {}\n    sql: {}",
                 rec.line,

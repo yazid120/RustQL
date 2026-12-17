@@ -4,7 +4,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use rustql_sql::{IsolationLevel, Statement, parse};
+use rustql_sql::{IsolationLevel, IsolationScope, Statement, parse};
 use rustql_storage::{ReadMode, ReadView, Txn};
 
 use crate::database::{QueryResult, Shared, broken_error};
@@ -98,13 +98,6 @@ impl<'db> Session<'db> {
     pub fn in_transaction(&self) -> bool {
         self.state.txn.is_some()
     }
-
-    /// Sets the session isolation level (until the parser has `SET
-    /// TRANSACTION ISOLATION LEVEL`).
-    #[cfg(test)]
-    pub(crate) fn set_isolation_for_test(&mut self, level: IsolationLevel) {
-        self.state.isolation = level;
-    }
 }
 
 impl Drop for Session<'_> {
@@ -137,7 +130,8 @@ fn kind(stmt: &Statement) -> Kind {
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
-        | Statement::SetAutocommit(_) => Kind::Control,
+        | Statement::SetAutocommit(_)
+        | Statement::SetIsolation { .. } => Kind::Control,
         Statement::CreateTable(_)
         | Statement::DropTable { .. }
         | Statement::CreateIndex(_)
@@ -283,6 +277,9 @@ impl<'a> Exec<'a> {
                         }
                         self.st.autocommit = *on;
                     }
+                    Statement::SetIsolation { scope, level } => {
+                        self.set_isolation(*scope, *level)?;
+                    }
                     _ => {}
                 }
                 Ok(QueryResult::Affected { rows: 0 })
@@ -318,6 +315,37 @@ impl<'a> Exec<'a> {
                 r
             }
         }
+    }
+
+    /// `SET [SESSION] TRANSACTION ISOLATION LEVEL`: READ UNCOMMITTED and
+    /// SERIALIZABLE are refused (1235); the one-shot form is refused inside
+    /// a transaction (1568); the session form leaves an open transaction's
+    /// level alone.
+    fn set_isolation(&mut self, scope: IsolationScope, level: IsolationLevel) -> Result<()> {
+        let name = match level {
+            IsolationLevel::ReadUncommitted => Some("READ UNCOMMITTED"),
+            IsolationLevel::Serializable => Some("SERIALIZABLE"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            return Err(Error::sql(
+                1235,
+                format!("This version of RustQL doesn't yet support '{name}'"),
+            ));
+        }
+        match scope {
+            IsolationScope::Session => self.st.isolation = level,
+            IsolationScope::Next => {
+                if self.st.txn.is_some() {
+                    return Err(Error::sql(
+                        1568,
+                        "Transaction characteristics can't be changed while a transaction is in progress",
+                    ));
+                }
+                self.st.next_isolation = Some(level);
+            }
+        }
+        Ok(())
     }
 
     /// Takes the schema lock shared and, for a write, the write lock,
@@ -525,7 +553,8 @@ impl<'a> Exec<'a> {
             Statement::Begin
             | Statement::Commit
             | Statement::Rollback
-            | Statement::SetAutocommit(_) => Ok(QueryResult::Affected { rows: 0 }),
+            | Statement::SetAutocommit(_)
+            | Statement::SetIsolation { .. } => Ok(QueryResult::Affected { rows: 0 }),
         }
     }
 }
