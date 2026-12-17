@@ -10,12 +10,13 @@ pub(crate) mod plan;
 
 use rustql_sql::Select;
 
-use crate::database::{Database, QueryResult};
+use crate::database::QueryResult;
 use crate::error::Result;
 use crate::query::exec::build;
 use crate::query::plan::{Planned, plan_select};
+use crate::session::Exec;
 
-impl Database {
+impl Exec<'_> {
     /// Plans and runs a `SELECT`, collecting the top operator's rows.
     pub(crate) fn select(&self, sel: &Select) -> Result<QueryResult> {
         let Planned {

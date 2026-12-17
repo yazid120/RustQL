@@ -421,7 +421,7 @@ mod tests {
         let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
             panic!("expected select");
         };
-        let mut from = db.bind_from(&sel.from).unwrap();
+        let mut from = db.shared.bind_from(&sel.from).unwrap();
         let conds = sel
             .selection
             .map(|e| split_and(qualify(&e, &from.scope, "where clause").unwrap()))

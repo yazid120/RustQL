@@ -4,7 +4,7 @@
 use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Literal, Select, SelectItem};
 
 use crate::catalog::TableDef;
-use crate::database::Database;
+use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
 use crate::query::access::{choose_access, join_lookup};
@@ -806,7 +806,7 @@ fn rewrite(e: &Expr, group: &[Expr], aggs: &mut Vec<Expr>) -> Result<Expr> {
 }
 
 /// `<db>.<table>.<col>` for a qualified column, `<table>` being the real table name.
-fn column_text(db: &Database, label: &Option<String>, name: &str, tables: &[BoundTable]) -> String {
+fn column_text(db: &Shared, label: &Option<String>, name: &str, tables: &[BoundTable]) -> String {
     let t = tables.iter().find(|t| Some(&t.label) == label.as_ref());
     let table = match t {
         Some(t) => t.def.name.as_str(),
@@ -819,7 +819,7 @@ fn column_text(db: &Database, label: &Option<String>, name: &str, tables: &[Boun
 /// `e` contains an aggregate, else 3065 naming the first column of `e` that is not itself
 /// a selected expression (`selected`); `None` when there is none.
 fn not_in_distinct(
-    db: &Database,
+    db: &Shared,
     n: usize,
     e: &Expr,
     selected: &[Expr],
@@ -851,7 +851,7 @@ fn not_in_distinct(
 
 /// The `ONLY_FULL_GROUP_BY` check of an aggregate query's rewritten expressions.
 struct GroupCheck<'a> {
-    db: &'a Database,
+    db: &'a Shared,
     tables: &'a [BoundTable],
     grouped: bool,
 }
@@ -948,7 +948,7 @@ fn group_outputs(
 /// `Sort`? → `Limit`?. Sort keys refer to project outputs; `ORDER BY` expressions not in
 /// the select list are hidden outputs after it. Without grouping or aggregates, `HAVING`
 /// is a `Filter` directly below `Project`.
-pub(crate) fn plan_select(db: &Database, sel: &Select) -> Result<Planned> {
+pub(crate) fn plan_select(db: &Shared, sel: &Select) -> Result<Planned> {
     let from = db.bind_from(&sel.from)?;
     let outputs = select_outputs(&sel.items, &from)?;
     let selection = sel
@@ -1083,7 +1083,7 @@ mod tests {
         (g, db)
     }
 
-    fn plan(db: &Database, sql: &str) -> Plan {
+    fn plan(db: &Shared, sql: &str) -> Plan {
         let sel = select(sql);
         let from = db.bind_from(&sel.from).unwrap();
         let cond = sel
@@ -1190,7 +1190,7 @@ mod tests {
 
     fn shape(sql: &str) -> String {
         let (_g, db) = setup();
-        render(&plan(&db, sql))
+        render(&plan(&db.shared, sql))
     }
 
     /// `shape` over the standard tables after the statements `extra`.
@@ -1199,7 +1199,7 @@ mod tests {
         for e in extra {
             db.execute(e).unwrap();
         }
-        render(&plan(&db, sql))
+        render(&plan(&db.shared, sql))
     }
 
     #[test]
@@ -1433,14 +1433,20 @@ mod tests {
     #[test]
     fn broken_invariant_is_an_error() {
         let (_g, db) = setup();
-        let mut from = db.bind_from(&select("SELECT 1 FROM u, o").from).unwrap();
+        let mut from = db
+            .shared
+            .bind_from(&select("SELECT 1 FROM u, o").from)
+            .unwrap();
         from.joins.clear();
         let err = plan_from(from, None).unwrap_err().to_string();
         assert!(
             err.starts_with("ERROR 1105: Unknown error: planner invariant"),
             "{err}"
         );
-        let from = db.bind_from(&select("SELECT 1 FROM u").from).unwrap();
+        let from = db
+            .shared
+            .bind_from(&select("SELECT 1 FROM u").from)
+            .unwrap();
         let stray = Expr::Column {
             table: Some("zz".to_string()),
             name: "x".to_string(),
@@ -1492,14 +1498,14 @@ mod tests {
     #[test]
     fn no_from_is_single_row() {
         let (_g, db) = setup();
-        let none = db.bind_from(&[]).unwrap();
+        let none = db.shared.bind_from(&[]).unwrap();
         assert_eq!(plan_from(none, None).unwrap(), Plan::SingleRow);
-        let none = db.bind_from(&[]).unwrap();
+        let none = db.shared.bind_from(&[]).unwrap();
         let cond = select("SELECT 1 FROM u WHERE 1 = 1").selection;
         assert_eq!(render(&plan_from(none, cond).unwrap()), "F[(1 = 1)](R)");
     }
 
-    fn planned(db: &Database, sql: &str) -> Result<Planned> {
+    fn planned(db: &Shared, sql: &str) -> Result<Planned> {
         plan_select(db, &select(sql))
     }
 
@@ -1532,7 +1538,11 @@ mod tests {
     fn order_by_name_prefers_select_list() {
         let (_g, db) = setup();
         // `id` is ambiguous in FROM (u.id, o.id) but names the selected u.id.
-        let p = planned(&db, "SELECT u.id FROM u JOIN o ON o.uid = u.id ORDER BY id").unwrap();
+        let p = planned(
+            &db.shared,
+            "SELECT u.id FROM u JOIN o ON o.uid = u.id ORDER BY id",
+        )
+        .unwrap();
         assert_eq!(p.visible, 1);
         let (keys, exprs) = sort_and_project(&p.plan);
         assert_eq!(keys, ["c0"]);
@@ -1543,7 +1553,7 @@ mod tests {
     fn order_by_resolution() {
         let (_g, db) = setup();
         let shape = |sql: &str| {
-            let p = planned(&db, sql).unwrap();
+            let p = planned(&db.shared, sql).unwrap();
             let (keys, exprs) = sort_and_project(&p.plan);
             (keys, exprs, p.visible)
         };
@@ -1567,7 +1577,7 @@ mod tests {
             shape("SELECT * FROM o ORDER BY 2").0,
             vec!["c1".to_string()]
         );
-        let err = |sql: &str| planned(&db, sql).err().map(|e| e.to_string());
+        let err = |sql: &str| planned(&db.shared, sql).err().map(|e| e.to_string());
         assert_eq!(
             err("SELECT id FROM u ORDER BY 0").as_deref(),
             Some("ERROR 1054: Unknown column '0' in 'order clause'")
@@ -1588,7 +1598,7 @@ mod tests {
             err("SELECT id FROM u ORDER BY nope").as_deref(),
             Some("ERROR 1054: Unknown column 'nope' in 'order clause'")
         );
-        let stem = db.name.clone();
+        let stem = db.shared.name.clone();
         assert_eq!(
             err("SELECT DISTINCT x.name FROM u x ORDER BY x.ID").unwrap_or_default(),
             format!(
@@ -1597,14 +1607,24 @@ mod tests {
             )
         );
         // A selected expression is fine with DISTINCT, in any spelling.
-        assert!(planned(&db, "SELECT DISTINCT name FROM u ORDER BY u.name DESC").is_ok());
-        assert!(planned(&db, "SELECT DISTINCT NAME FROM u ORDER BY U.Name").is_ok());
+        assert!(
+            planned(
+                &db.shared,
+                "SELECT DISTINCT name FROM u ORDER BY u.name DESC"
+            )
+            .is_ok()
+        );
+        assert!(planned(&db.shared, "SELECT DISTINCT NAME FROM u ORDER BY U.Name").is_ok());
     }
 
     #[test]
     fn plan_shape_above_project() {
         let (_g, db) = setup();
-        let p = planned(&db, "SELECT DISTINCT id FROM u ORDER BY 1 LIMIT 3, 2").unwrap();
+        let p = planned(
+            &db.shared,
+            "SELECT DISTINCT id FROM u ORDER BY 1 LIMIT 3, 2",
+        )
+        .unwrap();
         let Plan::Limit {
             input,
             count,
@@ -1618,7 +1638,7 @@ mod tests {
             panic!("expected Sort under Limit");
         };
         assert!(matches!(*input, Plan::Distinct { .. }));
-        let p = planned(&db, "SELECT id FROM u").unwrap();
+        let p = planned(&db.shared, "SELECT id FROM u").unwrap();
         assert!(matches!(p.plan, Plan::Project { .. }));
     }
 
@@ -1630,7 +1650,7 @@ mod tests {
     fn aggregate_plan_shape() {
         let (_g, db) = setup();
         let p = planned(
-            &db,
+            &db.shared,
             "SELECT uid, COUNT(*) AS c FROM o GROUP BY uid \
              HAVING SUM(total) > 1 AND c > 0 ORDER BY MAX(id)",
         )
@@ -1664,7 +1684,7 @@ mod tests {
     fn group_by_resolution() {
         let (_g, db) = setup();
         let group = |sql: &str| -> Vec<String> {
-            let mut node = planned(&db, sql).unwrap().plan;
+            let mut node = planned(&db.shared, sql).unwrap().plan;
             loop {
                 node = match node {
                     Plan::Aggregate { group, .. } => return group.iter().map(text).collect(),
@@ -1686,8 +1706,14 @@ mod tests {
             ["o.uid", "o.total"]
         );
         // An expression equal to a group key may be selected.
-        assert!(planned(&db, "SELECT (total + 1) * 2 FROM o GROUP BY total + 1").is_ok());
-        let err = |sql: &str| planned(&db, sql).err().map(|e| e.to_string());
+        assert!(
+            planned(
+                &db.shared,
+                "SELECT (total + 1) * 2 FROM o GROUP BY total + 1"
+            )
+            .is_ok()
+        );
+        let err = |sql: &str| planned(&db.shared, sql).err().map(|e| e.to_string());
         assert_eq!(
             err("SELECT uid AS total, COUNT(*) FROM o GROUP BY total").as_deref(),
             Some(
@@ -1696,7 +1722,7 @@ mod tests {
                      contains nonaggregated column '{}.o.uid' which is not functionally \
                      dependent on columns in GROUP BY clause; this is incompatible with \
                      sql_mode=only_full_group_by",
-                    db.name
+                    db.shared.name
                 )
                 .as_str()
             )
@@ -1726,13 +1752,17 @@ mod tests {
     #[test]
     fn having_without_grouping_filters_below_project() {
         let (_g, db) = setup();
-        let p = planned(&db, "SELECT id AS x FROM u HAVING x > 1 AND name = 'a'").unwrap();
+        let p = planned(
+            &db.shared,
+            "SELECT id AS x FROM u HAVING x > 1 AND name = 'a'",
+        )
+        .unwrap();
         let Plan::Project { input, .. } = p.plan else {
             panic!("expected Project on top");
         };
         assert_eq!(render(&input), "F[((u.id > 1) and (u.name = 'a'))](S[u])");
         assert_eq!(
-            planned(&db, "SELECT id FROM u HAVING nope > 1")
+            planned(&db.shared, "SELECT id FROM u HAVING nope > 1")
                 .err()
                 .map(|e| e.to_string())
                 .as_deref(),
@@ -1743,19 +1773,25 @@ mod tests {
     #[test]
     fn distinct_order_names_first_unselected_column() {
         let (_g, db) = setup();
-        let err = planned(&db, "SELECT DISTINCT name FROM u ORDER BY name + id")
+        let err = planned(&db.shared, "SELECT DISTINCT name FROM u ORDER BY name + id")
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(err.contains(&format!("'{}.u.id'", db.name)), "{err}");
+        assert!(err.contains(&format!("'{}.u.id'", db.shared.name)), "{err}");
         // Every column selected: allowed, as in MySQL.
-        assert!(planned(&db, "SELECT DISTINCT name, id FROM u ORDER BY name + id").is_ok());
+        assert!(
+            planned(
+                &db.shared,
+                "SELECT DISTINCT name, id FROM u ORDER BY name + id"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn scopes() {
         let (_g, db) = setup();
-        let p = plan(&db, "SELECT 1 FROM u JOIN o ON o.uid = u.id");
+        let p = plan(&db.shared, "SELECT 1 FROM u JOIN o ON o.uid = u.id");
         let cols: Vec<String> = p
             .scope()
             .columns
@@ -1764,7 +1800,7 @@ mod tests {
             .collect();
         assert_eq!(cols, ["u.id", "u.name", "o.id", "o.uid", "o.total"]);
         // An index nested-loop join: the left scope, then the looked-up table's.
-        let inl = plan(&db, "SELECT 1 FROM o x JOIN u ON x.uid = u.id");
+        let inl = plan(&db.shared, "SELECT 1 FROM o x JOIN u ON x.uid = u.id");
         assert!(matches!(inl, Plan::IndexNestedLoopJoin { .. }), "{inl:?}");
         let cols: Vec<String> = inl
             .scope()

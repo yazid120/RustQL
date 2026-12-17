@@ -4,13 +4,14 @@ use rustql_sql::{CreateIndex, CreateTable, DataType, Expr, Literal, UnaryOp};
 use rustql_storage::{BTree, PageId};
 
 use crate::catalog::{Column, IndexDef, TableDef};
-use crate::database::{Database, QueryResult};
+use crate::database::{QueryResult, Shared};
 use crate::dml::row_too_large;
 use crate::encoding::decode_row;
 use crate::error::{Error, Result};
 use crate::index::{
     entry_key, has_null, index_values, unique_conflict, unique_violation, validate_index,
 };
+use crate::session::Exec;
 use crate::types::{coerce, type_name};
 use crate::value::Value;
 
@@ -93,11 +94,13 @@ fn check_def_size(def: &TableDef) -> Result<()> {
     Ok(())
 }
 
-impl Database {
+impl Shared {
     pub(crate) fn lookup(&self, name: &str) -> Result<TableDef> {
-        self.catalog.get(name)?.ok_or_else(|| no_such_table(name))
+        self.catalog().get(name)?.ok_or_else(|| no_such_table(name))
     }
+}
 
+impl Exec<'_> {
     pub(crate) fn create_table(&mut self, ct: &CreateTable) -> Result<QueryResult> {
         check_identifier(&ct.name)?;
         for c in &ct.columns {
@@ -225,7 +228,7 @@ impl Database {
             });
         }
 
-        if self.catalog.get(&ct.name)?.is_some() {
+        if self.catalog().get(&ct.name)?.is_some() {
             if ct.if_not_exists {
                 return Ok(QueryResult::Affected { rows: 0 });
             }
@@ -265,12 +268,12 @@ impl Database {
     /// the trees' creation and frees them.
     fn create_trees(&mut self, def: &mut TableDef) -> Result<()> {
         def.tree_meta =
-            BTree::create(std::sync::Arc::clone(&self.pool), self.txn.as_ref())?.meta_page();
+            BTree::create(std::sync::Arc::clone(&self.pool), self.st.txn.as_ref())?.meta_page();
         for idx in &mut def.indexes {
             idx.tree_meta =
-                BTree::create(std::sync::Arc::clone(&self.pool), self.txn.as_ref())?.meta_page();
+                BTree::create(std::sync::Arc::clone(&self.pool), self.st.txn.as_ref())?.meta_page();
         }
-        match self.catalog.put(self.txn.as_ref(), def) {
+        match self.catalog().put(self.st.txn.as_ref(), def) {
             Err(Error::Storage(rustql_storage::Error::EntryTooLarge { .. })) => {
                 Err(row_too_large())
             }
@@ -292,11 +295,11 @@ impl Database {
         def.indexes.pop();
 
         // On failure, the statement's rollback undoes the tree's creation.
-        let mut tree = BTree::create(std::sync::Arc::clone(&self.pool), self.txn.as_ref())?;
+        let mut tree = BTree::create(std::sync::Arc::clone(&self.pool), self.st.txn.as_ref())?;
         idx.tree_meta = tree.meta_page();
         self.fill_index(&def, &idx, &mut tree)?;
         def.indexes.push(idx);
-        self.catalog.put(self.txn.as_ref(), &def)?;
+        self.catalog().put(self.st.txn.as_ref(), &def)?;
         Ok(QueryResult::Affected { rows: 0 })
     }
 
@@ -313,7 +316,7 @@ impl Database {
             {
                 return Err(unique_violation(idx, &row));
             }
-            tree.insert(self.txn.as_ref(), &entry_key(idx, &row, &ck), &ck)?;
+            tree.insert(self.st.txn.as_ref(), &entry_key(idx, &row, &ck), &ck)?;
         }
         Ok(())
     }
@@ -333,7 +336,7 @@ impl Database {
         let idx = def.indexes.remove(pos);
         // The catalog change is undoable; the tree's pages are freed only
         // once the transaction's commit is durable.
-        self.catalog.put(self.txn.as_ref(), &def)?;
+        self.catalog().put(self.st.txn.as_ref(), &def)?;
         self.drop_tree_at_commit(idx.tree_meta);
         Ok(QueryResult::Affected { rows: 0 })
     }
@@ -380,19 +383,19 @@ impl Database {
     pub(crate) fn drop_tables(&mut self, names: &[String], if_exists: bool) -> Result<QueryResult> {
         if !if_exists {
             for name in names {
-                if self.catalog.get(name)?.is_none() {
+                if self.catalog().get(name)?.is_none() {
                     return Err(Error::sql(1051, format!("Unknown table '{name}'")));
                 }
             }
         }
         for name in names {
-            let Some(def) = self.catalog.get(name)? else {
+            let Some(def) = self.catalog().get(name)? else {
                 continue;
             };
             // The catalog delete is undoable; the trees' pages are freed only
             // once the transaction's commit is durable (a crash in between
             // leaks them).
-            self.catalog.remove(self.txn.as_ref(), name)?;
+            self.catalog().remove(self.st.txn.as_ref(), name)?;
             self.drop_tree_at_commit(def.tree_meta);
             for idx in &def.indexes {
                 self.drop_tree_at_commit(idx.tree_meta);
@@ -403,7 +406,7 @@ impl Database {
 
     pub(crate) fn show_tables(&self) -> Result<QueryResult> {
         let rows = self
-            .catalog
+            .catalog()
             .list()?
             .into_iter()
             .map(|n| vec![Value::Text(n)])

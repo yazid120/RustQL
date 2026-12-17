@@ -8,13 +8,16 @@ use rustql_sql::DataType;
 use rustql_storage::BTree;
 
 use crate::catalog::{IndexDef, TableDef};
+#[cfg(test)]
 use crate::database::Database;
+use crate::database::Shared;
 use crate::ddl::{MAX_KEY, key_size};
 use crate::dml::duplicate_entry;
 #[cfg(test)]
 use crate::encoding::decode_row;
 use crate::encoding::{TAG_NULL, encode_key};
 use crate::error::{Error, Result};
+use crate::session::Exec;
 use crate::types::coerce;
 use crate::value::{Value, parse_date, parse_datetime};
 
@@ -257,33 +260,33 @@ pub(crate) fn unique_violation(idx: &IndexDef, row: &[Value]) -> Error {
     duplicate_entry(&index_values(idx, row), &idx.name)
 }
 
-pub(crate) fn open_tree(db: &Database, idx: &IndexDef) -> Result<BTree> {
+pub(crate) fn open_tree(db: &Shared, idx: &IndexDef) -> Result<BTree> {
     Ok(BTree::open(Arc::clone(&db.pool), idx.tree_meta)?)
 }
 
 /// Adds the row's entry to every index of `def`; `ck` is the key the row is
 /// stored under in the table tree.
 pub(crate) fn insert_entries(
-    db: &Database,
+    db: &Exec<'_>,
     def: &TableDef,
     row: &[Value],
     ck: &[u8],
 ) -> Result<()> {
     for idx in &def.indexes {
-        open_tree(db, idx)?.insert(db.txn.as_ref(), &entry_key(idx, row, ck), ck)?;
+        open_tree(db, idx)?.insert(db.st.txn.as_ref(), &entry_key(idx, row, ck), ck)?;
     }
     Ok(())
 }
 
 /// Removes the row's entry from every index of `def`.
 pub(crate) fn delete_entries(
-    db: &Database,
+    db: &Exec<'_>,
     def: &TableDef,
     row: &[Value],
     ck: &[u8],
 ) -> Result<()> {
     for idx in &def.indexes {
-        open_tree(db, idx)?.delete(db.txn.as_ref(), &entry_key(idx, row, ck))?;
+        open_tree(db, idx)?.delete(db.st.txn.as_ref(), &entry_key(idx, row, ck))?;
     }
     Ok(())
 }
@@ -291,7 +294,7 @@ pub(crate) fn delete_entries(
 /// True if a stored entry with these (non-NULL) values exists whose clustered
 /// key is not ignored.
 pub(crate) fn unique_conflict(
-    db: &Database,
+    db: &Shared,
     idx: &IndexDef,
     values: &[Value],
     ignore: &dyn Fn(&[u8]) -> bool,
@@ -321,6 +324,7 @@ pub(crate) fn unique_conflict(
 pub(crate) fn check_indexes(db: &Database, table: &str) -> Result<()> {
     use std::collections::HashSet;
 
+    let db = &db.shared;
     let bad = |msg: String| Error::sql(1105, format!("index check: {msg}"));
     let def = db.lookup(table)?;
     let tree = db.tree(&def)?;

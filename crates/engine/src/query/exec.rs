@@ -9,7 +9,7 @@ use rustql_sql::{DataType, Expr, JoinKind};
 use rustql_storage::{BTree, RangeIter};
 
 use crate::catalog::TableDef;
-use crate::database::Database;
+use crate::database::Shared;
 use crate::encoding::decode_row;
 use crate::error::{Error, Result};
 use crate::eval::{Scope, eval, is_true};
@@ -28,7 +28,7 @@ pub(crate) trait Operator {
 }
 
 /// Turns a plan into a tree of operators.
-pub(crate) fn build(plan: &Plan, db: &Database) -> Result<Box<dyn Operator>> {
+pub(crate) fn build(plan: &Plan, db: &Shared) -> Result<Box<dyn Operator>> {
     Ok(match plan {
         Plan::SingleRow => Box::new(SingleRow { done: false }),
         Plan::TableScan { table, .. } => Box::new(TableScan {
@@ -238,7 +238,7 @@ struct IndexReader {
 }
 
 impl IndexReader {
-    fn open(db: &Database, table: &TableDef, index: IndexChoice) -> Result<IndexReader> {
+    fn open(db: &Shared, table: &TableDef, index: IndexChoice) -> Result<IndexReader> {
         let table_tree = db.tree(table)?;
         let (tree, fetch) = match index {
             IndexChoice::Primary => (table_tree, None),

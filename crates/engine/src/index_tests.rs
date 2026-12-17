@@ -335,14 +335,14 @@ fn opens_v1_catalog() {
         "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(5))",
     );
     run(&mut db, "INSERT INTO t VALUES (1, 'a'), (2, 'b')");
-    let mut def = db.catalog.get("t").unwrap().unwrap();
+    let mut def = db.shared.catalog().get("t").unwrap().unwrap();
     // Rewrite the entry as a version 1 definition: version byte 1 and no
     // trailing index count.
     def.indexes.clear();
     let mut bytes = def.encode();
     bytes[0] = 1;
     bytes.truncate(bytes.len() - 2);
-    db.catalog.put_raw(None, "t", &bytes).unwrap();
+    db.shared.catalog().put_raw(None, "t", &bytes).unwrap();
     let mut db = reopen(&path, db);
     assert_eq!(
         q(&mut db, "SELECT name FROM t WHERE id = 2"),

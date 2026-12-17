@@ -1,17 +1,21 @@
-//! The `Database` handle: opens a file, parses SQL and dispatches statements.
+//! The `Database` handle: opens a file and holds the state its sessions
+//! share; statements run in sessions (see `session.rs`).
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use rustql_sql::{Statement, parse};
-use rustql_storage::{BufferPool, FileIo, StorageOptions, Txn};
+use rustql_storage::{BufferPool, FileIo, StorageOptions};
 
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
+use crate::locks::{SchemaLock, WriteLock};
+use crate::session::{Exec, Session, SessionState};
 use crate::value::Value;
 
-/// Stack size of the worker thread that runs statements (see `Database::execute`).
-const STATEMENT_STACK: usize = 64 * 1024 * 1024;
+/// The default lock-wait timeout (`innodb_lock_wait_timeout`'s default).
+const DEFAULT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// The outcome of one statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,67 +29,72 @@ pub enum QueryResult {
     },
 }
 
-/// An open database. Statements run in transactions (see `execute`); the
-/// log makes each commit durable. Call `close` for a clean shutdown;
-/// dropping a `Database` without it only rolls back an open transaction
-/// (the next open recovers from the log).
+/// An open database. Statements run in sessions (`session`), or in the
+/// default session the database owns (`execute`). They run in
+/// transactions; the log makes each commit durable. Call `close` for a
+/// clean shutdown; dropping a `Database` without it only rolls back the
+/// default session's open transaction (the next open recovers from the
+/// log).
 ///
 /// A failed commit, rollback or statement rollback (or any error reporting
 /// the log poisoned) leaves the database *broken*: what is on disk and in
 /// memory may disagree, and a transaction may be left half undone. Every
-/// later `execute` then fails with ERROR 1105 (see `broken_error`), `close`
-/// only releases the files, and the next open recovers from the log.
+/// later `execute`, in every session, then fails with ERROR 1105 (see
+/// `broken_error`), `close` only releases the files, and the next open
+/// recovers from the log.
 pub struct Database {
+    pub(crate) shared: Shared,
+    /// The session `execute` runs in.
+    default: SessionState,
+}
+
+/// The state every session shares.
+pub(crate) struct Shared {
     pub(crate) pool: Arc<BufferPool>,
-    pub(crate) catalog: Catalog,
+    pub(crate) catalog: Mutex<Catalog>,
     pub(crate) name: String,
-    /// The open transaction, if any (see `run_in_txn`).
-    pub(crate) txn: Option<Txn>,
-    /// `SET autocommit`: when off, the first statement opens a transaction
-    /// that stays open until `COMMIT` or `ROLLBACK`.
-    autocommit: bool,
     /// Set by a failed commit, rollback or statement rollback, or by an
     /// error reporting the log poisoned; cleared only by reopening.
-    broken: bool,
+    broken: AtomicBool,
+    pub(crate) schema: SchemaLock,
+    pub(crate) write: WriteLock,
+    lock_wait_timeout: Mutex<Duration>,
+    /// The next session id.
+    next_session: AtomicU64,
 }
 
 /// The error every statement gets once the database is broken.
-fn broken_error() -> Error {
+pub(crate) fn broken_error() -> Error {
     Error::sql(
         1105,
         "Unknown error: database must be reopened after a failed commit or rollback",
     )
 }
 
-/// How the statement loop wraps a statement in a transaction.
-enum Kind {
-    /// `BEGIN`, `COMMIT`, `ROLLBACK`, `SET autocommit`.
-    Control,
-    /// CREATE / DROP of a table or an index: commits any open transaction,
-    /// then runs in its own.
-    Ddl,
-    /// SELECT, SHOW, DESCRIBE, EXPLAIN: never start a transaction.
-    Read,
-    /// INSERT, UPDATE, DELETE.
-    Write,
-}
+impl Shared {
+    /// The catalog, behind its mutex (lock order: after the schema and
+    /// write locks, before any tree latch).
+    pub(crate) fn catalog(&self) -> MutexGuard<'_, Catalog> {
+        self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-fn kind(stmt: &Statement) -> Kind {
-    match stmt {
-        Statement::Begin
-        | Statement::Commit
-        | Statement::Rollback
-        | Statement::SetAutocommit(_) => Kind::Control,
-        Statement::CreateTable(_)
-        | Statement::DropTable { .. }
-        | Statement::CreateIndex(_)
-        | Statement::DropIndex { .. } => Kind::Ddl,
-        Statement::Select(_)
-        | Statement::Explain(_)
-        | Statement::ShowTables
-        | Statement::Describe(_)
-        | Statement::ShowIndex(_) => Kind::Read,
-        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_broken(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn lock_wait_timeout(&self) -> Duration {
+        *self
+            .lock_wait_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn next_session_id(&self) -> u64 {
+        self.next_session.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -134,219 +143,64 @@ impl Database {
         } else {
             Catalog::open(Arc::clone(&pool), rustql_storage::PageId(root))?
         };
-        Ok(Database {
+        let shared = Shared {
             pool,
-            catalog,
+            catalog: Mutex::new(catalog),
             name,
-            txn: None,
-            autocommit: true,
-            broken: false,
-        })
+            broken: AtomicBool::new(false),
+            schema: SchemaLock::default(),
+            write: WriteLock::default(),
+            lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
+            next_session: AtomicU64::new(1),
+        };
+        let default = SessionState::new(shared.next_session_id());
+        Ok(Database { shared, default })
     }
 
-    /// Parses all statements first (a syntax error runs nothing), then runs
-    /// them in order, stopping at the first error. Each statement runs in a
-    /// transaction (see `run_in_txn`), so a failed statement changes nothing.
-    ///
-    /// Parsing, binding and evaluation recurse over the expression tree, so a
-    /// long operator chain needs a deep stack. The work runs on a scoped worker
-    /// thread with a 64 MB stack so the caller's stack size (Rust test threads
-    /// default to 2 MiB) does not matter. A panic in the worker is resumed on the
-    /// caller's thread, as if the work had run there.
+    /// A new session: its own autocommit setting and transaction, sharing
+    /// this database with every other session. It borrows the database, so
+    /// `close` can't run while it lives.
+    pub fn session(&self) -> Session<'_> {
+        Session::new(&self.shared)
+    }
+
+    /// How long a statement waits for a lock (the schema lock or the write
+    /// lock) before it fails with ERROR 1205; 50 s by default. Applies to
+    /// every session, from their next lock request.
+    pub fn set_lock_wait_timeout(&self, timeout: Duration) {
+        *self
+            .shared
+            .lock_wait_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = timeout;
+    }
+
+    /// Runs `sql` in the default session: parses all statements first (a
+    /// syntax error runs nothing), then runs them in order, stopping at the
+    /// first error. Each statement runs in a transaction, so a failed
+    /// statement changes nothing (see `Exec::execute` and
+    /// `Exec::run_in_txn`).
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
-        std::thread::scope(|s| {
-            let worker = std::thread::Builder::new()
-                .stack_size(STATEMENT_STACK)
-                .spawn_scoped(s, || self.execute_here(sql))
-                .map_err(|e| {
-                    Error::sql(1105, format!("Unknown error: cannot start worker: {e}"))
-                })?;
-            match worker.join() {
-                Ok(r) => r,
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        })
+        Exec::new(&self.shared, &mut self.default).execute(sql)
     }
 
-    fn execute_here(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
-        if self.broken {
-            return Err(broken_error());
-        }
-        let statements = parse(sql)?;
-        let mut results = Vec::with_capacity(statements.len());
-        for stmt in &statements {
-            match self.run_in_txn(stmt) {
-                Ok(r) => results.push(r),
-                Err(e) => {
-                    if matches!(e, Error::Storage(rustql_storage::Error::WalPoisoned)) {
-                        self.broken = true;
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Ok(results)
-    }
-
-    /// Passes a commit or rollback result through, marking the database
-    /// broken if it failed: the transaction may still be active, half
-    /// undone, or committed without its trees freed.
-    fn ended<T>(&mut self, r: rustql_storage::Result<T>) -> Result<T> {
-        if r.is_err() {
-            self.broken = true;
-        }
-        Ok(r?)
-    }
-
-    /// Runs one statement under the transaction rules:
-    /// - `BEGIN` commits an open transaction, then starts one. `COMMIT` and
-    ///   `ROLLBACK` end the open transaction, or do nothing without one.
-    ///   `SET autocommit = 1` commits an open transaction.
-    /// - DDL commits an open transaction, then runs in its own: committed
-    ///   on success, rolled back on error.
-    /// - Inside a transaction, any other statement takes a savepoint first
-    ///   and rolls back to it on error, keeping the transaction open.
-    /// - With no transaction, a read runs outside any transaction. A write
-    ///   runs in its own transaction (committed on success, rolled back on
-    ///   error) under autocommit; without autocommit it opens a transaction
-    ///   that stays open, and an error rolls back only the statement.
-    ///
-    /// The open transaction is `self.txn`; every write passes it to the
-    /// storage layer. If the commit fails, or the rollback after an error
-    /// fails, the database becomes broken (see `Database`): the statement's
-    /// own error is returned (the commit's, for a failed commit), and every
-    /// later statement fails with ERROR 1105 until the database is
-    /// reopened.
-    fn run_in_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
-        match kind(stmt) {
-            Kind::Control => {
-                match stmt {
-                    Statement::Begin => {
-                        self.commit_open()?;
-                        self.txn = Some(self.pool.begin());
-                    }
-                    Statement::Commit => self.commit_open()?,
-                    Statement::Rollback => {
-                        if let Some(txn) = self.txn.take() {
-                            let r = txn.rollback();
-                            self.ended(r)?;
-                        }
-                    }
-                    Statement::SetAutocommit(on) => {
-                        if *on {
-                            self.commit_open()?;
-                        }
-                        self.autocommit = *on;
-                    }
-                    _ => {}
-                }
-                Ok(QueryResult::Affected { rows: 0 })
-            }
-            Kind::Ddl => {
-                self.commit_open()?;
-                self.in_own_txn(stmt)
-            }
-            Kind::Read if self.txn.is_none() => self.run(stmt),
-            Kind::Write if self.txn.is_none() && self.autocommit => self.in_own_txn(stmt),
-            Kind::Read | Kind::Write => {
-                let sp = self
-                    .txn
-                    .get_or_insert_with(|| self.pool.begin())
-                    .savepoint();
-                let r = self.run(stmt);
-                if r.is_err()
-                    && let Some(txn) = &self.txn
-                {
-                    let undone = txn.rollback_to(sp);
-                    let _ = self.ended(undone);
-                }
-                r
-            }
-        }
-    }
-
-    /// Commits the open transaction, if any.
-    fn commit_open(&mut self) -> Result<()> {
-        if let Some(txn) = self.txn.take() {
-            let r = txn.commit();
-            self.ended(r)?;
-        }
-        Ok(())
-    }
-
-    /// Runs `stmt` in a transaction of its own (none may be open): commits
-    /// on success, rolls back on error.
-    fn in_own_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
-        debug_assert!(self.txn.is_none(), "a transaction is already open");
-        self.txn = Some(self.pool.begin());
-        let r = self.run(stmt);
-        let txn = self.txn.take().expect("the statement's transaction");
-        match r {
-            Ok(r) => {
-                let committed = txn.commit();
-                self.ended(committed)?;
-                Ok(r)
-            }
-            Err(e) => {
-                let undone = txn.rollback();
-                let _ = self.ended(undone);
-                Err(e)
-            }
-        }
-    }
-
-    /// Queues a tree to be destroyed when the open transaction commits.
-    pub(crate) fn drop_tree_at_commit(&self, meta: rustql_storage::PageId) {
-        debug_assert!(
-            self.txn.is_some(),
-            "drop_tree_at_commit outside a transaction"
-        );
-        if let Some(txn) = &self.txn {
-            txn.drop_tree_at_commit(meta);
-        }
-    }
-
-    fn run(&mut self, stmt: &Statement) -> Result<QueryResult> {
-        match stmt {
-            Statement::CreateTable(ct) => self.create_table(ct),
-            Statement::CreateIndex(ci) => self.create_index(ci),
-            Statement::DropIndex { name, table } => self.drop_index(name, table),
-            Statement::ShowIndex(table) => self.show_index(table),
-            Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
-            Statement::ShowTables => self.show_tables(),
-            Statement::Describe(name) => self.describe(name),
-            Statement::Insert(ins) => self.insert(ins),
-            Statement::Select(sel) => self.select(sel),
-            Statement::Explain(sel) => self.explain(sel),
-            Statement::Update(upd) => self.update(upd),
-            Statement::Delete(del) => self.delete(del),
-            // Handled by `run_in_txn`.
-            Statement::Begin
-            | Statement::Commit
-            | Statement::Rollback
-            | Statement::SetAutocommit(_) => Ok(QueryResult::Affected { rows: 0 }),
-        }
-    }
-
-    /// Whether a transaction is open (after `BEGIN`, or after a write with
-    /// autocommit off).
+    /// Whether the default session has a transaction open (after `BEGIN`,
+    /// or after a write with autocommit off).
     pub fn in_transaction(&self) -> bool {
-        self.txn.is_some()
+        self.default.txn.is_some()
     }
 
     /// Closes the database cleanly, as a MySQL disconnect does: rolls back
-    /// an open transaction, then checkpoints (everything on disk, log
-    /// emptied) and syncs. A broken database is only released (`Ok`): the
-    /// next open recovers from the log.
+    /// the default session's open transaction, then checkpoints (everything
+    /// on disk, log emptied) and syncs. A broken database is only released
+    /// (`Ok`): the next open recovers from the log. No other session can be
+    /// alive: they borrow the database.
     pub fn close(mut self) -> Result<()> {
-        if self.broken {
+        if self.shared.is_broken() {
             return Ok(());
         }
-        if let Some(txn) = self.txn.take() {
-            let r = txn.rollback();
-            self.ended(r)?;
-        }
-        let pool = Arc::clone(&self.pool);
+        Exec::new(&self.shared, &mut self.default).rollback_open()?;
+        let pool = Arc::clone(&self.shared.pool);
         // Drops the catalog's and `self`'s handles: `pool` is the last one.
         drop(self);
         Ok(pool.close()?)
@@ -354,23 +208,16 @@ impl Database {
 
     /// The database name (the file stem), used by `SHOW TABLES`.
     pub fn name(&self) -> &str {
-        &self.name
+        &self.shared.name
     }
 }
 
 impl Drop for Database {
-    /// Without `close`: rolls back an open transaction (best effort, and
-    /// not when broken) and does nothing else; the next open recovers from
-    /// the log.
+    /// Without `close`: rolls back the default session's open transaction
+    /// (best effort, and not when broken) and does nothing else; the next
+    /// open recovers from the log.
     fn drop(&mut self) {
-        if let Some(txn) = self.txn.take() {
-            if self.broken {
-                // Leave it to the next open's recovery.
-                txn.abandon();
-            } else {
-                let _ = txn.rollback();
-            }
-        }
+        Exec::new(&self.shared, &mut self.default).finish();
     }
 }
 
@@ -387,7 +234,7 @@ mod tests {
     /// (one page per small transaction), which stay in the history list
     /// until purge frees them.
     fn used_pages(db: &Database) -> u64 {
-        db.pool.page_count() - db.pool.history_pages().unwrap()
+        db.shared.pool.page_count() - db.shared.pool.history_pages().unwrap()
     }
 
     fn t(s: &str) -> Value {
@@ -794,7 +641,8 @@ mod tests {
     }
 
     fn index_names(db: &Database, table: &str) -> Vec<String> {
-        db.lookup(table)
+        db.shared
+            .lookup(table)
             .unwrap()
             .indexes
             .iter()
@@ -961,7 +809,7 @@ mod tests {
         )
         .unwrap();
         let before = rows(db.execute("SHOW INDEX FROM t").unwrap());
-        let def_before = db.lookup("t").unwrap();
+        let def_before = db.shared.lookup("t").unwrap();
         assert_eq!(
             err(&mut db, "CREATE UNIQUE INDEX ua ON t (a)"),
             "ERROR 1062: Duplicate entry '1' for key 'ua'"
@@ -971,7 +819,7 @@ mod tests {
             "ERROR 1062: Duplicate entry '1-x' for key 'uab'"
         );
         assert_eq!(rows(db.execute("SHOW INDEX FROM t").unwrap()), before);
-        assert_eq!(db.lookup("t").unwrap(), def_before);
+        assert_eq!(db.shared.lookup("t").unwrap(), def_before);
         crate::index::check_indexes(&db, "t").unwrap();
         // NULLs never collide, and a plain index is fine with repeats.
         db.execute("CREATE UNIQUE INDEX ub ON t (a, id)").unwrap();

@@ -11,13 +11,14 @@ use rustql_sql::{Delete, Expr, Insert, Update};
 use rustql_storage::BTree;
 
 use crate::catalog::TableDef;
-use crate::database::{Database, QueryResult};
+use crate::database::{QueryResult, Shared};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
 use crate::index::{
     delete_entries, has_null, index_values, insert_entries, unique_conflict, unique_violation,
 };
+use crate::session::Exec;
 use crate::types::coerce;
 use crate::value::Value;
 
@@ -132,11 +133,13 @@ fn matching(
     Ok(out)
 }
 
-impl Database {
+impl Shared {
     pub(crate) fn tree(&self, def: &TableDef) -> Result<BTree> {
         Ok(BTree::open(Arc::clone(&self.pool), def.tree_meta)?)
     }
+}
 
+impl Exec<'_> {
     pub(crate) fn insert(&mut self, ins: &Insert) -> Result<QueryResult> {
         let mut def = self.lookup(&ins.table)?;
         let targets: Vec<usize> = match &ins.columns {
@@ -252,11 +255,11 @@ impl Database {
 
         // Phase 2: write.
         for (key, bytes, row) in &prepared {
-            tree.insert(self.txn.as_ref(), key, bytes)?;
+            tree.insert(self.st.txn.as_ref(), key, bytes)?;
             insert_entries(self, &def, row, key)?;
         }
         if def.next_auto_inc != start_auto || def.next_row_id != start_row_id {
-            self.catalog.put(self.txn.as_ref(), &def)?;
+            self.catalog().put(self.st.txn.as_ref(), &def)?;
         }
         Ok(QueryResult::Affected {
             rows: prepared.len() as u64,
@@ -348,11 +351,11 @@ impl Database {
         }
         for (old_key, new_key, _, _, _) in &changes {
             if new_key != old_key {
-                tree.delete(self.txn.as_ref(), old_key)?;
+                tree.delete(self.st.txn.as_ref(), old_key)?;
             }
         }
         for (_, new_key, bytes, _, _) in &changes {
-            tree.insert(self.txn.as_ref(), new_key, bytes)?;
+            tree.insert(self.st.txn.as_ref(), new_key, bytes)?;
         }
         for (_, new_key, _, new, _) in &changes {
             insert_entries(self, &def, new, new_key)?;
@@ -372,7 +375,7 @@ impl Database {
         let doomed = matching(&tree, &def, &scope, del.selection.as_ref())?;
         for (key, row) in &doomed {
             delete_entries(self, &def, row, key)?;
-            tree.delete(self.txn.as_ref(), key)?;
+            tree.delete(self.st.txn.as_ref(), key)?;
         }
         Ok(QueryResult::Affected {
             rows: doomed.len() as u64,
