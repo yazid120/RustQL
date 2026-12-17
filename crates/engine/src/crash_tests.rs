@@ -248,6 +248,9 @@ struct Stats {
     in_flight_allowed: usize,
     in_flight_present: usize,
     committed_units: usize,
+    /// Seeds that had history, a delete-marked record and a stale index
+    /// entry before the crash.
+    history_seen: usize,
 }
 
 fn sim_opts() -> StorageOptions {
@@ -626,7 +629,46 @@ fn run_history_seed(seed: u64, stats: &mut Stats) {
     let mut r = db.session();
     let mut w = db.session();
     run_s(&mut r, "BEGIN; SELECT COUNT(*) FROM t");
+    // `r`'s view is made by this first read and kept until its transaction
+    // ends (REPEATABLE READ), so the count stays `at_view` whatever `w`
+    // commits afterwards.
     let at_view = model.len() as i64;
+
+    // Committed while `r` holds its view, so purge cannot reclaim it: a
+    // DELETE leaves a delete-marked record, an UPDATE of the indexed `v`
+    // a stale index entry.
+    for sql in [
+        "DELETE FROM t WHERE id = 0",
+        "DELETE FROM t WHERE id = 1",
+        "UPDATE t SET v = 'v7' WHERE v = 'v2'",
+    ] {
+        run_s(&mut w, sql);
+    }
+    model.remove(&0);
+    model.remove(&1);
+    for (_, v) in model.values_mut() {
+        if v.as_deref() == Some("v2") {
+            *v = Some("v7".to_string());
+        }
+    }
+    assert!(
+        db.shared.pool.history_len().unwrap() > 0,
+        "seed {seed}: no history"
+    );
+    let def = db.shared.lookup("t").unwrap();
+    let live = model.len();
+    assert!(
+        db.shared.tree(&def).unwrap().iter().unwrap().count() > live,
+        "seed {seed}: no delete-marked record"
+    );
+    for idx in &def.indexes {
+        assert!(
+            open_tree(&db.shared, idx).unwrap().iter().unwrap().count() > live,
+            "seed {seed}: no stale entry in '{}'",
+            idx.name
+        );
+    }
+    stats.history_seen += 1;
 
     let units = 2 + rng.next(10);
     disk.set_fail_after(Some(rng.next(OPS_PER_UNIT * (units + 3))));
@@ -645,7 +687,17 @@ fn run_history_seed(seed: u64, stats: &mut Stats) {
                 break;
             }
         }
-        let (sql, ok) = statement(&mut rng, &mut view);
+        let (sql, ok) = if open_txn {
+            // An UPDATE known to succeed (no unique column changes).
+            let id = *view
+                .keys()
+                .nth(rng.next(view.len() as u64) as usize)
+                .unwrap();
+            view.get_mut(&id).unwrap().1 = Some("open".to_string());
+            (format!("UPDATE t SET v = 'open' WHERE id = {id}"), true)
+        } else {
+            statement(&mut rng, &mut view)
+        };
         log.push(sql.clone());
         if let Err(struck) = step(&mut w, &sql, ok, &log) {
             failed = true;
@@ -675,6 +727,17 @@ fn run_history_seed(seed: u64, stats: &mut Stats) {
         }
     }
     *stats.failed.entry(format!("{failed}")).or_default() += 1;
+    if !failed {
+        // The open transaction's change is there before the crash.
+        assert_eq!(
+            rows(
+                w.execute("SELECT COUNT(*) FROM t WHERE v = 'open'")
+                    .unwrap()
+            ),
+            vec![vec![Value::Int(1)]],
+            "seed {seed}: open txn's change missing"
+        );
+    }
     let ctx = format!("seed {seed} (failed {failed}, last: {})", log.join("; "));
 
     disk.set_fail_after(Some(0));
@@ -754,6 +817,17 @@ fn crash_with_history_then_reopen_purges() {
         stats.failed,
         stats.committed_units,
     );
+    assert_eq!(stats.history_seen, seeds.len(), "every seed had history");
+    if seeds.len() >= 50 {
+        assert!(
+            stats.failed.get("false").copied().unwrap_or(0) > 0,
+            "no seed reached the end with its transaction open"
+        );
+        assert!(
+            stats.failed.get("true").copied().unwrap_or(0) > 0,
+            "no seed's I/O failure struck"
+        );
+    }
 }
 
 fn ids(db: &mut Database) -> Vec<Vec<Value>> {
