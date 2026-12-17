@@ -475,6 +475,30 @@ mod tests {
     }
 
     #[test]
+    fn failed_first_write_does_not_reuse_id() {
+        let (_d, pool, mut t) = setup(9);
+        commit_put(&pool, &mut t, b"k", b"old");
+        let failed = pool.begin();
+        assert!(t.put_version(&failed, b"k2", &[0; 4100]).is_err());
+        assert_eq!(failed.id(), None);
+        let v = snap(&pool);
+        let writer = pool.begin();
+        t.put_version(&writer, b"k", b"dirty").unwrap();
+        t.put_version(&writer, b"n", b"dirty").unwrap();
+        assert_eq!(row(&t, b"k", &v), Some(b"old".to_vec()), "no dirty read");
+        assert_eq!(row(&t, b"n", &v), None, "no dirty read");
+        writer.rollback().unwrap();
+        // Ids keep growing across the failure: the failed one is burned.
+        let a = pool.begin();
+        t.put_version(&a, b"x", b"1").unwrap();
+        let b = pool.begin();
+        t.put_version(&b, b"y", b"1").unwrap();
+        assert!(b.id().unwrap() > a.id().unwrap());
+        a.commit().unwrap();
+        b.commit().unwrap();
+    }
+
+    #[test]
     fn active_set_follows_writers() {
         let (_d, pool, mut t) = setup(8);
         let txn = pool.begin();

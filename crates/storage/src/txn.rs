@@ -15,9 +15,11 @@
 //! `log_undo`, so the change and its undo record are atomic in the redo
 //! log:
 //!
-//! - at the transaction's first write, the mtr takes its id from the
-//!   header's `next_txn_id` (bumping it), appends the record (which
-//!   creates the log's first page) and claims a free slot naming the log;
+//! - at the transaction's first write, it takes its id from the pool's
+//!   in-memory counter (`TxnSys::next`, started from the header's
+//!   `next_txn_id` at open) and the mtr stores the next one in the
+//!   header; it then appends the record (which creates the log's first
+//!   page) and claims a free slot naming the log;
 //! - every later write appends the record and stores the log's new end in
 //!   the slot. The slot always names the log's last record: that is where
 //!   recovery's rollback starts.
@@ -79,7 +81,11 @@
 //! version it writes can be seen: the tree's latch is held until the write
 //! returns), and leaves it once the commit mtr has committed or a full
 //! rollback has finished. If the first write's mtr fails, the id is taken
-//! back out (`UndoStep`'s `Drop`). A rollback that fails leaves its id
+//! back out (`UndoStep`'s `Drop`) and stays burned: the counter never goes
+//! back, though the failed mtr restores the header's copy, so no later
+//! transaction gets that id while views that count it as committed exist.
+//! (After a reopen the header's value may reuse a burned id; no version
+//! carries it and no view survives a restart.) A rollback that fails leaves its id
 //! active: its versions stay in the trees until the next open rolls them
 //! back.
 //!
@@ -151,7 +157,8 @@ pub struct Txn {
 pub(crate) struct TxnSys {
     /// Ids of the transactions that have written and not yet ended.
     active: BTreeSet<u64>,
-    /// The next id to be assigned (above every id handed out).
+    /// The next id to be assigned: above every id handed out, burned ones
+    /// included. Never decreases.
     next: u64,
     /// Every read view made, for purge; dead ones are pruned as views are
     /// made.
@@ -361,8 +368,18 @@ impl Txn {
         let mut id = self.id.load(Ordering::Acquire);
         let fresh = id == 0;
         if fresh {
+            // Ids come from the in-memory counter, which never goes back:
+            // if this mtr fails, the header's bump is undone but the id
+            // stays burned, so no later transaction reuses it (a view made
+            // meanwhile, with `high` past it, would see its writes).
             let mut h = mtr.fetch_write(PageId::HEADER)?;
-            id = read_u64(&h[..], HDR_NEXT_TXN);
+            let stored = read_u64(&h[..], HDR_NEXT_TXN);
+            id = {
+                let mut sys = self.pool.txns();
+                let id = sys.next.max(stored);
+                sys.next = id + 1;
+                id
+            };
             h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&(id + 1).to_le_bytes());
         }
         let rec = UndoRec {
@@ -384,7 +401,6 @@ impl Txn {
         let fresh = fresh.then(|| {
             let mut sys = self.pool.txns();
             sys.active.insert(id);
-            sys.next = sys.next.max(id + 1);
             Arc::clone(&self.pool)
         });
         Ok(UndoStep {
