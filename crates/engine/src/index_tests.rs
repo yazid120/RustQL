@@ -342,7 +342,7 @@ fn opens_v1_catalog() {
     let mut bytes = def.encode();
     bytes[0] = 1;
     bytes.truncate(bytes.len() - 2);
-    db.catalog.put_raw("t", &bytes).unwrap();
+    db.catalog.put_raw(None, "t", &bytes).unwrap();
     let mut db = reopen(&path, db);
     assert_eq!(
         q(&mut db, "SELECT name FROM t WHERE id = 2"),

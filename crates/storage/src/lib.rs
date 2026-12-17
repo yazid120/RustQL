@@ -24,6 +24,6 @@ pub use error::{Error, Result};
 pub use io::{FileIo, OsFile, SimDisk, SimFile};
 pub use mtr::{Mtr, MtrGuard};
 pub use page::{PAGE_LSN_OFFSET, PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
-pub use txn::{FlushPolicy, Savepoint};
+pub use txn::{FlushPolicy, Savepoint, Txn};
 pub use undo::UndoOp;
 pub use wal::{Lsn, Record, Wal, log_path};

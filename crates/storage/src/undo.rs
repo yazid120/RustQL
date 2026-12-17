@@ -178,7 +178,7 @@ fn write_log(buf: &mut [u8], at: usize, log: UndoLog) {
     write_u64(buf, at + 16, log.count);
 }
 
-/// Encodes `op` (a tag byte, then its fields); shared with the WAL.
+/// Encodes `op` (a tag byte, then its fields).
 pub(crate) fn encode_op(out: &mut Vec<u8>, op: &UndoOp) {
     fn opt(out: &mut Vec<u8>, v: &Option<Vec<u8>>) {
         match v {
@@ -386,7 +386,27 @@ pub(crate) fn pop(mtr: &Mtr, log: &mut UndoLog) -> Result<UndoRec> {
 
 /// Frees every page of `log`, at most `FREE_BATCH` per mtr, walking back
 /// from its last page; the first page is freed last.
+///
+/// Call it only once the log is unreachable: its slot was freed, or its
+/// history entry popped, in an earlier mtr that has committed. It is not
+/// resumable: run again on a partly freed log, it would follow the free
+/// list (a freed page keeps the next free page's id where `UNDO_PREV`
+/// was). A crash between unlinking the log and freeing its pages leaks
+/// them; they are unreachable, not corrupt.
 pub(crate) fn free_log(pool: &BufferPool, log: UndoLog) -> Result<()> {
+    let pages = log_pages(pool, log)?;
+    for batch in pages.chunks(FREE_BATCH) {
+        let mtr = pool.mtr();
+        for &p in batch {
+            mtr.free_page(p)?;
+        }
+        mtr.commit()?;
+    }
+    Ok(())
+}
+
+/// Every page of `log`, from its last page back to its first.
+fn log_pages(pool: &BufferPool, log: UndoLog) -> Result<Vec<PageId>> {
     let mut pages = Vec::new();
     let mut id = log.tail_page();
     while id != log.first {
@@ -400,14 +420,28 @@ pub(crate) fn free_log(pool: &BufferPool, log: UndoLog) -> Result<()> {
         id = PageId(read_u64(&pool.fetch_read(id)?[..], UNDO_PREV));
     }
     pages.push(log.first);
-    for batch in pages.chunks(FREE_BATCH) {
-        let mtr = pool.mtr();
-        for &p in batch {
-            mtr.free_page(p)?;
+    Ok(pages)
+}
+
+/// The pages held by the logs in the history list (committed, awaiting
+/// purge).
+pub(crate) fn history_pages(pool: &BufferPool, sys: PageId) -> Result<u64> {
+    let mut pages = 0;
+    let mut logs = 0;
+    let mut head = read_u64(&pool.fetch_read(sys)?[..], SYS_HIST_HEAD);
+    while head != 0 {
+        if logs >= pool.page_count() {
+            return Err(Error::Corrupt("the history list loops".to_string()));
         }
-        mtr.commit()?;
+        let (log, next) = {
+            let g = pool.fetch_read(PageId(head))?;
+            (read_log(&g[..], UNDO_LOG), read_u64(&g[..], UNDO_HIST_NEXT))
+        };
+        pages += log_pages(pool, log)?.len() as u64;
+        logs += 1;
+        head = next;
     }
-    Ok(())
+    Ok(pages)
 }
 
 /// Creates an empty transaction-system page (all slots free, no history).
@@ -785,14 +819,15 @@ mod tests {
             let mut log = None;
             let mtr = pool.mtr();
             append(&mtr, &mut log, &rec(UndoOp::CreateTree)).unwrap();
-            claim_slot(&mtr, sys, 42, log.unwrap()).unwrap();
+            history_push(&mtr, sys, 42, log.unwrap()).unwrap();
             mtr.commit().unwrap();
             pool.close().unwrap();
             (sys, log.unwrap())
         };
         let pool = sim_pool(&disk, 64);
         assert_eq!(pool.trx_sys(), sys);
-        assert_eq!(active_slots(&pool, sys).unwrap(), vec![(0, 42, log)]);
+        assert!(active_slots(&pool, sys).unwrap().is_empty());
+        assert_eq!(history_head(&pool, sys).unwrap(), Some((42, log)));
     }
 
     #[test]

@@ -18,10 +18,11 @@
 //! error the `?` drops the mtr, which restores every page it changed: a
 //! failed operation (an I/O error, a pool exhausted mid-split) leaves the
 //! tree exactly as it was. `destroy` frees pages in mtrs of at most
-//! `DESTROY_BATCH` frees each, the meta page last. Inside a transaction
-//! (`crate::txn`) the `create`, `insert` and `delete` mtrs also carry the
-//! `Undo` record for the change; rollback applies inverses through
-//! `insert_logged`/`delete_logged`, whose mtrs carry a `Clr` instead.
+//! `DESTROY_BATCH` frees each, the meta page last. Given a transaction
+//! (`crate::txn`), the `create`, `insert` and `delete` mtrs also append
+//! the change's undo record to the transaction's undo log, so the change
+//! and its undo are atomic; with `None` they are redo-only. Rollback
+//! applies inverses inside its own mtrs through `put_in`/`delete_in`.
 //! Reads use plain read guards; every write goes through the mtr passed to
 //! the private helpers.
 //! Node pages use their first `PAGE_USABLE` bytes (the rest is the page LSN).
@@ -77,7 +78,8 @@ use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
-use crate::wal::{Lsn, Record, UndoOp};
+use crate::txn::Txn;
+use crate::undo::UndoOp;
 use node::{MAX_ENTRY, MAX_KEY, NodeKind};
 
 /// Bytes 8..16 of a meta page: marks it as a B+tree meta page.
@@ -114,8 +116,9 @@ pub struct BTree {
 }
 
 impl BTree {
-    /// Allocates a meta page and an empty leaf root.
-    pub fn create(pool: Arc<BufferPool>) -> Result<BTree> {
+    /// Allocates a meta page and an empty leaf root. With a transaction,
+    /// the same mtr appends its `CreateTree` undo record.
+    pub fn create(pool: Arc<BufferPool>, txn: Option<&Txn>) -> Result<BTree> {
         let meta_id = {
             let mtr = pool.mtr();
             let mut meta = mtr.new_page()?;
@@ -128,13 +131,14 @@ impl BTree {
             meta[8..16].copy_from_slice(&META_TAG);
             let meta_id = meta.page_id();
             drop(meta);
-            let undo = pool.undo_txn().map(|(txn, prev)| Record::Undo {
-                txn,
-                prev,
-                tree: meta_id,
-                op: UndoOp::CreateTree,
-            });
-            pool.commit_logged(mtr, undo)?;
+            let step = match txn {
+                Some(t) => Some(t.log_undo(&mtr, meta_id, UndoOp::CreateTree)?),
+                None => None,
+            };
+            mtr.commit()?;
+            if let (Some(t), Some(step)) = (txn, step) {
+                t.logged(step);
+            }
             meta_id
         };
         Ok(BTree {
@@ -218,22 +222,43 @@ impl BTree {
         Err(too_deep())
     }
 
-    /// Inserts or replaces `key`, returning the previous value if any.
-    /// Inside a transaction the mtr also logs `Undo { op: Put }`.
-    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.insert_logged(key, value, None)?.0)
-    }
-
-    /// `insert` whose mtr carries `clr` as its transaction record, logging no
-    /// `Undo` (rollback applying an inverse); with `None`, the ambient
-    /// transaction's `Undo`, if any. Also returns the transaction record's
-    /// LSN.
-    pub(crate) fn insert_logged(
+    /// Inserts or replaces `key`, returning the previous value if any. With
+    /// a transaction, the same mtr appends the `Put` undo record; with
+    /// `None` the change is redo-only.
+    pub fn insert(
         &mut self,
+        txn: Option<&Txn>,
         key: &[u8],
         value: &[u8],
-        clr: Option<Record>,
-    ) -> Result<(Option<Vec<u8>>, Option<Lsn>)> {
+    ) -> Result<Option<Vec<u8>>> {
+        let mtr = self.pool.mtr();
+        let old = self.put_in(&mtr, key, value)?;
+        let step = match txn {
+            Some(t) => Some(t.log_undo(
+                &mtr,
+                self.meta,
+                UndoOp::Put {
+                    key: key.to_vec(),
+                    old: old.clone(),
+                },
+            )?),
+            None => None,
+        };
+        mtr.commit()?;
+        if let (Some(t), Some(step)) = (txn, step) {
+            t.logged(step);
+        }
+        Ok(old)
+    }
+
+    /// The change `insert` makes, inside the caller's `mtr`, logging no
+    /// undo (also rollback's inverse of a removal).
+    pub(crate) fn put_in(
+        &self,
+        mtr: &Mtr<'_>,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
         // Validate before touching any page: inside the tree a failed node
         // insert means "split needed", never "too large".
         if key.len() > MAX_KEY {
@@ -249,70 +274,53 @@ impl BTree {
                 max: MAX_ENTRY,
             });
         }
-        let mtr = self.pool.mtr();
         let root = self.root()?;
-        let (old, split) = self.insert_into(&mtr, root, key, value, 0)?;
+        let (old, split) = self.insert_into(mtr, root, key, value, 0)?;
         if let Some((sep, right)) = split {
-            self.grow_root(&mtr, root, &sep, right)?;
+            self.grow_root(mtr, root, &sep, right)?;
         }
-        let rec = clr.or_else(|| {
-            self.undo_record(UndoOp::Put {
-                key: key.to_vec(),
-                old: old.clone(),
-            })
-        });
-        let lsn = self.pool.commit_logged(mtr, rec)?;
-        Ok((old, lsn))
+        Ok(old)
     }
 
     /// Removes `key`, returning its value if it was present. Underfull nodes
     /// on the path are merged with a sibling when the result fits a page.
-    /// Inside a transaction a delete that removed the key also logs
-    /// `Undo { op: Del }`; deleting a missing key logs nothing.
-    pub fn delete(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.delete_logged(key, None)?.0)
-    }
-
-    /// `delete` whose mtr carries `clr` as its transaction record, logging no
-    /// `Undo`, even if the key is missing; with `None`, the ambient
-    /// transaction's `Undo` if a key was removed. Also returns the
-    /// transaction record's LSN.
-    pub(crate) fn delete_logged(
-        &mut self,
-        key: &[u8],
-        clr: Option<Record>,
-    ) -> Result<(Option<Vec<u8>>, Option<Lsn>)> {
+    /// With a transaction, a delete that removed the key also appends the
+    /// `Del` undo record in the same mtr; deleting a missing key logs
+    /// nothing.
+    pub fn delete(&mut self, txn: Option<&Txn>, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mtr = self.pool.mtr();
-        let mut old = None;
-        // A key that is too long can never have been inserted.
-        if key.len() <= MAX_KEY {
-            let root = self.root()?;
-            old = self.delete_from(&mtr, root, key, 0)?.0;
-            if old.is_some() {
-                self.collapse_root(&mtr)?;
-            }
-        }
-        let rec = clr.or_else(|| {
-            old.as_ref().and_then(|v| {
-                self.undo_record(UndoOp::Del {
+        let old = self.delete_in(&mtr, key)?;
+        let step = match (txn, &old) {
+            (Some(t), Some(v)) => Some(t.log_undo(
+                &mtr,
+                self.meta,
+                UndoOp::Del {
                     key: key.to_vec(),
                     old: v.clone(),
-                })
-            })
-        });
-        let lsn = self.pool.commit_logged(mtr, rec)?;
-        Ok((old, lsn))
+                },
+            )?),
+            _ => None,
+        };
+        mtr.commit()?;
+        if let (Some(t), Some(step)) = (txn, step) {
+            t.logged(step);
+        }
+        Ok(old)
     }
 
-    /// The ambient transaction's `Undo` record for `op` on this tree, or
-    /// `None` outside a transaction.
-    fn undo_record(&self, op: UndoOp) -> Option<Record> {
-        self.pool.undo_txn().map(|(txn, prev)| Record::Undo {
-            txn,
-            prev,
-            tree: self.meta,
-            op,
-        })
+    /// The change `delete` makes, inside the caller's `mtr`, logging no
+    /// undo (also rollback's inverse of an insert).
+    pub(crate) fn delete_in(&self, mtr: &Mtr<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        // A key that is too long can never have been inserted.
+        if key.len() > MAX_KEY {
+            return Ok(None);
+        }
+        let root = self.root()?;
+        let old = self.delete_from(mtr, root, key, 0)?.0;
+        if old.is_some() {
+            self.collapse_root(mtr)?;
+        }
+        Ok(old)
     }
 
     /// Iterates the entries with keys within `start..end` in ascending order.
@@ -1072,7 +1080,7 @@ mod tests {
 
     fn tree(path: &std::path::Path, capacity: usize) -> BTree {
         let pool = os_pool(path, capacity);
-        BTree::create(pool).unwrap()
+        BTree::create(pool, None).unwrap()
     }
 
     /// Tiny 64-bit LCG (Knuth's MMIX constants); returns the high bits.
@@ -1100,8 +1108,8 @@ mod tests {
     fn insert_then_get() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        assert_eq!(t.insert(b"b", b"2").unwrap(), None);
-        assert_eq!(t.insert(b"a", b"1").unwrap(), None);
+        assert_eq!(t.insert(None, b"b", b"2").unwrap(), None);
+        assert_eq!(t.insert(None, b"a", b"1").unwrap(), None);
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
         assert_eq!(t.get(b"b").unwrap(), Some(b"2".to_vec()));
         assert_eq!(t.get(b"c").unwrap(), None);
@@ -1111,8 +1119,8 @@ mod tests {
     fn upsert_returns_old_value() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        assert_eq!(t.insert(b"k", b"v1").unwrap(), None);
-        assert_eq!(t.insert(b"k", b"v2").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(t.insert(None, b"k", b"v1").unwrap(), None);
+        assert_eq!(t.insert(None, b"k", b"v2").unwrap(), Some(b"v1".to_vec()));
         assert_eq!(t.get(b"k").unwrap(), Some(b"v2".to_vec()));
     }
 
@@ -1120,9 +1128,9 @@ mod tests {
     fn empty_key_and_value_allowed() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        assert_eq!(t.insert(b"", b"").unwrap(), None);
+        assert_eq!(t.insert(None, b"", b"").unwrap(), None);
         assert_eq!(t.get(b"").unwrap(), Some(Vec::new()));
-        assert_eq!(t.insert(b"", b"x").unwrap(), Some(Vec::new()));
+        assert_eq!(t.insert(None, b"", b"x").unwrap(), Some(Vec::new()));
         assert_eq!(t.get(b"").unwrap(), Some(b"x".to_vec()));
     }
 
@@ -1137,7 +1145,7 @@ mod tests {
         };
         for i in 0..20_000u32 {
             let key = format!("key{i:08}");
-            assert_eq!(t.insert(key.as_bytes(), &value(i)).unwrap(), None);
+            assert_eq!(t.insert(None, key.as_bytes(), &value(i)).unwrap(), None);
         }
         for i in 0..20_000u32 {
             let key = format!("key{i:08}");
@@ -1161,7 +1169,7 @@ mod tests {
         let value = |i: u32| format!("value-{i}-").repeat(5).into_bytes();
         for &i in &order {
             let key = format!("rand{i:06}");
-            assert_eq!(t.insert(key.as_bytes(), &value(i)).unwrap(), None);
+            assert_eq!(t.insert(None, key.as_bytes(), &value(i)).unwrap(), None);
         }
         for i in 0..5_000u32 {
             let key = format!("rand{i:06}");
@@ -1175,11 +1183,12 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..300u32 {
-            t.insert(format!("k{i:04}").as_bytes(), b"small").unwrap();
+            t.insert(None, format!("k{i:04}").as_bytes(), b"small")
+                .unwrap();
         }
         for i in 0..300u32 {
             let big = vec![(i % 256) as u8; 1000];
-            let old = t.insert(format!("k{i:04}").as_bytes(), &big).unwrap();
+            let old = t.insert(None, format!("k{i:04}").as_bytes(), &big).unwrap();
             assert_eq!(old, Some(b"small".to_vec()));
         }
         for i in 0..300u32 {
@@ -1192,16 +1201,16 @@ mod tests {
     fn rejects_oversized_entries() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        t.insert(b"a", b"1").unwrap();
+        t.insert(None, b"a", b"1").unwrap();
         assert!(matches!(
-            t.insert(&[0u8; 1025], b""),
+            t.insert(None, &[0u8; 1025], b""),
             Err(Error::EntryTooLarge {
                 size: 1025,
                 max: 1024
             })
         ));
         assert!(matches!(
-            t.insert(&[0u8; 10], &[0u8; 3991]),
+            t.insert(None, &[0u8; 10], &[0u8; 3991]),
             Err(Error::EntryTooLarge {
                 size: 4001,
                 max: 4000
@@ -1237,12 +1246,12 @@ mod tests {
     fn delete_returns_old_value_and_removes() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        t.insert(b"a", b"1").unwrap();
-        t.insert(b"b", b"2").unwrap();
-        t.insert(b"c", b"3").unwrap();
-        assert_eq!(t.delete(b"b").unwrap(), Some(b"2".to_vec()));
+        t.insert(None, b"a", b"1").unwrap();
+        t.insert(None, b"b", b"2").unwrap();
+        t.insert(None, b"c", b"3").unwrap();
+        assert_eq!(t.delete(None, b"b").unwrap(), Some(b"2".to_vec()));
         assert_eq!(t.get(b"b").unwrap(), None);
-        assert_eq!(t.delete(b"b").unwrap(), None);
+        assert_eq!(t.delete(None, b"b").unwrap(), None);
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
         assert_eq!(t.get(b"c").unwrap(), Some(b"3".to_vec()));
         assert_eq!(keys(t.iter().unwrap()), vec![b"a".to_vec(), b"c".to_vec()]);
@@ -1250,14 +1259,14 @@ mod tests {
         // Multi-level: delete every even key, then every odd one, so leaves
         // and internal nodes merge and the root collapses back to a leaf.
         for i in 0..5_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         assert_eq!(root_kind(&t), NodeKind::Internal);
         for i in (0..5_000u32).step_by(2) {
             let key = format!("key{i:08}");
             assert_eq!(
-                t.delete(key.as_bytes()).unwrap(),
+                t.delete(None, key.as_bytes()).unwrap(),
                 Some(big_value(i)),
                 "{key}"
             );
@@ -1270,7 +1279,7 @@ mod tests {
         for i in (1..5_000u32).step_by(2) {
             let key = format!("key{i:08}");
             assert_eq!(
-                t.delete(key.as_bytes()).unwrap(),
+                t.delete(None, key.as_bytes()).unwrap(),
                 Some(big_value(i)),
                 "{key}"
             );
@@ -1293,7 +1302,7 @@ mod tests {
             key
         };
         for i in 0..2_000u32 {
-            t.insert(&long_key(i), &i.to_le_bytes()).unwrap();
+            t.insert(None, &long_key(i), &i.to_le_bytes()).unwrap();
         }
         let depth = {
             let (mut page, mut depth) = (t.root().unwrap(), 1);
@@ -1316,7 +1325,7 @@ mod tests {
         let (gone, kept) = order.split_at(1_500);
         for &i in gone {
             assert_eq!(
-                t.delete(&long_key(i)).unwrap(),
+                t.delete(None, &long_key(i)).unwrap(),
                 Some(i.to_le_bytes().to_vec())
             );
         }
@@ -1329,13 +1338,13 @@ mod tests {
         }
         for &i in kept {
             assert_eq!(
-                t.delete(&long_key(i)).unwrap(),
+                t.delete(None, &long_key(i)).unwrap(),
                 Some(i.to_le_bytes().to_vec())
             );
         }
         assert_eq!(t.iter().unwrap().count(), 0);
         // Still usable afterwards.
-        t.insert(b"again", b"1").unwrap();
+        t.insert(None, b"again", b"1").unwrap();
         assert_eq!(keys(t.iter().unwrap()), vec![b"again".to_vec()]);
     }
 
@@ -1343,11 +1352,11 @@ mod tests {
     fn delete_missing_is_none() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        assert_eq!(t.delete(b"nope").unwrap(), None);
-        t.insert(b"a", b"1").unwrap();
-        assert_eq!(t.delete(b"b").unwrap(), None);
-        assert_eq!(t.delete(b"").unwrap(), None);
-        assert_eq!(t.delete(&[0u8; 2000]).unwrap(), None);
+        assert_eq!(t.delete(None, b"nope").unwrap(), None);
+        t.insert(None, b"a", b"1").unwrap();
+        assert_eq!(t.delete(None, b"b").unwrap(), None);
+        assert_eq!(t.delete(None, b"").unwrap(), None);
+        assert_eq!(t.delete(None, &[0u8; 2000]).unwrap(), None);
         assert_eq!(t.get(b"a").unwrap(), Some(b"1".to_vec()));
     }
 
@@ -1356,7 +1365,7 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..100u32 {
-            t.insert(format!("k{i:02}").as_bytes(), &i.to_le_bytes())
+            t.insert(None, format!("k{i:02}").as_bytes(), &i.to_le_bytes())
                 .unwrap();
         }
         let names = |r: std::ops::Range<u32>| -> Vec<Vec<u8>> {
@@ -1386,7 +1395,7 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..20_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         let mut n = 0u32;
@@ -1412,7 +1421,7 @@ mod tests {
         assert_eq!(count(t.iter().unwrap()), 0);
         assert_eq!(count(t.range(k("a"), k("z")).unwrap()), 0);
         for i in 0..100u32 {
-            t.insert(format!("k{i:02}").as_bytes(), b"v").unwrap();
+            t.insert(None, format!("k{i:02}").as_bytes(), b"v").unwrap();
         }
         assert_eq!(count(t.range(k("k50"), k("k10")).unwrap()), 0);
         assert_eq!(count(t.range(x("k50"), x("k10")).unwrap()), 0);
@@ -1428,13 +1437,13 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..20_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         for i in 0..20_000u32 {
             let key = format!("key{i:08}");
             assert_eq!(
-                t.delete(key.as_bytes()).unwrap(),
+                t.delete(None, key.as_bytes()).unwrap(),
                 Some(big_value(i)),
                 "{key}"
             );
@@ -1444,7 +1453,7 @@ mod tests {
         // Freed pages stay in the file, so this is the first peak.
         let peak = t.pool.page_count();
         for i in 0..20_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         t.pool.flush_all().unwrap();
@@ -1466,7 +1475,7 @@ mod tests {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
         for i in 0..20_000u32 {
-            t.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            t.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         let mut n = 0u32;
@@ -1474,7 +1483,7 @@ mod tests {
             let (key, value) = entry.unwrap();
             assert_eq!(key, format!("key{n:08}").into_bytes(), "entry {n}");
             assert_eq!(value, big_value(n));
-            assert_eq!(t.delete(&key).unwrap(), Some(value), "delete {n}");
+            assert_eq!(t.delete(None, &key).unwrap(), Some(value), "delete {n}");
             n += 1;
         }
         assert_eq!(n, 20_000);
@@ -1494,17 +1503,17 @@ mod tests {
         let a = |i: u32| format!("a{i:06}").into_bytes();
         let low = |i: u32| format!("0{i:06}").into_bytes();
         for i in 0..10_000u32 {
-            t.insert(&a(i), &big_value(i)).unwrap();
+            t.insert(None, &a(i), &big_value(i)).unwrap();
         }
         let mut it = t.iter().unwrap();
         let mut got: Vec<Vec<u8>> = (0..100).map(|_| it.next().unwrap().unwrap().0).collect();
         assert_eq!(got.last(), Some(&a(99)));
         for i in 5_000..10_000u32 {
-            assert_eq!(t.delete(&a(i)).unwrap(), Some(big_value(i)));
+            assert_eq!(t.delete(None, &a(i)).unwrap(), Some(big_value(i)));
         }
         let before = t.pool.page_count();
         for i in 0..1_000u32 {
-            t.insert(&low(i), &big_value(i)).unwrap();
+            t.insert(None, &low(i), &big_value(i)).unwrap();
         }
         let after = t.pool.page_count();
         assert!(
@@ -1528,16 +1537,16 @@ mod tests {
     fn destroy_frees_all_pages() {
         let (_g, p) = tmp();
         let pool = os_pool(&p, 16);
-        let mut a = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut a = BTree::create(Arc::clone(&pool), None).unwrap();
         for i in 0..2_000u32 {
-            a.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            a.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         let before = pool.page_count();
         a.destroy().unwrap();
-        let mut b = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut b = BTree::create(Arc::clone(&pool), None).unwrap();
         for i in 0..2_000u32 {
-            b.insert(format!("key{i:08}").as_bytes(), &big_value(i))
+            b.insert(None, format!("key{i:08}").as_bytes(), &big_value(i))
                 .unwrap();
         }
         assert_eq!(pool.page_count(), before, "freed pages were not reused");
@@ -1547,8 +1556,8 @@ mod tests {
     fn open_checks_meta_tag() {
         let (_g, p) = tmp();
         let pool = os_pool(&p, 16);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
-        t.insert(b"a", b"1").unwrap();
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        t.insert(None, b"a", b"1").unwrap();
         let root = t.root().unwrap();
         let reopened = BTree::open(Arc::clone(&pool), t.meta_page()).unwrap();
         assert_eq!(reopened.get(b"a").unwrap(), Some(b"1".to_vec()));
@@ -1570,7 +1579,7 @@ mod tests {
     fn three_leaf_tree(capacity: usize, path: &std::path::Path) -> BTree {
         let mut t = tree(path, capacity);
         for i in 0..31u32 {
-            t.insert(format!("k{i:02}").as_bytes(), &[i as u8; 1000])
+            t.insert(None, format!("k{i:02}").as_bytes(), &[i as u8; 1000])
                 .unwrap();
         }
         assert_eq!(t.reachable_pages().unwrap(), 5, "meta, root, A, B, C");
@@ -1589,7 +1598,10 @@ mod tests {
         let mut t = three_leaf_tree(16, &p);
         for i in 9..14u32 {
             let key = format!("k{i:02}");
-            assert_eq!(t.delete(key.as_bytes()).unwrap(), Some(vec![i as u8; 1000]));
+            assert_eq!(
+                t.delete(None, key.as_bytes()).unwrap(),
+                Some(vec![i as u8; 1000])
+            );
         }
         assert_eq!(t.reachable_pages().unwrap(), 4, "B merged into A");
         t.check_invariants().unwrap();
@@ -1627,7 +1639,10 @@ mod tests {
             .collect();
         for i in 9..14u32 {
             let key = format!("k{i:02}");
-            assert_eq!(t.delete(key.as_bytes()).unwrap(), Some(vec![i as u8; 1000]));
+            assert_eq!(
+                t.delete(None, key.as_bytes()).unwrap(),
+                Some(vec![i as u8; 1000])
+            );
         }
         assert_eq!(t.reachable_pages().unwrap(), 5, "merge skipped");
         t.check_invariants().unwrap();
@@ -1639,7 +1654,7 @@ mod tests {
         mtr.commit().unwrap();
         // With frames free again, the next underfull delete merges (B at 3
         // entries now fits with C, so the right pair is taken).
-        assert_eq!(t.delete(b"k14").unwrap(), Some(vec![14u8; 1000]));
+        assert_eq!(t.delete(None, b"k14").unwrap(), Some(vec![14u8; 1000]));
         assert_eq!(t.reachable_pages().unwrap(), 4, "B merged with a sibling");
         t.check_invariants().unwrap();
         let want: Vec<Vec<u8>> = (0..9u32)
@@ -1653,8 +1668,8 @@ mod tests {
     fn check_invariants_detects_unsorted_leaf() {
         let (_g, p) = tmp();
         let mut t = tree(&p, 16);
-        t.insert(b"a", b"1").unwrap();
-        t.insert(b"b", b"2").unwrap();
+        t.insert(None, b"a", b"1").unwrap();
+        t.insert(None, b"b", b"2").unwrap();
         t.check_invariants().unwrap();
         let root = t.root().unwrap();
         {
@@ -1680,11 +1695,11 @@ mod tests {
     fn insert_failure_midsplit_leaves_tree_intact() {
         let d = SimDisk::new(3);
         let pool = sim_pool(&d, crate::buffer::MIN_CAPACITY);
-        let mut t = BTree::create(Arc::clone(&pool)).unwrap();
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
         let key = |i: u32| format!("key{i:08}").into_bytes();
         let mut n = 0u32;
         while n < 3_000 {
-            t.insert(&key(n), &big_value(n)).unwrap();
+            t.insert(None, &key(n), &big_value(n)).unwrap();
             n += 1;
         }
         // From now on every disk write fails: the next insert that needs a
@@ -1692,7 +1707,7 @@ mod tests {
         // descent path cached, so that is a split's `new_page`.
         d.set_fail_after(Some(0));
         let failed = loop {
-            match t.insert(&key(n), &big_value(n)) {
+            match t.insert(None, &key(n), &big_value(n)) {
                 Ok(_) => n += 1,
                 Err(Error::Io(_)) => break n,
                 Err(e) => panic!("unexpected error {e}"),
@@ -1707,7 +1722,7 @@ mod tests {
         }
         // The failed insert was a split: retried, it adds pages.
         let pages = t.reachable_pages().unwrap();
-        t.insert(&key(failed), &big_value(failed)).unwrap();
+        t.insert(None, &key(failed), &big_value(failed)).unwrap();
         assert!(
             t.reachable_pages().unwrap() > pages,
             "the failed insert split"

@@ -20,9 +20,13 @@
 //!
 //! Locks: the `inner` mutex (page table, frame metadata, clock hand,
 //! `DiskManager`, header mirror), one `RwLock` per frame holding the page
-//! bytes, the WAL's own mutex, and the `imaged` set's and `txn` mutexes
-//! (leaves: nothing is acquired while holding them). The order is frame lock, then pool mutex,
-//! then WAL mutex; the WAL never takes a pool or frame lock.
+//! bytes, the WAL's own mutex, and the `imaged` set's and flush policy's
+//! mutexes (leaves: nothing is acquired while holding them). The order is
+//! frame lock, then pool mutex, then WAL mutex; the WAL never takes a pool
+//! or frame lock. Before all of them comes the checkpoint gate (an
+//! `RwLock<()>`): every mtr holds it shared for its life, and `checkpoint`
+//! takes it exclusively, so a checkpoint never runs with an mtr in
+//! progress.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
 //!   released, and only then is the frame lock acquired. The pool never
@@ -72,7 +76,7 @@ use crate::io::{FileIo, OsFile};
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 use crate::recovery;
-use crate::txn::{FlushPolicy, TxnManager};
+use crate::txn::FlushPolicy;
 use crate::undo;
 use crate::wal::{Lsn, Record, Wal, log_path};
 
@@ -117,8 +121,11 @@ pub struct BufferPool {
     /// Pages logged in full since the last checkpoint: their next change is
     /// logged as a `PageDiff`. Cleared by a checkpoint.
     pub(crate) imaged: Mutex<HashSet<PageId>>,
-    /// The active transaction (see `crate::txn`). A leaf lock.
-    pub(crate) txn: Mutex<TxnManager>,
+    /// How a commit makes its record durable (see `crate::txn`). A leaf
+    /// lock.
+    pub(crate) flush: Mutex<FlushPolicy>,
+    /// The checkpoint gate: mtrs hold it shared, `checkpoint` exclusively.
+    pub(crate) gate: RwLock<()>,
     /// A commit checkpoints once the log is larger than this.
     checkpoint_bytes: u64,
 }
@@ -161,14 +168,15 @@ impl BufferPool {
     ///    one whose header was never written, passes).
     /// 2. Open the log, writing a fresh header if it is empty. A missing
     ///    log means the last shutdown was clean.
-    /// 3. Recovery (`crate::recovery`): analysis, redo of every complete mtr
-    ///    group, undo of the transactions that never ended. Redo can rebuild
-    ///    the header page from its image.
-    /// 4. Validate the header (`page_count`, `free_list_head`) against the
-    ///    file, or bootstrap it in a logged mtr if it is still all zeros (a
-    ///    brand-new database). `next_txn_id` is raised past every
-    ///    transaction id in the log.
-    /// 5. Checkpoint: everything is on disk and the log is empty.
+    /// 3. Recovery's redo (`crate::recovery`): every complete mtr group is
+    ///    replayed. Redo can rebuild the header page from its image.
+    /// 4. Validate the header (`page_count`, `free_list_head`, `trx_sys`)
+    ///    against the file, or bootstrap it in a logged mtr if it is still
+    ///    all zeros (a brand-new database). `next_txn_id` is raised past
+    ///    every transaction id in the log.
+    /// 5. Recovery's rollback: every transaction still holding a slot in
+    ///    the transaction-system page is rolled back from its undo log.
+    /// 6. Checkpoint: everything is on disk and the log is empty.
     pub fn open_with(
         data: Box<dyn FileIo>,
         log: Box<dyn FileIo>,
@@ -184,9 +192,9 @@ impl BufferPool {
     ) -> Result<Arc<BufferPool>> {
         let wal = Arc::new(Wal::open(log)?);
         let pool = Arc::new(BufferPool::build(disk, wal, &opts));
-        pool.set_flush_policy(opts.flush);
         let max_txn = recovery::recover(&pool)?;
         pool.finish_header(max_txn)?;
+        recovery::rollback_active(&pool)?;
         pool.checkpoint()?;
         Ok(pool)
     }
@@ -215,7 +223,8 @@ impl BufferPool {
             frames,
             wal,
             imaged: Mutex::new(HashSet::new()),
-            txn: Mutex::new(TxnManager::default()),
+            flush: Mutex::new(opts.flush),
+            gate: RwLock::new(()),
             checkpoint_bytes: opts.checkpoint_bytes,
         }
     }
@@ -300,15 +309,13 @@ impl BufferPool {
     /// A sharp checkpoint: makes the log durable, writes and syncs every
     /// dirty page, then empties the log (its `base_lsn` becomes the end
     /// LSN) and clears the `imaged` set, so each page's next change is
-    /// logged in full. Refused while a transaction is active: the log must
-    /// keep every record its rollback may read. The caller must hold no
+    /// logged in full. It takes the checkpoint gate exclusively, so it
+    /// waits for every mtr in progress and none starts until it is done.
+    /// Open transactions don't matter: their undo is in pages, which the
+    /// checkpoint writes like any other. The calling thread must hold no
     /// page guard or open mtr.
     pub fn checkpoint(&self) -> Result<()> {
-        if self.in_txn() {
-            return Err(Error::Transaction(
-                "cannot checkpoint while a transaction is active".to_string(),
-            ));
-        }
+        let _gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
         self.wal.flush_to(self.wal.end_lsn())?;
         self.flush_all()?;
         if self.lock_inner().meta.iter().any(|m| m.dirty) {
@@ -324,10 +331,10 @@ impl BufferPool {
         Ok(())
     }
 
-    /// Checkpoints if the log has grown past `checkpoint_bytes` and no
-    /// transaction is active. Run after each commit.
+    /// Checkpoints if the log has grown past `checkpoint_bytes`. Run after
+    /// each commit.
     pub(crate) fn maybe_checkpoint(&self) -> Result<()> {
-        if !self.in_txn() && self.wal.size() > self.checkpoint_bytes {
+        if self.wal.size() > self.checkpoint_bytes {
             self.checkpoint()?;
         }
         Ok(())
@@ -417,15 +424,13 @@ impl BufferPool {
         self.lock_inner().disk.sync()
     }
 
-    /// Closes the pool cleanly: rolls back an open transaction, then
-    /// checkpoints, reporting any error (dropping the pool only flushes
-    /// pages, and can only ignore failures). After a successful close the
-    /// log is empty, so the next open has nothing to recover. Other handles
-    /// to the pool must not be in use.
+    /// Closes the pool cleanly: checkpoints, reporting any error (dropping
+    /// the pool only flushes pages, and can only ignore failures). After a
+    /// successful close the log is empty, so the next open has nothing to
+    /// redo. Every transaction should be committed or rolled back first:
+    /// one still open keeps its slot, and the next open rolls it back.
+    /// Other handles to the pool must not be in use.
     pub fn close(self: Arc<Self>) -> Result<()> {
-        if self.in_txn() {
-            self.rollback()?;
-        }
         // On success, `Drop` then finds nothing dirty.
         self.checkpoint()
     }
@@ -441,7 +446,6 @@ impl BufferPool {
     }
 
     /// The transaction-system page (see `crate::undo`).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn trx_sys(&self) -> PageId {
         self.lock_inner().trx_sys
     }

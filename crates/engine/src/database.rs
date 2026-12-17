@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustql_sql::{Statement, parse};
-use rustql_storage::{BufferPool, FileIo, StorageOptions};
+use rustql_storage::{BufferPool, FileIo, StorageOptions, Txn};
 
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
@@ -39,6 +39,8 @@ pub struct Database {
     pub(crate) pool: Arc<BufferPool>,
     pub(crate) catalog: Catalog,
     pub(crate) name: String,
+    /// The open transaction, if any (see `run_in_txn`).
+    pub(crate) txn: Option<Txn>,
     /// `SET autocommit`: when off, the first statement opens a transaction
     /// that stays open until `COMMIT` or `ROLLBACK`.
     autocommit: bool,
@@ -136,6 +138,7 @@ impl Database {
             pool,
             catalog,
             name,
+            txn: None,
             autocommit: true,
             broken: false,
         })
@@ -208,22 +211,24 @@ impl Database {
     ///   error) under autocommit; without autocommit it opens a transaction
     ///   that stays open, and an error rolls back only the statement.
     ///
-    /// If the commit fails, or the rollback after an error fails, the
-    /// database becomes broken (see `Database`): the statement's own error
-    /// is returned (the commit's, for a failed commit), and every later
-    /// statement fails with ERROR 1105 until the database is reopened.
+    /// The open transaction is `self.txn`; every write passes it to the
+    /// storage layer. If the commit fails, or the rollback after an error
+    /// fails, the database becomes broken (see `Database`): the statement's
+    /// own error is returned (the commit's, for a failed commit), and every
+    /// later statement fails with ERROR 1105 until the database is
+    /// reopened.
     fn run_in_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
         match kind(stmt) {
             Kind::Control => {
                 match stmt {
                     Statement::Begin => {
                         self.commit_open()?;
-                        self.pool.begin()?;
+                        self.txn = Some(self.pool.begin());
                     }
                     Statement::Commit => self.commit_open()?,
                     Statement::Rollback => {
-                        if self.pool.in_txn() {
-                            let r = self.pool.rollback();
+                        if let Some(txn) = self.txn.take() {
+                            let r = txn.rollback();
                             self.ended(r)?;
                         }
                     }
@@ -241,16 +246,18 @@ impl Database {
                 self.commit_open()?;
                 self.in_own_txn(stmt)
             }
-            Kind::Read if !self.pool.in_txn() => self.run(stmt),
-            Kind::Write if !self.pool.in_txn() && self.autocommit => self.in_own_txn(stmt),
+            Kind::Read if self.txn.is_none() => self.run(stmt),
+            Kind::Write if self.txn.is_none() && self.autocommit => self.in_own_txn(stmt),
             Kind::Read | Kind::Write => {
-                if !self.pool.in_txn() {
-                    self.pool.begin()?;
-                }
-                let sp = self.pool.savepoint();
+                let sp = self
+                    .txn
+                    .get_or_insert_with(|| self.pool.begin())
+                    .savepoint();
                 let r = self.run(stmt);
-                if r.is_err() {
-                    let undone = self.pool.rollback_to(sp);
+                if r.is_err()
+                    && let Some(txn) = &self.txn
+                {
+                    let undone = txn.rollback_to(sp);
                     let _ = self.ended(undone);
                 }
                 r
@@ -260,8 +267,8 @@ impl Database {
 
     /// Commits the open transaction, if any.
     fn commit_open(&mut self) -> Result<()> {
-        if self.pool.in_txn() {
-            let r = self.pool.commit();
+        if let Some(txn) = self.txn.take() {
+            let r = txn.commit();
             self.ended(r)?;
         }
         Ok(())
@@ -270,18 +277,32 @@ impl Database {
     /// Runs `stmt` in a transaction of its own (none may be open): commits
     /// on success, rolls back on error.
     fn in_own_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
-        self.pool.begin()?;
-        match self.run(stmt) {
+        debug_assert!(self.txn.is_none(), "a transaction is already open");
+        self.txn = Some(self.pool.begin());
+        let r = self.run(stmt);
+        let txn = self.txn.take().expect("the statement's transaction");
+        match r {
             Ok(r) => {
-                let committed = self.pool.commit();
+                let committed = txn.commit();
                 self.ended(committed)?;
                 Ok(r)
             }
             Err(e) => {
-                let undone = self.pool.rollback();
+                let undone = txn.rollback();
                 let _ = self.ended(undone);
                 Err(e)
             }
+        }
+    }
+
+    /// Queues a tree to be destroyed when the open transaction commits.
+    pub(crate) fn drop_tree_at_commit(&self, meta: rustql_storage::PageId) {
+        debug_assert!(
+            self.txn.is_some(),
+            "drop_tree_at_commit outside a transaction"
+        );
+        if let Some(txn) = &self.txn {
+            txn.drop_tree_at_commit(meta);
         }
     }
 
@@ -310,7 +331,7 @@ impl Database {
     /// Whether a transaction is open (after `BEGIN`, or after a write with
     /// autocommit off).
     pub fn in_transaction(&self) -> bool {
-        self.pool.in_txn()
+        self.txn.is_some()
     }
 
     /// Closes the database cleanly, as a MySQL disconnect does: rolls back
@@ -321,8 +342,8 @@ impl Database {
         if self.broken {
             return Ok(());
         }
-        if self.pool.in_txn() {
-            let r = self.pool.rollback();
+        if let Some(txn) = self.txn.take() {
+            let r = txn.rollback();
             self.ended(r)?;
         }
         let pool = Arc::clone(&self.pool);
@@ -342,8 +363,13 @@ impl Drop for Database {
     /// not when broken) and does nothing else; the next open recovers from
     /// the log.
     fn drop(&mut self) {
-        if !self.broken && self.pool.in_txn() {
-            let _ = self.pool.rollback();
+        if let Some(txn) = self.txn.take() {
+            if self.broken {
+                // Leave it to the next open's recovery.
+                txn.abandon();
+            } else {
+                let _ = txn.rollback();
+            }
         }
     }
 }
@@ -356,6 +382,13 @@ mod tests {
     use crate::test_util::{crash_and_reopen, open_sim, tmp};
     use rustql_sql::DataType;
     use rustql_storage::PageId;
+
+    /// Pages in use, not counting the undo logs of committed transactions
+    /// (one page per small transaction), which stay in the history list
+    /// until purge frees them.
+    fn used_pages(db: &Database) -> u64 {
+        db.pool.page_count() - db.pool.history_pages().unwrap()
+    }
 
     fn t(s: &str) -> Value {
         Value::Text(s.to_string())
@@ -499,10 +532,10 @@ mod tests {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();
         db.execute("CREATE TABLE a (x INT PRIMARY KEY)").unwrap();
-        let before = db.pool.page_count();
+        let before = used_pages(&db);
         db.execute("DROP TABLE a").unwrap();
         db.execute("CREATE TABLE a (x INT PRIMARY KEY)").unwrap();
-        assert_eq!(db.pool.page_count(), before);
+        assert_eq!(used_pages(&db), before);
         assert_eq!(rows(db.execute("SHOW TABLES").unwrap()), vec![vec![t("a")]]);
     }
 
@@ -681,7 +714,7 @@ mod tests {
 
         // 60 columns with 64-character names: over 4000 bytes of definition.
         let cols: Vec<String> = (0..60).map(|i| format!("c{i:063} INT")).collect();
-        let before = db.pool.page_count();
+        let before = used_pages(&db);
         assert_eq!(
             err(&mut db, &format!("CREATE TABLE wide ({})", cols.join(", "))),
             "ERROR 1118: Row size too large. The maximum row size for the used table type is 4000 bytes"
@@ -689,7 +722,7 @@ mod tests {
         assert!(rows(db.execute("SHOW TABLES").unwrap()).is_empty());
         // The failed table's tree was freed, so a new table reuses its pages.
         db.execute("CREATE TABLE small (a INT)").unwrap();
-        assert_eq!(db.pool.page_count(), before);
+        assert_eq!(used_pages(&db), before);
     }
 
     #[test]
@@ -903,7 +936,7 @@ mod tests {
         db.execute("CREATE TABLE t (a INT)").unwrap();
         let mut failed = None;
         for i in 0..64 {
-            let before = db.pool.page_count();
+            let before = used_pages(&db);
             let name = format!("{}{i:02}", "n".repeat(60));
             if let Err(e) = db.execute(&format!("CREATE INDEX {name} ON t (a)")) {
                 failed = Some((i, e.to_string(), before));
@@ -914,7 +947,7 @@ mod tests {
         assert!(e.starts_with("ERROR 1118"), "{e}");
         assert_eq!(index_names(&db, "t").len(), i);
         // The failed statement allocated nothing.
-        assert_eq!(db.pool.page_count(), before);
+        assert_eq!(used_pages(&db), before);
         crate::index::check_indexes(&db, "t").unwrap();
     }
 
@@ -960,13 +993,13 @@ mod tests {
         db.execute("CREATE INDEX ia ON t (a); CREATE INDEX ib ON t (b)")
             .unwrap();
         crate::index::check_indexes(&db, "t").unwrap();
-        let grown = db.pool.page_count();
+        let grown = used_pages(&db);
         db.execute("DROP INDEX ia ON t").unwrap();
         assert_eq!(index_names(&db, "t"), ["ib"]);
         assert_eq!(rows(db.execute("SHOW INDEX FROM t").unwrap()).len(), 1);
         // The freed pages are reused: re-creating does not grow the file.
         db.execute("CREATE INDEX ia ON t (a)").unwrap();
-        assert_eq!(db.pool.page_count(), grown);
+        assert_eq!(used_pages(&db), grown);
         assert_eq!(index_names(&db, "t"), ["ib", "ia"]);
         crate::index::check_indexes(&db, "t").unwrap();
         // DROP TABLE frees the index trees too.
@@ -978,7 +1011,7 @@ mod tests {
         }
         db.execute("CREATE INDEX ia ON t (a); CREATE INDEX ib ON t (b)")
             .unwrap();
-        assert_eq!(db.pool.page_count(), grown);
+        assert_eq!(used_pages(&db), grown);
         db.close().unwrap();
     }
 
@@ -1066,15 +1099,17 @@ mod tests {
             .unwrap();
         db.execute("BEGIN; INSERT INTO t VALUES (1, 1), (2, 1)")
             .unwrap();
-        let before = db.pool.page_count();
+        let before = used_pages(&db);
         assert!(err(&mut db, "CREATE UNIQUE INDEX ua ON t (a)").starts_with("ERROR 1062"),);
         assert!(!db.in_transaction());
         db.execute("ROLLBACK").unwrap();
         assert_eq!(ids(&mut db), ints(&[1, 2]));
         assert!(index_names(&db, "t").is_empty());
-        // The failed index's tree was freed by the rollback and is reused.
+        // The failed index's tree was freed by the rollback and is reused
+        // (+2 pages). The open transaction's undo page, counted in `before`,
+        // went to the history list with the DDL's implicit commit (-1).
         db.execute("CREATE INDEX ia ON t (a)").unwrap();
-        assert_eq!(db.pool.page_count(), before + 2);
+        assert_eq!(used_pages(&db), before + 1);
         crate::index::check_indexes(&db, "t").unwrap();
         // DROP INDEX inside a transaction is committed at once.
         db.execute("BEGIN; DROP INDEX ia ON t; ROLLBACK").unwrap();

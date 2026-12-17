@@ -264,11 +264,13 @@ impl Database {
     /// Runs in the statement's transaction: on failure, its rollback undoes
     /// the trees' creation and frees them.
     fn create_trees(&mut self, def: &mut TableDef) -> Result<()> {
-        def.tree_meta = BTree::create(std::sync::Arc::clone(&self.pool))?.meta_page();
+        def.tree_meta =
+            BTree::create(std::sync::Arc::clone(&self.pool), self.txn.as_ref())?.meta_page();
         for idx in &mut def.indexes {
-            idx.tree_meta = BTree::create(std::sync::Arc::clone(&self.pool))?.meta_page();
+            idx.tree_meta =
+                BTree::create(std::sync::Arc::clone(&self.pool), self.txn.as_ref())?.meta_page();
         }
-        match self.catalog.put(def) {
+        match self.catalog.put(self.txn.as_ref(), def) {
             Err(Error::Storage(rustql_storage::Error::EntryTooLarge { .. })) => {
                 Err(row_too_large())
             }
@@ -290,11 +292,11 @@ impl Database {
         def.indexes.pop();
 
         // On failure, the statement's rollback undoes the tree's creation.
-        let mut tree = BTree::create(std::sync::Arc::clone(&self.pool))?;
+        let mut tree = BTree::create(std::sync::Arc::clone(&self.pool), self.txn.as_ref())?;
         idx.tree_meta = tree.meta_page();
         self.fill_index(&def, &idx, &mut tree)?;
         def.indexes.push(idx);
-        self.catalog.put(&def)?;
+        self.catalog.put(self.txn.as_ref(), &def)?;
         Ok(QueryResult::Affected { rows: 0 })
     }
 
@@ -311,7 +313,7 @@ impl Database {
             {
                 return Err(unique_violation(idx, &row));
             }
-            tree.insert(&entry_key(idx, &row, &ck), &ck)?;
+            tree.insert(self.txn.as_ref(), &entry_key(idx, &row, &ck), &ck)?;
         }
         Ok(())
     }
@@ -331,8 +333,8 @@ impl Database {
         let idx = def.indexes.remove(pos);
         // The catalog change is undoable; the tree's pages are freed only
         // once the transaction's commit is durable.
-        self.catalog.put(&def)?;
-        self.pool.drop_tree_at_commit(idx.tree_meta);
+        self.catalog.put(self.txn.as_ref(), &def)?;
+        self.drop_tree_at_commit(idx.tree_meta);
         Ok(QueryResult::Affected { rows: 0 })
     }
 
@@ -390,10 +392,10 @@ impl Database {
             // The catalog delete is undoable; the trees' pages are freed only
             // once the transaction's commit is durable (a crash in between
             // leaks them).
-            self.catalog.remove(name)?;
-            self.pool.drop_tree_at_commit(def.tree_meta);
+            self.catalog.remove(self.txn.as_ref(), name)?;
+            self.drop_tree_at_commit(def.tree_meta);
             for idx in &def.indexes {
-                self.pool.drop_tree_at_commit(idx.tree_meta);
+                self.drop_tree_at_commit(idx.tree_meta);
             }
         }
         Ok(QueryResult::Affected { rows: 0 })

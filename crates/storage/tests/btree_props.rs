@@ -98,7 +98,7 @@ fn open_tree(path: &Path, capacity: usize, meta: Option<PageId>) -> (Arc<BufferP
     };
     let pool = BufferPool::open(path, opts).expect("open pool");
     let tree = match meta {
-        None => BTree::create(Arc::clone(&pool)).expect("create tree"),
+        None => BTree::create(Arc::clone(&pool), None).expect("create tree"),
         Some(meta) => BTree::open(Arc::clone(&pool), meta).expect("open tree"),
     };
     (pool, tree)
@@ -250,12 +250,12 @@ fn matches_btreemap() {
             match rng.below(3) {
                 0 => {
                     let val = value_for(&mut rng, key);
-                    let got = tree.insert(key, &val).expect("insert");
+                    let got = tree.insert(None, key, &val).expect("insert");
                     let want = model.insert(key.to_vec(), val);
                     assert_eq!(got, want, "insert mismatch: {ctx}");
                 }
                 1 => {
-                    let got = tree.delete(key).expect("delete");
+                    let got = tree.delete(None, key).expect("delete");
                     let want = model.remove(key);
                     assert_eq!(got, want, "delete mismatch: {ctx}");
                 }
@@ -293,11 +293,11 @@ fn range_matches_btreemap() {
         for i in 0..n {
             let key = pick_key(&mut rng, &keys);
             if rng.below(4) == 0 {
-                let got = tree.delete(key).expect("delete");
+                let got = tree.delete(None, key).expect("delete");
                 assert_eq!(got, model.remove(key), "delete: seed {seed} op {i}");
             } else {
                 let val = value_for(&mut rng, key);
-                tree.insert(key, &val).expect("insert");
+                tree.insert(None, key, &val).expect("insert");
                 model.insert(key.to_vec(), val);
             }
         }
@@ -329,7 +329,7 @@ fn persists_across_reopen_without_flush() {
     let meta = {
         let (_pool, mut tree) = open_tree(tmp.path(), 16, None);
         for i in 0..count {
-            tree.insert(&key(i), &val(i)).expect("insert");
+            tree.insert(None, &key(i), &val(i)).expect("insert");
         }
         tree.meta_page()
         // tree and pool dropped here without an explicit flush
@@ -363,10 +363,10 @@ fn free_list_survives_reopen() {
 
     let (pool, mut tree) = open_tree(tmp.path(), 16, None);
     for i in 0..5_000u32 {
-        tree.insert(&key(i), &val(i, 1)).expect("insert");
+        tree.insert(None, &key(i), &val(i, 1)).expect("insert");
     }
     for i in 1_000..5_000u32 {
-        assert_eq!(tree.delete(&key(i)).expect("delete"), Some(val(i, 1)));
+        assert_eq!(tree.delete(None, &key(i)).expect("delete"), Some(val(i, 1)));
     }
     check_invariants(&tree, "after deletes");
     let pages_before = pool.page_count();
@@ -388,7 +388,10 @@ fn free_list_survives_reopen() {
     assert_eq!(got, want, "contents after reopen");
 
     for i in 1_000..5_000u32 {
-        assert_eq!(tree.insert(&key(i), &val(i, 2)).expect("insert"), None);
+        assert_eq!(
+            tree.insert(None, &key(i), &val(i, 2)).expect("insert"),
+            None
+        );
     }
     let pages_after = pool.page_count();
     assert!(

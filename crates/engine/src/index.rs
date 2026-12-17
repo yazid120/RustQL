@@ -270,7 +270,7 @@ pub(crate) fn insert_entries(
     ck: &[u8],
 ) -> Result<()> {
     for idx in &def.indexes {
-        open_tree(db, idx)?.insert(&entry_key(idx, row, ck), ck)?;
+        open_tree(db, idx)?.insert(db.txn.as_ref(), &entry_key(idx, row, ck), ck)?;
     }
     Ok(())
 }
@@ -283,7 +283,7 @@ pub(crate) fn delete_entries(
     ck: &[u8],
 ) -> Result<()> {
     for idx in &def.indexes {
-        open_tree(db, idx)?.delete(&entry_key(idx, row, ck))?;
+        open_tree(db, idx)?.delete(db.txn.as_ref(), &entry_key(idx, row, ck))?;
     }
     Ok(())
 }

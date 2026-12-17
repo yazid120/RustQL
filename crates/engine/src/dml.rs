@@ -252,11 +252,11 @@ impl Database {
 
         // Phase 2: write.
         for (key, bytes, row) in &prepared {
-            tree.insert(key, bytes)?;
+            tree.insert(self.txn.as_ref(), key, bytes)?;
             insert_entries(self, &def, row, key)?;
         }
         if def.next_auto_inc != start_auto || def.next_row_id != start_row_id {
-            self.catalog.put(&def)?;
+            self.catalog.put(self.txn.as_ref(), &def)?;
         }
         Ok(QueryResult::Affected {
             rows: prepared.len() as u64,
@@ -348,11 +348,11 @@ impl Database {
         }
         for (old_key, new_key, _, _, _) in &changes {
             if new_key != old_key {
-                tree.delete(old_key)?;
+                tree.delete(self.txn.as_ref(), old_key)?;
             }
         }
         for (_, new_key, bytes, _, _) in &changes {
-            tree.insert(new_key, bytes)?;
+            tree.insert(self.txn.as_ref(), new_key, bytes)?;
         }
         for (_, new_key, _, new, _) in &changes {
             insert_entries(self, &def, new, new_key)?;
@@ -372,7 +372,7 @@ impl Database {
         let doomed = matching(&tree, &def, &scope, del.selection.as_ref())?;
         for (key, row) in &doomed {
             delete_entries(self, &def, row, key)?;
-            tree.delete(key)?;
+            tree.delete(self.txn.as_ref(), key)?;
         }
         Ok(QueryResult::Affected {
             rows: doomed.len() as u64,
