@@ -6,6 +6,7 @@ pub mod io;
 pub mod mtr;
 mod mvcc;
 pub mod page;
+mod purge;
 mod recovery;
 pub mod txn;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -26,6 +27,7 @@ pub use io::{FileIo, OsFile, SimDisk, SimFile};
 pub use mtr::{Mtr, MtrGuard};
 pub use mvcc::{ReadMode, ReadView, Snapshot};
 pub use page::{PAGE_LSN_OFFSET, PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
+pub use purge::IndexKeys;
 pub use txn::{FlushPolicy, Savepoint, Txn};
 pub use undo::UndoOp;
 pub use wal::{Lsn, Record, Wal, log_path};

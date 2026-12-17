@@ -202,11 +202,14 @@ impl BTree {
         self.meta
     }
 
-    fn shared(&self) -> RwLockReadGuard<'_, ()> {
+    /// Takes the tree's latch shared (also for purge, around `lookup`).
+    pub(crate) fn shared(&self) -> RwLockReadGuard<'_, ()> {
         self.latch.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+    /// Takes the tree's latch exclusively (also for purge, around
+    /// `lookup` and `delete_in`).
+    pub(crate) fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
         self.latch.write().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -255,7 +258,7 @@ impl BTree {
     }
 
     /// `get` without the latch: the caller holds it.
-    fn lookup(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn lookup(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut page = self.root()?;
         for _ in 0..MAX_DEPTH {
             let g = self.pool.fetch_read(page)?;

@@ -278,9 +278,27 @@ impl BufferPool {
     }
 
     /// The read views still alive.
-    #[allow(dead_code)] // Purge (the next milestone step) uses it.
     pub(crate) fn live_views(&self) -> Vec<Arc<ReadView>> {
         self.txns().views.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Purge's horizon: whether the changes of transaction `trx`, which has
+    /// committed (its log is in the history list), are visible to every
+    /// live read view, so none needs anything older than them. A view made
+    /// after this returns true sees `trx` too: `trx` is no longer active,
+    /// and `high` only grows. An id still in `active` is never purgeable
+    /// (a commit between its commit mtr and leaving `active`; the caller
+    /// runs no writer alongside purge, so this is only a guard).
+    pub(crate) fn purgeable(&self, trx: u64) -> bool {
+        if self.txns().active.contains(&trx) {
+            return false;
+        }
+        self.live_views().iter().all(|v| v.sees(trx, 0))
+    }
+
+    /// The number of committed logs in the history list, awaiting purge.
+    pub fn history_len(&self) -> Result<usize> {
+        undo::history_len(self, self.trx_sys())
     }
 
     /// Testing aid, not part of the stable API: the pages held by the undo

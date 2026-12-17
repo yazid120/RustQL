@@ -446,6 +446,20 @@ pub(crate) fn history_pages(pool: &BufferPool, sys: PageId) -> Result<u64> {
     Ok(pages)
 }
 
+/// The number of logs in the history list.
+pub(crate) fn history_len(pool: &BufferPool, sys: PageId) -> Result<usize> {
+    let mut logs = 0usize;
+    let mut head = read_u64(&pool.fetch_read(sys)?[..], SYS_HIST_HEAD);
+    while head != 0 {
+        if logs as u64 >= pool.page_count() {
+            return Err(Error::Corrupt("the history list loops".to_string()));
+        }
+        logs += 1;
+        head = read_u64(&pool.fetch_read(PageId(head))?[..], UNDO_HIST_NEXT);
+    }
+    Ok(logs)
+}
+
 /// Creates an empty transaction-system page (all slots free, no history).
 pub(crate) fn create_trx_sys(mtr: &Mtr) -> Result<PageId> {
     Ok(mtr.new_page()?.page_id())
