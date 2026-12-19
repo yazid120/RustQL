@@ -1,7 +1,10 @@
 //! Query engine for RustQL: runtime values, type coercion, on-disk encodings,
 //! the catalog and the `Database` entry point.
 
+#[cfg(test)]
+mod batch_tests;
 pub mod catalog;
+mod coltype;
 #[cfg(test)]
 mod crash_tests;
 mod database;
@@ -24,9 +27,11 @@ mod test_util;
 pub mod types;
 pub mod value;
 
+pub use coltype::ColumnType;
 pub use database::{Database, QueryResult};
 pub use error::{Error, Result};
-pub use session::Session;
+pub use rustql_sql::DataType;
+pub use session::{BatchOutcome, Session, StatementResult, is_single_statement};
 pub use value::Value;
 
 /// Storage types needed to open a database (`Database::open_with` / `open_on`).

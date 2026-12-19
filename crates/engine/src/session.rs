@@ -4,9 +4,10 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use rustql_sql::{IsolationLevel, IsolationScope, Statement, parse};
+use rustql_sql::{IsolationLevel, IsolationScope, Statement, parse, parse_first};
 use rustql_storage::{ReadMode, ReadView, Txn};
 
+use crate::coltype::{ColumnType, types_from_rows};
 use crate::database::{QueryResult, Shared, broken_error};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
@@ -61,6 +62,9 @@ pub(crate) struct SessionState {
     /// The first AUTO_INCREMENT value the current statement generated, 0
     /// if none; reset as each statement starts.
     pub(crate) stmt_insert_id: u64,
+    /// The column types of the current statement's result, when a `SELECT`
+    /// made it (see `Exec::select`); reset as each statement starts.
+    pub(crate) stmt_types: Vec<ColumnType>,
     /// `@@wait_timeout`, in seconds.
     pub(crate) wait_timeout: u64,
 }
@@ -82,6 +86,7 @@ impl SessionState {
             current_db: None,
             last_insert_id: 0,
             stmt_insert_id: 0,
+            stmt_types: Vec::new(),
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
         }
     }
@@ -107,6 +112,16 @@ impl<'db> Session<'db> {
     /// Runs `sql` as `Database::execute` does, in this session.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
         Exec::new(self.shared, &mut self.state).execute(sql)
+    }
+
+    /// Runs the statements of `sql` one at a time, as MySQL runs a
+    /// multi-statement batch: each is parsed just before it runs, and the
+    /// first parse or run error stops the batch, keeping the effects of the
+    /// statements before it. Each statement's result comes with its column
+    /// types and the first AUTO_INCREMENT value it generated. A batch with
+    /// no statement is ERROR 1065.
+    pub fn execute_batch(&mut self, sql: &str) -> BatchOutcome {
+        Exec::new(self.shared, &mut self.state).execute_batch(sql)
     }
 
     /// Whether this session has a transaction open.
@@ -149,6 +164,36 @@ impl Drop for Session<'_> {
     /// panics, so it is safe while unwinding.
     fn drop(&mut self) {
         Exec::new(self.shared, &mut self.state).finish();
+    }
+}
+
+/// One statement's result from `Session::execute_batch`.
+#[derive(Debug)]
+pub struct StatementResult {
+    pub result: QueryResult,
+    /// One per column of a `Rows` result; empty for `Affected`.
+    pub types: Vec<ColumnType>,
+    /// First AUTO_INCREMENT value this statement generated, 0 if none.
+    pub last_insert_id: u64,
+}
+
+/// What `Session::execute_batch` did.
+#[derive(Debug)]
+pub struct BatchOutcome {
+    /// Results of the statements that ran, in order.
+    pub results: Vec<StatementResult>,
+    /// The error that stopped the batch, if any; statements after it did not run.
+    pub error: Option<Error>,
+}
+
+/// Whether `sql` holds a single statement: nothing but trivia follows the
+/// first one. A first statement that does not parse counts as single, so
+/// running it reports the error. (For clients without multi-statement
+/// support, which must not run a batch.)
+pub fn is_single_statement(sql: &str) -> bool {
+    match parse_first(sql, 0) {
+        Ok(Some((_, end))) => matches!(parse_first(sql, end), Ok(None)),
+        Ok(None) | Err(_) => true,
     }
 }
 
@@ -235,33 +280,53 @@ impl<'a> Exec<'a> {
     /// Parses all statements first (a syntax error runs nothing), then runs
     /// them in order, stopping at the first error. Each statement runs in a
     /// transaction (see `run_in_txn`), so a failed statement changes nothing.
+    /// Runs on the worker thread (see `on_worker`).
+    pub(crate) fn execute(self, sql: &str) -> Result<Vec<QueryResult>> {
+        self.on_worker(|x| x.execute_here(sql), Err)
+    }
+
+    /// `Session::execute_batch`, on the worker thread (see `on_worker`).
+    pub(crate) fn execute_batch(self, sql: &str) -> BatchOutcome {
+        self.on_worker(
+            |x| x.batch_here(sql),
+            |e| BatchOutcome {
+                results: Vec::new(),
+                error: Some(e),
+            },
+        )
+    }
+
+    /// Runs `work` on this session.
     ///
     /// Parsing, binding and evaluation recurse over the expression tree, so a
     /// long operator chain needs a deep stack. The work runs on a scoped worker
     /// thread with a 64 MB stack so the caller's stack size (Rust test threads
-    /// default to 2 MiB) does not matter. A panic in the worker is resumed on the
-    /// caller's thread, as if the work had run there, after `finish` has
+    /// default to 2 MiB) does not matter; if the thread cannot start, the
+    /// result is `failed` of an ERROR 1105. A panic in the worker is resumed on
+    /// the caller's thread, as if the work had run there, after `finish` has
     /// rolled back the open transaction and released the session's locks:
     /// a caller that catches the panic and keeps the session leaks neither.
-    pub(crate) fn execute(mut self, sql: &str) -> Result<Vec<QueryResult>> {
+    fn on_worker<T: Send>(
+        mut self,
+        work: impl FnOnce(&mut Self) -> T + Send,
+        failed: impl FnOnce(Error) -> T,
+    ) -> T {
         let joined = std::thread::scope(|s| {
-            let worker = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .stack_size(STATEMENT_STACK)
-                .spawn_scoped(s, || self.execute_here(sql));
-            match worker {
-                Ok(worker) => worker.join(),
-                Err(e) => Ok(Err(Error::sql(
-                    1105,
-                    format!("Unknown error: cannot start worker: {e}"),
-                ))),
-            }
+                .spawn_scoped(s, || work(&mut self))
+                .map(|worker| worker.join())
         });
         match joined {
-            Ok(r) => r,
-            Err(panic) => {
+            Ok(Ok(r)) => r,
+            Ok(Err(panic)) => {
                 self.finish();
                 std::panic::resume_unwind(panic)
             }
+            Err(e) => failed(Error::sql(
+                1105,
+                format!("Unknown error: cannot start worker: {e}"),
+            )),
         }
     }
 
@@ -272,17 +337,54 @@ impl<'a> Exec<'a> {
         let statements = parse(sql)?;
         let mut results = Vec::with_capacity(statements.len());
         for stmt in &statements {
-            match self.run_in_txn(stmt) {
-                Ok(r) => results.push(r),
-                Err(e) => {
-                    if matches!(e, Error::Storage(rustql_storage::Error::WalPoisoned)) {
-                        self.set_broken();
-                    }
-                    return Err(e);
-                }
-            }
+            results.push(self.run_checked(stmt)?);
         }
         Ok(results)
+    }
+
+    /// The batch loop of `execute_batch`: parse one statement, run it, keep
+    /// its result with its types and insert id; stop at the first error.
+    fn batch_here(&mut self, sql: &str) -> BatchOutcome {
+        let mut results = Vec::new();
+        let error = self.batch_loop(sql, &mut results).err();
+        BatchOutcome { results, error }
+    }
+
+    fn batch_loop(&mut self, sql: &str, results: &mut Vec<StatementResult>) -> Result<()> {
+        if self.is_broken() {
+            return Err(broken_error());
+        }
+        let mut at = 0;
+        while let Some((stmt, next)) = parse_first(sql, at)? {
+            at = next;
+            let result = self.run_checked(&stmt)?;
+            // Set by this statement: `run_in_txn` reset both as it started.
+            let types = std::mem::take(&mut self.st.stmt_types);
+            let types = match &result {
+                QueryResult::Rows { columns, .. } if types.len() == columns.len() => types,
+                QueryResult::Rows { columns, rows } => types_from_rows(columns.len(), rows),
+                QueryResult::Affected { .. } => Vec::new(),
+            };
+            results.push(StatementResult {
+                result,
+                types,
+                last_insert_id: self.st.stmt_insert_id,
+            });
+        }
+        if results.is_empty() {
+            return Err(Error::sql(1065, "Query was empty"));
+        }
+        Ok(())
+    }
+
+    /// `run_in_txn`, marking the database broken if the statement found the
+    /// log poisoned.
+    fn run_checked(&mut self, stmt: &Statement) -> Result<QueryResult> {
+        let r = self.run_in_txn(stmt);
+        if let Err(Error::Storage(rustql_storage::Error::WalPoisoned)) = &r {
+            self.set_broken();
+        }
+        r
     }
 
     /// Passes a commit or rollback result through, marking the database
@@ -329,6 +431,7 @@ impl<'a> Exec<'a> {
     /// database is reopened.
     fn run_in_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
         self.st.stmt_insert_id = 0;
+        self.st.stmt_types.clear();
         let r = self.run_statement(stmt);
         if std::mem::take(&mut self.st.purge_due) {
             self.purge_step();

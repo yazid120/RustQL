@@ -10,6 +10,7 @@ pub(crate) mod plan;
 
 use rustql_sql::Select;
 
+use crate::coltype::fill_from_rows;
 use crate::database::QueryResult;
 use crate::error::Result;
 use crate::query::exec::build;
@@ -28,6 +29,7 @@ impl Exec<'_> {
             plan,
             headers,
             visible,
+            mut types,
         } = plan_select(self, &sel)?;
         let mode = self.read_mode();
         let mut top = build(&plan, self, &mode)?;
@@ -36,6 +38,9 @@ impl Exec<'_> {
             row.truncate(visible);
             rows.push(row);
         }
+        drop(top);
+        fill_from_rows(&mut types, &rows);
+        self.st.stmt_types = types;
         Ok(QueryResult::Rows {
             columns: headers,
             rows,
