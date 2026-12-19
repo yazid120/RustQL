@@ -1,0 +1,117 @@
+//! MySQL packet framing: 3-byte length, 1-byte sequence id, payload.
+
+use std::io::{self, Read, Write};
+
+const MAX_FRAME: usize = 0xFF_FFFF;
+
+/// Packet reader/writer over a byte stream, tracking the sequence id.
+pub struct PacketIo<S> {
+    stream: S,
+    seq: u8,
+}
+
+impl<S: Read + Write> PacketIo<S> {
+    pub fn new(stream: S) -> PacketIo<S> {
+        PacketIo { stream, seq: 0 }
+    }
+
+    /// The underlying stream.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
+    /// Start of a new command: the next packet has sequence id 0.
+    pub fn reset_seq(&mut self) {
+        self.seq = 0;
+    }
+
+    /// Read one logical packet, joining 0xFFFFFF-byte frames.
+    pub fn read_packet(&mut self) -> io::Result<Vec<u8>> {
+        let mut payload = Vec::new();
+        loop {
+            let mut head = [0u8; 4];
+            self.stream.read_exact(&mut head)?;
+            let len = head[0] as usize | (head[1] as usize) << 8 | (head[2] as usize) << 16;
+            if head[3] != self.seq {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "packet out of order: got {}, expected {}",
+                        head[3], self.seq
+                    ),
+                ));
+            }
+            self.seq = self.seq.wrapping_add(1);
+            let start = payload.len();
+            payload.resize(start + len, 0);
+            self.stream.read_exact(&mut payload[start..])?;
+            if len < MAX_FRAME {
+                return Ok(payload);
+            }
+        }
+    }
+
+    /// Write one logical packet, splitting at 0xFFFFFF bytes (an exact
+    /// multiple gets a trailing empty frame).
+    pub fn write_packet(&mut self, payload: &[u8]) -> io::Result<()> {
+        let mut rest = payload;
+        loop {
+            let n = rest.len().min(MAX_FRAME);
+            let head = [n as u8, (n >> 8) as u8, (n >> 16) as u8, self.seq];
+            self.seq = self.seq.wrapping_add(1);
+            self.stream.write_all(&head)?;
+            self.stream.write_all(&rest[..n])?;
+            rest = &rest[n..];
+            if n < MAX_FRAME {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn round_trip(payload: &[u8]) -> (Vec<u8>, u8) {
+        let mut w = PacketIo::new(Cursor::new(Vec::new()));
+        w.write_packet(payload).unwrap();
+        let wire = w.get_mut().get_ref().clone();
+        let frames_seq = w.seq;
+        let mut r = PacketIo::new(Cursor::new(wire));
+        let got = r.read_packet().unwrap();
+        assert_eq!(r.seq, frames_seq);
+        (got, frames_seq)
+    }
+
+    #[test]
+    fn packet_round_trip_small_and_huge() {
+        assert_eq!(round_trip(&[]), (vec![], 1));
+        assert_eq!(round_trip(&[7; 10]), (vec![7; 10], 1));
+        let exact = vec![1u8; MAX_FRAME];
+        assert_eq!(round_trip(&exact), (exact, 2));
+        let big = vec![2u8; MAX_FRAME + 5];
+        assert_eq!(round_trip(&big), (big, 2));
+    }
+
+    #[test]
+    fn packet_frames_carry_increasing_sequence_ids() {
+        let mut w = PacketIo::new(Cursor::new(Vec::new()));
+        w.write_packet(&vec![0u8; MAX_FRAME]).unwrap();
+        let wire = w.get_mut().get_ref();
+        assert_eq!(&wire[..4], &[0xFF, 0xFF, 0xFF, 0]);
+        assert_eq!(&wire[4 + MAX_FRAME..], &[0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn packet_bad_sequence_is_invalid_data() {
+        let mut r = PacketIo::new(Cursor::new(vec![1, 0, 0, 5, 42]));
+        let e = r.read_packet().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+}

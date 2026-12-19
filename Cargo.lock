@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustql-server"
+version = "0.1.0"
+dependencies = [
+ "rustql-engine",
+]
+
+[[package]]
 name = "rustql-sql"
 version = "0.1.0"
 
