@@ -12,6 +12,8 @@ pub enum Tok {
     Number(String),
     /// String literal, unescaped.
     Str(String),
+    /// System variable `@@name` or `@@scope.name`; the text after `@@`, as written.
+    SysVar(String),
     Punct(&'static str),
     Eof,
 }
@@ -184,9 +186,26 @@ impl Lexer<'_> {
         }
     }
 
+    /// Lexes `@@name` / `@@scope.name`; the cursor is on the first `@`.
+    /// A lone `@` or `@@` without a name is not a token.
+    fn lex_sysvar(&mut self) -> Option<Tok> {
+        if self.peek_at(1) != Some('@') {
+            return None;
+        }
+        let name_ok = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        if !self.peek_at(2).is_some_and(name_ok) {
+            return None;
+        }
+        self.bump();
+        self.bump();
+        let start = self.pos;
+        self.bump_while(|c| name_ok(c) || c == '.');
+        Some(Tok::SysVar(self.text_from(start)))
+    }
+
     /// Lexes an operator or punctuation token, longest match first.
     fn lex_punct(&mut self) -> Option<Tok> {
-        const MULTI: [&str; 7] = ["<=>", "<=", "<>", "!=", ">=", "||", "&&"];
+        const MULTI: [&str; 8] = ["<=>", "<=", "<>", "!=", ">=", "||", "&&", ":="];
         const SINGLE: [&str; 13] = [
             "(", ")", ",", ";", ".", "*", "+", "-", "/", "%", "=", "<", ">",
         ];
@@ -211,6 +230,10 @@ impl Lexer<'_> {
             Some(c) if c.is_ascii_alphabetic() || c == '_' => self.lex_word(),
             Some('`') => self.lex_quoted_ident()?,
             Some('\'' | '"') => self.lex_string()?,
+            Some('@') => match self.lex_sysvar() {
+                Some(t) => t,
+                None => return Err(self.error_at(offset, line, col)),
+            },
             Some(_) => match self.lex_punct() {
                 Some(t) => t,
                 None => return Err(self.error_at(offset, line, col)),
@@ -222,6 +245,42 @@ impl Lexer<'_> {
             line,
             col,
         })
+    }
+}
+
+/// Splits the statement starting at byte offset `start` of `sql` into tokens:
+/// up to and including the first top-level `;` token, or to the end of input.
+/// The result ends with `Tok::Eof`; the second value is the byte offset just
+/// after the last consumed character. Token positions refer to the whole `sql`.
+pub fn tokenize_statement(sql: &str, start: usize) -> Result<(Vec<Token>, usize), ParseError> {
+    let before = sql.get(..start).unwrap_or(sql);
+    let line = 1 + before.matches('\n').count() as u32;
+    let col = 1 + before.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u32;
+    let mut lx = Lexer {
+        sql,
+        pos: before.len(),
+        line,
+        col,
+    };
+    let mut out = Vec::new();
+    loop {
+        let t = lx.next_token()?;
+        let semi = t.tok == Tok::Punct(";");
+        let eof = t.tok == Tok::Eof;
+        out.push(t);
+        if eof {
+            return Ok((out, lx.pos));
+        }
+        if semi {
+            let end = lx.pos;
+            out.push(Token {
+                tok: Tok::Eof,
+                offset: end,
+                line: lx.line,
+                col: lx.col,
+            });
+            return Ok((out, end));
+        }
     }
 }
 
@@ -353,6 +412,39 @@ mod tests {
         let long = "é".repeat(100);
         let e = ParseError::near(&long, 0, 1, 1);
         assert!(e.message.contains(&format!("near '{}' at", "é".repeat(80))));
+    }
+
+    #[test]
+    fn lexes_sysvar() {
+        assert_eq!(
+            toks("@@version_comment"),
+            vec![Tok::SysVar("version_comment".into()), Tok::Eof]
+        );
+        assert_eq!(
+            toks("@@SESSION.autocommit"),
+            vec![Tok::SysVar("SESSION.autocommit".into()), Tok::Eof]
+        );
+        assert!(tokenize("@@").is_err());
+    }
+
+    #[test]
+    fn lexes_assign_operator() {
+        assert_eq!(
+            toks("a := 1"),
+            vec![w("a"), Tok::Punct(":="), n("1"), Tok::Eof]
+        );
+    }
+
+    #[test]
+    fn tokenize_statement_stops_after_first_semicolon() {
+        let sql = "SELECT 1; SELECT 'x";
+        let (t, end) = tokenize_statement(sql, 0).unwrap();
+        assert_eq!(end, 9);
+        assert_eq!(t.last().unwrap().tok, Tok::Eof);
+        assert_eq!(t[t.len() - 2].tok, Tok::Punct(";"));
+        assert!(tokenize_statement(sql, 9).is_err());
+        let (t, end) = tokenize_statement("a\n  b", 2).unwrap();
+        assert_eq!((t[0].line, t[0].col, end), (2, 3, 5));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::value::Value;
 pub(crate) fn contains_aggregate(e: &Expr) -> bool {
     match e {
         Expr::Aggregate { .. } => true,
-        Expr::Literal(_) | Expr::Column { .. } => false,
+        Expr::Literal(_) | Expr::Column { .. } | Expr::SysVar { .. } => false,
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
             contains_aggregate(expr)
         }
@@ -46,7 +46,7 @@ pub(crate) fn map_expr(e: &Expr, f: &mut Rewriter<'_>) -> Result<Expr> {
         return Ok(r);
     }
     Ok(match e {
-        Expr::Literal(_) | Expr::Column { .. } => e.clone(),
+        Expr::Literal(_) | Expr::Column { .. } | Expr::SysVar { .. } => e.clone(),
         Expr::Unary { op, expr } => Expr::Unary {
             op: op.clone(),
             expr: bx(expr, f)?,

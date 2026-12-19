@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::error::ParseError;
-use crate::lexer::{Tok, Token, tokenize};
+use crate::lexer::{Tok, Token, tokenize, tokenize_statement};
 
 /// Words that cannot be used as unquoted identifiers or implicit aliases.
 /// `OFFSET` and `FULL` are not reserved, as in MySQL.
@@ -42,6 +42,38 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>, ParseError> {
         if !p.is_punct(";") && !matches!(p.peek(), Tok::Eof) {
             return Err(p.err());
         }
+    }
+}
+
+/// Parses the first statement at or after byte offset `start` of `sql`: skips
+/// empty statements, parses one, consumes its terminating `;` if present and
+/// returns it with the byte offset just after it. `Ok(None)` when only
+/// whitespace, comments and `;` remain. Only that statement is lexed, so an
+/// error later in `sql` does not affect it. Error positions refer to `sql`.
+pub fn parse_first(sql: &str, start: usize) -> Result<Option<(Statement, usize)>, ParseError> {
+    let mut start = start;
+    loop {
+        let (toks, end) = tokenize_statement(sql, start)?;
+        let mut p = Parser {
+            sql,
+            toks,
+            pos: 0,
+            depth: 0,
+            nodes: 0,
+        };
+        if p.accept_punct(";") {
+            start = end;
+            continue;
+        }
+        if matches!(p.peek(), Tok::Eof) {
+            return Ok(None);
+        }
+        let stmt = p.statement()?;
+        p.accept_punct(";");
+        if !matches!(p.peek(), Tok::Eof) {
+            return Err(p.err());
+        }
+        return Ok(Some((stmt, end)));
     }
 }
 
@@ -141,6 +173,10 @@ impl Parser<'_> {
         }
     }
 
+    fn is_punct_at(&self, n: usize, p: &str) -> bool {
+        matches!(self.peek_at(n), Tok::Punct(q) if *q == p)
+    }
+
     fn is_punct(&self, p: &str) -> bool {
         matches!(self.peek(), Tok::Punct(q) if *q == p)
     }
@@ -192,6 +228,7 @@ impl Parser<'_> {
         };
         match &t.tok {
             Tok::Word(s) | Tok::Number(s) => t.offset + s.len(),
+            Tok::SysVar(s) => t.offset + 2 + s.len(),
             Tok::Punct(p) => t.offset + p.len(),
             _ => self.toks.get(i + 1).map_or(self.sql.len(), |n| n.offset),
         }
@@ -234,37 +271,150 @@ impl Parser<'_> {
             Ok(Statement::Rollback)
         } else if self.accept_kw("SET") {
             self.set()
+        } else if self.accept_kw("USE") {
+            self.ident().map(Statement::Use)
         } else {
             Err(self.err())
         }
     }
 
-    /// `SET <name> = <value>` after `SET`. Only `autocommit` is known: its
-    /// value is `0`, `1`, `ON` or `OFF` (else error 1231); any other name
-    /// is error 1193 once its value has parsed.
+    /// `SET ...` after `SET`: `NAMES`, `CHARACTER SET` / `CHARSET`,
+    /// `[SESSION] TRANSACTION ...`, else a list of variable assignments. A lone
+    /// `SET autocommit = <word|number|string>` is `SetAutocommit` (its value is
+    /// `0`, `1`, `ON` or `OFF`, else error 1231).
     fn set(&mut self) -> Result<Statement, ParseError> {
-        if self.accept_kw("SESSION") {
+        if self.is_kw("NAMES") && !self.is_punct_at(1, "=") && !self.is_punct_at(1, ":=") {
+            self.advance();
+            let charset = self.charset_name()?;
+            let collation = if self.accept_kw("COLLATE") {
+                Some(self.charset_name()?)
+            } else {
+                None
+            };
+            return Ok(Statement::SetNames { charset, collation });
+        }
+        if self.is_kw("CHARSET") && !self.is_punct_at(1, "=") && !self.is_punct_at(1, ":=") {
+            self.advance();
+            let charset = self.charset_name()?;
+            return Ok(Statement::SetNames {
+                charset,
+                collation: None,
+            });
+        }
+        if self.is_kw("CHARACTER") && self.is_kw_at(1, "SET") {
+            self.advance();
+            self.advance();
+            let charset = self.charset_name()?;
+            return Ok(Statement::SetNames {
+                charset,
+                collation: None,
+            });
+        }
+        if self.is_kw("SESSION") && self.is_kw_at(1, "TRANSACTION") {
+            self.advance();
             return self.set_isolation(IsolationScope::Session);
         }
         if self.is_kw("TRANSACTION") {
             return self.set_isolation(IsolationScope::Next);
         }
-        let name = match self.peek() {
-            Tok::Word(w) | Tok::QuotedIdent(w) => w.clone(),
+        let lone_autocommit = matches!(self.peek(), Tok::Word(w) | Tok::QuotedIdent(w)
+                if w.eq_ignore_ascii_case("autocommit"))
+            && self.is_punct_at(1, "=")
+            && matches!(
+                self.peek_at(2),
+                Tok::Word(_) | Tok::Number(_) | Tok::Str(_) | Tok::QuotedIdent(_)
+            )
+            && (matches!(self.peek_at(3), Tok::Eof) || self.is_punct_at(3, ";"));
+        if lone_autocommit {
+            self.advance();
+            self.advance();
+            return self.set_autocommit_value();
+        }
+        let mut assignments = vec![self.set_assignment()?];
+        while self.accept_punct(",") {
+            assignments.push(self.set_assignment()?);
+        }
+        Ok(Statement::SetVariables(assignments))
+    }
+
+    /// A character set or collation name: bare word, quoted identifier or string, lowercased.
+    fn charset_name(&mut self) -> Result<String, ParseError> {
+        match self.peek() {
+            Tok::Word(w) | Tok::QuotedIdent(w) | Tok::Str(w) => {
+                let name = w.to_ascii_lowercase();
+                self.advance();
+                Ok(name)
+            }
+            _ => Err(self.err()),
+        }
+    }
+
+    /// `[SESSION|GLOBAL|LOCAL] name = expr` or `@@[scope.]name = expr`.
+    fn set_assignment(&mut self) -> Result<SetAssignment, ParseError> {
+        let (scope, name) = match self.peek().clone() {
+            Tok::SysVar(s) => {
+                self.advance();
+                sysvar_parts(&s)
+            }
+            Tok::Word(w) | Tok::QuotedIdent(w) => {
+                let scope = if self.is_scope_kw()
+                    && !self.is_punct_at(1, "=")
+                    && !self.is_punct_at(1, ":=")
+                {
+                    let g = self.is_kw("GLOBAL");
+                    self.advance();
+                    Some(if g {
+                        VarScope::Global
+                    } else {
+                        VarScope::Session
+                    })
+                } else {
+                    None
+                };
+                match scope {
+                    Some(scope) => (scope, self.var_name()?),
+                    None => {
+                        self.advance();
+                        (VarScope::Session, w.to_ascii_lowercase())
+                    }
+                }
+            }
             _ => return Err(self.err()),
         };
-        let (line, col) = self.here();
-        self.advance();
-        self.expect_punct("=")?;
-        if !name.eq_ignore_ascii_case("autocommit") {
-            self.root_expr()?;
-            return Err(ParseError::coded(
-                1193,
-                format!("Unknown system variable '{name}'"),
-                line,
-                col,
-            ));
+        if !self.accept_punct("=") {
+            self.expect_punct(":=")?;
         }
+        let value = if (self.is_kw("ON") || self.is_kw("OFF"))
+            && (matches!(self.peek_at(1), Tok::Eof)
+                || self.is_punct_at(1, ",")
+                || self.is_punct_at(1, ";"))
+        {
+            let on = self.is_kw("ON");
+            self.advance();
+            Expr::Literal(Literal::Str(if on { "ON" } else { "OFF" }.to_string()))
+        } else {
+            self.root_expr()?
+        };
+        Ok(SetAssignment { scope, name, value })
+    }
+
+    fn is_scope_kw(&self) -> bool {
+        self.is_kw("SESSION") || self.is_kw("GLOBAL") || self.is_kw("LOCAL")
+    }
+
+    fn var_name(&mut self) -> Result<String, ParseError> {
+        match self.peek() {
+            Tok::Word(w) | Tok::QuotedIdent(w) => {
+                let name = w.to_ascii_lowercase();
+                self.advance();
+                Ok(name)
+            }
+            _ => Err(self.err()),
+        }
+    }
+
+    /// The value of `SET autocommit = <value>`, after the `=`.
+    fn set_autocommit_value(&mut self) -> Result<Statement, ParseError> {
         let (line, col) = self.here();
         let value = match self.peek() {
             Tok::Word(w) | Tok::Number(w) | Tok::Str(w) | Tok::QuotedIdent(w) => w.clone(),
@@ -554,6 +704,9 @@ impl Parser<'_> {
     }
 
     fn show(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("DATABASES") || self.accept_kw("SCHEMAS") {
+            return Ok(Statement::ShowDatabases);
+        }
         if self.accept_kw("TABLES") {
             return Ok(Statement::ShowTables);
         }
@@ -1042,6 +1195,11 @@ impl Parser<'_> {
                 self.expect_punct(")")?;
                 Ok(inner)
             }
+            Tok::SysVar(s) => {
+                self.advance();
+                let (scope, name) = sysvar_parts(&s);
+                Ok(Expr::SysVar { scope, name })
+            }
             Tok::Word(w) if w.eq_ignore_ascii_case("NULL") => {
                 self.advance();
                 Ok(Expr::Literal(Literal::Null))
@@ -1075,6 +1233,20 @@ impl Parser<'_> {
             _ => Err(self.err()),
         }
     }
+}
+
+/// Splits the text after `@@` into scope and lowercased name:
+/// `session.x` / `local.x` / `x` are session, `global.x` is global.
+fn sysvar_parts(text: &str) -> (VarScope, String) {
+    if let Some((scope, name)) = text.split_once('.') {
+        if scope.eq_ignore_ascii_case("GLOBAL") {
+            return (VarScope::Global, name.to_ascii_lowercase());
+        }
+        if scope.eq_ignore_ascii_case("SESSION") || scope.eq_ignore_ascii_case("LOCAL") {
+            return (VarScope::Session, name.to_ascii_lowercase());
+        }
+    }
+    (VarScope::Session, text.to_ascii_lowercase())
 }
 
 /// Numbers with `.` or an exponent are doubles; integers that overflow i64 become doubles.
@@ -1747,12 +1919,160 @@ mod tests {
             e.message,
             "Variable 'autocommit' can't be set to the value of 'maybe'"
         );
-        let e = parse("SET names = 1").unwrap_err();
-        assert_eq!(e.code, Some(1193));
-        assert_eq!(e.message, "Unknown system variable 'names'");
-        let e = parse("SET `Foo` = 'x'").unwrap_err();
-        assert_eq!(e.code, Some(1193));
-        assert_eq!(e.message, "Unknown system variable 'Foo'");
+        // Other names are assignments now; the engine refuses unknown ones (1193).
+        assert!(matches!(
+            parse("SET names = 1").unwrap().as_slice(),
+            [Statement::SetVariables(a)] if a[0].name == "names"
+        ));
+        assert!(matches!(
+            parse("SET `Foo` = 'x'").unwrap().as_slice(),
+            [Statement::SetVariables(a)] if a[0].name == "foo"
+        ));
+    }
+
+    fn first_of(sql: &str) -> Statement {
+        parse(sql).unwrap().remove(0)
+    }
+
+    fn assign(scope: VarScope, name: &str, value: Expr) -> SetAssignment {
+        SetAssignment {
+            scope,
+            name: name.to_string(),
+            value,
+        }
+    }
+
+    #[test]
+    fn parses_sysvar_expr() {
+        let sel = select_of("SELECT @@Version_Comment LIMIT 1");
+        let SelectItem::Expr { expr, text, .. } = &sel.items[0] else {
+            panic!("{sel:?}");
+        };
+        assert_eq!(
+            *expr,
+            Expr::SysVar {
+                scope: VarScope::Session,
+                name: "version_comment".into()
+            }
+        );
+        assert_eq!(text, "@@Version_Comment");
+        assert_eq!(sel.limit, Some(1));
+        let sel = select_of("SELECT @@global.max_allowed_packet");
+        let SelectItem::Expr { expr, .. } = &sel.items[0] else {
+            panic!("{sel:?}");
+        };
+        assert_eq!(
+            *expr,
+            Expr::SysVar {
+                scope: VarScope::Global,
+                name: "max_allowed_packet".into()
+            }
+        );
+    }
+
+    #[test]
+    fn parses_set_variables() {
+        assert_eq!(
+            first_of("SET SESSION sql_mode = 'TRADITIONAL', time_zone = '+00:00'"),
+            Statement::SetVariables(vec![
+                assign(VarScope::Session, "sql_mode", s("TRADITIONAL")),
+                assign(VarScope::Session, "time_zone", s("+00:00")),
+            ])
+        );
+        assert_eq!(
+            first_of("SET @@session.wait_timeout = 10"),
+            Statement::SetVariables(vec![assign(VarScope::Session, "wait_timeout", int(10))])
+        );
+        assert_eq!(
+            first_of("SET GLOBAL Max_Connections := 5, LOCAL x = 1, @@global.y = 2"),
+            Statement::SetVariables(vec![
+                assign(VarScope::Global, "max_connections", int(5)),
+                assign(VarScope::Session, "x", int(1)),
+                assign(VarScope::Global, "y", int(2)),
+            ])
+        );
+        assert_eq!(
+            first_of("SET autocommit = 0"),
+            Statement::SetAutocommit(false)
+        );
+        assert_eq!(
+            first_of("SET sql_mode = ON"),
+            Statement::SetVariables(vec![assign(VarScope::Session, "sql_mode", s("ON"))])
+        );
+        assert_eq!(
+            first_of("SET autocommit = 0, sql_mode = OFF"),
+            Statement::SetVariables(vec![
+                assign(VarScope::Session, "autocommit", int(0)),
+                assign(VarScope::Session, "sql_mode", s("OFF")),
+            ])
+        );
+        for sql in ["SET", "SET x", "SET x =", "SET x = 1,", "SET @@ = 1"] {
+            assert!(parse(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn parses_set_names() {
+        let names = |charset: &str, collation: Option<&str>| Statement::SetNames {
+            charset: charset.into(),
+            collation: collation.map(Into::into),
+        };
+        assert_eq!(first_of("SET NAMES utf8mb4"), names("utf8mb4", None));
+        assert_eq!(
+            first_of("set names 'utf8mb4' collate 'utf8mb4_unicode_ci'"),
+            names("utf8mb4", Some("utf8mb4_unicode_ci"))
+        );
+        assert_eq!(first_of("SET CHARACTER SET latin1"), names("latin1", None));
+        assert_eq!(first_of("SET CHARSET Latin1"), names("latin1", None));
+        assert_eq!(first_of("SET NAMES DEFAULT"), names("default", None));
+    }
+
+    #[test]
+    fn parses_use_and_show_databases() {
+        assert_eq!(first_of("USE shop"), Statement::Use("shop".into()));
+        assert_eq!(first_of("USE `shop`"), Statement::Use("shop".into()));
+        assert_eq!(first_of("SHOW DATABASES"), Statement::ShowDatabases);
+        assert_eq!(first_of("show schemas"), Statement::ShowDatabases);
+        assert!(parse("USE").is_err());
+    }
+
+    #[test]
+    fn parse_first_steps_through_batch() {
+        let sql = "SELECT 1; ; SELECT 2;";
+        let (st, end) = parse_first(sql, 0).unwrap().unwrap();
+        assert_eq!(st, first_of("SELECT 1"));
+        assert_eq!(end, 9);
+        let (st, end) = parse_first(sql, 9).unwrap().unwrap();
+        assert_eq!(st, first_of("SELECT 2"));
+        assert_eq!(end, 21);
+        assert_eq!(parse_first(sql, 21), Ok(None));
+        // No trailing `;`.
+        assert_eq!(
+            parse_first("SELECT 1", 0).unwrap().unwrap().1,
+            "SELECT 1".len()
+        );
+    }
+
+    #[test]
+    fn parse_first_error_in_later_statement_does_not_affect_earlier() {
+        let sql = "SELECT 1; SELCT 2; SELECT 'unterminated";
+        let (_, end) = parse_first(sql, 0).unwrap().unwrap();
+        let e = parse_first(sql, end).unwrap_err();
+        assert!(
+            e.message
+                .starts_with("You have an error in your SQL syntax")
+        );
+        assert!(e.message.contains("near 'SELCT 2"), "{}", e.message);
+        let e = parse_first(sql, 18).unwrap_err();
+        assert!(e.message.contains("near ''unterminated"), "{}", e.message);
+        assert_eq!(parse_first("SELECT 1 2; SELECT 3", 0).unwrap_err().col, 10);
+    }
+
+    #[test]
+    fn parse_first_empty_input_is_none() {
+        for sql in ["", "  ", ";", "-- c\n", "/* c */ ;"] {
+            assert_eq!(parse_first(sql, 0), Ok(None), "{sql:?}");
+        }
     }
 
     #[test]

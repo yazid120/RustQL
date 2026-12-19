@@ -221,7 +221,7 @@ fn columns_of(e: &Expr) -> Vec<(&Option<String>, &str)> {
 
 fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>) {
     match e {
-        Expr::Literal(_) => {}
+        Expr::Literal(_) | Expr::SysVar { .. } => {}
         Expr::Column { table, name } => out.push((table, name)),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
             collect_columns(expr, out)

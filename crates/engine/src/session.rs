@@ -125,13 +125,24 @@ enum Kind {
     Write,
 }
 
+/// ERROR 1235 for a statement that parses but is not executed yet.
+fn unsupported(feature: &str) -> Error {
+    Error::sql(
+        1235,
+        format!("This version of RustQL doesn't yet support '{feature}'"),
+    )
+}
+
 fn kind(stmt: &Statement) -> Kind {
     match stmt {
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
         | Statement::SetAutocommit(_)
-        | Statement::SetIsolation { .. } => Kind::Control,
+        | Statement::SetIsolation { .. }
+        | Statement::SetVariables(_)
+        | Statement::SetNames { .. }
+        | Statement::Use(_) => Kind::Control,
         Statement::CreateTable(_)
         | Statement::DropTable { .. }
         | Statement::CreateIndex(_)
@@ -139,6 +150,7 @@ fn kind(stmt: &Statement) -> Kind {
         Statement::Select(_)
         | Statement::Explain(_)
         | Statement::ShowTables
+        | Statement::ShowDatabases
         | Statement::Describe(_)
         | Statement::ShowIndex(_) => Kind::Read,
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
@@ -289,6 +301,17 @@ impl<'a> Exec<'a> {
                     Statement::SetIsolation { scope, level } => {
                         self.set_isolation(*scope, *level)?;
                     }
+                    // Placeholder until the system-variable work: every
+                    // variable is unknown (1193), as before this syntax existed.
+                    Statement::SetVariables(list) => {
+                        let name = list.first().map_or("", |a| a.name.as_str());
+                        return Err(Error::sql(
+                            1193,
+                            format!("Unknown system variable '{name}'"),
+                        ));
+                    }
+                    Statement::SetNames { .. } => return Err(unsupported("SET NAMES")),
+                    Statement::Use(_) => return Err(unsupported("USE")),
                     _ => {}
                 }
                 Ok(QueryResult::Affected { rows: 0 })
@@ -562,6 +585,7 @@ impl<'a> Exec<'a> {
             Statement::ShowIndex(table) => self.show_index(table),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
             Statement::ShowTables => self.show_tables(),
+            Statement::ShowDatabases => Err(unsupported("SHOW DATABASES")),
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
@@ -573,7 +597,10 @@ impl<'a> Exec<'a> {
             | Statement::Commit
             | Statement::Rollback
             | Statement::SetAutocommit(_)
-            | Statement::SetIsolation { .. } => Ok(QueryResult::Affected { rows: 0 }),
+            | Statement::SetIsolation { .. }
+            | Statement::SetVariables(_)
+            | Statement::SetNames { .. }
+            | Statement::Use(_) => Ok(QueryResult::Affected { rows: 0 }),
         }
     }
 }

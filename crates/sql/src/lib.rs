@@ -8,5 +8,5 @@ pub mod parser;
 
 pub use ast::*;
 pub use error::ParseError;
-pub use lexer::{Tok, Token, tokenize};
-pub use parser::parse;
+pub use lexer::{Tok, Token, tokenize, tokenize_statement};
+pub use parser::{parse, parse_first};
