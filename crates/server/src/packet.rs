@@ -4,15 +4,46 @@ use std::io::{self, Read, Write};
 
 const MAX_FRAME: usize = 0xFF_FFFF;
 
+/// The error inside the `io::Error` `read_packet` returns for a packet
+/// larger than the cap (see `PacketIo::set_max_packet`).
+#[derive(Debug)]
+struct PacketTooBig;
+
+impl std::fmt::Display for PacketTooBig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("packet bigger than the maximum allowed")
+    }
+}
+
+impl std::error::Error for PacketTooBig {}
+
+/// Whether `e` is `read_packet`'s error for a packet over the cap.
+pub fn is_packet_too_big(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<PacketTooBig>())
+}
+
 /// Packet reader/writer over a byte stream, tracking the sequence id.
 pub struct PacketIo<S> {
     stream: S,
     seq: u8,
+    /// The largest payload `read_packet` accepts.
+    max_packet: usize,
 }
 
 impl<S: Read + Write> PacketIo<S> {
     pub fn new(stream: S) -> PacketIo<S> {
-        PacketIo { stream, seq: 0 }
+        PacketIo {
+            stream,
+            seq: 0,
+            max_packet: usize::MAX,
+        }
+    }
+
+    /// Caps the payload size `read_packet` accepts (unlimited by default):
+    /// a larger packet is an error `is_packet_too_big` recognises, raised
+    /// before its body is read.
+    pub fn set_max_packet(&mut self, max: usize) {
+        self.max_packet = max;
     }
 
     /// The underlying stream.
@@ -25,7 +56,8 @@ impl<S: Read + Write> PacketIo<S> {
         self.seq = 0;
     }
 
-    /// Read one logical packet, joining 0xFFFFFF-byte frames.
+    /// Read one logical packet, joining 0xFFFFFF-byte frames. A packet over
+    /// the cap is an error; the stream is then mid-packet and unusable.
     pub fn read_packet(&mut self) -> io::Result<Vec<u8>> {
         let mut payload = Vec::new();
         loop {
@@ -43,6 +75,9 @@ impl<S: Read + Write> PacketIo<S> {
             }
             self.seq = self.seq.wrapping_add(1);
             let start = payload.len();
+            if start + len > self.max_packet {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, PacketTooBig));
+            }
             payload.resize(start + len, 0);
             self.stream.read_exact(&mut payload[start..])?;
             if len < MAX_FRAME {
@@ -106,6 +141,35 @@ mod tests {
         let wire = w.get_mut().get_ref();
         assert_eq!(&wire[..4], &[0xFF, 0xFF, 0xFF, 0]);
         assert_eq!(&wire[4 + MAX_FRAME..], &[0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn packet_over_max_is_too_big() {
+        let mut w = PacketIo::new(Cursor::new(Vec::new()));
+        w.write_packet(&[9; 6]).unwrap();
+        let wire = w.get_mut().get_ref().clone();
+
+        let mut r = PacketIo::new(Cursor::new(wire.clone()));
+        r.set_max_packet(6);
+        assert_eq!(r.read_packet().unwrap(), vec![9; 6]);
+
+        let mut r = PacketIo::new(Cursor::new(wire));
+        r.set_max_packet(5);
+        let e = r.read_packet().unwrap_err();
+        assert!(is_packet_too_big(&e), "{e:?}");
+        assert!(!is_packet_too_big(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn packet_over_max_across_frames_is_too_big() {
+        // The second frame pushes the joined payload over the cap; its body
+        // is never read (the wire has only its header).
+        let mut wire = vec![0xFF, 0xFF, 0xFF, 0];
+        wire.extend(std::iter::repeat_n(0u8, MAX_FRAME));
+        wire.extend_from_slice(&[2, 0, 0, 1]);
+        let mut r = PacketIo::new(Cursor::new(wire));
+        r.set_max_packet(MAX_FRAME + 1);
+        assert!(is_packet_too_big(&r.read_packet().unwrap_err()));
     }
 
     #[test]
