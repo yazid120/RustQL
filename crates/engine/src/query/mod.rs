@@ -15,16 +15,20 @@ use crate::error::Result;
 use crate::query::exec::build;
 use crate::query::plan::{Planned, plan_select};
 use crate::session::Exec;
+use crate::sysvars::rewrite_session_exprs;
 
 impl Exec<'_> {
     /// Plans and runs a `SELECT`, collecting the top operator's rows. A
     /// consistent read: it reads through the transaction's read view.
+    /// System variables and session functions are replaced by their values
+    /// first (`rewrite_session_exprs`).
     pub(crate) fn select(&mut self, sel: &Select) -> Result<QueryResult> {
+        let sel = rewrite_session_exprs(sel, &self.session_ctx())?;
         let Planned {
             plan,
             headers,
             visible,
-        } = plan_select(self, sel)?;
+        } = plan_select(self, &sel)?;
         let mode = self.read_mode();
         let mut top = build(&plan, self, &mode)?;
         let mut rows = Vec::new();

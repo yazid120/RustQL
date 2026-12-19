@@ -1,0 +1,236 @@
+# The SQL a MySQL client sends on its own: system variables, SET NAMES,
+# USE, SHOW DATABASES and the session functions. This file's database is
+# named `server_sql` (the runner names it after the file).
+
+# System variables: names are case-insensitive, scopes optional.
+
+query
+SELECT @@version_comment LIMIT 1
+----
+RustQL
+
+query
+SELECT @@Version_Comment
+----
+RustQL
+
+query
+SELECT @@version, @@max_allowed_packet, @@sql_mode
+----
+8.0.30-RustQL|67108864|(empty)
+
+query
+SELECT @@session.autocommit
+----
+1
+
+statement ok
+SET autocommit = 0
+
+query
+SELECT @@autocommit, @@SESSION.autocommit
+----
+0|0
+
+statement ok
+SET autocommit = 1
+
+query
+SELECT @@transaction_isolation, @@tx_isolation
+----
+REPEATABLE-READ|REPEATABLE-READ
+
+statement ok
+SET SESSION transaction_isolation = 'READ-COMMITTED'
+
+query
+SELECT @@transaction_isolation
+----
+READ-COMMITTED
+
+statement ok
+SET @@tx_isolation = 'REPEATABLE-READ'
+
+query
+SELECT @@transaction_isolation
+----
+REPEATABLE-READ
+
+statement error ERROR 1235
+SET transaction_isolation = 'SERIALIZABLE'
+
+statement error ERROR 1231: Variable 'transaction_isolation' can't be set to the value of 'SOMETIMES'
+SET transaction_isolation = 'SOMETIMES'
+
+statement error ERROR 1193: Unknown system variable 'nope'
+SELECT @@nope
+
+statement error ERROR 1193: Unknown system variable 'nope'
+SET nope = 1
+
+statement error ERROR 1227: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SET GLOBAL sql_mode = ''
+
+statement error ERROR 1227
+SET @@global.wait_timeout = 10
+
+# SET NAMES / CHARACTER SET.
+
+statement ok
+SET NAMES utf8mb4
+
+statement ok
+SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci'
+
+statement ok
+SET CHARACTER SET latin1
+
+statement ok
+SET NAMES DEFAULT
+
+statement error ERROR 1115: Unknown character set: 'koi8r'
+SET NAMES koi8r
+
+# Several assignments; known variables other than the session ones are
+# accepted and ignored.
+
+query
+SELECT @@wait_timeout, @@interactive_timeout
+----
+28800|28800
+
+statement ok
+SET sql_mode = 'TRADITIONAL', wait_timeout = 5
+
+query
+SELECT @@wait_timeout, @@sql_mode
+----
+5|(empty)
+
+statement error ERROR 1231: Variable 'wait_timeout' can't be set to the value of '0'
+SET wait_timeout = 0
+
+statement error ERROR 1231: Variable 'autocommit' can't be set to the value of 'maybe'
+SET autocommit = 'maybe'
+
+statement error ERROR 1231: Variable 'autocommit' can't be set to the value of '2'
+SET autocommit = 1 + 1
+
+statement ok
+SET SESSION autocommit = OFF, character_set_results = NULL
+
+query
+SELECT @@autocommit
+----
+0
+
+statement ok
+SET @@autocommit = TRUE
+
+query
+SELECT @@autocommit
+----
+1
+
+# Values are constant expressions: no columns.
+
+statement error ERROR 1054
+SET wait_timeout = x
+
+# Databases.
+
+query
+SELECT DATABASE()
+----
+NULL
+
+query
+SHOW DATABASES
+----
+server_sql
+
+statement error ERROR 1049: Unknown database 'nosuch'
+USE nosuch
+
+statement ok
+USE SERVER_SQL
+
+query
+SELECT DATABASE(), SCHEMA()
+----
+SERVER_SQL|SERVER_SQL
+
+statement ok
+USE server_sql
+
+query
+SELECT database()
+----
+server_sql
+
+# LAST_INSERT_ID(): the first value the last generating INSERT generated.
+
+statement ok
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+
+query
+SELECT LAST_INSERT_ID()
+----
+0
+
+statement ok
+INSERT INTO t (v) VALUES (1), (2)
+
+query
+SELECT LAST_INSERT_ID()
+----
+1
+
+statement ok
+INSERT INTO t (id, v) VALUES (10, 3)
+
+query
+SELECT LAST_INSERT_ID()
+----
+1
+
+statement ok
+INSERT INTO t (v) VALUES (4)
+
+query
+SELECT LAST_INSERT_ID()
+----
+11
+
+query
+SELECT id, v FROM t WHERE id = LAST_INSERT_ID()
+----
+11|4
+
+# Other session functions.
+
+query
+SELECT VERSION()
+----
+8.0.30-RustQL
+
+query
+SELECT CONNECTION_ID() > 0
+----
+1
+
+query
+SELECT USER(), CURRENT_USER()
+----
+root@localhost|root@localhost
+
+statement error ERROR 1305: FUNCTION UPPER does not exist
+SELECT UPPER('x')
+
+statement error ERROR 1305
+SELECT VERSION(1)
+
+query
+EXPLAIN SELECT id FROM t WHERE id = LAST_INSERT_ID()
+----
+-> Single-row index lookup on t using PRIMARY (t.id = 11)

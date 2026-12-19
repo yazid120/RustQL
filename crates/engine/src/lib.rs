@@ -18,6 +18,7 @@ mod locks;
 mod mvcc_tests;
 mod query;
 mod session;
+mod sysvars;
 #[cfg(test)]
 mod test_util;
 pub mod types;

@@ -353,8 +353,9 @@ impl Parser<'_> {
     fn set_assignment(&mut self) -> Result<SetAssignment, ParseError> {
         let (scope, name) = match self.peek().clone() {
             Tok::SysVar(s) => {
+                let parts = sysvar_parts(&s).ok_or_else(|| self.err())?;
                 self.advance();
-                sysvar_parts(&s)
+                parts
             }
             Tok::Word(w) | Tok::QuotedIdent(w) => {
                 let scope = if self.is_scope_kw()
@@ -1196,8 +1197,8 @@ impl Parser<'_> {
                 Ok(inner)
             }
             Tok::SysVar(s) => {
+                let (scope, name) = sysvar_parts(&s).ok_or_else(|| self.err())?;
                 self.advance();
-                let (scope, name) = sysvar_parts(&s);
                 Ok(Expr::SysVar { scope, name })
             }
             Tok::Word(w) if w.eq_ignore_ascii_case("NULL") => {
@@ -1237,16 +1238,18 @@ impl Parser<'_> {
 
 /// Splits the text after `@@` into scope and lowercased name:
 /// `session.x` / `local.x` / `x` are session, `global.x` is global.
-fn sysvar_parts(text: &str) -> (VarScope, String) {
-    if let Some((scope, name)) = text.split_once('.') {
-        if scope.eq_ignore_ascii_case("GLOBAL") {
-            return (VarScope::Global, name.to_ascii_lowercase());
+/// `None` (a syntax error) when the name is empty, as in `@@session.`.
+fn sysvar_parts(text: &str) -> Option<(VarScope, String)> {
+    let (scope, name) = match text.split_once('.') {
+        Some((scope, name)) if scope.eq_ignore_ascii_case("GLOBAL") => (VarScope::Global, name),
+        Some((scope, name))
+            if scope.eq_ignore_ascii_case("SESSION") || scope.eq_ignore_ascii_case("LOCAL") =>
+        {
+            (VarScope::Session, name)
         }
-        if scope.eq_ignore_ascii_case("SESSION") || scope.eq_ignore_ascii_case("LOCAL") {
-            return (VarScope::Session, name.to_ascii_lowercase());
-        }
-    }
-    (VarScope::Session, text.to_ascii_lowercase())
+        _ => (VarScope::Session, text),
+    };
+    (!name.is_empty()).then(|| (scope, name.to_ascii_lowercase()))
 }
 
 /// Numbers with `.` or an exponent are doubles; integers that overflow i64 become doubles.
@@ -2008,6 +2011,19 @@ mod tests {
         );
         for sql in ["SET", "SET x", "SET x =", "SET x = 1,", "SET @@ = 1"] {
             assert!(parse(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn empty_sysvar_name_is_a_syntax_error() {
+        for sql in [
+            "SELECT @@",
+            "SELECT @@session.",
+            "SELECT @@GLOBAL.",
+            "SET @@local. = 1",
+        ] {
+            let e = parse(sql).unwrap_err();
+            assert!(e.code.is_none() && e.unsupported.is_none(), "{sql}: {e:?}");
         }
     }
 

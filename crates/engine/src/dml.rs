@@ -203,6 +203,9 @@ impl Exec<'_> {
         };
         let auto = def.columns.iter().position(|c| c.auto_increment);
         let (start_auto, start_row_id) = (def.next_auto_inc, def.next_row_id);
+        // The first AUTO_INCREMENT value generated (not given), for
+        // `LAST_INSERT_ID()`.
+        let mut first_generated = None;
         let scope = empty_scope();
         let mut tree = self.tree(&def)?;
 
@@ -237,6 +240,7 @@ impl Exec<'_> {
                         let n = i64::try_from(def.next_auto_inc)
                             .map_err(|_| out_of_range(&col.name, rownum))?;
                         *slot = coerce(Value::Int(n), &col.ty, &col.name, rownum)?;
+                        first_generated.get_or_insert(def.next_auto_inc);
                         def.next_auto_inc = def.next_auto_inc.saturating_add(1);
                     }
                     Value::Int(v) if *v > 0 => {
@@ -310,6 +314,10 @@ impl Exec<'_> {
         }
         if def.next_auto_inc != start_auto || def.next_row_id != start_row_id {
             self.catalog().put(self.st.txn.as_ref(), &def)?;
+        }
+        if let Some(id) = first_generated {
+            self.st.stmt_insert_id = id;
+            self.st.last_insert_id = id;
         }
         Ok(QueryResult::Affected {
             rows: prepared.len() as u64,

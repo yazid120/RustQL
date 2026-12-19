@@ -15,6 +15,34 @@ impl Error {
             message: message.into(),
         }
     }
+
+    /// The MySQL error number: a syntax error is 1064, a storage error 1030.
+    pub fn code(&self) -> u16 {
+        match self {
+            Error::Sql { code, .. } => *code,
+            Error::Parse(_) => 1064,
+            Error::Storage(_) => 1030,
+        }
+    }
+
+    /// The SQLSTATE MySQL sends with this error (`HY000` when it has no
+    /// specific one).
+    pub fn sqlstate(&self) -> &'static str {
+        match self.code() {
+            1045 => "28000",
+            1046 => "3D000",
+            1047 => "08S01",
+            1049 | 1064 | 1065 | 1227 | 1231 | 1235 | 1305 => "42000",
+            1050 => "42S01",
+            1051 | 1146 => "42S02",
+            1048 | 1052 | 1062 | 1452 => "23000",
+            1054 => "42S22",
+            1213 => "40001",
+            1406 => "22001",
+            1264 => "22003",
+            _ => "HY000",
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -1,0 +1,473 @@
+//! The session-context SQL a MySQL client sends on its own: system variables
+//! (`@@name`, `SET name = value`), `SET NAMES`, `USE`, `SHOW DATABASES` and
+//! the session functions (`VERSION()`, `DATABASE()`, `LAST_INSERT_ID()`...).
+//!
+//! A query reads them through `rewrite_session_exprs`, which replaces each
+//! one by a literal before planning, so the planner and the evaluator never
+//! see them.
+
+use rustql_sql::{
+    Expr, IsolationLevel, IsolationScope, Join, Literal, OrderItem, Select, SelectItem,
+    SetAssignment, TableWithJoins, VarScope,
+};
+
+use crate::database::QueryResult;
+use crate::error::{Error, Result};
+use crate::eval::{Scope, eval};
+use crate::query::aggregate::map_expr;
+use crate::session::{Exec, check_isolation};
+use crate::value::Value;
+
+/// The server version (`@@version`, `VERSION()`).
+pub(crate) const SERVER_VERSION: &str = "8.0.30-RustQL";
+
+/// The one user (`USER()`, `CURRENT_USER()`).
+const USER: &str = "root@localhost";
+
+/// `@@wait_timeout`'s default, in seconds.
+pub(crate) const DEFAULT_WAIT_TIMEOUT: u64 = 28800;
+
+/// The character sets `SET NAMES` accepts (all of them handled as utf8mb4).
+const CHARSETS: [&str; 5] = ["utf8", "utf8mb3", "utf8mb4", "latin1", "default"];
+
+/// What the session functions and session variables read, built by
+/// `Exec::session_ctx`.
+pub(crate) struct SessionCtx<'a> {
+    pub(crate) autocommit: bool,
+    pub(crate) isolation: IsolationLevel,
+    /// The database `USE` selected, as written there.
+    pub(crate) current_db: Option<&'a str>,
+    pub(crate) connection_id: u64,
+    pub(crate) last_insert_id: u64,
+    pub(crate) wait_timeout: u64,
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+fn isolation_name(level: IsolationLevel) -> &'static str {
+    match level {
+        IsolationLevel::RepeatableRead => "REPEATABLE-READ",
+        IsolationLevel::ReadCommitted => "READ-COMMITTED",
+        IsolationLevel::ReadUncommitted => "READ-UNCOMMITTED",
+        IsolationLevel::Serializable => "SERIALIZABLE",
+    }
+}
+
+fn int(n: u64) -> Value {
+    Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// The value of system variable `name` (lowercased) in `scope`, or `None`
+/// if there is no such variable. The global value of a variable a session
+/// can set is its default.
+fn read_var(scope: VarScope, name: &str, ctx: &SessionCtx<'_>) -> Option<Value> {
+    let session = scope == VarScope::Session;
+    Some(match name {
+        "version" => text(SERVER_VERSION),
+        "version_comment" => text("RustQL"),
+        "autocommit" => Value::Int(i64::from(!session || ctx.autocommit)),
+        "transaction_isolation" | "tx_isolation" => text(isolation_name(if session {
+            ctx.isolation
+        } else {
+            IsolationLevel::RepeatableRead
+        })),
+        "sql_mode" => text(""),
+        "max_allowed_packet" => Value::Int(67_108_864),
+        "character_set_client"
+        | "character_set_connection"
+        | "character_set_results"
+        | "character_set_server" => text("utf8mb4"),
+        "collation_connection" | "collation_server" => text("utf8mb4_general_ci"),
+        "lower_case_table_names" => Value::Int(0),
+        "time_zone" => text("SYSTEM"),
+        "system_time_zone" => text("UTC"),
+        "wait_timeout" => int(if session {
+            ctx.wait_timeout
+        } else {
+            DEFAULT_WAIT_TIMEOUT
+        }),
+        "interactive_timeout" => int(DEFAULT_WAIT_TIMEOUT),
+        "net_write_timeout" => Value::Int(60),
+        "auto_increment_increment" => Value::Int(1),
+        "license" => text("MIT"),
+        _ => return None,
+    })
+}
+
+fn unknown_variable(name: &str) -> Error {
+    Error::sql(1193, format!("Unknown system variable '{name}'"))
+}
+
+/// The value of a session function call (no arguments), or `None` if
+/// `name` is not one.
+fn session_function(name: &str, ctx: &SessionCtx<'_>) -> Option<Value> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "VERSION" => text(SERVER_VERSION),
+        "DATABASE" | "SCHEMA" => ctx.current_db.map_or(Value::Null, text),
+        "CONNECTION_ID" => int(ctx.connection_id),
+        "LAST_INSERT_ID" => int(ctx.last_insert_id),
+        "USER" | "CURRENT_USER" => text(USER),
+        _ => return None,
+    })
+}
+
+fn literal(v: Value) -> Expr {
+    Expr::Literal(match v {
+        Value::Int(i) => Literal::Int(i),
+        Value::Double(d) => Literal::Double(d),
+        Value::Text(s) => Literal::Str(s),
+        // Session values are never anything else.
+        _ => Literal::Null,
+    })
+}
+
+/// `e` with every system variable and session function replaced by its
+/// value; ERROR 1193 for an unknown variable. Any other function is kept.
+fn rewrite_expr(e: &Expr, ctx: &SessionCtx<'_>) -> Result<Expr> {
+    map_expr(e, &mut |x| match x {
+        Expr::SysVar { scope, name } => read_var(*scope, name, ctx)
+            .map(|v| Some(literal(v)))
+            .ok_or_else(|| unknown_variable(name)),
+        Expr::Function { name, args } if args.is_empty() => {
+            Ok(session_function(name, ctx).map(literal))
+        }
+        _ => Ok(None),
+    })
+}
+
+fn rewrite_opt(e: Option<&Expr>, ctx: &SessionCtx<'_>) -> Result<Option<Expr>> {
+    e.map(|e| rewrite_expr(e, ctx)).transpose()
+}
+
+/// A copy of `sel` with every system variable (`@@name`) and session
+/// function call (`VERSION()`, `DATABASE()`, `SCHEMA()`, `CONNECTION_ID()`,
+/// `LAST_INSERT_ID()`, `USER()`, `CURRENT_USER()`, no arguments, any case)
+/// replaced by a literal of its value. Column headers stay as written: a
+/// changed select item without an alias gets its source text as alias (a
+/// bare string literal would otherwise be headed by its value). ERROR 1193
+/// for an unknown variable.
+pub(crate) fn rewrite_session_exprs(sel: &Select, ctx: &SessionCtx<'_>) -> Result<Select> {
+    let items = sel
+        .items
+        .iter()
+        .map(|item| {
+            Ok(match item {
+                SelectItem::Wildcard { .. } => item.clone(),
+                SelectItem::Expr { expr, alias, text } => {
+                    let new = rewrite_expr(expr, ctx)?;
+                    let alias = match alias {
+                        None if new != *expr => Some(text.clone()),
+                        _ => alias.clone(),
+                    };
+                    SelectItem::Expr {
+                        expr: new,
+                        alias,
+                        text: text.clone(),
+                    }
+                }
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let from = sel
+        .from
+        .iter()
+        .map(|twj| {
+            let joins = twj
+                .joins
+                .iter()
+                .map(|j| {
+                    Ok(Join {
+                        kind: j.kind,
+                        table: j.table.clone(),
+                        on: rewrite_opt(j.on.as_ref(), ctx)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(TableWithJoins {
+                base: twj.base.clone(),
+                joins,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let group_by = sel
+        .group_by
+        .iter()
+        .map(|e| rewrite_expr(e, ctx))
+        .collect::<Result<Vec<_>>>()?;
+    let order_by = sel
+        .order_by
+        .iter()
+        .map(|o| {
+            Ok(OrderItem {
+                expr: rewrite_expr(&o.expr, ctx)?,
+                desc: o.desc,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Select {
+        distinct: sel.distinct,
+        items,
+        from,
+        selection: rewrite_opt(sel.selection.as_ref(), ctx)?,
+        group_by,
+        having: rewrite_opt(sel.having.as_ref(), ctx)?,
+        order_by,
+        limit: sel.limit,
+        offset: sel.offset,
+    })
+}
+
+/// `SET NAMES cs` / `SET CHARACTER SET cs`: a no-op for the character sets
+/// the server takes (everything is utf8mb4), else ERROR 1115.
+pub(crate) fn set_names(charset: &str) -> Result<()> {
+    if CHARSETS.contains(&charset.to_ascii_lowercase().as_str()) {
+        Ok(())
+    } else {
+        Err(Error::sql(
+            1115,
+            format!("Unknown character set: '{charset}'"),
+        ))
+    }
+}
+
+/// What one validated `SET` assignment does.
+enum SetAction {
+    Autocommit(bool),
+    Isolation(IsolationLevel),
+    WaitTimeout(u64),
+    /// A known variable the server accepts and ignores.
+    Ignore,
+}
+
+fn cannot_set(name: &str, v: &Value) -> Error {
+    Error::sql(
+        1231,
+        format!("Variable '{name}' can't be set to the value of '{v}'"),
+    )
+}
+
+/// Validates the value of a session variable assignment.
+fn set_action(name: &str, v: &Value) -> Result<SetAction> {
+    match name {
+        "autocommit" => {
+            let on = match v {
+                Value::Int(0) => false,
+                Value::Int(1) => true,
+                Value::Text(s)
+                    if s.eq_ignore_ascii_case("ON") || s.eq_ignore_ascii_case("TRUE") =>
+                {
+                    true
+                }
+                Value::Text(s)
+                    if s.eq_ignore_ascii_case("OFF") || s.eq_ignore_ascii_case("FALSE") =>
+                {
+                    false
+                }
+                _ => return Err(cannot_set(name, v)),
+            };
+            Ok(SetAction::Autocommit(on))
+        }
+        "transaction_isolation" | "tx_isolation" => {
+            let level = match v {
+                Value::Text(s) => [
+                    IsolationLevel::RepeatableRead,
+                    IsolationLevel::ReadCommitted,
+                    IsolationLevel::ReadUncommitted,
+                    IsolationLevel::Serializable,
+                ]
+                .into_iter()
+                .find(|l| s.eq_ignore_ascii_case(isolation_name(*l))),
+                _ => None,
+            };
+            let level = level.ok_or_else(|| cannot_set(name, v))?;
+            check_isolation(level)?;
+            Ok(SetAction::Isolation(level))
+        }
+        "wait_timeout" => match v {
+            Value::Int(n) if *n >= 1 => Ok(SetAction::WaitTimeout(n.unsigned_abs())),
+            _ => Err(cannot_set(name, v)),
+        },
+        _ => Ok(SetAction::Ignore),
+    }
+}
+
+impl Exec<'_> {
+    /// The session values the session functions and variables read.
+    pub(crate) fn session_ctx(&self) -> SessionCtx<'_> {
+        SessionCtx {
+            autocommit: self.st.autocommit,
+            isolation: self.st.isolation,
+            current_db: self.st.current_db.as_deref(),
+            connection_id: self.st.id,
+            last_insert_id: self.st.last_insert_id,
+            wait_timeout: self.st.wait_timeout,
+        }
+    }
+
+    /// `SET [SESSION] name = value, ...`: every assignment is validated
+    /// before any is applied, so a failed statement changes nothing. ERROR
+    /// 1193 for an unknown variable, 1227 for a global one, 1231 for a bad
+    /// value. Values are constant expressions (no columns).
+    pub(crate) fn set_variables(&mut self, list: &[SetAssignment]) -> Result<()> {
+        let mut actions = Vec::with_capacity(list.len());
+        {
+            let ctx = self.session_ctx();
+            for a in list {
+                if read_var(VarScope::Session, &a.name, &ctx).is_none() {
+                    return Err(unknown_variable(&a.name));
+                }
+                if a.scope == VarScope::Global {
+                    return Err(Error::sql(
+                        1227,
+                        "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
+                    ));
+                }
+                let value = eval(&rewrite_expr(&a.value, &ctx)?, &Scope::default(), &[])?;
+                actions.push(set_action(&a.name, &value)?);
+            }
+        }
+        for action in actions {
+            match action {
+                SetAction::Autocommit(on) => self.set_autocommit(on)?,
+                SetAction::Isolation(level) => {
+                    self.set_isolation(IsolationScope::Session, level)?;
+                }
+                SetAction::WaitTimeout(n) => self.st.wait_timeout = n,
+                SetAction::Ignore => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `USE name`: the database's own name, compared case-insensitively,
+    /// becomes the current one; else ERROR 1049.
+    pub(crate) fn use_db(&mut self, name: &str) -> Result<()> {
+        if !name.eq_ignore_ascii_case(&self.shared.name) {
+            return Err(Error::sql(1049, format!("Unknown database '{name}'")));
+        }
+        self.st.current_db = Some(name.to_string());
+        Ok(())
+    }
+
+    /// `SHOW DATABASES`: the one database.
+    pub(crate) fn show_databases(&self) -> QueryResult {
+        QueryResult::Rows {
+            columns: vec!["Database".to_string()],
+            rows: vec![vec![text(&self.shared.name)]],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::database::{Database, QueryResult};
+    use crate::error::Error;
+    use crate::test_util::tmp;
+    use crate::value::Value;
+
+    fn one(db: &mut Database, sql: &str) -> QueryResult {
+        db.execute(sql).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn header_is_the_variable_as_written() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(
+            one(
+                &mut db,
+                "SELECT @@Version_Comment, @@GLOBAL.max_allowed_packet"
+            ),
+            QueryResult::Rows {
+                columns: vec![
+                    "@@Version_Comment".into(),
+                    "@@GLOBAL.max_allowed_packet".into()
+                ],
+                rows: vec![vec![Value::Text("RustQL".into()), Value::Int(67_108_864)]],
+            }
+        );
+    }
+
+    #[test]
+    fn failed_multi_assignment_changes_nothing() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let wait = |db: &mut Database| match one(db, "SELECT @@wait_timeout") {
+            QueryResult::Rows { rows, .. } => rows,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            db.execute("SET wait_timeout = 5, nope = 1")
+                .unwrap_err()
+                .to_string(),
+            "ERROR 1193: Unknown system variable 'nope'"
+        );
+        assert_eq!(wait(&mut db), vec![vec![Value::Int(28800)]]);
+        // A bad value after a good autocommit change: autocommit stays on.
+        assert!(db.execute("SET autocommit = 0, wait_timeout = 0").is_err());
+        assert_eq!(
+            one(&mut db, "SELECT @@autocommit"),
+            QueryResult::Rows {
+                columns: vec!["@@autocommit".into()],
+                rows: vec![vec![Value::Int(1)]],
+            }
+        );
+        assert!(!db.in_transaction());
+    }
+
+    #[test]
+    fn sqlstates() {
+        let state = |code| Error::sql(code, "x").sqlstate();
+        assert_eq!(state(1146), "42S02");
+        assert_eq!(state(1062), "23000");
+        assert_eq!(state(1193), "HY000");
+        assert_eq!(state(9999), "HY000");
+        let parse = rustql_sql::parse("SELEC 1").unwrap_err();
+        let e = Error::from(parse);
+        assert_eq!((e.code(), e.sqlstate()), (1064, "42000"));
+    }
+
+    #[test]
+    fn session_accessors() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        assert!(s.autocommit());
+        assert_eq!(s.wait_timeout(), 28800);
+        assert!(s.id() > 0);
+        s.execute("SET autocommit = OFF, wait_timeout = 60")
+            .unwrap();
+        assert!(!s.autocommit());
+        assert_eq!(s.wait_timeout(), 60);
+        assert_eq!(
+            s.select_db("nope").unwrap_err().to_string(),
+            "ERROR 1049: Unknown database 'nope'"
+        );
+        s.select_db(&db.name().to_uppercase()).unwrap();
+        let r = s.execute("SELECT DATABASE()").unwrap().pop().unwrap();
+        assert_eq!(
+            r,
+            QueryResult::Rows {
+                columns: vec!["DATABASE()".into()],
+                rows: vec![vec![Value::Text(db.name().to_uppercase())]],
+            }
+        );
+    }
+
+    #[test]
+    fn stmt_insert_id_is_per_statement() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        s.execute("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
+            .unwrap();
+        s.execute("INSERT INTO t (v) VALUES (1), (2)").unwrap();
+        assert_eq!(s.stmt_insert_id(), 1);
+        s.execute("INSERT INTO t (id, v) VALUES (7, 3)").unwrap();
+        assert_eq!(s.stmt_insert_id(), 0);
+        s.execute("SELECT 1").unwrap();
+        assert_eq!(s.stmt_insert_id(), 0);
+    }
+}

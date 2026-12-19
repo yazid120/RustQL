@@ -1,4 +1,5 @@
-//! End-to-end SQL tests: runs every `tests/slt/*.slt` file against a fresh database.
+//! End-to-end SQL tests: runs every `tests/slt/*.slt` file against a fresh database,
+//! named after the file (`server_sql` for `server_sql.slt`).
 //!
 //! A file is a list of records separated by blank lines. Lines starting with `#`
 //! outside a record are comments. Records:
@@ -41,32 +42,28 @@ use rustql_engine::{Database, FlushPolicy, QueryResult, Session, StorageOptions,
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A unique temp database path, removed on drop (also when a test panics).
+/// A temp database file `<stem>.rql` in a unique directory, both removed on
+/// drop (also when a test panics). The database is named `<stem>`, so an
+/// `.slt` file's database is named after the file (`server_sql` for
+/// `server_sql.slt`).
 struct TempDb(PathBuf);
 
 impl TempDb {
-    fn new(tag: &str) -> TempDb {
+    fn new(stem: &str) -> TempDb {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path =
-            std::env::temp_dir().join(format!("rustql-slt-{}-{n}-{tag}.rql", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(rustql_storage_log(&path));
-        TempDb(path)
+        let dir = std::env::temp_dir().join(format!("rustql-slt-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDb(dir.join(format!("{stem}.rql")))
     }
 }
 
 impl Drop for TempDb {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(rustql_storage_log(&self.0));
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
-}
-
-/// The write-ahead log next to a data file (`<path>.wal`).
-fn rustql_storage_log(data: &Path) -> PathBuf {
-    let mut s = data.as_os_str().to_owned();
-    s.push(".wal");
-    PathBuf::from(s)
 }
 
 /// Opens `path` without syncing the log at each commit: the suite would
@@ -242,7 +239,11 @@ fn run_file(path: &Path) -> Vec<String> {
         Err(e) => return vec![format!("{name}: {e}")],
     };
     // Declared first, so it is dropped last: the database closes before the file goes.
-    let temp = TempDb::new(&name);
+    let stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = TempDb::new(&stem);
     let db = match open_nosync(&temp.0) {
         Ok(db) => db,
         Err(e) => return vec![format!("{name}: cannot open database: {e}")],
