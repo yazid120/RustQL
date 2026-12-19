@@ -2,9 +2,14 @@
 
 use std::io;
 use std::net::TcpStream;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rustql_engine::{Database, Error, Session};
+use rustql_engine::{
+    BatchOutcome, ColumnType, DataType, Database, Error, QueryResult, Session, is_single_statement,
+};
+use rustql_sql::{ParseError, parse_first};
 
 use crate::Config;
 use crate::auth::{native_password_matches, scramble};
@@ -29,8 +34,12 @@ pub const SERVER_CAPS: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_CONNECT_ATTRS
     | CLIENT_DEPRECATE_EOF;
 
+/// How long the handshake and authentication may take (MySQL's `connect_timeout`).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 const COM_QUIT: u8 = 0x01;
 const COM_INIT_DB: u8 = 0x02;
+const COM_QUERY: u8 = 0x03;
 const COM_PING: u8 = 0x0E;
 const COM_RESET_CONNECTION: u8 = 0x1F;
 
@@ -53,6 +62,74 @@ pub fn status_flags(session: &Session<'_>) -> u16 {
         s |= SERVER_STATUS_IN_TRANS;
     }
     s
+}
+
+/// The engine's error once the database is broken (a failed commit or rollback).
+const BROKEN_MSG: &str =
+    "Unknown error: database must be reopened after a failed commit or rollback";
+
+/// Set once the broken-database message has been logged.
+static BROKEN_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `e` is the engine's error for a broken database.
+fn is_broken_error(e: &Error) -> bool {
+    e.code() == 1105 && e.to_string().ends_with(BROKEN_MSG)
+}
+
+/// Logs, once per process, that the database is broken when `e` says so.
+fn note_error(e: &Error) {
+    if is_broken_error(e) && !BROKEN_LOGGED.swap(true, Ordering::SeqCst) {
+        eprintln!("database broken; restart the server to recover");
+    }
+}
+
+/// Runs `f`, turning a panic into `Err(())` so a bug in one statement
+/// cannot take the server down.
+fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
+    panic::catch_unwind(AssertUnwindSafe(f)).map_err(|_| ())
+}
+
+/// ERROR 1300 for a query that is not UTF-8: the bytes from the first bad
+/// one (at most 16), non-printable ones as `\xHH`.
+fn invalid_utf8(bytes: &[u8], valid_up_to: usize) -> Error {
+    let bad = &bytes[valid_up_to..];
+    let mut shown = String::new();
+    for &b in bad.iter().take(16) {
+        if b.is_ascii_graphic() || b == b' ' {
+            shown.push(b as char);
+        } else {
+            shown.push_str(&format!("\\x{b:02X}"));
+        }
+    }
+    if bad.len() > 16 {
+        shown.push_str("...");
+    }
+    Error::sql(1300, format!("Invalid utf8mb4 character string: '{shown}'"))
+}
+
+/// ERROR 1064 for more than one statement from a client without
+/// CLIENT_MULTI_STATEMENTS, quoting the text after the first statement.
+fn multi_statement_refused(sql: &str) -> Error {
+    let end = match parse_first(sql, 0) {
+        Ok(Some((_, end))) => end,
+        _ => 0,
+    };
+    let rest = &sql[end..];
+    let offset = end + (rest.len() - rest.trim_start().len());
+    let before = &sql[..offset];
+    let line = before.matches('\n').count() as u32 + 1;
+    let col = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
+    Error::Parse(ParseError::near(sql, offset, line, col))
+}
+
+/// The column type used if the engine gave none (it always should).
+fn fallback_type() -> ColumnType {
+    ColumnType {
+        ty: Some(DataType::Text),
+        not_null: false,
+        primary_key: false,
+        auto_increment: false,
+    }
 }
 
 /// A new session whose `@@wait_timeout` is the configured one.
@@ -109,7 +186,6 @@ struct Conn<'db> {
     io: PacketIo<TcpStream>,
     session: Session<'db>,
     /// The negotiated capabilities (client's & `SERVER_CAPS`).
-    #[allow(dead_code)] // read by COM_QUERY (multi-statements, DEPRECATE_EOF)
     caps: u32,
 }
 
@@ -119,7 +195,7 @@ pub fn handle(db: &Database, stream: TcpStream, cfg: &Config) -> io::Result<()> 
     stream.set_nodelay(true)?;
     let peer = stream.peer_addr()?.ip();
     // Bound the handshake too, so a silent client cannot hold a thread forever.
-    stream.set_read_timeout(Some(cfg.wait_timeout))?;
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
     let mut io = PacketIo::new(stream);
     io.set_max_packet(MAX_ALLOWED_PACKET);
     let mut session = new_session(db, cfg);
@@ -192,35 +268,168 @@ impl Conn<'_> {
             let Some(p) = read_or_close(&mut self.io)? else {
                 return Ok(());
             };
-            match p.first() {
-                Some(&COM_QUIT) => return Ok(()),
-                Some(&COM_PING) => self.ok()?,
-                Some(&COM_INIT_DB) => {
-                    let name = String::from_utf8_lossy(&p[1..]);
-                    match self.session.select_db(&name) {
-                        Ok(()) => self.ok()?,
-                        Err(e) => self.io.write_packet(&error_packet(&e))?,
-                    }
-                }
-                Some(&COM_RESET_CONNECTION) => {
-                    // Replacing the session drops the old one, which rolls back.
-                    self.session = new_session(self.db, self.cfg);
-                    timeout = self.cfg.wait_timeout;
-                    seen_wait = self.session.wait_timeout();
-                    self.ok()?;
-                }
-                _ => {
-                    let e = err_packet(1047, "08S01", "Unknown command");
-                    self.io.write_packet(&e)?;
+            match guarded(|| self.command(&p)) {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return Ok(()),
+                Ok(Err(e)) => return Err(e),
+                Err(()) => {
+                    // The panic message is already on stderr; the session
+                    // (dropped with the connection) rolls back.
+                    let _ = self
+                        .io
+                        .write_packet(&err_packet(1105, "HY000", "Unknown error"));
+                    let _ = self.io.flush();
+                    return Ok(());
                 }
             }
             self.io.flush()?;
-            // `SET wait_timeout` takes effect from the next command.
+            // `SET wait_timeout` (or a reset) takes effect from the next command.
             let wait = self.session.wait_timeout();
             if wait != seen_wait {
                 seen_wait = wait;
                 timeout = Duration::from_secs(wait);
             }
         }
+    }
+
+    /// Runs one command and writes its answer; `Ok(false)` ends the connection.
+    fn command(&mut self, p: &[u8]) -> io::Result<bool> {
+        match p.first() {
+            Some(&COM_QUIT) => return Ok(false),
+            Some(&COM_PING) => self.ok()?,
+            Some(&COM_INIT_DB) => {
+                let name = String::from_utf8_lossy(&p[1..]);
+                match self.session.select_db(&name) {
+                    Ok(()) => self.ok()?,
+                    Err(e) => self.io.write_packet(&error_packet(&e))?,
+                }
+            }
+            Some(&COM_QUERY) => self.query(&p[1..])?,
+            Some(&COM_RESET_CONNECTION) => {
+                let db = self.session.database().map(str::to_string);
+                // Replacing the session drops the old one, which rolls back.
+                self.session = new_session(self.db, self.cfg);
+                // The selected database survives a reset, as in MySQL.
+                if let Some(db) = db {
+                    // Cannot fail: it was selected before.
+                    let _ = self.session.select_db(&db);
+                }
+                self.ok()?;
+            }
+            _ => {
+                let e = err_packet(1047, "08S01", "Unknown command");
+                self.io.write_packet(&e)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// `COM_QUERY`: runs the statements and writes one result per statement
+    /// that ran, then the error that stopped them, if any.
+    fn query(&mut self, payload: &[u8]) -> io::Result<()> {
+        let sql = match std::str::from_utf8(payload) {
+            Ok(sql) => sql,
+            Err(e) => {
+                let e = invalid_utf8(payload, e.valid_up_to());
+                return self.io.write_packet(&error_packet(&e));
+            }
+        };
+        if self.caps & CLIENT_MULTI_STATEMENTS == 0 && !is_single_statement(sql) {
+            return self
+                .io
+                .write_packet(&error_packet(&multi_statement_refused(sql)));
+        }
+        let BatchOutcome { results, error } = self.session.execute_batch(sql);
+        let status = status_flags(&self.session);
+        let n = results.len();
+        for (i, r) in results.into_iter().enumerate() {
+            let more = i + 1 < n || error.is_some();
+            let status = if more {
+                status | SERVER_MORE_RESULTS_EXISTS
+            } else {
+                status
+            };
+            match r.result {
+                QueryResult::Affected { rows } => {
+                    self.io
+                        .write_packet(&ok_packet(rows, r.last_insert_id, status, false))?;
+                }
+                QueryResult::Rows { columns, rows } => {
+                    self.result_set(&columns, &r.types, &rows, status)?;
+                }
+            }
+        }
+        if let Some(e) = error {
+            note_error(&e);
+            self.io.write_packet(&error_packet(&e))?;
+        }
+        Ok(())
+    }
+
+    /// A text-protocol result set: column count, definitions, rows, end marker.
+    fn result_set(
+        &mut self,
+        columns: &[String],
+        types: &[ColumnType],
+        rows: &[Vec<rustql_engine::Value>],
+        status: u16,
+    ) -> io::Result<()> {
+        let deprecate_eof = self.caps & CLIENT_DEPRECATE_EOF != 0;
+        let mut count = Vec::new();
+        write_lenenc_int(&mut count, columns.len() as u64);
+        self.io.write_packet(&count)?;
+        let fallback = fallback_type();
+        for (i, name) in columns.iter().enumerate() {
+            let ty = types.get(i).unwrap_or(&fallback);
+            self.io.write_packet(&column_def(name, ty))?;
+        }
+        if !deprecate_eof {
+            self.io.write_packet(&eof_packet(status))?;
+        }
+        for row in rows {
+            self.io.write_packet(&text_row(row))?;
+        }
+        if deprecate_eof {
+            self.io.write_packet(&ok_packet(0, 0, status, true))
+        } else {
+            self.io.write_packet(&eof_packet(status))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_turns_panic_into_err() {
+        assert_eq!(guarded(|| 7), Ok(7));
+        let r: Result<u8, ()> = guarded(|| panic!("boom in a statement"));
+        assert_eq!(r, Err(()));
+    }
+
+    #[test]
+    fn broken_database_error_is_recognised() {
+        assert!(is_broken_error(&Error::sql(1105, BROKEN_MSG)));
+        assert!(!is_broken_error(&Error::sql(1105, "Unknown error")));
+        assert!(!is_broken_error(&Error::sql(1064, BROKEN_MSG)));
+    }
+
+    #[test]
+    fn invalid_utf8_message() {
+        let e = invalid_utf8(b"SELECT 'caf\xE9 \x01'", 11);
+        assert_eq!(e.code(), 1300);
+        assert_eq!(
+            e.to_string(),
+            "ERROR 1300: Invalid utf8mb4 character string: '\\xE9 \\x01''"
+        );
+    }
+
+    #[test]
+    fn multi_statement_refusal_quotes_the_rest() {
+        let e = multi_statement_refused("SELECT 1;\n  SELECT 2");
+        assert_eq!(e.code(), 1064);
+        let msg = e.to_string();
+        assert!(msg.contains("near 'SELECT 2' at line 2"), "{msg}");
     }
 }

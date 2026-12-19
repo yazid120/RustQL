@@ -136,6 +136,12 @@ impl<'db> Session<'db> {
         Exec::new(self.shared, &mut self.state).use_db(name)
     }
 
+    /// The selected database as `USE` or `select_db` named it, if any
+    /// (what `DATABASE()` returns).
+    pub fn database(&self) -> Option<&str> {
+        self.state.current_db.as_deref()
+    }
+
     /// Whether autocommit is on (`@@autocommit`).
     pub fn autocommit(&self) -> bool {
         self.state.autocommit

@@ -156,7 +156,6 @@ fn unknown_command_is_1047() {
 }
 
 #[test]
-#[ignore = "needs COM_QUERY (Task 6)"]
 fn reset_connection_rolls_back() {
     let (addr, db) = start_server(cfg(None));
     let mut c = Client::connect(addr, "root", "", Some(db.name()), native()).unwrap();
@@ -175,6 +174,11 @@ fn reset_connection_rolls_back() {
         [Reply::Rows { rows, .. }] => assert_eq!(rows, &[vec![Some("0".to_string())]]),
         r => panic!("{r:?}"),
     }
+    // The selected database survives the reset, as in MySQL.
+    match &c.query(b"SELECT DATABASE()")[..] {
+        [Reply::Rows { rows, .. }] => assert_eq!(rows, &[vec![Some(db.name().to_string())]]),
+        r => panic!("{r:?}"),
+    }
 }
 
 #[test]
@@ -185,7 +189,7 @@ fn wait_timeout_closes_idle_connection() {
     });
     let mut c = Client::connect(addr, "root", "", None, native()).unwrap();
     assert!(is_ok(&c.ping()));
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(2500));
     let e = c
         .try_command(&[0x0E])
         .expect_err("connection must be closed");

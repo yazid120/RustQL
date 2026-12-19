@@ -8,3 +8,4 @@ name = "rustql_server"
 
 [dependencies]
 rustql-engine = { path = "../engine" }
+rustql-sql = { path = "../sql" }
