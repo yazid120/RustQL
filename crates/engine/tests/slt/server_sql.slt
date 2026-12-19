@@ -132,10 +132,33 @@ SELECT @@autocommit
 ----
 1
 
-# Values are constant expressions: no columns.
+# Values are constant expressions: no columns. A bare word as the whole
+# value is the string of its text, as in MySQL.
 
 statement error ERROR 1054
+SET wait_timeout = x + 1
+
+statement ok
+SET sql_mode = TRADITIONAL
+
+statement error ERROR 1231: Variable 'wait_timeout' can't be set to the value of 'x'
 SET wait_timeout = x
+
+statement ok
+SET SESSION autocommit = OFF
+
+query
+SELECT @@autocommit
+----
+0
+
+statement ok
+SET wait_timeout = 7, autocommit = on
+
+query
+SELECT @@autocommit, @@wait_timeout
+----
+1|7
 
 # Databases.
 

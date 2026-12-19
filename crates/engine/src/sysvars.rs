@@ -309,7 +309,8 @@ impl Exec<'_> {
     /// `SET [SESSION] name = value, ...`: every assignment is validated
     /// before any is applied, so a failed statement changes nothing. ERROR
     /// 1193 for an unknown variable, 1227 for a global one, 1231 for a bad
-    /// value. Values are constant expressions (no columns).
+    /// value. Values are constant expressions (no columns); a bare word as
+    /// the whole value is the string of its text.
     pub(crate) fn set_variables(&mut self, list: &[SetAssignment]) -> Result<()> {
         let mut actions = Vec::with_capacity(list.len());
         {
@@ -324,7 +325,12 @@ impl Exec<'_> {
                         "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
                     ));
                 }
-                let value = eval(&rewrite_expr(&a.value, &ctx)?, &Scope::default(), &[])?;
+                let value = match &a.value {
+                    // A bare word is the string of its text, as in MySQL
+                    // (`SET sql_mode = TRADITIONAL`).
+                    Expr::Column { table: None, name } => Value::Text(name.clone()),
+                    e => eval(&rewrite_expr(e, &ctx)?, &Scope::default(), &[])?,
+                };
                 actions.push(set_action(&a.name, &value)?);
             }
         }
