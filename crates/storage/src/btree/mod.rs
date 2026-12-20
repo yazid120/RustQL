@@ -545,7 +545,9 @@ impl BTree {
     ///
     /// Another transaction's implicit lock on the record is not converted
     /// here: `Exists` sends the caller to `Txn::lock`, which does it. An S
-    /// lock lets the caller check the record; to write over a
+    /// lock lets the caller check the record. If the record is still live
+    /// once the S lock is granted, that is a duplicate-key error (ERROR
+    /// 1062). To write over a
     /// delete-marked one it must take X (record-only suffices) before
     /// retrying, or the retry returns `Exists` again. Fails
     /// with `EntryTooLarge` as `put_version` does.
