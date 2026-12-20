@@ -480,8 +480,8 @@ mod tests {
     }
 
     /// Purge removing a delete-marked record moves its locks, granted and
-    /// waiting, to gap locks on the next record; the waiter re-runs its
-    /// request.
+    /// waiting, to gap locks on the next record; the waiter, finding the
+    /// record gone, returns granted.
     #[test]
     fn purge_removal_moves_gap_locks() {
         use std::time::{Duration, Instant};
@@ -524,9 +524,8 @@ mod tests {
             assert_eq!(w.join().unwrap().unwrap(), Locked::Granted);
         });
         assert_eq!(db.t.get(b"k").unwrap(), None, "purged");
-        // T2's S and T3's X are gap locks on m, and T3 holds the X
-        // record-only lock it requested again on k.
-        assert_eq!(db.pool.lock_count(), 3);
+        // T2's S and T3's X are gap locks on m; nothing is on k.
+        assert_eq!(db.pool.lock_count(), 2);
         let (x, ii) = (LockMode::Exclusive, LockKind::InsertIntention);
         let r = t4.lock(&db.t, m(), x, ii, LockWait::NoWait, Implicit::None);
         assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");

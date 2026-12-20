@@ -135,7 +135,7 @@ use crate::disk::{HDR_NEXT_TXN, read_u64};
 use crate::error::{Error, Result};
 use crate::lock::{Implicit, Latched, LockKey, LockKind, LockMode, LockWait, Locked};
 use crate::mtr::Mtr;
-use crate::mvcc::{ReadView, Snapshot};
+use crate::mvcc::{LatestVersion, ReadView, Snapshot};
 use crate::page::PageId;
 use crate::undo::{self, RollPtr, UndoLog, UndoOp, UndoRec};
 use crate::wal::{Lsn, Record};
@@ -246,6 +246,14 @@ thread_local! {
     /// Test hook: called with the new id at points of a first write
     /// between the id's allocation and the end of `log_undo`.
     pub(crate) static FIRST_WRITE_HOOK: FirstWriteHook =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: run once by `Txn::lock` after the holder was read (and
+    /// converted) and its latches released, before the request.
+    pub(crate) static AFTER_CONVERT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
 }
 
@@ -427,14 +435,16 @@ impl Txn {
     /// transaction ends. Call it with no tree latch or mtr held: it may
     /// wait.
     ///
-    /// `implicit` says where the record's implicit lock holder is read
-    /// (under the tree's shared latch, released before the request): an
-    /// active transaction other than this one is first given an explicit
-    /// X record-only lock. After a grant the holder is read again, and the
-    /// request is made again if it is now another active transaction. A
-    /// request whose record is physically removed while it waits is made
-    /// again from the start too (it then holds a gap lock on the next
-    /// record, inherited from the removed one).
+    /// `implicit` says where the record's implicit lock holder is read: an
+    /// active transaction other than this one is given an explicit X
+    /// record-only lock, under the same shared latch the holder was read
+    /// under (so the record cannot be removed in between); the latch is
+    /// released before the request. After a grant the holder is read
+    /// again, and the request is made again if it is now another active
+    /// transaction. If the record is physically removed while the request
+    /// waits, the request already holds the inherited gap lock on the next
+    /// record: if the record is gone it returns `Granted` (the caller
+    /// re-reads), otherwise it is made again from the start.
     pub fn lock(
         &self,
         tree: &BTree,
@@ -446,22 +456,37 @@ impl Txn {
     ) -> Result<Locked> {
         debug_assert!(!self.st().done, "lock in a finished transaction");
         loop {
-            let trx = holder_trx(tree, &key, implicit)?;
-            let holder = || trx.and_then(|t| self.pool.active_owner(t));
-            let Some(r) = self.pool.locks.request(
+            let trx = self.holder(tree, &key, implicit, true)?;
+            #[cfg(test)]
+            AFTER_CONVERT_HOOK.with(|h| {
+                if let Some(f) = h.borrow_mut().take() {
+                    f();
+                }
+            });
+            let requested = self.pool.locks.request(
                 self.owner,
                 tree.meta_page(),
                 key.clone(),
                 mode,
                 kind,
                 wait,
-                &holder,
-            )?
-            else {
-                continue; // the record was removed: re-read, request again
+            )?;
+            let Some(r) = requested else {
+                // Moved: the record was removed while we waited, and its
+                // gap lock on the next record is ours now. If the record
+                // is gone, that is the lock at its position; if it is back
+                // (re-inserted), request it again.
+                let gone = match &key {
+                    LockKey::Key(k) => tree.get(k)?.is_none(),
+                    LockKey::Supremum => false,
+                };
+                if gone {
+                    return Ok(Locked::Granted);
+                }
+                continue;
             };
             if r == Locked::Granted && trx.is_some() {
-                let now = holder_trx(tree, &key, implicit)?;
+                let now = self.holder(tree, &key, implicit, false)?;
                 if now != trx
                     && now
                         .and_then(|t| self.pool.active_owner(t))
@@ -472,6 +497,50 @@ impl Txn {
             }
             return Ok(r);
         }
+    }
+
+    /// The transaction holding `key` of `tree` implicitly, per `implicit`:
+    /// the writer of the latest record it names, read under the shared
+    /// latch of the tree holding that record (for `Clustered`, the
+    /// clustered tree's, then `tree`'s: clustered first). With `convert`,
+    /// still under the latches, an active holder other than this
+    /// transaction gets its explicit lock (`LockSys::convert_implicit`).
+    /// `None` for the supremum or a missing record.
+    fn holder(
+        &self,
+        tree: &BTree,
+        key: &LockKey,
+        implicit: Implicit<'_>,
+        convert: bool,
+    ) -> Result<Option<u64>> {
+        let LockKey::Key(k) = key else {
+            return Ok(None);
+        };
+        let (_c, _s, latest) = match implicit {
+            Implicit::None => return Ok(None),
+            Implicit::Record => {
+                let s = tree.shared();
+                let latest = tree.lookup(k)?;
+                (None, s, latest)
+            }
+            Implicit::Clustered { tree: c, key: ck } => {
+                let cs = c.shared();
+                let s = tree.shared();
+                let latest = c.lookup(ck)?;
+                (Some(cs), s, latest)
+            }
+        };
+        let trx = match latest {
+            Some(rec) => Some(LatestVersion::decode(&rec)?.trx),
+            None => None,
+        };
+        if convert && let Some(trx) = trx {
+            let holder = || self.pool.active_owner(trx);
+            self.pool
+                .locks
+                .convert_implicit(self.owner, tree.meta_page(), k, &holder);
+        }
+        Ok(trx)
     }
 
     /// Releases every row lock as the transaction ends. If its id is still
@@ -747,21 +816,6 @@ impl Drop for Txn {
             self.release_locks();
         }
     }
-}
-
-/// The transaction holding `key` of `tree` implicitly, per `implicit`: the
-/// writer of the latest record it names, read under that tree's shared
-/// latch. `None` for the supremum or a missing record.
-fn holder_trx(tree: &BTree, key: &LockKey, implicit: Implicit<'_>) -> Result<Option<u64>> {
-    let LockKey::Key(k) = key else {
-        return Ok(None);
-    };
-    let latest = match implicit {
-        Implicit::None => return Ok(None),
-        Implicit::Record => tree.latest(k)?,
-        Implicit::Clustered { tree, key } => tree.latest(key)?,
-    };
-    Ok(latest.map(|v| v.trx))
 }
 
 /// Pops and undoes the records of transaction `txn`'s `log` (in slot
@@ -1644,9 +1698,9 @@ mod tests {
                 assert_eq!(w3.join().unwrap().unwrap(), Locked::Granted);
             });
             assert_eq!(t.get(b"k").unwrap(), None);
-            // T2 and T3: an S gap lock on z each (inherited), and the S
-            // next-key lock each requested again on k, which is gone.
-            assert_eq!(pool.lock_count(), 4);
+            // T2 and T3: an S gap lock on z each (inherited), nothing on
+            // k, which is gone.
+            assert_eq!(pool.lock_count(), 2);
             let t4 = pool.begin();
             let (x, ii) = (LockMode::Exclusive, LockKind::InsertIntention);
             let r = t4.lock(&t, key("z"), x, ii, SHORT, Implicit::None);
@@ -1657,6 +1711,50 @@ mod tests {
             t3.commit().unwrap();
             let r = t4.lock(&t, key("z"), x, ii, LockWait::NoWait, Implicit::None);
             assert_eq!(r.unwrap(), Locked::Granted);
+            assert_eq!(pool.lock_count(), 0);
+        }
+
+        /// The review's race: T2 reads T1 as k's holder, then T1 rolls the
+        /// insert back (k removed, T1 still active). The conversion happened
+        /// under the latch the holder was read under, before the removal,
+        /// so the removal moved T1's made lock to the gap: T2 is not left
+        /// waiting behind a lock on a key that no longer exists. The hook
+        /// runs the rollback after the read and conversion, before T2's
+        /// request.
+        #[test]
+        fn holder_removed_after_read_is_not_converted_stale() {
+            let (_disk, pool) = setup(37);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = Arc::new(pool.begin());
+            t.put_version(&t1, b"a", b"row").unwrap(); // keep T1 active
+            let sp = t1.savepoint();
+            t.put_version(&t1, b"k", b"row").unwrap();
+            let t2 = pool.begin();
+            let rolled = Arc::clone(&t1);
+            super::super::AFTER_CONVERT_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || rolled.rollback_to(sp).unwrap()));
+            });
+            let start = Instant::now();
+            assert_eq!(x_record(&t2, &t, "k", SHORT).unwrap(), Locked::Granted);
+            assert!(start.elapsed() < Duration::from_millis(200), "no wait");
+            assert_eq!(t.get(b"k").unwrap(), None);
+            assert!(
+                t1.id()
+                    .is_some_and(|id| pool.read_view().active.contains(&id))
+            );
+            // T1's made X became a gap lock on the supremum; T2 holds k.
+            assert_eq!(pool.lock_count(), 2);
+            let r = t2.lock(
+                &t,
+                key("k"),
+                LockMode::Exclusive,
+                LockKind::RecordOnly,
+                LockWait::NoWait,
+                Implicit::None,
+            );
+            assert_eq!(r.unwrap(), Locked::Granted);
+            t2.commit().unwrap();
+            Arc::into_inner(t1).unwrap().rollback().unwrap();
             assert_eq!(pool.lock_count(), 0);
         }
 

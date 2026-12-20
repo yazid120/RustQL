@@ -62,11 +62,14 @@
 //! request says where the holder is found (`Implicit`): the latest
 //! version's writer of the locked record, or for a secondary entry, of its
 //! clustered record. `Txn::lock` reads that writer's id under the tree's
-//! shared latch and releases the latch; `request` then, under the
-//! lock-system mutex, asks the transaction system (its mutex taken inside)
-//! for the id's owner. If the id is active, still holds its locks, and is
-//! not the requester's, the owner is given a granted X record-only entry
-//! (unless it has one covering it) before the request queues as usual.
+//! shared latch (the clustered tree's, then the index's, for a secondary
+//! entry) and, still under it, `convert_implicit` asks the transaction
+//! system (its mutex taken inside the lock-system mutex) for the id's
+//! owner. If the id is active, still holds its locks, and is not the
+//! requester's, the owner is given a granted X record-only entry (unless
+//! it has one covering it). Removal (`on_remove`) runs under the tree's
+//! exclusive latch, so a record is never converted after it is gone. The
+//! latch is then released and the request queues as usual.
 //! Commit and rollback take the id out of `active` (or mark it as holding
 //! no locks: `abandon`, a failed rollback) before `release_all`, so a lock
 //! is never made in the name of an owner that has already released.
@@ -605,17 +608,38 @@ impl LockSys {
         wait: LockWait,
     ) -> Result<Locked> {
         loop {
-            if let Some(r) = self.request(owner, tree, key.clone(), mode, kind, wait, &|| None)? {
+            if let Some(r) = self.request(owner, tree, key.clone(), mode, kind, wait)? {
                 return Ok(r);
             }
         }
     }
 
+    /// Implicit to explicit (see the module docs): if `holder` (called
+    /// under the lock-system mutex, so it may take the transaction-system
+    /// mutex) names an owner other than `requester`, that owner gets a
+    /// granted X record-only lock on `key` of `tree`, unless it holds one
+    /// covering it. The check and the creation are one hold of the table,
+    /// so an owner that has released its locks never gets one. Called
+    /// under the tree latch the holder was read under, so the record cannot
+    /// be removed (`on_remove`, under the exclusive latch) in between.
+    pub(crate) fn convert_implicit(
+        &self,
+        requester: u64,
+        tree: PageId,
+        key: &[u8],
+        holder: &dyn Fn() -> Option<u64>,
+    ) {
+        let mut t = self.table();
+        if let Some(h) = holder()
+            && h != requester
+        {
+            let rec = (tree, LockKey::Key(key.to_vec()));
+            t.add_granted(&rec, h, LockMode::Exclusive, LockKind::RecordOnly);
+        }
+    }
+
     /// Requests a lock for `owner` on `key` of the tree with meta page
-    /// `tree`. First, if `holder` names another owner (the implicit lock
-    /// holder's, see the module docs; called under the lock-system mutex),
-    /// that owner is given a granted X record-only lock on the record.
-    /// Then the request is granted at once if covered by a lock `owner`
+    /// `tree`. Granted at once if covered by a lock `owner`
     /// holds or if it conflicts with no other owner's entry; otherwise
     /// `wait` decides. Before waiting it runs deadlock detection:
     /// `Deadlock` if `owner` is the victim, now or later while it waits.
@@ -625,7 +649,6 @@ impl LockSys {
     /// A request that may wait must come with no tree latch held (checked
     /// in debug builds even when it is granted at once, so a test catches
     /// the mistake without needing the contention).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn request(
         &self,
         owner: u64,
@@ -634,7 +657,6 @@ impl LockSys {
         mode: LockMode,
         kind: LockKind,
         wait: LockWait,
-        holder: &dyn Fn() -> Option<u64>,
     ) -> Result<Option<Locked>> {
         if let LockWait::Wait(_) = wait {
             debug_assert_eq!(
@@ -650,16 +672,6 @@ impl LockSys {
         }
         let rec = (tree, key);
         let mut t = self.table();
-        // Implicit to explicit: the holder is checked (under the
-        // transaction-system mutex, inside this one) and given its lock in
-        // one hold of the table, so a holder that has released its locks
-        // never gets one.
-        if !supremum
-            && let Some(h) = holder()
-            && h != owner
-        {
-            t.add_granted(&rec, h, LockMode::Exclusive, LockKind::RecordOnly);
-        }
         if t.covered(&rec, owner, mode, kind) {
             return Ok(Some(Locked::Granted));
         }
@@ -1476,47 +1488,36 @@ mod tests {
         ) -> thread::JoinHandle<Result<Option<Locked>>> {
             let sys = Arc::clone(sys);
             let key = k(key);
-            thread::spawn(move || sys.request(owner, TREE, key, mode, kind, LONG, &|| None))
+            thread::spawn(move || sys.request(owner, TREE, key, mode, kind, LONG))
         }
 
         #[test]
         fn implicit_holder_gets_x_record_lock() {
             let sys = LockSys::default();
             let (a, b) = (sys.new_owner(), sys.new_owner());
-            let r = sys.request(
-                b,
-                TREE,
-                k("k"),
-                Shared,
-                RecordOnly,
-                LockWait::NoWait,
-                &|| Some(a),
-            );
-            assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
+            sys.convert_implicit(b, TREE, b"k", &|| Some(a));
+            sys.convert_implicit(b, TREE, b"k", &|| Some(a));
             // A's lock is explicit now, made once.
             assert_eq!(sys.lock_count(), 1);
-            let r = sys.request(b, TREE, k("k"), Shared, GapOnly, LockWait::NoWait, &|| {
-                Some(a)
-            });
-            assert_eq!(r.unwrap(), Some(Locked::Granted), "a gap is not the record");
+            assert!(!try_lock(&sys, b, "k", Shared, RecordOnly));
+            assert!(
+                try_lock(&sys, b, "k", Shared, GapOnly),
+                "a gap is not the record"
+            );
             assert_eq!(sys.lock_count(), 2);
             sys.release_all(a);
             assert!(try_lock(&sys, b, "k", Exclusive, RecordOnly));
         }
 
         #[test]
-        fn own_implicit_lock_makes_no_entry() {
+        fn own_or_no_implicit_holder_makes_no_entry() {
             let sys = LockSys::default();
             let a = sys.new_owner();
-            let r = sys.request(a, TREE, k("k"), Exclusive, RecordOnly, LONG, &|| Some(a));
-            assert_eq!(r.unwrap(), Some(Locked::Granted));
+            sys.convert_implicit(a, TREE, b"k", &|| Some(a));
+            sys.convert_implicit(a, TREE, b"k", &|| None);
+            assert_eq!(sys.lock_count(), 0);
+            assert!(try_lock(&sys, a, "k", Exclusive, RecordOnly));
             assert_eq!(sys.lock_count(), 1, "only A's requested lock");
-            // The supremum has no record to hold implicitly.
-            let b = sys.new_owner();
-            let sup = LockKey::Supremum;
-            let r = sys.request(b, TREE, sup, Shared, NextKey, LockWait::NoWait, &|| Some(a));
-            assert_eq!(r.unwrap(), Some(Locked::Granted));
-            assert_eq!(sys.lock_count(), 2);
         }
 
         #[test]
