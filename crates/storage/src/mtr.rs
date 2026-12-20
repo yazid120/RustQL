@@ -32,7 +32,10 @@
 //! mutexes; `commit` takes the WAL mutex alone (inside `append`), then frame
 //! locks one at a time, then the pool mutex.
 //!
-//! An mtr holds the pool's checkpoint gate shared from creation until it
+//! An mtr holds the pool's mtr mutex from creation until it commits or
+//! drops, so mtrs run one at a time, pool-wide: a thread never opens an
+//! mtr while it has one open (debug builds check it). Inside it, the mtr
+//! holds the pool's checkpoint gate shared from creation until it
 //! commits or drops, so a checkpoint (which takes the gate exclusively)
 //! waits for every mtr in progress. The gate is not reentrant against a
 //! waiting checkpoint: a thread never opens an mtr while it holds one, nor
@@ -43,7 +46,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::{PoisonError, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_FREE_HEAD, HDR_PAGE_COUNT, HDR_ROOT, read_u64};
@@ -85,15 +88,50 @@ pub struct Mtr<'a> {
     /// progress. Counted as a latch (`crate::lock::Latched`): a row-lock
     /// wait inside an mtr would hold up every checkpoint.
     _gate: Latched<RwLockReadGuard<'a, ()>>,
+    /// The pool's mtr mutex, held for the mtr's life (taken before the
+    /// gate, released after it): mtrs run one at a time.
+    _serial: Serial<'a>,
+}
+
+thread_local! {
+    /// Whether this thread has an mtr open (see `Serial`).
+    static MTR_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The pool's mtr mutex guard, marking this thread as having an mtr open
+/// for its life. Opening a second mtr on the thread would wait for the
+/// first forever: debug builds panic instead.
+struct Serial<'a> {
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl<'a> Serial<'a> {
+    fn new(pool: &'a BufferPool) -> Serial<'a> {
+        debug_assert!(
+            !MTR_OPEN.with(Cell::get),
+            "an mtr is opened while this thread has one open"
+        );
+        let guard = pool.mtr_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        MTR_OPEN.with(|o| o.set(true));
+        Serial { _guard: guard }
+    }
+}
+
+impl Drop for Serial<'_> {
+    fn drop(&mut self) {
+        MTR_OPEN.with(|o| o.set(false));
+    }
 }
 
 impl<'a> Mtr<'a> {
     pub(crate) fn new(pool: &'a BufferPool) -> Mtr<'a> {
+        let serial = Serial::new(pool);
         Mtr {
             pool,
             state: RefCell::new(State::default()),
             committed: Cell::new(false),
             _gate: Latched::new(pool.gate.read().unwrap_or_else(PoisonError::into_inner)),
+            _serial: serial,
         }
     }
 
@@ -610,6 +648,40 @@ mod tests {
         drop(mtr.fetch_write(id).unwrap());
         mtr.commit().unwrap();
         assert_eq!(pool.wal().end_lsn(), end);
+    }
+
+    /// A second mtr on the same thread would wait for the first's mutex
+    /// forever: debug builds panic instead.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "while this thread has one open")]
+    fn nested_mtr_panics_in_debug() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let _outer = pool.mtr();
+        let _inner = pool.mtr();
+    }
+
+    /// Mtrs on other threads wait for the open one, then run.
+    #[test]
+    fn mtrs_are_serialized() {
+        let d = SimDisk::new(2);
+        let pool = sim_pool(&d, 32);
+        let id = alloc(&pool, 1, 3)[0];
+        let mtr = pool.mtr();
+        mtr.fetch_write(id).unwrap()[0] = 1;
+        std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                let mtr = pool.mtr();
+                let seen = mtr.fetch_write(id).unwrap()[0];
+                mtr.commit().unwrap();
+                seen
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!other.is_finished(), "waits for the open mtr");
+            mtr.commit().unwrap();
+            assert_eq!(other.join().unwrap(), 1);
+        });
     }
 
     #[test]

@@ -18,15 +18,15 @@ mod btree;
 #[cfg(test)]
 pub(crate) mod test_util;
 
-pub use btree::{BTree, RangeIter, RowIter};
+pub use btree::{BTree, LatestIter, RangeIter, RowIter};
 pub use buffer::{BufferPool, MIN_CAPACITY, PageReadGuard, StorageOptions};
 pub use crc::crc32;
 pub use disk::DiskManager;
 pub use error::{Error, Result};
 pub use io::{FileIo, OsFile, SimDisk, SimFile};
-pub use lock::{LockKey, LockKind, LockMode, LockWait, Locked};
+pub use lock::{Implicit, LockKey, LockKind, LockMode, LockWait, Locked};
 pub use mtr::{Mtr, MtrGuard};
-pub use mvcc::{ReadMode, ReadView, Snapshot};
+pub use mvcc::{LatestVersion, ReadMode, ReadView, Snapshot};
 pub use page::{PAGE_LSN_OFFSET, PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 pub use purge::IndexKeys;
 pub use txn::{FlushPolicy, Savepoint, Txn};

@@ -33,7 +33,9 @@
 //!
 //! Each physical delete is its own redo-only mtr, under the tree's
 //! exclusive latch, taken per record so readers wait at most one B+tree
-//! operation. Then one mtr unlinks the log from the history list
+//! operation. Once it has committed, still under the latch, the removed
+//! key's row locks move to the gap it leaves (`LockSys::on_remove`).
+//! Then one mtr unlinks the log from the history list
 //! (`undo::history_pop`), and only after that has committed are the log's
 //! pages freed (`undo::free_log`). So:
 //!
@@ -48,6 +50,7 @@
 //! (including a commit or rollback) alongside purge; the engine holds its
 //! write lock.
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use crate::btree::BTree;
@@ -180,10 +183,7 @@ fn purge_record(
             };
             let v = decode_version(&latest)?;
             if v.deleted && v.trx == trx {
-                before_mtr()?;
-                let mtr = pool.mtr();
-                tree.delete_in(&mtr, &key)?;
-                mtr.commit()?;
+                remove(pool, &tree, &key)?;
             }
         }
         UndoOp::LeftEntry {
@@ -199,12 +199,26 @@ fn purge_record(
             }
             let index = BTree::open(Arc::clone(pool), rec.tree)?;
             let _x = index.exclusive();
-            before_mtr()?;
-            let mtr = pool.mtr();
-            index.delete_in(&mtr, &entry)?;
-            mtr.commit()?;
+            remove(pool, &index, &entry)?;
         }
         UndoOp::Put { .. } | UndoOp::Del { .. } | UndoOp::CreateTree => {}
+    }
+    Ok(())
+}
+
+/// Physically deletes `key` from `tree` in its own mtr, then moves the
+/// key's row locks to the gap it leaves (`LockSys::on_remove`). The caller
+/// holds the tree's exclusive latch.
+fn remove(pool: &BufferPool, tree: &BTree, key: &[u8]) -> Result<()> {
+    before_mtr()?;
+    let mtr = pool.mtr();
+    let next = match tree.delete_in(&mtr, key)? {
+        Some(_) => Some(tree.successor(Bound::Included(key))?),
+        None => None,
+    };
+    mtr.commit()?;
+    if let Some(next) = next {
+        pool.locks.on_remove(tree.meta_page(), key, &next);
     }
     Ok(())
 }
@@ -463,6 +477,74 @@ mod tests {
         db.pool.purge_all(&mut FirstByte).unwrap();
         assert_eq!(entries(&db.ix), vec![entry(b"b", b"k"), entry(b"c", b"j")]);
         db.t.check_invariants().unwrap();
+    }
+
+    /// Purge removing a delete-marked record moves its locks, granted and
+    /// waiting, to gap locks on the next record; the waiter re-runs its
+    /// request.
+    #[test]
+    fn purge_removal_moves_gap_locks() {
+        use std::time::{Duration, Instant};
+
+        use crate::{Error, Implicit, LockKey, LockKind, LockMode, LockWait, Locked};
+        let disk = SimDisk::new(7);
+        let mut db = setup(&disk);
+        commit_write(&mut db, b"k", Some(b"a"));
+        commit_write(&mut db, b"m", Some(b"b"));
+        commit_write(&mut db, b"k", None);
+        let (t2, t3, t4) = (db.pool.begin(), db.pool.begin(), db.pool.begin());
+        let k = || LockKey::Key(b"k".to_vec());
+        let m = || LockKey::Key(b"m".to_vec());
+        let r = t2.lock(
+            &db.t,
+            k(),
+            LockMode::Shared,
+            LockKind::NextKey,
+            LockWait::NoWait,
+            Implicit::Record,
+        );
+        assert_eq!(
+            r.unwrap(),
+            Locked::Granted,
+            "a delete-marked record is lockable"
+        );
+        let (pool, t) = (&db.pool, &db.t);
+        std::thread::scope(|s| {
+            let w = s.spawn(|| {
+                let wait = LockWait::Wait(Duration::from_secs(2));
+                let (x, ro) = (LockMode::Exclusive, LockKind::RecordOnly);
+                t3.lock(t, k(), x, ro, wait, Implicit::Record)
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pool.lock_count() < 2 {
+                assert!(Instant::now() < deadline, "T3 never queued");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pool.purge_all(&mut FirstByte).unwrap();
+            assert_eq!(w.join().unwrap().unwrap(), Locked::Granted);
+        });
+        assert_eq!(db.t.get(b"k").unwrap(), None, "purged");
+        // T2's S and T3's X are gap locks on m, and T3 holds the X
+        // record-only lock it requested again on k.
+        assert_eq!(db.pool.lock_count(), 3);
+        let (x, ii) = (LockMode::Exclusive, LockKind::InsertIntention);
+        let r = t4.lock(&db.t, m(), x, ii, LockWait::NoWait, Implicit::None);
+        assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
+        let r = t4.lock(
+            &db.t,
+            m(),
+            x,
+            LockKind::RecordOnly,
+            LockWait::NoWait,
+            Implicit::None,
+        );
+        assert_eq!(r.unwrap(), Locked::Granted, "the record m is not locked");
+        t2.commit().unwrap();
+        t3.commit().unwrap();
+        let r = t4.lock(&db.t, m(), x, ii, LockWait::NoWait, Implicit::None);
+        assert_eq!(r.unwrap(), Locked::Granted);
+        t4.commit().unwrap();
+        assert_eq!(db.pool.lock_count(), 0);
     }
 
     /// Power loss: the pool writes nothing more, then unsynced writes are

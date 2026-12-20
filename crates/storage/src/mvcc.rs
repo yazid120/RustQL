@@ -109,6 +109,30 @@ pub(crate) struct Version<'a> {
     pub(crate) row: &'a [u8],
 }
 
+/// A versioned tree's latest record at a key, decoded: what a locking
+/// read sees (`BTree::latest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestVersion {
+    /// The transaction that wrote it.
+    pub trx: u64,
+    /// Whether it is delete-marked.
+    pub deleted: bool,
+    /// The row bytes (a delete-marked record keeps them).
+    pub row: Vec<u8>,
+}
+
+impl LatestVersion {
+    /// Decodes the versioned record `rec`.
+    pub(crate) fn decode(rec: &[u8]) -> Result<LatestVersion> {
+        let v = decode_version(rec)?;
+        Ok(LatestVersion {
+            trx: v.trx,
+            deleted: v.deleted,
+            row: v.row.to_vec(),
+        })
+    }
+}
+
 /// A versioned record: the header, then `row`.
 pub(crate) fn encode_version(trx: u64, roll_ptr: RollPtr, deleted: bool, row: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(VERSION_HDR + row.len());

@@ -26,7 +26,11 @@
 //! or frame lock. Before all of them comes the checkpoint gate (an
 //! `RwLock<()>`): every mtr holds it shared for its life, and `checkpoint`
 //! takes it exclusively, so a checkpoint never runs with an mtr in
-//! progress. Before the gate come the tree latches (`tree_latch`, one
+//! progress. Before the gate comes the mtr mutex (`mtr_lock`): every mtr
+//! holds it for its life, so mtrs run one at a time, pool-wide, and a
+//! thread never opens an mtr while it has one open (it would wait for
+//! itself; debug builds panic instead). Before the mtr mutex come the tree
+//! latches (`tree_latch`, one
 //! `RwLock<()>` per tree: B+tree reads hold it shared, writes and rollback
 //! steps exclusively). The latch registry's mutex and the transaction
 //! system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
@@ -134,6 +138,9 @@ pub struct BufferPool {
     /// How a commit makes its record durable (see `crate::txn`). A leaf
     /// lock.
     pub(crate) flush: Mutex<FlushPolicy>,
+    /// Serializes mtrs: each holds it from creation until it commits or
+    /// drops, before the checkpoint gate (see the module docs).
+    pub(crate) mtr_lock: Mutex<()>,
     /// The checkpoint gate: mtrs hold it shared, `checkpoint` exclusively.
     pub(crate) gate: RwLock<()>,
     /// The latch of each open tree, by meta page (a leaf lock).
@@ -242,6 +249,7 @@ impl BufferPool {
             wal,
             imaged: Mutex::new(HashSet::new()),
             flush: Mutex::new(opts.flush),
+            mtr_lock: Mutex::new(()),
             gate: RwLock::new(()),
             latches: Mutex::new(HashMap::new()),
             txns: Mutex::new(TxnSys::default()),

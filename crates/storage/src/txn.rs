@@ -43,7 +43,9 @@
 //! the record's inverse to its tree, logging no undo, and stores the
 //! shorter log in the slot. The inverses:
 //!
-//! - `Put { old: None }` and `Version { old: None }` delete the key;
+//! - `Put { old: None }` and `Version { old: None }` delete the key; once
+//!   the step's mtr has committed, still under the latch, the key's row
+//!   locks move to the gap it leaves (`LockSys::on_remove`);
 //! - `Put { old: Some(v) }`, `Version { old: Some(v) }` and `Del { old: v }`
 //!   put `v` back;
 //! - `CreateTree` queues the tree to be destroyed after the rollback (no
@@ -74,9 +76,10 @@
 //!
 //! # The transaction system
 //!
-//! The pool keeps, under one mutex (`TxnSys`, a leaf lock), the ids of the
-//! active writing transactions, the next id to be assigned, and a `Weak`
-//! to every read view it made (for purge). The invariant, relative to view
+//! The pool keeps, under one mutex (`TxnSys`, a leaf lock, taken inside
+//! the lock-system mutex at most), the ids of the active writing
+//! transactions with their lock owners, the next id to be assigned, and a
+//! `Weak` to every read view it made (for purge). The invariant, relative to view
 //! creation: **an id is in `active` from the moment it is allocated**, so
 //! any view whose `high` exceeds it lists it as active until it commits or
 //! rolls back. `log_undo` allocates the id (bumping `next`) and inserts it
@@ -88,8 +91,10 @@
 //! no later transaction gets it while views that count it as committed
 //! exist. After a reopen the header's value may reuse a burned id: no
 //! version carries it and no view survives a restart. A rollback that
-//! fails leaves its id active: its versions stay in the trees until the
-//! next open rolls them back.
+//! fails (or `abandon`) leaves its id active: its versions stay in the
+//! trees until the next open rolls them back. Its locks are released all
+//! the same, its owner marked `NO_OWNER` first, so no implicit lock is
+//! ever made in its name (see `crate::lock`).
 //!
 //! A committing id leaves `active` before the commit is made durable
 //! (`make_durable`, the log fsync under `FlushPolicy::Sync`), so a view
@@ -119,7 +124,8 @@
 //! as part of its deadlock weight. A `lock` that returns `Deadlock` leaves
 //! the transaction open with its locks: the caller must roll it back.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -127,7 +133,7 @@ use crate::btree::BTree;
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_NEXT_TXN, read_u64};
 use crate::error::{Error, Result};
-use crate::lock::{Latched, LockKey, LockKind, LockMode, LockWait, Locked};
+use crate::lock::{Implicit, Latched, LockKey, LockKind, LockMode, LockWait, Locked};
 use crate::mtr::Mtr;
 use crate::mvcc::{ReadView, Snapshot};
 use crate::page::PageId;
@@ -182,8 +188,10 @@ pub struct Txn {
 /// `BufferPool::txns`, a leaf mutex.
 #[derive(Default)]
 pub(crate) struct TxnSys {
-    /// Ids of the transactions that have written and not yet ended.
-    active: BTreeSet<u64>,
+    /// The transactions that have written and not yet ended: id to lock
+    /// owner (`NO_OWNER` once the transaction has released its locks
+    /// without leaving: abandoned, or its rollback failed).
+    active: BTreeMap<u64, u64>,
     /// The next id to be assigned: above every id handed out, burned ones
     /// included. Never decreases.
     next: u64,
@@ -191,6 +199,11 @@ pub(crate) struct TxnSys {
     /// made.
     views: Vec<Weak<ReadView>>,
 }
+
+/// The lock owner `TxnSys::active` names for a transaction whose locks
+/// are released (lock-owner ids start at 1): no implicit lock is ever made
+/// in its name.
+const NO_OWNER: u64 = 0;
 
 /// What a write's mtr did to its transaction, stored by `Txn::logged` once
 /// that mtr has committed.
@@ -296,7 +309,7 @@ impl BufferPool {
     /// pool (weakly: dropping the last `Arc` unregisters it).
     pub fn read_view(&self) -> Arc<ReadView> {
         let mut sys = self.txns();
-        let active: Vec<u64> = sys.active.iter().copied().collect();
+        let active: Vec<u64> = sys.active.keys().copied().collect();
         let high = sys.next;
         let view = Arc::new(ReadView {
             low: active.first().copied().unwrap_or(high),
@@ -321,10 +334,20 @@ impl BufferPool {
     /// (a commit between its commit mtr and leaving `active`; the caller
     /// runs no writer alongside purge, so this is only a guard).
     pub(crate) fn purgeable(&self, trx: u64) -> bool {
-        if self.txns().active.contains(&trx) {
+        if self.txns().active.contains_key(&trx) {
             return false;
         }
         self.live_views().iter().all(|v| v.sees(trx, 0))
+    }
+
+    /// The lock owner of transaction `trx` if it is active and still holds
+    /// its locks: the holder of its records' implicit locks.
+    pub(crate) fn active_owner(&self, trx: u64) -> Option<u64> {
+        self.txns()
+            .active
+            .get(&trx)
+            .copied()
+            .filter(|&o| o != NO_OWNER)
     }
 
     /// The number of committed logs in the history list, awaiting purge.
@@ -403,6 +426,15 @@ impl Txn {
     /// transaction is the victim: roll it back. The lock is held until the
     /// transaction ends. Call it with no tree latch or mtr held: it may
     /// wait.
+    ///
+    /// `implicit` says where the record's implicit lock holder is read
+    /// (under the tree's shared latch, released before the request): an
+    /// active transaction other than this one is first given an explicit
+    /// X record-only lock. After a grant the holder is read again, and the
+    /// request is made again if it is now another active transaction. A
+    /// request whose record is physically removed while it waits is made
+    /// again from the start too (it then holds a gap lock on the next
+    /// record, inherited from the removed one).
     pub fn lock(
         &self,
         tree: &BTree,
@@ -410,11 +442,49 @@ impl Txn {
         mode: LockMode,
         kind: LockKind,
         wait: LockWait,
+        implicit: Implicit<'_>,
     ) -> Result<Locked> {
         debug_assert!(!self.st().done, "lock in a finished transaction");
-        self.pool
-            .locks
-            .lock(self.owner, tree.meta_page(), key, mode, kind, wait)
+        loop {
+            let trx = holder_trx(tree, &key, implicit)?;
+            let holder = || trx.and_then(|t| self.pool.active_owner(t));
+            let Some(r) = self.pool.locks.request(
+                self.owner,
+                tree.meta_page(),
+                key.clone(),
+                mode,
+                kind,
+                wait,
+                &holder,
+            )?
+            else {
+                continue; // the record was removed: re-read, request again
+            };
+            if r == Locked::Granted && trx.is_some() {
+                let now = holder_trx(tree, &key, implicit)?;
+                if now != trx
+                    && now
+                        .and_then(|t| self.pool.active_owner(t))
+                        .is_some_and(|o| o != self.owner)
+                {
+                    continue;
+                }
+            }
+            return Ok(r);
+        }
+    }
+
+    /// Releases every row lock as the transaction ends. If its id is still
+    /// in `active` (abandoned, or its rollback failed), the id is first
+    /// marked as holding no locks, so no implicit lock is made in its name
+    /// afterwards (`TxnSys` mutex, then lock-system mutex, in turn).
+    fn release_locks(&self) {
+        if let Some(id) = self.id()
+            && let Some(owner) = self.pool.txns().active.get_mut(&id)
+        {
+            *owner = NO_OWNER;
+        }
+        self.pool.locks.release_all(self.owner);
     }
 
     /// Releases this transaction's record-only and next-key locks on `key`
@@ -503,7 +573,7 @@ impl Txn {
                 let mut sys = self.pool.txns();
                 let id = sys.next.max(stored);
                 sys.next = id + 1;
-                sys.active.insert(id);
+                sys.active.insert(id, self.owner);
                 id
             };
             fresh = Some(ActiveId {
@@ -570,7 +640,7 @@ impl Txn {
         };
         let (Some(slot), Some(log)) = (slot, log) else {
             self.st().done = true;
-            self.pool.locks.release_all(self.owner);
+            self.release_locks();
             if drops.is_empty() {
                 return Ok(());
             }
@@ -602,7 +672,7 @@ impl Txn {
     pub fn rollback(self) -> Result<()> {
         let r = self.rollback_all();
         self.st().done = true;
-        self.pool.locks.release_all(self.owner);
+        self.release_locks();
         r
     }
 
@@ -664,7 +734,7 @@ impl Txn {
     /// database that must not touch its files any more.
     pub fn abandon(self) {
         self.st().done = true;
-        self.pool.locks.release_all(self.owner);
+        self.release_locks();
     }
 }
 
@@ -674,9 +744,24 @@ impl Drop for Txn {
         if !self.st().done {
             let _ = self.rollback_all();
             self.st().done = true;
-            self.pool.locks.release_all(self.owner);
+            self.release_locks();
         }
     }
+}
+
+/// The transaction holding `key` of `tree` implicitly, per `implicit`: the
+/// writer of the latest record it names, read under that tree's shared
+/// latch. `None` for the supremum or a missing record.
+fn holder_trx(tree: &BTree, key: &LockKey, implicit: Implicit<'_>) -> Result<Option<u64>> {
+    let LockKey::Key(k) = key else {
+        return Ok(None);
+    };
+    let latest = match implicit {
+        Implicit::None => return Ok(None),
+        Implicit::Record => tree.latest(k)?,
+        Implicit::Clustered { tree, key } => tree.latest(key)?,
+    };
+    Ok(latest.map(|v| v.trx))
 }
 
 /// Pops and undoes the records of transaction `txn`'s `log` (in slot
@@ -715,33 +800,57 @@ pub(crate) fn undo_to(
                 rec.txn
             )));
         }
-        let made = apply_inverse(pool, &mtr, rec.tree, rec.op)?;
+        let undone = apply_inverse(pool, &mtr, rec.tree, rec.op)?;
         undo::update_slot(&mtr, sys, slot, l)?;
         mtr.commit()?;
         *log = l;
-        if let Some(meta) = made
-            && !created.contains(&meta)
-        {
-            created.push(meta);
+        match undone {
+            Undone::Nothing => {}
+            Undone::Created(meta) => {
+                if !created.contains(&meta) {
+                    created.push(meta);
+                }
+            }
+            // Still under the exclusive latch: the removed key's locks
+            // move to the gap it leaves.
+            Undone::Removed { key, next } => pool.locks.on_remove(tree, &key, &next),
         }
     }
     Ok(())
 }
 
+/// What `apply_inverse` did, for its caller to finish once the mtr has
+/// committed.
+enum Undone {
+    Nothing,
+    /// The tree was created by the undone change: destroy it after the
+    /// rollback.
+    Created(PageId),
+    /// `key` was physically removed; `next` is the record after it (or
+    /// the supremum), which inherits its locks.
+    Removed {
+        key: Vec<u8>,
+        next: LockKey,
+    },
+}
+
 /// Applies the inverse of `op` on `tree` inside `mtr`, logging no undo.
-/// Returns `tree` if `op` created it (it is destroyed after the rollback).
 fn apply_inverse(
     pool: &Arc<BufferPool>,
     mtr: &Mtr<'_>,
     tree: PageId,
     op: UndoOp,
-) -> Result<Option<PageId>> {
+) -> Result<Undone> {
     match op {
-        UndoOp::CreateTree => return Ok(Some(tree)),
+        UndoOp::CreateTree => return Ok(Undone::Created(tree)),
         // Bookkeeping for purge: nothing to undo.
         UndoOp::LeftEntry { .. } => {}
         UndoOp::Put { key, old: None } | UndoOp::Version { key, old: None } => {
-            BTree::open(Arc::clone(pool), tree)?.delete_in(mtr, &key)?;
+            let t = BTree::open(Arc::clone(pool), tree)?;
+            if t.delete_in(mtr, &key)?.is_some() {
+                let next = t.successor(Bound::Included(&key))?;
+                return Ok(Undone::Removed { key, next });
+            }
         }
         UndoOp::Put {
             key,
@@ -755,7 +864,7 @@ fn apply_inverse(
             BTree::open(Arc::clone(pool), tree)?.put_in(mtr, &key, &old)?;
         }
     }
-    Ok(None)
+    Ok(Undone::Nothing)
 }
 
 /// Ends a full rollback whose `log` is now empty: one mtr frees slot `slot`
@@ -1198,6 +1307,7 @@ mod tests {
             LockMode::Exclusive,
             LockKind::NextKey,
             LockWait::NoWait,
+            crate::Implicit::None,
         )
     }
 
@@ -1296,7 +1406,7 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "tree latch")]
+    #[should_panic(expected = "tree latch or mtr held")]
     fn waiting_inside_an_mtr_panics_in_debug() {
         use crate::{LockKey, LockKind, LockMode, LockWait};
         let (_disk, pool) = setup(26);
@@ -1311,6 +1421,7 @@ mod tests {
             LockMode::Exclusive,
             LockKind::RecordOnly,
             wait,
+            crate::Implicit::None,
         );
     }
 
@@ -1334,7 +1445,15 @@ mod tests {
         let wait = |txn: &Txn, key: &[u8]| {
             let key = LockKey::Key(key.to_vec());
             let wait = LockWait::Wait(Duration::from_secs(2));
-            txn.lock(&t, key, LockMode::Exclusive, LockKind::RecordOnly, wait)
+            let none = crate::Implicit::None;
+            txn.lock(
+                &t,
+                key,
+                LockMode::Exclusive,
+                LockKind::RecordOnly,
+                wait,
+                none,
+            )
         };
         std::thread::scope(|s| {
             let heavy_wait = s.spawn(|| wait(&heavy, b"k2"));
@@ -1351,5 +1470,227 @@ mod tests {
         });
         heavy.rollback().unwrap();
         assert_eq!(pool.lock_count(), 0);
+    }
+
+    /// Implicit locks and inheritance on rollback (Task 4).
+    mod implicit {
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use super::{Txn, setup};
+        use crate::btree::BTree;
+        use crate::{Error, Implicit, LockKey, LockKind, LockMode, LockWait, Locked};
+
+        const SHORT: LockWait = LockWait::Wait(Duration::from_millis(200));
+        const LONG: LockWait = LockWait::Wait(Duration::from_secs(2));
+
+        fn key(s: &str) -> LockKey {
+            LockKey::Key(s.as_bytes().to_vec())
+        }
+
+        fn x_record(txn: &Txn, t: &BTree, k: &str, wait: LockWait) -> crate::Result<Locked> {
+            let (x, ro) = (LockMode::Exclusive, LockKind::RecordOnly);
+            txn.lock(t, key(k), x, ro, wait, Implicit::Record)
+        }
+
+        /// Polls `f` until it holds, failing after 2 s.
+        fn wait_until(f: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !f() {
+                assert!(Instant::now() < deadline, "condition not reached in 2 s");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn implicit_lock_of_active_writer_blocks() {
+            let (_disk, pool) = setup(30);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = pool.begin();
+            t.put_version(&t1, b"k", b"row").unwrap();
+            assert_eq!(pool.lock_count(), 0, "the write's lock is implicit");
+            let t2 = pool.begin();
+            let start = Instant::now();
+            let r = x_record(&t2, &t, "k", SHORT);
+            let took = start.elapsed();
+            assert!(matches!(r, Err(Error::LockWaitTimeout)), "{r:?}");
+            assert!(took >= Duration::from_millis(200), "{took:?}");
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            // T1's lock is explicit now; T2's timed-out request is gone.
+            assert_eq!(pool.lock_count(), 1);
+            // Without the implicit check, nothing is in the way.
+            let none = Implicit::None;
+            let (x, ro) = (LockMode::Exclusive, LockKind::RecordOnly);
+            let r = t2.lock(&t, key("j"), x, ro, LockWait::NoWait, none);
+            assert_eq!(r.unwrap(), Locked::Granted);
+            t1.rollback().unwrap();
+            t2.rollback().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+        }
+
+        #[test]
+        fn implicit_lock_gone_after_commit() {
+            let (_disk, pool) = setup(31);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = pool.begin();
+            t.put_version(&t1, b"k", b"row").unwrap();
+            let t2 = pool.begin();
+            let r = x_record(&t2, &t, "k", LockWait::NoWait);
+            assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
+            t1.commit().unwrap();
+            assert_eq!(pool.lock_count(), 0, "commit released the made lock");
+            assert_eq!(
+                x_record(&t2, &t, "k", LockWait::NoWait).unwrap(),
+                Locked::Granted
+            );
+            // A waiter is granted as soon as the writer commits.
+            let t3 = pool.begin();
+            t.put_version(&t3, b"j", b"row").unwrap();
+            thread::scope(|s| {
+                let w = s.spawn(|| (x_record(&t2, &t, "j", LONG), Instant::now()));
+                wait_until(|| pool.lock_count() == 3);
+                let committed = Instant::now();
+                t3.commit().unwrap();
+                let (r, at) = w.join().unwrap();
+                assert_eq!(r.unwrap(), Locked::Granted);
+                assert!(at.duration_since(committed) < Duration::from_secs(1));
+            });
+            t2.commit().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+        }
+
+        #[test]
+        fn implicit_via_clustered() {
+            let (_disk, pool) = setup(32);
+            let mut c = BTree::create(Arc::clone(&pool), None).unwrap();
+            let mut ix = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = pool.begin();
+            c.put_version(&t1, b"1", b"a").unwrap();
+            ix.insert(Some(&t1), b"a1", b"").unwrap();
+            let t2 = pool.begin();
+            let via = Implicit::Clustered {
+                tree: &c,
+                key: b"1",
+            };
+            let (x, ro) = (LockMode::Exclusive, LockKind::RecordOnly);
+            let r = t2.lock(&ix, key("a1"), x, ro, LockWait::NoWait, via);
+            assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
+            // The made lock is on the secondary entry.
+            let r = t2.lock(&c, key("1"), x, ro, LockWait::NoWait, Implicit::None);
+            assert_eq!(r.unwrap(), Locked::Granted);
+            t1.commit().unwrap();
+            let r = t2.lock(&ix, key("a1"), x, ro, LockWait::NoWait, via);
+            assert_eq!(r.unwrap(), Locked::Granted);
+            t2.commit().unwrap();
+        }
+
+        #[test]
+        fn own_implicit_lock_never_blocks() {
+            let (_disk, pool) = setup(33);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = pool.begin();
+            t.put_version(&t1, b"k", b"row").unwrap();
+            assert_eq!(x_record(&t1, &t, "k", SHORT).unwrap(), Locked::Granted);
+            assert_eq!(pool.lock_count(), 1, "only the requested lock");
+            t1.commit().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+        }
+
+        /// An abandoned writer's id stays active (its versions are still in
+        /// the tree), but it holds no locks: none is made in its name.
+        #[test]
+        fn abandoned_writer_holds_no_implicit_lock() {
+            let (_disk, pool) = setup(34);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = pool.begin();
+            t.put_version(&t1, b"k", b"row").unwrap();
+            let id = t1.id().unwrap();
+            t1.abandon();
+            assert!(pool.read_view().active.contains(&id));
+            let t2 = pool.begin();
+            let start = Instant::now();
+            assert_eq!(x_record(&t2, &t, "k", LONG).unwrap(), Locked::Granted);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(pool.lock_count(), 1);
+            t2.commit().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+        }
+
+        /// The classic insert setup: T1 inserts k, T2 and T3 wait for S on
+        /// it, T1 rolls back. Both waiters hold S gap locks on the next key
+        /// afterwards, so an insert into that gap waits.
+        #[test]
+        fn rollback_of_insert_moves_waiters_to_gap() {
+            let (_disk, pool) = setup(35);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t0 = pool.begin();
+            t.put_version(&t0, b"z", b"row").unwrap();
+            t0.commit().unwrap();
+            let t1 = pool.begin();
+            t.put_version(&t1, b"k", b"row").unwrap();
+            let (t2, t3) = (pool.begin(), pool.begin());
+            let s_next_key = |txn: &Txn| {
+                let (s, nk) = (LockMode::Shared, LockKind::NextKey);
+                txn.lock(&t, key("k"), s, nk, LONG, Implicit::Record)
+            };
+            thread::scope(|s| {
+                let w2 = s.spawn(|| s_next_key(&t2));
+                wait_until(|| pool.lock_count() == 2); // T1's made X + T2
+                let w3 = s.spawn(|| s_next_key(&t3));
+                wait_until(|| pool.lock_count() == 3);
+                t1.rollback().unwrap();
+                assert_eq!(w2.join().unwrap().unwrap(), Locked::Granted);
+                assert_eq!(w3.join().unwrap().unwrap(), Locked::Granted);
+            });
+            assert_eq!(t.get(b"k").unwrap(), None);
+            // T2 and T3: an S gap lock on z each (inherited), and the S
+            // next-key lock each requested again on k, which is gone.
+            assert_eq!(pool.lock_count(), 4);
+            let t4 = pool.begin();
+            let (x, ii) = (LockMode::Exclusive, LockKind::InsertIntention);
+            let r = t4.lock(&t, key("z"), x, ii, SHORT, Implicit::None);
+            assert!(matches!(r, Err(Error::LockWaitTimeout)), "{r:?}");
+            t2.commit().unwrap();
+            let r = t4.lock(&t, key("z"), x, ii, LockWait::NoWait, Implicit::None);
+            assert!(matches!(r, Err(Error::LockNotAvailable)), "T3's gap lock");
+            t3.commit().unwrap();
+            let r = t4.lock(&t, key("z"), x, ii, LockWait::NoWait, Implicit::None);
+            assert_eq!(r.unwrap(), Locked::Granted);
+            assert_eq!(pool.lock_count(), 0);
+        }
+
+        /// A savepoint rollback of an insert moves the record's locks too,
+        /// the rolling-back transaction's own included.
+        #[test]
+        fn rollback_to_savepoint_moves_locks() {
+            let (_disk, pool) = setup(36);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = pool.begin();
+            let sp = t1.savepoint();
+            t.put_version(&t1, b"k", b"row").unwrap();
+            assert_eq!(x_record(&t1, &t, "k", SHORT).unwrap(), Locked::Granted);
+            t1.rollback_to(sp).unwrap();
+            // T1's X on k is now an X gap lock on the supremum.
+            assert_eq!(pool.lock_count(), 1);
+            let t2 = pool.begin();
+            let (x, ii) = (LockMode::Exclusive, LockKind::InsertIntention);
+            let r = t2.lock(
+                &t,
+                LockKey::Supremum,
+                x,
+                ii,
+                LockWait::NoWait,
+                Implicit::None,
+            );
+            assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
+            assert_eq!(
+                x_record(&t2, &t, "k", LockWait::NoWait).unwrap(),
+                Locked::Granted
+            );
+            t1.commit().unwrap();
+            t2.commit().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+        }
     }
 }

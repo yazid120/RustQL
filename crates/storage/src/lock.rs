@@ -49,10 +49,46 @@
 //! A thread that removes another thread's waiting request records an
 //! *outcome* for it (`Table::outcomes`, by request id) before waking the
 //! waiters; the waiter, finding its entry gone, returns what the outcome
-//! says (`Outcome::result`). Today the only outcome is `Deadlock`. A
+//! says (`Outcome::result`): `Deadlock`, or `Moved` (its record was
+//! removed: the caller re-runs the request from the start). A
 //! waiting request dropped with no outcome (`release_all` of its owner from
 //! another thread, which the transaction API never does) ends its wait as
 //! a timeout would; it never panics.
+//!
+//! # Implicit locks
+//!
+//! A write takes no lock entry: the record it wrote is implicitly X-locked
+//! by its transaction while that is active (InnoDB's implicit locks). A
+//! request says where the holder is found (`Implicit`): the latest
+//! version's writer of the locked record, or for a secondary entry, of its
+//! clustered record. `Txn::lock` reads that writer's id under the tree's
+//! shared latch and releases the latch; `request` then, under the
+//! lock-system mutex, asks the transaction system (its mutex taken inside)
+//! for the id's owner. If the id is active, still holds its locks, and is
+//! not the requester's, the owner is given a granted X record-only entry
+//! (unless it has one covering it) before the request queues as usual.
+//! Commit and rollback take the id out of `active` (or mark it as holding
+//! no locks: `abandon`, a failed rollback) before `release_all`, so a lock
+//! is never made in the name of an owner that has already released.
+//! After a grant, `Txn::lock` reads the writer again and requests again if
+//! it is now another active transaction.
+//!
+//! # Inheritance
+//!
+//! A gap is "the gap before key K", so gap locks follow the records:
+//!
+//! - **Removal** (`on_remove`: a rollback deleting an insert, purge): every
+//!   entry on the removed key except insert-intention ones, granted or
+//!   waiting, becomes a granted gap-only entry of the same mode and owner
+//!   on the next key (or the supremum), InnoDB's `lock_rec_inherit_to_gap`.
+//!   The removed key's waiters wake with `Moved` and re-run their request.
+//!   This is how two waiters for S on a rolled-back insert both end up
+//!   holding S gap locks there (the classic insert deadlock). The new
+//!   granted entries may close a cycle through a waiter on the next key
+//!   that no new wait would detect, so `on_remove` searches from those
+//!   waiters too.
+//! - **Insert** (`on_insert`): a key inserted before N gets a gap-only copy
+//!   of the gap locks granted on N.
 //!
 //! # Deadlocks
 //!
@@ -104,6 +140,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::btree::BTree;
 use crate::error::{Error, Result};
 use crate::page::PageId;
 
@@ -196,6 +233,9 @@ struct Request {
     mode: LockMode,
     kind: LockKind,
     granted: bool,
+    /// A thread is in `wait` for this request (queued waiting, and its
+    /// waiter has not yet returned): whoever removes it records an outcome.
+    waited: bool,
 }
 
 /// The lock table, behind `LockSys::table`.
@@ -221,15 +261,35 @@ struct Table {
 enum Outcome {
     /// Its owner was chosen as a deadlock victim.
     Deadlock,
+    /// Its record was physically removed (`LockSys::on_remove`): the
+    /// request became a granted gap lock on the next record, and the
+    /// caller re-runs its request from the start.
+    Moved,
 }
 
 impl Outcome {
-    /// What the waiter's `lock` call returns.
-    fn result(self) -> Result<Locked> {
+    /// What the waiter's `request` call returns (`None`: re-run it).
+    fn result(self) -> Result<Option<Locked>> {
         match self {
             Outcome::Deadlock => Err(Error::Deadlock),
+            Outcome::Moved => Ok(None),
         }
     }
+}
+
+/// Where a lock request's record may be implicitly X-locked by the active
+/// transaction that last wrote it (see the module docs).
+#[derive(Clone, Copy)]
+pub enum Implicit<'a> {
+    /// No implicit lock to check (a gap, an insert-intention request, a
+    /// tree whose records carry no writer).
+    None,
+    /// The locked tree is versioned: the holder is the latest version's
+    /// writer at the locked key.
+    Record,
+    /// The locked tree is a secondary index: the holder is the latest
+    /// version's writer of the clustered record `key` in `tree`.
+    Clustered { tree: &'a BTree, key: &'a [u8] },
 }
 
 /// The pool's lock system (see the module docs).
@@ -294,6 +354,7 @@ impl Table {
             mode,
             kind,
             granted,
+            waited: !granted,
         });
         self.held.entry(owner).or_default().insert(rec.clone());
         id
@@ -302,6 +363,48 @@ impl Table {
     /// The entry with request id `id` in `rec`'s queue.
     fn find(&self, rec: &Rec, id: u64) -> Option<&Request> {
         self.queues.get(rec)?.iter().find(|r| r.id == id)
+    }
+
+    /// Whether `owner` holds a granted entry on `rec` covering a request
+    /// of `mode`/`kind`.
+    fn covered(&self, rec: &Rec, owner: u64, mode: LockMode, kind: LockKind) -> bool {
+        let supremum = rec.1 == LockKey::Supremum;
+        self.queues.get(rec).is_some_and(|q| {
+            q.iter()
+                .any(|r| r.owner == owner && covers(r, mode, kind, supremum))
+        })
+    }
+
+    /// Gives `owner` a granted `mode`/`kind` entry on `rec` unless one it
+    /// holds covers it. Never waits: whatever it conflicts with stays
+    /// granted (implicit-lock conversion, inheritance).
+    fn add_granted(&mut self, rec: &Rec, owner: u64, mode: LockMode, kind: LockKind) {
+        if !self.covered(rec, owner, mode, kind) {
+            self.push(rec, owner, mode, kind, true);
+        }
+    }
+
+    /// Breaks every deadlock cycle through an owner waiting on `rec`, each
+    /// time withdrawing the lightest member's waits (outcome `Deadlock`).
+    /// For a change that adds granted entries in front of existing waiters
+    /// (`on_remove`), which no new wait's detection would see. Returns
+    /// whether it withdrew anything.
+    fn break_cycles(&mut self, rec: &Rec) -> bool {
+        let mut waiters: Vec<u64> = Vec::new();
+        for r in self.queues.get(rec).into_iter().flatten() {
+            if !r.granted && !waiters.contains(&r.owner) {
+                waiters.push(r.owner);
+            }
+        }
+        let mut any = false;
+        for w in waiters {
+            while let Some(cycle) = self.find_cycle(w) {
+                let victim = self.victim(&cycle);
+                self.withdraw_waits(victim, Outcome::Deadlock);
+                any = true;
+            }
+        }
+        any
     }
 
     /// Removes the entries of `rec`'s queue that `remove` selects, keeping
@@ -388,7 +491,10 @@ impl Table {
         for (rec, w) in self.waits_of(owner) {
             let supremum = rec.1 == LockKey::Supremum;
             let queue = &self.queues[&rec];
-            let at = queue.iter().position(|r| r.id == w.id).unwrap_or(0);
+            let at = queue
+                .iter()
+                .position(|r| r.id == w.id)
+                .expect("a waiting entry is in its queue");
             for (j, o) in queue.iter().enumerate() {
                 if o.owner != owner
                     && (o.granted || j < at)
@@ -485,13 +591,10 @@ impl LockSys {
     }
 
     /// Requests a lock for `owner` on `key` of the tree with meta page
-    /// `tree`. Granted at once if covered by a lock `owner` holds or if it
-    /// conflicts with no other owner's entry; otherwise `wait` decides.
-    /// Before waiting it runs deadlock detection: `Deadlock` if `owner` is
-    /// the victim, now or later while it waits.
-    /// A request that may wait must come with no tree latch held (checked
-    /// in debug builds even when it is granted at once, so a test catches
-    /// the mistake without needing the contention).
+    /// `tree`, as `request` with no implicit holder, re-running it if its
+    /// record is removed while it waits (`Outcome::Moved`). For tests:
+    /// `Txn::lock` calls `request`.
+    #[cfg(test)]
     pub(crate) fn lock(
         &self,
         owner: u64,
@@ -501,27 +604,66 @@ impl LockSys {
         kind: LockKind,
         wait: LockWait,
     ) -> Result<Locked> {
+        loop {
+            if let Some(r) = self.request(owner, tree, key.clone(), mode, kind, wait, &|| None)? {
+                return Ok(r);
+            }
+        }
+    }
+
+    /// Requests a lock for `owner` on `key` of the tree with meta page
+    /// `tree`. First, if `holder` names another owner (the implicit lock
+    /// holder's, see the module docs; called under the lock-system mutex),
+    /// that owner is given a granted X record-only lock on the record.
+    /// Then the request is granted at once if covered by a lock `owner`
+    /// holds or if it conflicts with no other owner's entry; otherwise
+    /// `wait` decides. Before waiting it runs deadlock detection:
+    /// `Deadlock` if `owner` is the victim, now or later while it waits.
+    /// `Ok(None)`: the record was removed while the request waited
+    /// (`on_remove`); the caller re-runs it from the start.
+    ///
+    /// A request that may wait must come with no tree latch held (checked
+    /// in debug builds even when it is granted at once, so a test catches
+    /// the mistake without needing the contention).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request(
+        &self,
+        owner: u64,
+        tree: PageId,
+        key: LockKey,
+        mode: LockMode,
+        kind: LockKind,
+        wait: LockWait,
+        holder: &dyn Fn() -> Option<u64>,
+    ) -> Result<Option<Locked>> {
         if let LockWait::Wait(_) = wait {
             debug_assert_eq!(
                 latches_held(),
                 0,
-                "a row-lock request that may wait is made with a tree latch held"
+                "a row-lock request that may wait is made with a tree latch or mtr held"
             );
         }
         let supremum = key == LockKey::Supremum;
         if supremum && kind == LockKind::RecordOnly {
             // The supremum has no record part: this locks nothing.
-            return Ok(Locked::Granted);
+            return Ok(Some(Locked::Granted));
         }
         let rec = (tree, key);
         let mut t = self.table();
-        let queue = t.queues.get(&rec).map_or(&[][..], Vec::as_slice);
-        if queue
-            .iter()
-            .any(|r| r.owner == owner && covers(r, mode, kind, supremum))
+        // Implicit to explicit: the holder is checked (under the
+        // transaction-system mutex, inside this one) and given its lock in
+        // one hold of the table, so a holder that has released its locks
+        // never gets one.
+        if !supremum
+            && let Some(h) = holder()
+            && h != owner
         {
-            return Ok(Locked::Granted);
+            t.add_granted(&rec, h, LockMode::Exclusive, LockKind::RecordOnly);
         }
+        if t.covered(&rec, owner, mode, kind) {
+            return Ok(Some(Locked::Granted));
+        }
+        let queue = t.queues.get(&rec).map_or(&[][..], Vec::as_slice);
         let must_wait = queue
             .iter()
             .any(|r| r.owner != owner && conflicts(mode, kind, r, supremum));
@@ -530,11 +672,11 @@ impl LockSys {
             if kind != LockKind::InsertIntention {
                 t.push(&rec, owner, mode, kind, true);
             }
-            return Ok(Locked::Granted);
+            return Ok(Some(Locked::Granted));
         }
         let timeout = match wait {
             LockWait::NoWait => return Err(Error::LockNotAvailable),
-            LockWait::SkipLocked => return Ok(Locked::Skipped),
+            LockWait::SkipLocked => return Ok(Some(Locked::Skipped)),
             LockWait::Wait(d) => d,
         };
         let id = t.push(&rec, owner, mode, kind, false);
@@ -558,8 +700,8 @@ impl LockSys {
     }
 
     /// Waits until request `id`, queued waiting on `rec`, is granted, is
-    /// removed by another thread (its outcome then decides), or `deadline`
-    /// passes (`None`: no deadline).
+    /// removed by another thread (its outcome then decides; `Ok(None)`:
+    /// re-run the request), or `deadline` passes (`None`: no deadline).
     fn wait(
         &self,
         mut t: MutexGuard<'_, Table>,
@@ -567,7 +709,7 @@ impl LockSys {
         id: u64,
         kind: LockKind,
         deadline: Option<Instant>,
-    ) -> Result<Locked> {
+    ) -> Result<Option<Locked>> {
         loop {
             let Some(granted) = t.find(rec, id).map(|r| r.granted) else {
                 // Removed by another thread. With no outcome, the owner's
@@ -579,10 +721,18 @@ impl LockSys {
                 };
             };
             if granted {
-                if kind == LockKind::InsertIntention && t.remove_where(rec, |r| r.id == id) {
-                    self.changed.notify_all();
+                if kind == LockKind::InsertIntention {
+                    if t.remove_where(rec, |r| r.id == id) {
+                        self.changed.notify_all();
+                    }
+                } else if let Some(r) = t
+                    .queues
+                    .get_mut(rec)
+                    .and_then(|q| q.iter_mut().find(|r| r.id == id))
+                {
+                    r.waited = false;
                 }
-                return Ok(Locked::Granted);
+                return Ok(Some(Locked::Granted));
             }
             let now = Instant::now();
             t = match deadline {
@@ -600,6 +750,55 @@ impl LockSys {
                 }
                 None => self.changed.wait(t).unwrap_or_else(PoisonError::into_inner),
             };
+        }
+    }
+
+    /// Inheritance on physical removal (see the module docs): every entry
+    /// on `removed` of `tree` except insert-intention ones, granted or
+    /// waiting, becomes a granted gap-only lock of the same mode and owner
+    /// on `next` (the record after it, or the supremum); `removed`'s queue
+    /// is emptied and its waiters woken with `Moved`. Cycles the new gap
+    /// locks close through `next`'s waiters are broken. Called under the
+    /// tree's exclusive latch, once the removal has committed.
+    pub(crate) fn on_remove(&self, tree: PageId, removed: &[u8], next: &LockKey) {
+        let rec = (tree, LockKey::Key(removed.to_vec()));
+        let to = (tree, next.clone());
+        let mut t = self.table();
+        let Some(queue) = t.queues.get(&rec).cloned() else {
+            return;
+        };
+        let mut woke = false;
+        for r in &queue {
+            if r.waited {
+                t.outcomes.insert(r.id, Outcome::Moved);
+                woke = true;
+            }
+            if r.kind != LockKind::InsertIntention {
+                t.add_granted(&to, r.owner, r.mode, LockKind::GapOnly);
+            }
+        }
+        t.remove_where(&rec, |_| true);
+        woke |= t.break_cycles(&to);
+        if woke {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Inheritance on insert (see the module docs): `k`, inserted into the
+    /// gap before `n` of `tree`, gets a granted gap-only copy of every
+    /// granted lock with a gap part on `n` (only the inserter's can be
+    /// there: another owner's would have blocked its insert intention).
+    /// Task 5's checked insert calls it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn on_insert(&self, tree: PageId, k: &[u8], n: &LockKey) {
+        let from = (tree, n.clone());
+        let to = (tree, LockKey::Key(k.to_vec()));
+        let mut t = self.table();
+        let Some(queue) = t.queues.get(&from).cloned() else {
+            return;
+        };
+        for r in queue.iter().filter(|r| r.granted && has_gap(r.kind)) {
+            t.add_granted(&to, r.owner, r.mode, LockKind::GapOnly);
         }
     }
 
@@ -865,7 +1064,7 @@ mod tests {
         let (rb, b_at) = b_wait.join().unwrap();
         assert!(matches!(rb, Err(Error::LockWaitTimeout)), "{rb:?}");
         let (rc, c_at) = c_wait.join().unwrap();
-        assert_eq!(rc.unwrap(), Locked::Granted);
+        assert_eq!(rc.unwrap(), Some(Locked::Granted));
         assert!(c_at.duration_since(b_at) < Duration::from_secs(1));
     }
 
@@ -976,7 +1175,7 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "tree latch")]
+    #[should_panic(expected = "tree latch or mtr held")]
     fn waiting_with_latch_held_panics_in_debug() {
         let sys = LockSys::default();
         let (a, b) = (sys.new_owner(), sys.new_owner());
@@ -1051,7 +1250,7 @@ mod tests {
         // a panic, and C, queued behind it, is granted.
         sys.release_all(b);
         let (rb, _) = b_wait.join().unwrap();
-        assert!(rb.is_err(), "{rb:?}");
+        assert!(matches!(rb, Err(Error::LockWaitTimeout)), "{rb:?}");
         assert_eq!(c_wait.join().unwrap().0.unwrap(), Locked::Granted);
         assert_eq!(sys.lock_count(), 2);
     }
@@ -1181,6 +1380,70 @@ mod tests {
             assert_eq!(a_wait.join().unwrap().0.unwrap(), Locked::Granted);
         }
 
+        /// The cycle goes through a FIFO edge: C waits behind B's waiting X
+        /// (compatible with A's granted S, but queued after B).
+        #[test]
+        fn cycle_through_waiter_behind_waiter() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
+            // B is heavy, so the tie between A and C goes to A, the
+            // requester.
+            sys.set_weight_source(b, Arc::new(AtomicU64::new(10)));
+            assert!(try_lock(&sys, a, "k", Shared, RecordOnly));
+            assert!(try_lock(&sys, c, "k2", Exclusive, RecordOnly));
+            let b_wait = spawn_lock(&sys, b, "k", Exclusive, RecordOnly, LONG);
+            wait_until(|| sys.lock_count() == 3);
+            let c_wait = spawn_lock(&sys, c, "k", Shared, RecordOnly, LONG);
+            wait_until(|| sys.lock_count() == 4);
+            // A -> C (k2), C -> B (FIFO on k), B -> A (k).
+            let r = sys.lock(a, TREE, k("k2"), Exclusive, RecordOnly, LONG);
+            assert!(matches!(r, Err(Error::Deadlock)), "{r:?}");
+            sys.release_all(a);
+            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            sys.release_all(b);
+            assert_eq!(c_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
+        /// The cycle closes through a waiting insert-intention request.
+        #[test]
+        fn cycle_through_waiting_insert_intention() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            assert!(try_lock(&sys, a, "k", Shared, GapOnly));
+            assert!(try_lock(&sys, b, "j", Exclusive, RecordOnly));
+            // B's insert waits for A's gap lock.
+            let b_wait = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, LONG);
+            wait_until(|| sys.lock_count() == 3);
+            let r = sys.lock(a, TREE, k("j"), Exclusive, RecordOnly, LONG);
+            assert!(matches!(r, Err(Error::Deadlock)), "{r:?}");
+            sys.release_all(a);
+            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            assert_eq!(sys.lock_count(), 1, "only B's lock on j");
+        }
+
+        /// In a 3-cycle the lightest member, not the requester, is the
+        /// victim; the others keep waiting.
+        #[test]
+        fn non_requester_victim_in_three_cycle() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
+            sys.set_weight_source(b, Arc::new(AtomicU64::new(5)));
+            for (o, key) in [(a, "k1"), (b, "k2"), (c, "k3"), (c, "k4"), (c, "k5")] {
+                assert!(try_lock(&sys, o, key, Exclusive, RecordOnly));
+            }
+            let a_wait = spawn_waiter(&sys, a, "k2", 6);
+            let b_wait = spawn_waiter(&sys, b, "k3", 7);
+            // C -> A -> B -> C. Weights: A 1, B 6, C 3: A is the victim.
+            let c_wait = spawn_lock(&sys, c, "k1", Exclusive, RecordOnly, LONG);
+            let (ra, _) = a_wait.join().unwrap();
+            assert!(matches!(ra, Err(Error::Deadlock)), "{ra:?}");
+            assert!(!b_wait.is_finished() && !c_wait.is_finished());
+            sys.release_all(a);
+            assert_eq!(c_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            sys.release_all(c);
+            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
         #[test]
         fn victim_thread_wakes_with_deadlock_within_1s() {
             let sys = Arc::new(LockSys::default());
@@ -1196,6 +1459,156 @@ mod tests {
             assert!(at.duration_since(start) < Duration::from_secs(1));
             sys.release_all(a);
             assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+    }
+
+    /// Implicit locks and inheritance (Task 4).
+    mod inherit {
+        use super::*;
+
+        /// `request` for `owner` in a new thread with a 2 s wait.
+        fn spawn_request(
+            sys: &Arc<LockSys>,
+            owner: u64,
+            key: &str,
+            mode: LockMode,
+            kind: LockKind,
+        ) -> thread::JoinHandle<Result<Option<Locked>>> {
+            let sys = Arc::clone(sys);
+            let key = k(key);
+            thread::spawn(move || sys.request(owner, TREE, key, mode, kind, LONG, &|| None))
+        }
+
+        #[test]
+        fn implicit_holder_gets_x_record_lock() {
+            let sys = LockSys::default();
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            let r = sys.request(
+                b,
+                TREE,
+                k("k"),
+                Shared,
+                RecordOnly,
+                LockWait::NoWait,
+                &|| Some(a),
+            );
+            assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
+            // A's lock is explicit now, made once.
+            assert_eq!(sys.lock_count(), 1);
+            let r = sys.request(b, TREE, k("k"), Shared, GapOnly, LockWait::NoWait, &|| {
+                Some(a)
+            });
+            assert_eq!(r.unwrap(), Some(Locked::Granted), "a gap is not the record");
+            assert_eq!(sys.lock_count(), 2);
+            sys.release_all(a);
+            assert!(try_lock(&sys, b, "k", Exclusive, RecordOnly));
+        }
+
+        #[test]
+        fn own_implicit_lock_makes_no_entry() {
+            let sys = LockSys::default();
+            let a = sys.new_owner();
+            let r = sys.request(a, TREE, k("k"), Exclusive, RecordOnly, LONG, &|| Some(a));
+            assert_eq!(r.unwrap(), Some(Locked::Granted));
+            assert_eq!(sys.lock_count(), 1, "only A's requested lock");
+            // The supremum has no record to hold implicitly.
+            let b = sys.new_owner();
+            let sup = LockKey::Supremum;
+            let r = sys.request(b, TREE, sup, Shared, NextKey, LockWait::NoWait, &|| Some(a));
+            assert_eq!(r.unwrap(), Some(Locked::Granted));
+            assert_eq!(sys.lock_count(), 2);
+        }
+
+        #[test]
+        fn on_remove_moves_locks_and_waiters() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b, c, d) = (
+                sys.new_owner(),
+                sys.new_owner(),
+                sys.new_owner(),
+                sys.new_owner(),
+            );
+            assert!(try_lock(&sys, a, "k", Shared, NextKey));
+            let b_wait = spawn_request(&sys, b, "k", Exclusive, RecordOnly);
+            wait_until(|| sys.lock_count() == 2);
+            let c_wait = spawn_request(&sys, c, "k", Exclusive, InsertIntention);
+            wait_until(|| sys.lock_count() == 3);
+            sys.on_remove(TREE, b"k", &k("n"));
+            // Both waiters are told to re-run their request.
+            assert_eq!(b_wait.join().unwrap().unwrap(), None);
+            assert_eq!(c_wait.join().unwrap().unwrap(), None);
+            // A's S and B's X are gap locks on n now; C's insert intention
+            // is gone.
+            assert_eq!(sys.lock_count(), 2);
+            assert!(!try_lock(&sys, d, "n", Exclusive, InsertIntention));
+            assert!(try_lock(&sys, d, "n", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, d, "k", Exclusive, RecordOnly));
+            sys.release_all(a);
+            sys.release_all(b);
+            assert!(try_lock(&sys, d, "n", Exclusive, InsertIntention));
+        }
+
+        #[test]
+        fn on_remove_to_supremum_and_without_locks() {
+            let sys = LockSys::default();
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            sys.on_remove(TREE, b"k", &LockKey::Supremum);
+            assert_eq!(sys.lock_count(), 0);
+            assert!(try_lock(&sys, a, "k", Exclusive, RecordOnly));
+            sys.on_remove(TREE, b"k", &LockKey::Supremum);
+            assert_eq!(sys.lock_count(), 1);
+            let r = sys.lock(
+                b,
+                TREE,
+                LockKey::Supremum,
+                Exclusive,
+                InsertIntention,
+                LockWait::NoWait,
+            );
+            assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
+            sys.release_all(a);
+            assert_eq!(sys.lock_count(), 0);
+        }
+
+        /// The gap lock O inherits on n closes W -> O -> W, with no new
+        /// wait to detect it: `on_remove` breaks it.
+        #[test]
+        fn on_remove_breaks_cycle_it_closes() {
+            let sys = Arc::new(LockSys::default());
+            let (w, o, z) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
+            assert!(try_lock(&sys, w, "j", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, z, "n", Shared, GapOnly));
+            assert!(try_lock(&sys, o, "k", Shared, NextKey));
+            let w_wait = spawn_lock(&sys, w, "n", Exclusive, InsertIntention, LONG);
+            wait_until(|| sys.lock_count() == 4);
+            let o_wait = spawn_lock(&sys, o, "j", Exclusive, RecordOnly, LONG);
+            wait_until(|| sys.lock_count() == 5);
+            let start = Instant::now();
+            sys.on_remove(TREE, b"k", &k("n"));
+            let (rw, at) = w_wait.join().unwrap();
+            assert!(matches!(rw, Err(Error::Deadlock)), "{rw:?}");
+            assert!(at.duration_since(start) < Duration::from_secs(1));
+            sys.release_all(w);
+            assert_eq!(o_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
+        #[test]
+        fn on_insert_copies_gap_locks() {
+            let sys = LockSys::default();
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            assert!(try_lock(&sys, a, "n", Shared, NextKey));
+            assert!(try_lock(&sys, a, "n", Exclusive, RecordOnly));
+            sys.on_insert(TREE, b"k", &k("n"));
+            // The next-key lock's gap part is copied; the record lock is
+            // not.
+            assert_eq!(sys.lock_count(), 3);
+            assert!(!try_lock(&sys, b, "k", Exclusive, InsertIntention));
+            assert!(try_lock(&sys, b, "k", Exclusive, RecordOnly));
+            sys.release_all(a);
+            assert!(try_lock(&sys, b, "k", Exclusive, InsertIntention));
+            // Nothing to copy: nothing happens.
+            sys.on_insert(TREE, b"m", &k("zz"));
+            assert_eq!(sys.lock_count(), 1);
         }
     }
 

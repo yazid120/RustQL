@@ -31,7 +31,10 @@
 //! A table's clustered tree holds versioned records (`crate::mvcc`):
 //! `put_version` and `delete_mark` write them, with `Version` undo
 //! records; `get_row` and `rows` return the row bytes of the version a
-//! `ReadMode` sees. Unversioned trees (the catalog, secondary indexes)
+//! `ReadMode` sees. Locking reads use `latest` and `latest_range`, which
+//! return the latest record decoded (writer, delete mark, row), delete-
+//! marked ones included, and `key_after`, the key a range's closing lock
+//! goes on (`crate::lock`). Unversioned trees (the catalog, secondary indexes)
 //! use the raw `insert`/`delete`/`get`/`range`. The two families must not
 //! be mixed on one tree.
 //! Node pages use their first `PAGE_USABLE` bytes (the rest is the page LSN).
@@ -106,9 +109,9 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
-use crate::lock::Latched;
+use crate::lock::{Latched, LockKey};
 use crate::mtr::Mtr;
-use crate::mvcc::{self, ReadMode};
+use crate::mvcc::{self, LatestVersion, ReadMode};
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
 use crate::txn::Txn;
 use crate::undo::{RollPtr, UndoOp};
@@ -520,6 +523,70 @@ impl BTree {
         Ok(RowIter {
             inner: self.scan(start, end, Some(mode))?,
         })
+    }
+
+    /// Versioned tree: the latest record of `key`, decoded (writer, delete
+    /// mark, row), delete-marked or not; `None` if there is no record.
+    /// Read under the shared latch. What a locking read reads once its
+    /// lock is granted, and where an implicit lock's holder is found.
+    pub fn latest(&self, key: &[u8]) -> Result<Option<LatestVersion>> {
+        let _s = self.shared();
+        self.lookup(key)?
+            .map(|rec| LatestVersion::decode(&rec))
+            .transpose()
+    }
+
+    /// Versioned tree: iterates `(key, latest record decoded)` of every
+    /// record with keys within `start..end`, delete-marked ones included,
+    /// ascending. Batched as `range` (no latch between `next` calls).
+    pub fn latest_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<LatestIter> {
+        Ok(LatestIter {
+            inner: self.scan(start, end, None)?,
+        })
+    }
+
+    /// The first key after `bound` read as a range's end (`Included(k)`:
+    /// the first key above `k`; `Excluded(k)`: the first key at or above
+    /// `k`), or `Supremum` if there is none (always for `Unbounded`). Read
+    /// under the shared latch. Where a range's closing lock goes, and the
+    /// gap a key falls into.
+    pub fn key_after(&self, bound: Bound<&[u8]>) -> Result<LockKey> {
+        let _s = self.shared();
+        self.successor(bound)
+    }
+
+    /// `key_after` without the latch: the caller holds it.
+    pub(crate) fn successor(&self, bound: Bound<&[u8]>) -> Result<LockKey> {
+        let lower = match bound {
+            Bound::Unbounded => return Ok(LockKey::Supremum),
+            Bound::Included(k) => Bound::Excluded(k.to_vec()),
+            Bound::Excluded(k) => Bound::Included(k.to_vec()),
+        };
+        let mut page = seek_leaf(&self.pool, self.meta, &lower)?;
+        // Past the seek leaf only when it has nothing after the bound
+        // (emptied by deletes, or ending below it).
+        for _ in 0..self.pool.page_count() {
+            let g = self.pool.fetch_read(page)?;
+            node::validate(&g)?;
+            if node::kind(&g)? != NodeKind::Leaf {
+                return Err(Error::Corrupt(format!(
+                    "leaf chain reaches non-leaf page {page:?}"
+                )));
+            }
+            let from = match &lower {
+                Bound::Included(k) => node::search(&g, k).unwrap_or_else(|i| i),
+                Bound::Excluded(k) => node::search(&g, k).map_or_else(|i| i, |i| i + 1),
+                Bound::Unbounded => 0,
+            };
+            if from < node::len(&g) {
+                return Ok(LockKey::Key(node::key_at(&g, from).to_vec()));
+            }
+            page = node::aux(&g);
+            if page == PageId::HEADER {
+                return Ok(LockKey::Supremum);
+            }
+        }
+        Err(Error::Corrupt("cycle in the B+tree leaf chain".to_string()))
     }
 
     /// Testing aid, not part of the stable API: walks the whole tree and
@@ -1166,6 +1233,32 @@ impl Iterator for RowIter {
 }
 
 impl std::iter::FusedIterator for RowIter {}
+
+/// Iterator returned by `BTree::latest_range`: `(key, latest record
+/// decoded)` of every record, delete-marked ones included, in ascending
+/// key order. Behaves as `RangeIter` does (see the module docs). An error
+/// is yielded once, after which it ends.
+pub struct LatestIter {
+    inner: RangeIter,
+}
+
+impl Iterator for LatestIter {
+    type Item = Result<(Vec<u8>, LatestVersion)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let r = self
+            .inner
+            .next()?
+            .and_then(|(key, rec)| Ok((key, LatestVersion::decode(&rec)?)));
+        if r.is_err() {
+            self.inner.done = true;
+            self.inner.buf.clear();
+        }
+        Some(r)
+    }
+}
+
+impl std::iter::FusedIterator for LatestIter {}
 
 /// Reads the root id from meta page `meta`.
 fn read_root(pool: &BufferPool, meta: PageId) -> Result<PageId> {
@@ -2033,6 +2126,116 @@ mod tests {
         assert_eq!(it.count(), 49);
         assert_eq!(t.get(b"k001").unwrap(), Some(b"v".to_vec()));
         assert_eq!(latches_held(), 0);
+    }
+
+    #[test]
+    fn latest_returns_trx_and_deleted_flag() {
+        let d = SimDisk::new(15);
+        let pool = sim_pool(&d, 64);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        assert_eq!(t.latest(b"k").unwrap(), None);
+        t.put_version(&txn, b"k", b"row1").unwrap();
+        let id = txn.id().unwrap();
+        let want = |deleted, row: &[u8]| LatestVersion {
+            trx: id,
+            deleted,
+            row: row.to_vec(),
+        };
+        assert_eq!(t.latest(b"k").unwrap(), Some(want(false, b"row1")));
+        txn.commit().unwrap();
+        let txn = pool.begin();
+        assert!(t.delete_mark(&txn, b"k").unwrap());
+        let id2 = txn.id().unwrap();
+        let got = t.latest(b"k").unwrap().unwrap();
+        assert_eq!(
+            (got.trx, got.deleted, &got.row[..]),
+            (id2, true, &b"row1"[..])
+        );
+        assert_eq!(crate::lock::latches_held(), 0);
+        txn.rollback().unwrap();
+        assert_eq!(t.latest(b"k").unwrap(), Some(want(false, b"row1")));
+        // A raw (unversioned) record is reported as corrupt.
+        let mut raw = BTree::create(Arc::clone(&pool), None).unwrap();
+        raw.insert(None, b"k", b"x").unwrap();
+        assert!(matches!(raw.latest(b"k"), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn latest_range_includes_delete_marked() {
+        let d = SimDisk::new(16);
+        let pool = sim_pool(&d, 64);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        let key = |i: u32| format!("k{i:04}").into_bytes();
+        for i in 0..400u32 {
+            t.put_version(&txn, &key(i), &big_value(i)).unwrap();
+        }
+        for i in (0..400u32).step_by(3) {
+            assert!(t.delete_mark(&txn, &key(i)).unwrap());
+        }
+        let id = txn.id().unwrap();
+        let mut it = t
+            .latest_range(Bound::Included(&key(10)), Bound::Excluded(&key(390)))
+            .unwrap();
+        let first = it.next().unwrap().unwrap();
+        assert_eq!(crate::lock::latches_held(), 0, "no latch between next()");
+        let mut got = vec![first];
+        got.extend(it.map(|r| r.unwrap()));
+        assert_eq!(got.len(), 380, "spans many leaves");
+        for (n, (k, v)) in got.iter().enumerate() {
+            let i = n as u32 + 10;
+            assert_eq!(k, &key(i));
+            assert_eq!(v.trx, id);
+            assert_eq!(v.deleted, i.is_multiple_of(3), "key {i}");
+            assert_eq!(v.row, big_value(i));
+        }
+        // Rows hides the delete-marked ones the latest range shows.
+        let rows = t
+            .rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)
+            .unwrap()
+            .count();
+        assert_eq!(rows, 400 - 134);
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn key_after_gives_next_or_supremum() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 64);
+        assert_eq!(
+            t.key_after(Bound::Included(b"a")).unwrap(),
+            LockKey::Supremum
+        );
+        let key = |i: u32| format!("k{i:04}").into_bytes();
+        for i in (0..1000u32).map(|i| i * 2) {
+            t.insert(None, &key(i), &big_value(i)).unwrap();
+        }
+        assert!(matches!(root_kind(&t), NodeKind::Internal), "many leaves");
+        let lk = |i: u32| LockKey::Key(key(i));
+        for i in 0..1000u32 {
+            let k = key(2 * i);
+            let next = if i == 999 {
+                LockKey::Supremum
+            } else {
+                lk(2 * i + 2)
+            };
+            assert_eq!(t.key_after(Bound::Included(&k)).unwrap(), next, "{i}");
+            // Excluded: the key itself is the first at or above it.
+            assert_eq!(t.key_after(Bound::Excluded(&k)).unwrap(), lk(2 * i));
+            // A missing key: the next present one.
+            let odd = key(2 * i + 1);
+            assert_eq!(t.key_after(Bound::Included(&odd)).unwrap(), next);
+            assert_eq!(t.key_after(Bound::Excluded(&odd)).unwrap(), next);
+        }
+        assert_eq!(t.key_after(Bound::Included(b"a")).unwrap(), lk(0));
+        assert_eq!(t.key_after(Bound::Unbounded).unwrap(), LockKey::Supremum);
+        // Past leaves emptied by deletes.
+        for i in 100..700u32 {
+            t.delete(None, &key(2 * i)).unwrap();
+        }
+        assert_eq!(t.key_after(Bound::Included(&key(198))).unwrap(), lk(1400));
+        assert_eq!(crate::lock::latches_held(), 0);
     }
 
     /// A write failure while a split evicts a page makes the insert fail as a
