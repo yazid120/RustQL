@@ -7,6 +7,7 @@ name = "rustql-cli"
 version = "0.1.0"
 dependencies = [
  "rustql-engine",
+ "rustql-server",
 ]
 
 [[package]]
@@ -15,6 +16,14 @@ version = "0.1.0"
 dependencies = [
  "rustql-sql",
  "rustql-storage",
+]
+
+[[package]]
+name = "rustql-server"
+version = "0.1.0"
+dependencies = [
+ "rustql-engine",
+ "rustql-sql",
 ]
 
 [[package]]

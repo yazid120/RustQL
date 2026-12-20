@@ -13,7 +13,8 @@ use crate::value::Value;
 impl Exec<'_> {
     /// Plans a `SELECT` without running it; one text row per line of the plan tree.
     pub(crate) fn explain(&self, sel: &Select) -> Result<QueryResult> {
-        let planned = plan_select(self, sel)?;
+        let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
+        let planned = plan_select(self, &sel)?;
         Ok(QueryResult::Rows {
             columns: vec!["EXPLAIN".to_string()],
             rows: explain_lines(&planned.plan)

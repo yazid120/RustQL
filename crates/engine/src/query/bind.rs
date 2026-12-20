@@ -102,7 +102,7 @@ pub(crate) fn qualify(expr: &Expr, scope: &Scope, clause: &str) -> Result<Expr> 
 fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
     let b = |e: &Expr| Box::new(label_columns(e, scope));
     match expr {
-        Expr::Literal(_) => expr.clone(),
+        Expr::Literal(_) | Expr::SysVar { .. } => expr.clone(),
         Expr::Column { table, name } => {
             // The column's own spelling, so equal references compare equal whatever
             // case they were written in.

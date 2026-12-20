@@ -1,6 +1,6 @@
 //! Canonical text of an expression, as printed by `EXPLAIN`.
 
-use crate::ast::{AggFunc, BinaryOp, Expr, Literal, UnaryOp};
+use crate::ast::{AggFunc, BinaryOp, Expr, Literal, UnaryOp, VarScope};
 use std::fmt::{self, Display, Formatter};
 
 fn op_text(op: &BinaryOp) -> &'static str {
@@ -68,6 +68,10 @@ impl Display for Expr {
                 name,
             } => write!(f, "{t}.{name}"),
             Expr::Column { table: None, name } => f.write_str(name),
+            Expr::SysVar { scope, name } => match scope {
+                VarScope::Session => write!(f, "@@session.{name}"),
+                VarScope::Global => write!(f, "@@global.{name}"),
+            },
             Expr::Unary { op, expr } => match op {
                 UnaryOp::Neg => {
                     // `--` would start a SQL comment: parenthesize a negative operand.

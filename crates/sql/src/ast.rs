@@ -101,6 +101,26 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    /// `@@name`, `@@session.name` or `@@global.name`; `name` is lowercased.
+    SysVar {
+        scope: VarScope,
+        name: String,
+    },
+}
+
+/// The scope of a system variable (`LOCAL` and no scope mean `Session`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarScope {
+    Session,
+    Global,
+}
+
+/// One `name = value` assignment of a `SET` statement; `name` is lowercased.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetAssignment {
+    pub scope: VarScope,
+    pub name: String,
+    pub value: Expr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -267,6 +287,10 @@ pub enum Statement {
     Update(Update),
     Delete(Delete),
     ShowTables,
+    /// `SHOW DATABASES` or `SHOW SCHEMAS`.
+    ShowDatabases,
+    /// `USE db`.
+    Use(String),
     Describe(String),
     CreateIndex(CreateIndex),
     DropIndex {
@@ -286,5 +310,13 @@ pub enum Statement {
     SetIsolation {
         scope: IsolationScope,
         level: IsolationLevel,
+    },
+    /// `SET [SESSION|GLOBAL|LOCAL] name = expr [, ...]` or `SET @@[scope.]name = expr`
+    /// (except a lone `SET autocommit`, which is `SetAutocommit`).
+    SetVariables(Vec<SetAssignment>),
+    /// `SET NAMES cs [COLLATE c]`, `SET CHARACTER SET cs`, `SET CHARSET cs`.
+    SetNames {
+        charset: String,
+        collation: Option<String>,
     },
 }

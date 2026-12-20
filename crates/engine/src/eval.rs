@@ -113,7 +113,7 @@ fn no_such_function(name: &str) -> Error {
 /// `scope`, and with 1305 on a function call.
 pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
     match expr {
-        Expr::Literal(_) => Ok(()),
+        Expr::Literal(_) | Expr::SysVar { .. } => Ok(()),
         Expr::Column { table, name } => match scope.lookup(table.as_deref(), name) {
             Lookup::Found(_) => Ok(()),
             Lookup::Missing => Err(unknown_column(table.as_deref(), name, clause)),
@@ -575,6 +575,11 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
             Literal::Str(s) => Value::Text(s.clone()),
             Literal::Bool(b) => bool_val(*b),
         }),
+        // Placeholder until system variables are evaluated.
+        Expr::SysVar { .. } => Err(Error::sql(
+            1235,
+            "This version of RustQL doesn't yet support 'system variables'",
+        )),
         Expr::Column { table, name } => match scope.lookup(table.as_deref(), name) {
             Lookup::Found(i) => row
                 .get(i)

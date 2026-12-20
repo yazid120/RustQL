@@ -2,6 +2,7 @@
 name = "rustql-cli"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 
 [[bin]]
 name = "rustql"
@@ -9,3 +10,4 @@ path = "src/main.rs"
 
 [dependencies]
 rustql-engine = { path = "../engine" }
+rustql-server = { path = "../server" }

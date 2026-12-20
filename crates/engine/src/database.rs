@@ -1038,6 +1038,30 @@ mod tests {
         assert!(failures > 0, "no COMMIT failed");
     }
 
+    /// `Session::is_database_broken` turns true with the failed COMMIT
+    /// itself (not one statement later), in every session.
+    #[test]
+    fn session_reports_database_broken() {
+        let mut broke = false;
+        for n in 0..6 {
+            let disk = rustql_storage::SimDisk::new(n);
+            let db = open_sim(&disk, 1024);
+            let other = db.session();
+            let mut s = db.session();
+            s.execute("CREATE TABLE t (id INT PRIMARY KEY); BEGIN; INSERT INTO t VALUES (1)")
+                .unwrap();
+            assert!(!s.is_database_broken());
+            disk.set_fail_after(Some(n));
+            let committed = s.execute("COMMIT").is_ok();
+            assert_eq!(s.is_database_broken(), !committed, "n={n}");
+            assert_eq!(other.is_database_broken(), !committed, "n={n}");
+            broke |= !committed;
+            drop((s, other));
+            drop(db);
+        }
+        assert!(broke, "no COMMIT failed");
+    }
+
     /// A statement inside BEGIN fails on I/O after writing; its rollback
     /// fails too, so the database refuses every later statement. After a
     /// crash, only the committed state remains.

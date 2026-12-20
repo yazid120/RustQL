@@ -4,6 +4,7 @@
 use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Literal, Select, SelectItem};
 
 use crate::catalog::TableDef;
+use crate::coltype::{ColumnType, expr_type};
 use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
@@ -221,7 +222,7 @@ fn columns_of(e: &Expr) -> Vec<(&Option<String>, &str)> {
 
 fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>) {
     match e {
-        Expr::Literal(_) => {}
+        Expr::Literal(_) | Expr::SysVar { .. } => {}
         Expr::Column { table, name } => out.push((table, name)),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
             collect_columns(expr, out)
@@ -601,12 +602,14 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan
     Ok(filtered(plan, top))
 }
 
-/// A planned `SELECT`: the plan, the column headers, and how many leading columns of
-/// each output row are the select list (the rest are hidden helper columns).
+/// A planned `SELECT`: the plan, the column headers, how many leading columns of each
+/// output row are the select list (the rest are hidden helper columns), and the types of
+/// those visible columns as far as the plan knows them (see `coltype::expr_type`).
 pub(crate) struct Planned {
     pub plan: Plan,
     pub headers: Vec<String>,
     pub visible: usize,
+    pub types: Vec<ColumnType>,
 }
 
 const ORDER_CLAUSE: &str = "order clause";
@@ -991,6 +994,10 @@ pub(crate) fn plan_select(db: &Shared, sel: &Select) -> Result<Planned> {
         }
         keys.push((output_ref(i), item.desc));
     }
+    let types = outputs
+        .iter()
+        .map(|o| expr_type(&o.expr, &from.tables))
+        .collect();
     let headers = outputs.into_iter().map(|o| o.header).collect();
 
     let aggregate =
@@ -1052,6 +1059,7 @@ pub(crate) fn plan_select(db: &Shared, sel: &Select) -> Result<Planned> {
         plan,
         headers,
         visible,
+        types,
     })
 }
 
