@@ -209,7 +209,26 @@ fn main() -> ExitCode {
 }
 
 /// `--serve`: runs until killed; returns only if the server cannot start.
+/// The warning for a server open to the network with a passwordless
+/// `root`: bound to anything but loopback (`localhost`, `127.x.x.x`, `::1`)
+/// without a password (or with an empty one).
+fn exposure_warning(bind: &str, password: Option<&str>) -> Option<String> {
+    let loopback = bind.eq_ignore_ascii_case("localhost")
+        || bind
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback || password.is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    Some(format!(
+        "warning: listening on {bind} with no password: anyone who can reach the port logs in as root"
+    ))
+}
+
 fn run_server(db_file: &str, args: ServeArgs) -> ExitCode {
+    if let Some(w) = exposure_warning(&args.bind, args.password.as_deref()) {
+        eprintln!("{w}");
+    }
     let cfg = rustql_server::Config {
         password: args.password,
         wait_timeout: Duration::from_secs(args.wait_timeout),
@@ -254,6 +273,18 @@ mod tests {
     use super::*;
     use rustql_engine::{QueryResult, Value};
     use std::path::PathBuf;
+
+    #[test]
+    fn exposure_warning_only_off_loopback_without_password() {
+        for bind in ["127.0.0.1", "127.0.0.2", "::1", "localhost", "LOCALHOST"] {
+            assert_eq!(exposure_warning(bind, None), None, "{bind}");
+        }
+        assert_eq!(exposure_warning("0.0.0.0", Some("pw")), None);
+        for (bind, pw) in [("0.0.0.0", None), ("192.168.1.5", Some("")), ("::", None)] {
+            let w = exposure_warning(bind, pw).expect(bind);
+            assert!(w.starts_with("warning: ") && w.contains(bind), "{w}");
+        }
+    }
 
     /// A fresh temp database path; the file and its log are removed on drop.
     struct TempDb(PathBuf);

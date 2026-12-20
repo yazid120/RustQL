@@ -11,7 +11,7 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 - [x] Milestone 3: Query power (secondary indexes, joins, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXPLAIN`).
 - [x] Milestone 4: Durability (WAL, checkpoints, crash recovery, transactions).
 - [ ] Milestone 5: Concurrency (MVCC, read views, row locks, deadlock detection). 5a done: sessions, MVCC reads; 5b: row locks, deadlock detection.
-- [ ] Milestone 6: MySQL wire protocol.
+- [x] Milestone 6: MySQL wire protocol.
 - [ ] Milestone 7: Advanced (cost-based optimizer, vectorized execution, benchmarks).
 
 ## Storage architecture
@@ -235,14 +235,16 @@ Then from Windows, with Laragon's client:
 
 ```
 C:\laragon\bin\mysql\mysql-8.0.30-winx64\bin\mysql.exe -h 127.0.0.1 -P 3307 -u root
+mysql> USE demo;
 mysql> CREATE TABLE users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(20));
 mysql> INSERT INTO users (name) VALUES ('ann'), ('bob');
 mysql> SELECT * FROM users;
-mysql> USE demo;
 mysql> SHOW TABLES;
 ```
 
 `-e "SELECT 1; SELECT 2"` and piped scripts (`mysql.exe -h 127.0.0.1 -P 3307 -u root demo < script.sql`) work too. If a client insists on TLS, pass `--ssl-mode=DISABLED`: the server does not offer TLS.
+
+Security: the default bind address only accepts connections from this machine. `--bind 0.0.0.0` without `--password` lets anyone who can reach the port log in as `root` with no password (the server prints a warning when started like that). `--password PW` is visible to other users of the machine in the process list (the command line), so use it only where that is acceptable; there is no TLS either, so the login exchange and all data travel unencrypted.
 
 From PHP (PDO must use its default emulated prepares):
 
