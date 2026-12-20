@@ -9,3 +9,4 @@ path = "src/main.rs"
 
 [dependencies]
 rustql-engine = { path = "../engine" }
+rustql-server = { path = "../server" }

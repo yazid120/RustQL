@@ -212,3 +212,78 @@ A database file written by an earlier version of RustQL (file format 1, before t
 Crash safety is tested by fault injection: `crates/storage/tests/crash.rs` (B+tree transactions) and `crates/engine/src/crash_tests.rs` (SQL statements and transactions) run seeded workloads on a simulated disk whose writes start failing at a random point, cut the power (keeping only synced data plus a random part of the rest), reopen, and compare the result with a model of the committed transactions. `RUSTQL_CRASH_SEEDS=<n>` changes the number of seeds and `RUSTQL_CRASH_SEED=<n>` reruns one.
 
 Note for Windows: on a machine with Smart App Control enabled the `rustql` binary is blocked like the test executables; run it under Linux or WSL.
+
+## Connecting with a MySQL client
+
+`rustql --serve` speaks the MySQL client/server protocol (4.1+), so the `mysql` command-line client and PHP's mysqli and PDO can connect to a RustQL database:
+
+```
+rustql --serve [DB_FILE] [--port N] [--bind ADDR] [--password PW] [--wait-timeout SECS]
+```
+
+It listens on `127.0.0.1:3307` by default (3307, so it does not clash with a MySQL server on 3306). The only user is `root`, with an empty password unless `--password` sets one. `--wait-timeout` (default 28800, at least 1) is how many seconds a connection may stay idle between commands; it is also what `@@wait_timeout` reports. The database is opened once and serves many connections at the same time, each with its own session (autocommit, transaction, isolation level). The database name is the file stem: `demo` for `demo.db`.
+
+On Windows with Smart App Control, start the server in WSL; Windows programs reach it on `127.0.0.1` (WSL2 forwards localhost):
+
+```sh
+# in WSL, from the repository
+cargo run --release -p rustql-cli -- --serve demo.db
+# listening on 127.0.0.1:3307
+```
+
+Then from Windows, with Laragon's client:
+
+```
+C:\laragon\bin\mysql\mysql-8.0.30-winx64\bin\mysql.exe -h 127.0.0.1 -P 3307 -u root
+mysql> CREATE TABLE users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(20));
+mysql> INSERT INTO users (name) VALUES ('ann'), ('bob');
+mysql> SELECT * FROM users;
+mysql> USE demo;
+mysql> SHOW TABLES;
+```
+
+`-e "SELECT 1; SELECT 2"` and piped scripts (`mysql.exe -h 127.0.0.1 -P 3307 -u root demo < script.sql`) work too. If a client insists on TLS, pass `--ssl-mode=DISABLED`: the server does not offer TLS.
+
+From PHP (PDO must use its default emulated prepares):
+
+```php
+<?php
+// mysqli
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+$m = new mysqli('127.0.0.1', 'root', '', 'demo', 3307);
+$m->query("INSERT INTO users (name) VALUES ('cid')");
+echo $m->insert_id, "\n";
+foreach ($m->query("SELECT id, name FROM users") as $row) {
+    echo $row['id'], ' ', $row['name'], "\n";
+}
+
+// PDO
+$pdo = new PDO('mysql:host=127.0.0.1;port=3307;dbname=demo;charset=utf8mb4', 'root', '', [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+]);
+$pdo->beginTransaction();
+$st = $pdo->prepare('INSERT INTO users (name) VALUES (?)');
+$st->execute(['dee']);
+echo $pdo->lastInsertId(), "\n";
+$pdo->commit();
+try {
+    $pdo->exec('SELECT * FROM nope');
+} catch (PDOException $e) {
+    echo $e->errorInfo[1], ' ', $e->getMessage(), "\n"; // 1146 SQLSTATE[42S02]: ...
+}
+```
+
+Supported:
+
+- Login with `mysql_native_password` (clients that start with `caching_sha2_password` are switched to it), `COM_QUERY`, `COM_PING`, `COM_INIT_DB` (`USE`), `COM_RESET_CONNECTION`, `COM_SET_OPTION` (mysqli's `multi_query`), `COM_QUIT`.
+- Text result sets with column types, affected rows, last insert id, transaction status flags, and errors with MySQL's codes and SQLSTATEs (`ERROR 1146 (42S02): ...`).
+- Multi-statement queries (`SELECT 1; SELECT 2`): one result per statement; an error stops the batch there.
+- What clients send on their own: system variables (`@@version_comment`, `@@autocommit`, `@@character_set_*`, `@@wait_timeout`...), `SET NAMES`, `SET autocommit`, `SET [SESSION] var = value`, `USE`, `SHOW DATABASES`, `DATABASE()`, `VERSION()`, `CONNECTION_ID()`, `LAST_INSERT_ID()`, and the mysql client's `status`.
+
+Not supported:
+
+- Server-side prepared statements (`COM_STMT_*`) and binary result rows: PDO with `ATTR_EMULATE_PREPARES => false` gets an error.
+- TLS, compression, `caching_sha2_password` as the server's own method, other users, privileges.
+- `KILL`: Ctrl-C in the mysql client cannot cancel a running query.
+- More than one database per server, `CREATE DATABASE`; GUI tools' `information_schema`, `SHOW VARIABLES` and `SHOW STATUS` queries.
+- Graceful shutdown: stopping the server with Ctrl-C is a crash. Committed transactions are safe in the log, and the next start recovers from it and rolls back what was not committed.
