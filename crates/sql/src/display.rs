@@ -1,6 +1,8 @@
 //! Canonical text of an expression, as printed by `EXPLAIN`.
 
-use crate::ast::{AggFunc, BinaryOp, Expr, Literal, UnaryOp, VarScope};
+use crate::ast::{
+    AggFunc, BinaryOp, Expr, Literal, LockClause, LockStrength, LockWaitPolicy, UnaryOp, VarScope,
+};
 use std::fmt::{self, Display, Formatter};
 
 fn op_text(op: &BinaryOp) -> &'static str {
@@ -45,6 +47,20 @@ fn write_list(f: &mut Formatter<'_>, list: &[Expr]) -> fmt::Result {
         write!(f, "{e}")?;
     }
     Ok(())
+}
+
+impl Display for LockClause {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.mode {
+            LockStrength::Share => "FOR SHARE",
+            LockStrength::Update => "FOR UPDATE",
+        })?;
+        match self.wait {
+            LockWaitPolicy::Wait => Ok(()),
+            LockWaitPolicy::NoWait => f.write_str(" NOWAIT"),
+            LockWaitPolicy::SkipLocked => f.write_str(" SKIP LOCKED"),
+        }
+    }
 }
 
 impl Display for Literal {

@@ -167,7 +167,7 @@ impl Database {
         };
         // After recovery: nothing is open, so every log goes.
         shared.purge_all()?;
-        let default = SessionState::new(shared.next_session_id());
+        let default = SessionState::new(shared.next_session_id(), shared.lock_wait_timeout());
         Ok(Database { shared, default })
     }
 
@@ -180,7 +180,8 @@ impl Database {
 
     /// How long a statement waits for a lock (the schema lock or the write
     /// lock) before it fails with ERROR 1205; 50 s by default. Applies to
-    /// every session, from their next lock request.
+    /// the sessions opened after the call; a session's own
+    /// `SET innodb_lock_wait_timeout` overrides it for that session.
     pub fn set_lock_wait_timeout(&self, timeout: Duration) {
         *self
             .shared

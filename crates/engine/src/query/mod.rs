@@ -12,7 +12,7 @@ use rustql_sql::Select;
 
 use crate::coltype::fill_from_rows;
 use crate::database::QueryResult;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::query::exec::build;
 use crate::query::plan::{Planned, plan_select};
 use crate::session::Exec;
@@ -24,6 +24,12 @@ impl Exec<'_> {
     /// System variables and session functions are replaced by their values
     /// first (`rewrite_session_exprs`).
     pub(crate) fn select(&mut self, sel: &Select) -> Result<QueryResult> {
+        if sel.lock.is_some() {
+            return Err(Error::sql(
+                1235,
+                "This version of RustQL doesn't yet support 'locking reads'",
+            ));
+        }
         let sel = rewrite_session_exprs(sel, &self.session_ctx())?;
         let Planned {
             plan,

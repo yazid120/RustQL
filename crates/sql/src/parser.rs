@@ -6,12 +6,12 @@ use crate::lexer::{Tok, Token, tokenize, tokenize_statement};
 
 /// Words that cannot be used as unquoted identifiers or implicit aliases.
 /// `OFFSET` and `FULL` are not reserved, as in MySQL.
-const RESERVED: [&str; 50] = [
+const RESERVED: [&str; 52] = [
     "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
     "DROP", "TABLE", "AND", "OR", "NOT", "NULL", "IS", "LIKE", "IN", "BETWEEN", "AS", "PRIMARY",
     "KEY", "DEFAULT", "TRUE", "FALSE", "DIV", "MOD", "SHOW", "DESC", "DESCRIBE", "JOIN", "INNER",
     "LEFT", "RIGHT", "OUTER", "CROSS", "NATURAL", "ON", "USING", "GROUP", "BY", "HAVING", "ORDER",
-    "ASC", "LIMIT", "DISTINCT", "EXPLAIN", "INDEX", "UNIQUE",
+    "ASC", "LIMIT", "DISTINCT", "EXPLAIN", "INDEX", "UNIQUE", "FOR", "LOCK",
 ];
 
 /// Maximum nesting of parentheses / prefix operators, to bound recursion.
@@ -523,6 +523,7 @@ impl Parser<'_> {
                 }
             }
         }
+        let lock = self.lock_clause()?;
         Ok(Select {
             distinct,
             items,
@@ -533,7 +534,45 @@ impl Parser<'_> {
             order_by,
             limit,
             offset,
+            lock,
         })
+    }
+
+    /// `FOR {UPDATE | SHARE} [NOWAIT | SKIP LOCKED]` or `LOCK IN SHARE
+    /// MODE`, after the last clause of a `SELECT`. `FOR ... OF tbl` is valid
+    /// MySQL that is not supported yet (1235).
+    fn lock_clause(&mut self) -> Result<Option<LockClause>, ParseError> {
+        if self.accept_kw("LOCK") {
+            self.expect_kw("IN")?;
+            self.expect_kw("SHARE")?;
+            self.expect_kw("MODE")?;
+            return Ok(Some(LockClause {
+                mode: LockStrength::Share,
+                wait: LockWaitPolicy::Wait,
+            }));
+        }
+        if !self.accept_kw("FOR") {
+            return Ok(None);
+        }
+        let mode = if self.accept_kw("UPDATE") {
+            LockStrength::Update
+        } else {
+            self.expect_kw("SHARE")?;
+            LockStrength::Share
+        };
+        if self.is_kw("OF") {
+            let (line, col) = self.here();
+            return Err(ParseError::unsupported("FOR UPDATE/SHARE OF", line, col));
+        }
+        let wait = if self.accept_kw("NOWAIT") {
+            LockWaitPolicy::NoWait
+        } else if self.accept_kw("SKIP") {
+            self.expect_kw("LOCKED")?;
+            LockWaitPolicy::SkipLocked
+        } else {
+            LockWaitPolicy::Wait
+        };
+        Ok(Some(LockClause { mode, wait }))
     }
 
     /// A non-negative integer literal (`LIMIT` / `OFFSET` values).
@@ -1344,6 +1383,66 @@ mod tests {
         );
         assert_eq!(sel.limit, Some(5));
         assert_eq!(sel.offset, Some(2));
+    }
+
+    #[test]
+    fn locking_clauses() {
+        use LockStrength::{Share, Update};
+        use LockWaitPolicy::{NoWait, SkipLocked, Wait};
+        for (sql, mode, wait) in [
+            ("SELECT a FROM t WHERE a = 1 FOR UPDATE", Update, Wait),
+            ("SELECT a FROM t FOR UPDATE", Update, Wait),
+            ("SELECT a FROM t for share nowait", Share, NoWait),
+            ("SELECT a FROM t FOR SHARE NOWAIT", Share, NoWait),
+            ("SELECT a FROM t FOR UPDATE NOWAIT", Update, NoWait),
+            ("SELECT a FROM t LOCK IN SHARE MODE", Share, Wait),
+            (
+                "SELECT a FROM t ORDER BY a LIMIT 1 FOR UPDATE SKIP LOCKED",
+                Update,
+                SkipLocked,
+            ),
+            ("SELECT 1 FOR SHARE SKIP LOCKED", Share, SkipLocked),
+        ] {
+            let sel = select_of(sql);
+            assert_eq!(sel.lock, Some(LockClause { mode, wait }), "{sql}");
+        }
+        assert_eq!(select_of("SELECT a FROM t LIMIT 1").lock, None);
+        // The display form parses back to the same clause.
+        for sql in [
+            "SELECT 1 FOR UPDATE",
+            "SELECT 1 FOR SHARE NOWAIT",
+            "SELECT 1 FOR UPDATE SKIP LOCKED",
+        ] {
+            let lock = select_of(sql).lock.unwrap();
+            assert_eq!(lock.to_string(), sql.strip_prefix("SELECT 1 ").unwrap());
+            assert_eq!(select_of(&format!("SELECT 1 {lock}")).lock, Some(lock));
+        }
+        assert_eq!(
+            select_of("SELECT 1 LOCK IN SHARE MODE")
+                .lock
+                .unwrap()
+                .to_string(),
+            "FOR SHARE"
+        );
+        let sel = select_of("SELECT a FROM t x FOR UPDATE");
+        assert_eq!(sel.from[0].base.alias.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn locking_clause_errors() {
+        for sql in [
+            "SELECT a FROM t LOCK IN SHARE MODE NOWAIT",
+            "SELECT a FROM t FOR",
+            "SELECT a FROM t FOR DELETE",
+            "SELECT a FROM t FOR UPDATE SKIP",
+            "SELECT a FROM t FOR UPDATE NOWAIT SKIP LOCKED",
+            "SELECT a FROM t LOCK IN SHARE",
+        ] {
+            let e = parse(sql).unwrap_err();
+            assert!(e.code.is_none() && e.unsupported.is_none(), "{sql}: {e:?}");
+        }
+        let e = parse("SELECT a FROM t FOR UPDATE OF t").unwrap_err();
+        assert_eq!(e.unsupported, Some("FOR UPDATE/SHARE OF"));
     }
 
     #[test]

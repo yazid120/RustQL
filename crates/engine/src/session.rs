@@ -12,6 +12,7 @@ use crate::database::{QueryResult, Shared, broken_error};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
 use crate::sysvars::{DEFAULT_WAIT_TIMEOUT, set_names};
+use std::time::Duration;
 
 /// Stack size of the worker thread that runs statements (see `Exec::execute`).
 const STATEMENT_STACK: usize = 64 * 1024 * 1024;
@@ -67,10 +68,13 @@ pub(crate) struct SessionState {
     pub(crate) stmt_types: Vec<ColumnType>,
     /// `@@wait_timeout`, in seconds.
     pub(crate) wait_timeout: u64,
+    /// `@@innodb_lock_wait_timeout`: how long this session waits for a lock.
+    pub(crate) lock_wait_timeout: Duration,
 }
 
 impl SessionState {
-    pub(crate) fn new(id: u64) -> SessionState {
+    /// A new session; `lock_wait_timeout` starts at the shared value.
+    pub(crate) fn new(id: u64, lock_wait_timeout: Duration) -> SessionState {
         SessionState {
             id,
             autocommit: true,
@@ -88,6 +92,7 @@ impl SessionState {
             stmt_insert_id: 0,
             stmt_types: Vec::new(),
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
+            lock_wait_timeout,
         }
     }
 }
@@ -105,7 +110,7 @@ impl<'db> Session<'db> {
     pub(crate) fn new(shared: &'db Shared) -> Session<'db> {
         Session {
             shared,
-            state: SessionState::new(shared.next_session_id()),
+            state: SessionState::new(shared.next_session_id(), shared.lock_wait_timeout()),
         }
     }
 
@@ -286,6 +291,11 @@ impl Deref for Exec<'_> {
 }
 
 impl<'a> Exec<'a> {
+    /// The session's lock-wait timeout (`@@innodb_lock_wait_timeout`).
+    pub(crate) fn lock_wait_timeout(&self) -> Duration {
+        self.st.lock_wait_timeout
+    }
+
     pub(crate) fn new(shared: &'a Shared, st: &'a mut SessionState) -> Exec<'a> {
         Exec { shared, st }
     }
