@@ -497,6 +497,61 @@ mod tests {
     }
 
     #[test]
+    fn set_lock_wait_timeout_after_open_applies_to_default_session() {
+        use std::time::{Duration, Instant};
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        // A session opened before the call keeps its own value.
+        let mut before = db.session();
+        db.set_lock_wait_timeout(Duration::from_millis(300));
+        let r = before
+            .execute("SELECT @@innodb_lock_wait_timeout")
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            r,
+            QueryResult::Rows {
+                columns: vec!["@@innodb_lock_wait_timeout".into()],
+                rows: vec![vec![Value::Int(50)]],
+            }
+        );
+        drop(before);
+        // Another session's open transaction (its shared schema lock) makes
+        // the default session's DDL wait.
+        let owner = db.shared.next_session_id();
+        db.shared
+            .schema
+            .lock_shared(owner, Duration::from_secs(1))
+            .unwrap();
+        let start = Instant::now();
+        let e = db.execute("CREATE INDEX ix ON t (v)").unwrap_err();
+        let waited = start.elapsed();
+        db.shared.schema.unlock_shared(owner);
+        assert_eq!(
+            e.to_string(),
+            "ERROR 1205: Lock wait timeout exceeded; try restarting transaction"
+        );
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(10),
+            "{waited:?}"
+        );
+        db.execute("CREATE INDEX ix ON t (v)").unwrap();
+        // A SET in the default session wins over later shared changes.
+        db.execute("SET innodb_lock_wait_timeout = 7").unwrap();
+        db.set_lock_wait_timeout(Duration::from_millis(300));
+        assert_eq!(
+            one(&mut db, "SELECT @@innodb_lock_wait_timeout"),
+            QueryResult::Rows {
+                columns: vec!["@@innodb_lock_wait_timeout".into()],
+                rows: vec![vec![Value::Int(7)]],
+            }
+        );
+    }
+
+    #[test]
     fn sqlstates() {
         let state = |code| Error::sql(code, "x").sqlstate();
         assert_eq!(state(1146), "42S02");

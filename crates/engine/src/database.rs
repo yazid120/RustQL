@@ -47,6 +47,10 @@ pub struct Database {
     pub(crate) shared: Shared,
     /// The session `execute` runs in.
     default: SessionState,
+    /// The shared lock-wait timeout the default session last followed; the
+    /// session follows later changes only while it still holds this value
+    /// (it has not run its own `SET innodb_lock_wait_timeout`).
+    default_synced: Duration,
 }
 
 /// The state every session shares.
@@ -167,8 +171,13 @@ impl Database {
         };
         // After recovery: nothing is open, so every log goes.
         shared.purge_all()?;
-        let default = SessionState::new(shared.next_session_id(), shared.lock_wait_timeout());
-        Ok(Database { shared, default })
+        let default_synced = shared.lock_wait_timeout();
+        let default = SessionState::new(shared.next_session_id(), default_synced);
+        Ok(Database {
+            shared,
+            default,
+            default_synced,
+        })
     }
 
     /// A new session: its own autocommit setting and transaction, sharing
@@ -179,9 +188,11 @@ impl Database {
     }
 
     /// How long a statement waits for a lock (the schema lock or the write
-    /// lock) before it fails with ERROR 1205; 50 s by default. Applies to
-    /// the sessions opened after the call; a session's own
-    /// `SET innodb_lock_wait_timeout` overrides it for that session.
+    /// lock) before it fails with ERROR 1205; 50 s by default. It is the
+    /// starting value of every session opened after the call, and applies
+    /// to the default session (`execute`) unless that session has run its
+    /// own `SET innodb_lock_wait_timeout`. Sessions already opened with
+    /// `session()` keep their own value.
     pub fn set_lock_wait_timeout(&self, timeout: Duration) {
         *self
             .shared
@@ -196,6 +207,11 @@ impl Database {
     /// statement changes nothing (see `Exec::execute` and
     /// `Exec::run_in_txn`).
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+        let shared = self.shared.lock_wait_timeout();
+        if self.default.lock_wait_timeout == self.default_synced {
+            self.default.lock_wait_timeout = shared;
+        }
+        self.default_synced = shared;
         Exec::new(&self.shared, &mut self.default).execute(sql)
     }
 
