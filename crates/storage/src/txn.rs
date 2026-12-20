@@ -416,6 +416,11 @@ impl Txn {
         }
     }
 
+    /// The lock-owner id (see `crate::lock`).
+    pub(crate) fn owner(&self) -> u64 {
+        self.owner
+    }
+
     /// A snapshot of `view` for this transaction: besides what `view`
     /// sees, it sees this transaction's own writes, even if the first of
     /// them comes after the view was made.

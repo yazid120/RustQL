@@ -91,7 +91,7 @@
 //! shares it. Every read (`get`, `get_row`, each `RangeIter`/`RowIter`
 //! batch, `check_invariants`) holds it shared for that one operation;
 //! every write (`insert`, `delete`, `put_version`, `delete_mark`,
-//! `destroy`) holds it exclusively for the whole operation, splits and
+//! `try_insert_version`, `try_insert_entry`, `destroy`) holds it exclusively for the whole operation, splits and
 //! merges included, and so does each rollback step on the tree
 //! (`crate::txn::undo_to`, around `put_in`/`delete_in`, which take no
 //! latch themselves). The latch comes before the checkpoint gate in the
@@ -100,6 +100,34 @@
 //! another public one on the same tree. Every latch guard is a
 //! `crate::lock::Latched`, counted per thread, so a row-lock wait with a
 //! latch held is caught in debug builds.
+//!
+//! # Checked inserts
+//!
+//! `try_insert_version` (a clustered tree) and `try_insert_entry` (a
+//! secondary index) make an insert's duplicate check, its insert-intention
+//! check (`LockSys::insert_blocked`, which never waits) and the write in
+//! one hold of the tree's exclusive latch, so two inserters can't both
+//! find a key free. When a check fails nothing is written and the caller,
+//! with no latch held, takes the lock it names and tries again from the
+//! start (`TryInsert`).
+//!
+//! # Two trees
+//!
+//! An operation that latches two trees takes a table's clustered tree's
+//! latch before its secondary index's, and the lock-system mutex only
+//! under them. The paths that touch two trees:
+//!
+//! - `try_insert_entry` with a `UniqueCheck`: the clustered tree shared,
+//!   then the index exclusive, held together;
+//! - `Txn::lock` reading an `Implicit::Clustered` holder: the clustered
+//!   tree shared, then the index shared, held together;
+//! - purge's `LeftEntry`: the table tree shared to read the row's
+//!   versions, released, then the index exclusive to delete the entry:
+//!   never both at once;
+//! - rollback (`crate::txn::undo_to`): one tree's exclusive latch per
+//!   undo record, never two.
+//!
+//! Every other operation latches one tree.
 
 pub(crate) mod node;
 
@@ -109,7 +137,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
-use crate::lock::{Latched, LockKey};
+use crate::lock::{Latched, LockKey, LockKind, LockMode};
 use crate::mtr::Mtr;
 use crate::mvcc::{self, LatestVersion, ReadMode};
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
@@ -142,6 +170,47 @@ enum Step {
     Leaf,
     /// An internal node: the child position (0 = `aux`) and its id.
     Child(usize, PageId),
+}
+
+/// What a checked insert (`BTree::try_insert_version`,
+/// `BTree::try_insert_entry`) did. Only `Inserted` wrote anything. The
+/// other two name the lock to take before trying again: the call returns
+/// with no latch held, the caller takes that lock (it may wait), then
+/// calls `try_insert_*` again from the start. Always: after any lock
+/// wait, whatever it returned, the caller loops back to `try_insert_*`
+/// and never treats a granted lock as permission to write. In particular
+/// an insert-intention request may return `Granted` because its record
+/// was removed while it waited (`Txn::lock`), which leaves it holding
+/// nothing where the key now goes; only the retry finds that gap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TryInsert {
+    /// The record was written.
+    Inserted,
+    /// A record is in the way: the key itself (live, or delete-marked and
+    /// not X-locked by the inserter), or for a unique index the entry of
+    /// a possibly live duplicate. The caller locks it (S next-key, with
+    /// its implicit holder) and checks it again.
+    Exists(Vec<u8>),
+    /// Another owner's gap or next-key lock on this record blocks the
+    /// insert into the gap before it: the caller requests an X
+    /// insert-intention lock on it.
+    GapLocked(LockKey),
+}
+
+/// The duplicate check of a unique secondary index, for
+/// `BTree::try_insert_entry`.
+#[derive(Clone, Copy)]
+pub struct UniqueCheck<'a> {
+    /// The length of the key prefix holding the index values: entries
+    /// sharing it are duplicates if their row is live.
+    pub prefix_len: usize,
+    /// The index's clustered tree, which entries' values are keys of.
+    pub clustered: &'a BTree,
+    /// `live(clustered_key, latest)`: whether that row's latest version
+    /// (`None`: no record) still has these index values and is not
+    /// deleted. Called under the clustered tree's shared latch and the
+    /// index's exclusive latch: it must take no latch.
+    pub live: &'a dyn Fn(&[u8], Option<&LatestVersion>) -> bool,
 }
 
 /// A B+tree mapping byte-string keys to byte-string values.
@@ -449,6 +518,187 @@ impl BTree {
             mvcc::decode_version(old)?;
         }
         self.write_version(txn, key, old, row, false)
+    }
+
+    /// Versioned tree: inserts `row` as `key`'s record by `txn`, with the
+    /// duplicate and insert-intention checks made in the same hold of the
+    /// exclusive latch as the write (see `TryInsert` for the caller's
+    /// loop):
+    ///
+    /// - a record at `key`, live or delete-marked: `Exists(key)`, unless it
+    ///   is delete-marked and `txn` holds an X lock on it (explicit,
+    ///   record-only or next-key, or implicit: it wrote the delete mark);
+    ///   then the new version is written over it as `put_version` does
+    ///   (nothing inherits: the key already existed);
+    /// - no record: with N the next key (`successor`), `GapLocked(N)` if
+    ///   another owner's lock on N blocks an insert into its gap
+    ///   (`LockSys::insert_blocked`); otherwise the record is written as
+    ///   `put_version` does, the gap locks `txn` holds on N are copied to
+    ///   it (`LockSys::on_insert`), and the new record is locked only
+    ///   implicitly.
+    ///
+    /// Another transaction's implicit lock on the record is not converted
+    /// here: `Exists` sends the caller to `Txn::lock`, which does it. Fails
+    /// with `EntryTooLarge` as `put_version` does.
+    pub fn try_insert_version(&mut self, txn: &Txn, key: &[u8], row: &[u8]) -> Result<TryInsert> {
+        if key.len() > MAX_KEY {
+            return Err(Error::EntryTooLarge {
+                size: key.len(),
+                max: MAX_KEY,
+            });
+        }
+        let _x = self.exclusive();
+        if let Some(old) = self.lookup(key)? {
+            let v = mvcc::decode_version(&old)?;
+            let x_locked = txn.id() == Some(v.trx)
+                || self.pool.locks.holds(
+                    txn.owner(),
+                    self.meta,
+                    &LockKey::Key(key.to_vec()),
+                    LockMode::Exclusive,
+                    LockKind::RecordOnly,
+                );
+            if !(v.deleted && x_locked) {
+                return Ok(TryInsert::Exists(key.to_vec()));
+            }
+            self.write_version(txn, key, Some(old), row, false)?;
+            return Ok(TryInsert::Inserted);
+        }
+        let next = self.successor(Bound::Included(key))?;
+        if self
+            .pool
+            .locks
+            .insert_blocked(txn.owner(), self.meta, &next)
+        {
+            return Ok(TryInsert::GapLocked(next));
+        }
+        self.write_version(txn, key, None, row, false)?;
+        self.pool.locks.on_insert(self.meta, key, &next);
+        Ok(TryInsert::Inserted)
+    }
+
+    /// Secondary (unversioned) tree: inserts the entry `key` -> `value`
+    /// (its row's clustered key) by `txn`, with the `Put` undo record as
+    /// `insert`, the checks and the write in one hold of the exclusive
+    /// latch (see `TryInsert` for the caller's loop). With `unique`, the
+    /// clustered tree's shared latch is taken first (clustered before
+    /// secondary), then:
+    ///
+    /// - every entry sharing `key`'s first `prefix_len` bytes, other than
+    ///   `key` itself (its own row's, from an earlier version), is a
+    ///   duplicate if `live` holds for its row's latest version, or if
+    ///   that version's writer is an active transaction other than `txn`
+    ///   (it may yet roll back to a live one: the caller locks the entry
+    ///   and checks again). The first duplicate gives `Exists(entry)`.
+    ///
+    /// Then, unless `key` is already there (it is rewritten in place,
+    /// inheriting nothing), the insert-intention check as in
+    /// `try_insert_version` (`GapLocked(N)`), and after the insert the gap
+    /// locks `txn` holds on N are copied to it.
+    pub fn try_insert_entry(
+        &mut self,
+        txn: &Txn,
+        key: &[u8],
+        value: &[u8],
+        unique: Option<UniqueCheck<'_>>,
+    ) -> Result<TryInsert> {
+        if key.len() > MAX_KEY {
+            return Err(Error::EntryTooLarge {
+                size: key.len(),
+                max: MAX_KEY,
+            });
+        }
+        let _c = unique.map(|u| u.clustered.shared());
+        let _x = self.exclusive();
+        if let Some(u) = unique
+            && let Some(dup) = self.duplicate(txn, key, &u)?
+        {
+            return Ok(TryInsert::Exists(dup));
+        }
+        let old = self.lookup(key)?;
+        let next = match old {
+            Some(_) => None,
+            None => {
+                let next = self.successor(Bound::Included(key))?;
+                if self
+                    .pool
+                    .locks
+                    .insert_blocked(txn.owner(), self.meta, &next)
+                {
+                    return Ok(TryInsert::GapLocked(next));
+                }
+                Some(next)
+            }
+        };
+        let mtr = self.pool.mtr();
+        self.put_in(&mtr, key, value)?;
+        let step = txn.log_undo(
+            &mtr,
+            self.meta,
+            UndoOp::Put {
+                key: key.to_vec(),
+                old,
+            },
+        )?;
+        mtr.commit()?;
+        txn.logged(step);
+        if let Some(next) = next {
+            self.pool.locks.on_insert(self.meta, key, &next);
+        }
+        Ok(TryInsert::Inserted)
+    }
+
+    /// `try_insert_entry`'s duplicate search (see there): the first entry
+    /// sharing `key`'s prefix whose row may be live. The caller holds the
+    /// clustered tree's shared latch and this tree's exclusive one.
+    fn duplicate(&self, txn: &Txn, key: &[u8], u: &UniqueCheck<'_>) -> Result<Option<Vec<u8>>> {
+        let prefix = &key[..u.prefix_len.min(key.len())];
+        for (entry, clustered_key) in self.prefixed(prefix)? {
+            if entry == key {
+                continue;
+            }
+            let latest = u
+                .clustered
+                .lookup(&clustered_key)?
+                .map(|rec| LatestVersion::decode(&rec))
+                .transpose()?;
+            let pending = latest.as_ref().is_some_and(|l| {
+                txn.id() != Some(l.trx) && self.pool.active_owner(l.trx).is_some()
+            });
+            if pending || (u.live)(&clustered_key, latest.as_ref()) {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The entries whose keys start with `prefix`, ascending, copied with
+    /// one page guard at a time. The caller holds the latch.
+    fn prefixed(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let mut page = seek_leaf(&self.pool, self.meta, &Bound::Included(prefix.to_vec()))?;
+        for _ in 0..self.pool.page_count() {
+            let g = self.pool.fetch_read(page)?;
+            node::validate(&g)?;
+            if node::kind(&g)? != NodeKind::Leaf {
+                return Err(Error::Corrupt(format!(
+                    "leaf chain reaches non-leaf page {page:?}"
+                )));
+            }
+            let from = node::search(&g, prefix).unwrap_or_else(|i| i);
+            for i in from..node::len(&g) {
+                let key = node::key_at(&g, i);
+                if !key.starts_with(prefix) {
+                    return Ok(out);
+                }
+                out.push((key.to_vec(), node::value_at(&g, i).to_vec()));
+            }
+            page = node::aux(&g);
+            if page == PageId::HEADER {
+                return Ok(out);
+            }
+        }
+        Err(Error::Corrupt("cycle in the B+tree leaf chain".to_string()))
     }
 
     /// Versioned tree: delete-marks the latest version of `key`, by `txn`:
@@ -2277,5 +2527,466 @@ mod tests {
             "the failed insert split"
         );
         t.check_invariants().unwrap();
+    }
+
+    mod checked_insert {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use super::*;
+        use crate::lock::{Implicit, LockKind, LockMode, LockWait, Locked, latches_held};
+
+        use LockKind::{GapOnly, InsertIntention, NextKey, RecordOnly};
+        use LockMode::{Exclusive, Shared};
+
+        const LONG: LockWait = LockWait::Wait(Duration::from_secs(2));
+
+        fn lk(s: &str) -> LockKey {
+            LockKey::Key(s.as_bytes().to_vec())
+        }
+
+        /// A pool and a versioned tree holding `keys`, committed.
+        fn setup(seed: u64, keys: &[&str]) -> (SimDisk, Arc<BufferPool>, BTree) {
+            let d = SimDisk::new(seed);
+            let pool = sim_pool(&d, 64);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let txn = pool.begin();
+            for k in keys {
+                t.put_version(&txn, k.as_bytes(), b"old").unwrap();
+            }
+            txn.commit().unwrap();
+            (d, pool, t)
+        }
+
+        fn wait_until(f: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !f() {
+                assert!(Instant::now() < deadline, "condition not reached");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn try_insert_version_inserts_into_empty_gap() {
+            let (_d, pool, mut t) = setup(40, &["a", "z"]);
+            let txn = pool.begin();
+            let r = t.try_insert_version(&txn, b"m", b"row").unwrap();
+            assert_eq!(r, TryInsert::Inserted);
+            assert_eq!(latches_held(), 0);
+            let got = t.latest(b"m").unwrap().unwrap();
+            assert_eq!((got.trx, got.deleted), (txn.id().unwrap(), false));
+            assert_eq!(got.row, b"row");
+            // No lock entry: the new record is locked implicitly.
+            assert_eq!(pool.lock_count(), 0);
+            // Undone like any write.
+            txn.rollback().unwrap();
+            assert_eq!(t.latest(b"m").unwrap(), None);
+            // Into an empty tree, and past the last key.
+            let (_d, pool, mut t) = setup(41, &[]);
+            let txn = pool.begin();
+            assert_eq!(
+                t.try_insert_version(&txn, b"k", b"r").unwrap(),
+                TryInsert::Inserted
+            );
+            assert_eq!(
+                t.try_insert_version(&txn, b"l", b"r").unwrap(),
+                TryInsert::Inserted
+            );
+            txn.commit().unwrap();
+            assert_eq!(
+                t.get_row(b"l", &ReadMode::Latest).unwrap(),
+                Some(b"r".to_vec())
+            );
+        }
+
+        #[test]
+        fn try_insert_version_exists_live() {
+            let (_d, pool, mut t) = setup(42, &["k"]);
+            let txn = pool.begin();
+            let r = t.try_insert_version(&txn, b"k", b"new").unwrap();
+            assert_eq!(r, TryInsert::Exists(b"k".to_vec()));
+            assert_eq!(t.latest(b"k").unwrap().unwrap().row, b"old");
+            // Even with an X lock on it: the record is live.
+            let locked = txn.lock(&t, lk("k"), Exclusive, NextKey, LONG, Implicit::Record);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            let r = t.try_insert_version(&txn, b"k", b"new").unwrap();
+            assert_eq!(r, TryInsert::Exists(b"k".to_vec()));
+            // Its own uncommitted record too.
+            assert_eq!(
+                t.try_insert_version(&txn, b"j", b"r").unwrap(),
+                TryInsert::Inserted
+            );
+            let r = t.try_insert_version(&txn, b"j", b"r2").unwrap();
+            assert_eq!(r, TryInsert::Exists(b"j".to_vec()));
+            assert_eq!(latches_held(), 0);
+            txn.commit().unwrap();
+            assert_eq!(t.latest(b"k").unwrap().unwrap().row, b"old");
+        }
+
+        #[test]
+        fn try_insert_version_exists_delete_marked_without_lock() {
+            let (_d, pool, mut t) = setup(43, &["k"]);
+            let del = pool.begin();
+            assert!(t.delete_mark(&del, b"k").unwrap());
+            del.commit().unwrap();
+            // Another owner's X lock on it does not count.
+            let other = pool.begin();
+            let locked = other.lock(&t, lk("k"), Exclusive, RecordOnly, LONG, Implicit::Record);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            let txn = pool.begin();
+            let r = t.try_insert_version(&txn, b"k", b"new").unwrap();
+            assert_eq!(r, TryInsert::Exists(b"k".to_vec()));
+            other.commit().unwrap();
+            // An S lock is not enough to write over it.
+            let locked = txn.lock(&t, lk("k"), Shared, NextKey, LONG, Implicit::Record);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            let r = t.try_insert_version(&txn, b"k", b"new").unwrap();
+            assert_eq!(r, TryInsert::Exists(b"k".to_vec()));
+            assert_eq!(latches_held(), 0);
+            let got = t.latest(b"k").unwrap().unwrap();
+            assert!(got.deleted);
+            assert_eq!(got.row, b"old");
+            txn.commit().unwrap();
+        }
+
+        #[test]
+        fn try_insert_version_over_delete_marked_with_x_lock() {
+            for kind in [RecordOnly, NextKey] {
+                let (_d, pool, mut t) = setup(44, &["k"]);
+                let del = pool.begin();
+                assert!(t.delete_mark(&del, b"k").unwrap());
+                del.commit().unwrap();
+                let txn = pool.begin();
+                let locked = txn.lock(&t, lk("k"), Exclusive, kind, LONG, Implicit::Record);
+                assert_eq!(locked.unwrap(), Locked::Granted);
+                let before = pool.lock_count();
+                let r = t.try_insert_version(&txn, b"k", b"new").unwrap();
+                assert_eq!(r, TryInsert::Inserted, "{kind:?}");
+                let got = t.latest(b"k").unwrap().unwrap();
+                assert_eq!((got.trx, got.deleted), (txn.id().unwrap(), false));
+                assert_eq!(got.row, b"new");
+                // The key already existed: no gap inheritance.
+                assert_eq!(pool.lock_count(), before);
+                // Undone back to the delete-marked version.
+                txn.rollback().unwrap();
+                let got = t.latest(b"k").unwrap().unwrap();
+                assert!(got.deleted);
+                assert_eq!(got.row, b"old");
+            }
+            // A record this transaction delete-marked itself is locked by
+            // it (implicitly): it may write over it.
+            let (_d, pool, mut t) = setup(45, &["k"]);
+            let txn = pool.begin();
+            assert!(t.delete_mark(&txn, b"k").unwrap());
+            let r = t.try_insert_version(&txn, b"k", b"again").unwrap();
+            assert_eq!(r, TryInsert::Inserted);
+            assert_eq!(pool.lock_count(), 0);
+            txn.commit().unwrap();
+            assert_eq!(
+                t.get_row(b"k", &ReadMode::Latest).unwrap(),
+                Some(b"again".to_vec())
+            );
+        }
+
+        #[test]
+        fn gap_locked_by_other_owner() {
+            let (_d, pool, mut t) = setup(46, &["a", "n"]);
+            let a = pool.begin();
+            let locked = a.lock(&t, lk("n"), Shared, GapOnly, LONG, Implicit::None);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            let b = pool.begin();
+            let r = t.try_insert_version(&b, b"k", b"row").unwrap();
+            assert_eq!(r, TryInsert::GapLocked(lk("n")));
+            assert_eq!(t.latest(b"k").unwrap(), None, "nothing written");
+            assert_eq!(latches_held(), 0);
+            // A gap the lock does not cover.
+            assert_eq!(
+                t.try_insert_version(&b, b"0", b"r").unwrap(),
+                TryInsert::Inserted
+            );
+            // A next-key lock's gap blocks too; on the supremum as well.
+            let locked = a.lock(&t, LockKey::Supremum, Shared, NextKey, LONG, Implicit::None);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            let r = t.try_insert_version(&b, b"z", b"row").unwrap();
+            assert_eq!(r, TryInsert::GapLocked(LockKey::Supremum));
+            // A record-only lock blocks no insert.
+            let locked = a.lock(&t, lk("a"), Exclusive, RecordOnly, LONG, Implicit::Record);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            assert_eq!(
+                t.try_insert_version(&b, b"00", b"r").unwrap(),
+                TryInsert::Inserted
+            );
+            a.commit().unwrap();
+            assert_eq!(
+                t.try_insert_version(&b, b"k", b"r").unwrap(),
+                TryInsert::Inserted
+            );
+            assert_eq!(
+                t.try_insert_version(&b, b"z", b"r").unwrap(),
+                TryInsert::Inserted
+            );
+            b.commit().unwrap();
+        }
+
+        /// The engine's loop: `GapLocked(n)`, an insert-intention request on
+        /// n that waits for the gap lock, then the retry inserts.
+        #[test]
+        fn own_insert_intention_lets_insert_through() {
+            let (_d, pool, mut t) = setup(47, &["a", "n"]);
+            let a = pool.begin();
+            let locked = a.lock(&t, lk("n"), Shared, GapOnly, LONG, Implicit::None);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            let b = pool.begin();
+            let r = t.try_insert_version(&b, b"k", b"row").unwrap();
+            let TryInsert::GapLocked(n) = r else {
+                panic!("{r:?}")
+            };
+            thread::scope(|s| {
+                let w = s.spawn(|| b.lock(&t, n, Exclusive, InsertIntention, LONG, Implicit::None));
+                wait_until(|| pool.lock_count() == 2); // A's gap + B's waiting II
+                a.commit().unwrap();
+                assert_eq!(w.join().unwrap().unwrap(), Locked::Granted);
+            });
+            assert_eq!(
+                t.try_insert_version(&b, b"k", b"row").unwrap(),
+                TryInsert::Inserted
+            );
+            b.commit().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+            assert_eq!(
+                t.get_row(b"k", &ReadMode::Latest).unwrap(),
+                Some(b"row".to_vec())
+            );
+        }
+
+        #[test]
+        fn on_insert_copies_own_gap_locks() {
+            let (_d, pool, mut t) = setup(48, &["a", "n"]);
+            let a = pool.begin();
+            let locked = a.lock(&t, lk("n"), Shared, NextKey, LONG, Implicit::Record);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            // Its own gap lock does not block its insert.
+            assert_eq!(
+                t.try_insert_version(&a, b"k", b"row").unwrap(),
+                TryInsert::Inserted
+            );
+            // The new record got a gap-only copy: the gap before k is A's
+            // as well, the gap (k, n) still is.
+            assert_eq!(pool.lock_count(), 2);
+            let b = pool.begin();
+            assert_eq!(
+                t.try_insert_version(&b, b"c", b"r").unwrap(),
+                TryInsert::GapLocked(lk("k"))
+            );
+            assert_eq!(
+                t.try_insert_version(&b, b"m", b"r").unwrap(),
+                TryInsert::GapLocked(lk("n"))
+            );
+            // Only the gap: k itself is not locked explicitly.
+            let locked = b.lock(
+                &t,
+                lk("k"),
+                Shared,
+                RecordOnly,
+                LockWait::NoWait,
+                Implicit::None,
+            );
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            a.commit().unwrap();
+            assert_eq!(
+                t.try_insert_version(&b, b"c", b"r").unwrap(),
+                TryInsert::Inserted
+            );
+            b.commit().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+        }
+
+        /// An index on the row bytes' first two bytes: entries `v|pk`
+        /// (prefix `v|`), valued by the clustered key.
+        struct Unique {
+            pool: Arc<BufferPool>,
+            table: BTree,
+            index: BTree,
+        }
+
+        impl Unique {
+            fn new(seed: u64) -> (SimDisk, Unique) {
+                let d = SimDisk::new(seed);
+                let pool = sim_pool(&d, 64);
+                let table = BTree::create(Arc::clone(&pool), None).unwrap();
+                let index = BTree::create(Arc::clone(&pool), None).unwrap();
+                (d, Unique { pool, table, index })
+            }
+
+            fn entry(v: &str, pk: &str) -> Vec<u8> {
+                format!("{v}|{pk}").into_bytes()
+            }
+
+            /// Writes row `pk` with value `v` and its entry, by `txn`.
+            fn put(&mut self, txn: &Txn, pk: &str, v: &str) {
+                self.table
+                    .put_version(txn, pk.as_bytes(), v.as_bytes())
+                    .unwrap();
+                self.index
+                    .insert(Some(txn), &Self::entry(v, pk), pk.as_bytes())
+                    .unwrap();
+            }
+
+            /// `try_insert_entry` of row `pk`'s entry for `v`, unique on `v`.
+            fn try_unique(&mut self, txn: &Txn, pk: &str, v: &str) -> TryInsert {
+                let live = |_: &[u8], latest: Option<&LatestVersion>| {
+                    latest.is_some_and(|l| !l.deleted && l.row == v.as_bytes())
+                };
+                let check = UniqueCheck {
+                    prefix_len: v.len() + 1,
+                    clustered: &self.table,
+                    live: &live,
+                };
+                let r = self
+                    .index
+                    .try_insert_entry(txn, &Self::entry(v, pk), pk.as_bytes(), Some(check))
+                    .unwrap();
+                assert_eq!(latches_held(), 0);
+                r
+            }
+        }
+
+        #[test]
+        fn try_insert_entry_unique_finds_live_duplicate() {
+            let (_d, mut u) = Unique::new(50);
+            let t0 = u.pool.begin();
+            u.put(&t0, "p1", "v1");
+            u.put(&t0, "p3", "v2");
+            t0.commit().unwrap();
+            let txn = u.pool.begin();
+            u.table.put_version(&txn, b"p2", b"v1").unwrap();
+            assert_eq!(
+                u.try_unique(&txn, "p2", "v1"),
+                TryInsert::Exists(Unique::entry("v1", "p1"))
+            );
+            assert_eq!(u.index.get(&Unique::entry("v1", "p2")).unwrap(), None);
+            // Another value has no duplicate.
+            assert_eq!(u.try_unique(&txn, "p2", "v3"), TryInsert::Inserted);
+            assert_eq!(
+                u.index.get(&Unique::entry("v3", "p2")).unwrap(),
+                Some(b"p2".to_vec())
+            );
+            // A duplicate this transaction wrote itself is still one.
+            u.put(&txn, "p4", "v4");
+            u.table.put_version(&txn, b"p5", b"v4").unwrap();
+            assert_eq!(
+                u.try_unique(&txn, "p5", "v4"),
+                TryInsert::Exists(Unique::entry("v4", "p4"))
+            );
+            // Undone like `insert`.
+            txn.rollback().unwrap();
+            assert_eq!(u.index.get(&Unique::entry("v3", "p2")).unwrap(), None);
+        }
+
+        #[test]
+        fn try_insert_entry_unique_ignores_stale_entry() {
+            let (_d, mut u) = Unique::new(51);
+            let t0 = u.pool.begin();
+            u.put(&t0, "p1", "v1");
+            u.put(&t0, "p2", "v1x");
+            t0.commit().unwrap();
+            // p1 now has v2: its entry v1|p1 is stale. p2 is deleted.
+            let t1 = u.pool.begin();
+            u.put(&t1, "p1", "v2");
+            assert!(u.table.delete_mark(&t1, b"p2").unwrap());
+            t1.commit().unwrap();
+            let txn = u.pool.begin();
+            u.table.put_version(&txn, b"p3", b"v1").unwrap();
+            // With no duplicate, the gap check follows: v1|p3 goes before
+            // v2|p1.
+            let a = u.pool.begin();
+            let next = LockKey::Key(Unique::entry("v2", "p1"));
+            let locked = a.lock(
+                &u.index,
+                next.clone(),
+                Shared,
+                GapOnly,
+                LONG,
+                Implicit::None,
+            );
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            assert_eq!(u.try_unique(&txn, "p3", "v1"), TryInsert::GapLocked(next));
+            a.commit().unwrap();
+            assert_eq!(u.try_unique(&txn, "p3", "v1"), TryInsert::Inserted);
+            u.table.put_version(&txn, b"p4", b"v1x").unwrap();
+            assert_eq!(u.try_unique(&txn, "p4", "v1x"), TryInsert::Inserted);
+            // The row's own entry, still there from an earlier version, is
+            // no duplicate: p1 back to v2 rewrites v2|p1.
+            u.table.put_version(&txn, b"p1", b"v2").unwrap();
+            assert_eq!(u.try_unique(&txn, "p1", "v2"), TryInsert::Inserted);
+            txn.commit().unwrap();
+            assert_eq!(
+                u.index.get(&Unique::entry("v1", "p3")).unwrap(),
+                Some(b"p3".to_vec())
+            );
+            assert_eq!(
+                u.index.get(&Unique::entry("v2", "p1")).unwrap(),
+                Some(b"p1".to_vec())
+            );
+        }
+
+        #[test]
+        fn try_insert_entry_unique_conservative_on_active_writer() {
+            let (_d, mut u) = Unique::new(52);
+            let t0 = u.pool.begin();
+            u.put(&t0, "p1", "v1");
+            t0.commit().unwrap();
+            // An active transaction moved p1 off v1: not live, but its
+            // writer may still roll back.
+            let t1 = u.pool.begin();
+            u.put(&t1, "p1", "v2");
+            let txn = u.pool.begin();
+            u.table.put_version(&txn, b"p2", b"v1").unwrap();
+            assert_eq!(
+                u.try_unique(&txn, "p2", "v1"),
+                TryInsert::Exists(Unique::entry("v1", "p1"))
+            );
+            t1.commit().unwrap();
+            assert_eq!(u.try_unique(&txn, "p2", "v1"), TryInsert::Inserted);
+            txn.commit().unwrap();
+            // Its own pending change is not a reason to wait.
+            let t2 = u.pool.begin();
+            u.put(&t2, "p2", "v3");
+            u.table.put_version(&t2, b"p9", b"v1").unwrap();
+            assert_eq!(u.try_unique(&t2, "p9", "v1"), TryInsert::Inserted);
+            t2.commit().unwrap();
+        }
+
+        #[test]
+        fn try_insert_entry_non_unique_only_checks_gap() {
+            let (_d, mut u) = Unique::new(53);
+            let t0 = u.pool.begin();
+            u.put(&t0, "p1", "v1");
+            u.put(&t0, "p9", "v1");
+            t0.commit().unwrap();
+            let txn = u.pool.begin();
+            u.table.put_version(&txn, b"p2", b"v1").unwrap();
+            let e2 = Unique::entry("v1", "p2");
+            let r = u.index.try_insert_entry(&txn, &e2, b"p2", None).unwrap();
+            assert_eq!(r, TryInsert::Inserted, "a live v1 row is no duplicate");
+            // Another owner's gap lock on the next entry blocks.
+            let a = u.pool.begin();
+            let e9 = LockKey::Key(Unique::entry("v1", "p9"));
+            let locked = a.lock(&u.index, e9.clone(), Shared, GapOnly, LONG, Implicit::None);
+            assert_eq!(locked.unwrap(), Locked::Granted);
+            let e5 = Unique::entry("v1", "p5");
+            let r = u.index.try_insert_entry(&txn, &e5, b"p5", None).unwrap();
+            assert_eq!(r, TryInsert::GapLocked(e9.clone()));
+            assert_eq!(u.index.get(&e5).unwrap(), None);
+            assert_eq!(latches_held(), 0);
+            a.commit().unwrap();
+            let r = u.index.try_insert_entry(&txn, &e5, b"p5", None).unwrap();
+            assert_eq!(r, TryInsert::Inserted);
+            // An inserted entry inherits nothing here (no gap locks left).
+            assert_eq!(u.pool.lock_count(), 0);
+            txn.rollback().unwrap();
+            assert_eq!(u.index.get(&e5).unwrap(), None);
+            assert_eq!(u.index.get(&e2).unwrap(), None);
+        }
     }
 }

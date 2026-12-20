@@ -378,6 +378,16 @@ impl Table {
         })
     }
 
+    /// Whether a request of `owner` for `mode`/`kind` on `rec` conflicts
+    /// with another owner's entry there, granted or waiting (FIFO).
+    fn must_wait(&self, rec: &Rec, owner: u64, mode: LockMode, kind: LockKind) -> bool {
+        let supremum = rec.1 == LockKey::Supremum;
+        self.queues.get(rec).is_some_and(|q| {
+            q.iter()
+                .any(|r| r.owner != owner && conflicts(mode, kind, r, supremum))
+        })
+    }
+
     /// Gives `owner` a granted `mode`/`kind` entry on `rec` unless one it
     /// holds covers it. Never waits: whatever it conflicts with stays
     /// granted (implicit-lock conversion, inheritance).
@@ -675,11 +685,7 @@ impl LockSys {
         if t.covered(&rec, owner, mode, kind) {
             return Ok(Some(Locked::Granted));
         }
-        let queue = t.queues.get(&rec).map_or(&[][..], Vec::as_slice);
-        let must_wait = queue
-            .iter()
-            .any(|r| r.owner != owner && conflicts(mode, kind, r, supremum));
-        if !must_wait {
+        if !t.must_wait(&rec, owner, mode, kind) {
             // A granted insert-intention lock blocks nothing: not kept.
             if kind != LockKind::InsertIntention {
                 t.push(&rec, owner, mode, kind, true);
@@ -765,6 +771,41 @@ impl LockSys {
         }
     }
 
+    /// Whether `owner`'s insert into the gap before `n` of `tree` is
+    /// blocked, asked under the tree's exclusive latch without waiting
+    /// (`BTree::try_insert_*`): another owner has an entry on `n`, granted
+    /// or waiting, that an insert-intention request conflicts with (as
+    /// `request` decides it), and `owner` holds no granted
+    /// insert-intention lock on `n`. As a granted insert-intention entry
+    /// is removed when its waiter returns, the exemption only covers a
+    /// grant not yet returned; it never outlives the wait, so an old one
+    /// can't let an insert through a gap whose next record has changed.
+    pub(crate) fn insert_blocked(&self, owner: u64, tree: PageId, n: &LockKey) -> bool {
+        let rec = (tree, n.clone());
+        let t = self.table();
+        let (x, ii) = (LockMode::Exclusive, LockKind::InsertIntention);
+        let own_ii = t.queues.get(&rec).is_some_and(|q| {
+            q.iter()
+                .any(|r| r.owner == owner && r.granted && r.kind == ii)
+        });
+        !own_ii && t.must_wait(&rec, owner, x, ii)
+    }
+
+    /// Whether `owner` holds a granted lock on `key` of `tree` covering a
+    /// `mode`/`kind` request (for `BTree::try_insert_version`: an X lock on
+    /// a delete-marked record).
+    pub(crate) fn holds(
+        &self,
+        owner: u64,
+        tree: PageId,
+        key: &LockKey,
+        mode: LockMode,
+        kind: LockKind,
+    ) -> bool {
+        self.table()
+            .covered(&(tree, key.clone()), owner, mode, kind)
+    }
+
     /// Inheritance on physical removal (see the module docs): every entry
     /// on `removed` of `tree` except insert-intention ones, granted or
     /// waiting, becomes a granted gap-only lock of the same mode and owner
@@ -800,8 +841,8 @@ impl LockSys {
     /// gap before `n` of `tree`, gets a granted gap-only copy of every
     /// granted lock with a gap part on `n` (only the inserter's can be
     /// there: another owner's would have blocked its insert intention).
-    /// Task 5's checked insert calls it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Called by `BTree::try_insert_*` under the tree's exclusive latch,
+    /// once the insert has committed.
     pub(crate) fn on_insert(&self, tree: PageId, k: &[u8], n: &LockKey) {
         let from = (tree, n.clone());
         let to = (tree, LockKey::Key(k.to_vec()));
@@ -1611,6 +1652,32 @@ mod tests {
             sys.on_insert(TREE, b"m", &k("zz"));
             assert_eq!(sys.lock_count(), 1);
         }
+    }
+
+    #[test]
+    fn insert_blocked_follows_the_matrix() {
+        let sys = LockSys::default();
+        let (a, b) = (sys.new_owner(), sys.new_owner());
+        assert!(!sys.insert_blocked(b, TREE, &k("n")));
+        assert!(try_lock(&sys, a, "n", Exclusive, RecordOnly));
+        assert!(!sys.insert_blocked(b, TREE, &k("n")), "record only");
+        assert!(try_lock(&sys, a, "n", Shared, GapOnly));
+        assert!(sys.insert_blocked(b, TREE, &k("n")));
+        assert!(!sys.insert_blocked(a, TREE, &k("n")), "its own gap");
+        assert!(try_lock(&sys, a, "s", Shared, NextKey));
+        assert!(!sys.insert_blocked(b, TREE, &LockKey::Supremum));
+        assert!(sys.insert_blocked(b, TREE, &k("s")));
+        // A granted insert-intention entry of B's (one whose waiter has not
+        // yet returned) lets B through; only on that key.
+        sys.table()
+            .push(&(TREE, k("n")), b, Exclusive, InsertIntention, true);
+        assert!(!sys.insert_blocked(b, TREE, &k("n")));
+        assert!(sys.insert_blocked(b, TREE, &k("s")));
+        // Holding: a covering granted lock.
+        assert!(sys.holds(a, TREE, &k("n"), Exclusive, RecordOnly));
+        assert!(!sys.holds(a, TREE, &k("s"), Exclusive, RecordOnly));
+        assert!(sys.holds(a, TREE, &k("s"), Shared, RecordOnly));
+        assert!(!sys.holds(b, TREE, &k("n"), Exclusive, RecordOnly));
     }
 
     #[test]
