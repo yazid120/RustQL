@@ -189,7 +189,13 @@ pub enum TryInsert {
     /// A record is in the way: the key itself (live, or delete-marked and
     /// not X-locked by the inserter), or for a unique index the entry of
     /// a possibly live duplicate. The caller locks it (S next-key, with
-    /// its implicit holder) and checks it again.
+    /// its implicit holder) and checks it again: still live is a
+    /// duplicate-key error. If a clustered record is delete-marked once
+    /// the S lock is granted, the caller must also take an X lock on it
+    /// (record-only suffices) before retrying: `try_insert_version` only
+    /// writes over a delete-marked record its inserter X-locks (InnoDB's
+    /// insert-by-modify), so retrying under S alone returns `Exists`
+    /// forever.
     Exists(Vec<u8>),
     /// Another owner's gap or next-key lock on this record blocks the
     /// insert into the gap before it: the caller requests an X
@@ -538,7 +544,10 @@ impl BTree {
     ///   implicitly.
     ///
     /// Another transaction's implicit lock on the record is not converted
-    /// here: `Exists` sends the caller to `Txn::lock`, which does it. Fails
+    /// here: `Exists` sends the caller to `Txn::lock`, which does it. An S
+    /// lock lets the caller check the record; to write over a
+    /// delete-marked one it must take X (record-only suffices) before
+    /// retrying, or the retry returns `Exists` again. Fails
     /// with `EntryTooLarge` as `put_version` does.
     pub fn try_insert_version(&mut self, txn: &Txn, key: &[u8], row: &[u8]) -> Result<TryInsert> {
         if key.len() > MAX_KEY {
