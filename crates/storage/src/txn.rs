@@ -114,7 +114,10 @@
 //! locks (`lock`) are held until it ends. Commit releases them once its id
 //! has left `active`; rollback, `abandon` and `Drop` once the last undo
 //! step is done (or has failed: a handle that is gone must not keep its
-//! locks). `rollback_to` keeps them, as InnoDB does.
+//! locks). `rollback_to` keeps them, as InnoDB does. Its undo record
+//! count (`undo`, the savepoint position) is shared with the lock system
+//! as part of its deadlock weight. A `lock` that returns `Deadlock` leaves
+//! the transaction open with its locks: the caller must roll it back.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -169,6 +172,9 @@ pub struct Txn {
     id: Arc<AtomicU64>,
     /// The lock-owner id, from `begin` on (see `crate::lock`).
     owner: u64,
+    /// The undo record count (the savepoint position), shared with the
+    /// lock system as this owner's deadlock weight.
+    undo: Arc<AtomicU64>,
     state: Mutex<State>,
 }
 
@@ -261,10 +267,14 @@ impl BufferPool {
     /// and undo log at its first write. It gets its lock-owner id now, so a
     /// transaction that never writes can still take row locks.
     pub fn begin(self: &Arc<Self>) -> Txn {
+        let owner = self.locks.new_owner();
+        let undo = Arc::new(AtomicU64::new(0));
+        self.locks.set_weight_source(owner, Arc::clone(&undo));
         Txn {
             pool: Arc::clone(self),
             id: Arc::new(AtomicU64::new(0)),
-            owner: self.locks.new_owner(),
+            owner,
+            undo,
             state: Mutex::new(State::default()),
         }
     }
@@ -388,9 +398,11 @@ impl Txn {
     /// Requests a row lock on `key` of `tree` (see `crate::lock`):
     /// granted at once if this transaction already holds a lock covering
     /// it or nobody else's lock conflicts; otherwise `wait` decides
-    /// (`LockWaitTimeout`, `LockNotAvailable` or `Locked::Skipped`). The
-    /// lock is held until the transaction ends. Call it with no tree latch
-    /// held: it may wait.
+    /// (`LockWaitTimeout`, `LockNotAvailable` or `Locked::Skipped`). A
+    /// wait that would close a deadlock fails with `Deadlock` if this
+    /// transaction is the victim: roll it back. The lock is held until the
+    /// transaction ends. Call it with no tree latch or mtr held: it may
+    /// wait.
     pub fn lock(
         &self,
         tree: &BTree,
@@ -539,6 +551,7 @@ impl Txn {
         let mut st = self.st();
         st.slot = Some(step.slot);
         st.log = Some(step.log);
+        self.undo.store(step.log.count, Ordering::Relaxed);
         self.id.store(step.id, Ordering::Release);
     }
 
@@ -635,6 +648,7 @@ impl Txn {
             let id = self.id.load(Ordering::Acquire);
             let r = undo_to(&self.pool, id, slot, &mut log, sp.0, &mut created);
             self.st().log = Some(log);
+            self.undo.store(log.count, Ordering::Relaxed);
             r?;
         }
         self.st().drops.retain(|&(tag, _)| tag <= sp.0);
@@ -1278,5 +1292,64 @@ mod tests {
         assert_eq!(pool.lock_count(), 0);
         let other = pool.begin();
         assert_eq!(x_lock(&other, &t, b"a").unwrap(), crate::Locked::Granted);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "tree latch")]
+    fn waiting_inside_an_mtr_panics_in_debug() {
+        use crate::{LockKey, LockKind, LockMode, LockWait};
+        let (_disk, pool) = setup(26);
+        let t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        let _mtr = pool.mtr();
+        assert_eq!(crate::lock::latches_held(), 1, "the gate counts");
+        let wait = LockWait::Wait(std::time::Duration::from_millis(100));
+        let _ = txn.lock(
+            &t,
+            LockKey::Key(b"a".to_vec()),
+            LockMode::Exclusive,
+            LockKind::RecordOnly,
+            wait,
+        );
+    }
+
+    #[test]
+    fn deadlock_weight_counts_undo_records() {
+        use std::time::{Duration, Instant};
+
+        use crate::{LockKey, LockKind, LockMode, LockWait};
+        let (_disk, pool) = setup(25);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let heavy = pool.begin();
+        for key in [b"w1", b"w2", b"w3"] {
+            t.insert(Some(&heavy), key, b"1").unwrap();
+        }
+        let light = pool.begin();
+        x_lock(&heavy, &t, b"k1").unwrap();
+        x_lock(&light, &t, b"k2").unwrap();
+        x_lock(&light, &t, b"k3").unwrap();
+        // Heavy: 3 undo records + 1 lock. Light: 2 locks, so on locks
+        // alone heavy would be the victim.
+        let wait = |txn: &Txn, key: &[u8]| {
+            let key = LockKey::Key(key.to_vec());
+            let wait = LockWait::Wait(Duration::from_secs(2));
+            txn.lock(&t, key, LockMode::Exclusive, LockKind::RecordOnly, wait)
+        };
+        std::thread::scope(|s| {
+            let heavy_wait = s.spawn(|| wait(&heavy, b"k2"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pool.lock_count() < 4 {
+                assert!(Instant::now() < deadline, "heavy never queued");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let r = wait(&light, b"k1");
+            assert!(matches!(r, Err(crate::Error::Deadlock)), "{r:?}");
+            light.rollback().unwrap();
+            let r = heavy_wait.join().unwrap();
+            assert_eq!(r.unwrap(), crate::Locked::Granted);
+        });
+        heavy.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
     }
 }

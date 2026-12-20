@@ -31,8 +31,10 @@
 //! steps exclusively). The latch registry's mutex and the transaction
 //! system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
 //! (`crate::lock`) come before everything: they happen with no tree latch
-//! held. The lock system's mutex may take the transaction system's inside
-//! it, never the reverse.
+//! and no mtr (checkpoint gate) held. The lock system's mutex may be taken
+//! under a tree latch; while it is held nothing is acquired except the
+//! transaction system's mutex (never the reverse), and it is held across
+//! no wait other than its own condition-variable wait.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
 //!   released, and only then is the frame lock acquired. The pool never

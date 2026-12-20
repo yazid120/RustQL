@@ -36,7 +36,9 @@
 //! commits or drops, so a checkpoint (which takes the gate exclusively)
 //! waits for every mtr in progress. The gate is not reentrant against a
 //! waiting checkpoint: a thread never opens an mtr while it holds one, nor
-//! checkpoints while it holds one.
+//! checkpoints while it holds one. The gate guard counts in the thread's
+//! latch count (`crate::lock`), so a row-lock request that may wait, made
+//! inside an mtr, trips the debug check.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -46,6 +48,7 @@ use std::sync::{PoisonError, RwLockReadGuard, RwLockWriteGuard};
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_FREE_HEAD, HDR_PAGE_COUNT, HDR_ROOT, read_u64};
 use crate::error::{Error, Result};
+use crate::lock::Latched;
 use crate::page::{PAGE_USABLE, PageBuf, PageId, set_page_lsn};
 use crate::wal::{Lsn, Record};
 
@@ -79,8 +82,9 @@ pub struct Mtr<'a> {
     committed: Cell<bool>,
     /// The pool's checkpoint gate, held shared for the mtr's life: a
     /// checkpoint (which takes it exclusively) never sees an mtr in
-    /// progress.
-    _gate: RwLockReadGuard<'a, ()>,
+    /// progress. Counted as a latch (`crate::lock::Latched`): a row-lock
+    /// wait inside an mtr would hold up every checkpoint.
+    _gate: Latched<RwLockReadGuard<'a, ()>>,
 }
 
 impl<'a> Mtr<'a> {
@@ -89,7 +93,7 @@ impl<'a> Mtr<'a> {
             pool,
             state: RefCell::new(State::default()),
             committed: Cell::new(false),
-            _gate: pool.gate.read().unwrap_or_else(PoisonError::into_inner),
+            _gate: Latched::new(pool.gate.read().unwrap_or_else(PoisonError::into_inner)),
         }
     }
 

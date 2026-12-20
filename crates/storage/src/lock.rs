@@ -42,8 +42,35 @@
 //!
 //! A waiter sleeps on the lock system's condition variable (one for all
 //! waits; every change that may grant a request wakes them all) until it is
-//! granted or its timeout passes. On timeout its request is removed and the
-//! waiters behind it are re-examined.
+//! granted, its request is removed by another thread, or its timeout
+//! passes. On timeout its request is removed and the waiters behind it are
+//! re-examined.
+//!
+//! A thread that removes another thread's waiting request records an
+//! *outcome* for it (`Table::outcomes`, by request id) before waking the
+//! waiters; the waiter, finding its entry gone, returns what the outcome
+//! says (`Outcome::result`). Today the only outcome is `Deadlock`. A
+//! waiting request dropped with no outcome (`release_all` of its owner from
+//! another thread, which the transaction API never does) ends its wait as
+//! a timeout would; it never panics.
+//!
+//! # Deadlocks
+//!
+//! The wait-for graph is over owners: a waiting entry's owner waits for the
+//! owners of the entries that block it (above). When a request is about to
+//! wait, its entry is queued and a depth-first search looks for a cycle
+//! through its owner (any cycle the new wait closes passes through it). On
+//! a cycle, the victim is the member with the lowest *weight*, its undo
+//! records (the count a `Txn` shares through `set_weight_source`) plus its
+//! granted locks; the requester on a tie. If the victim is the requester,
+//! its entry is removed and `lock` returns `Deadlock` at once. Otherwise
+//! the victim's waiting entry is removed with outcome `Deadlock` and its
+//! waiter woken; the search runs again (the new wait may close another
+//! cycle) until none is left, and the requester then waits as usual.
+//!
+//! The lock system never releases a victim's locks: its `lock` call
+//! returns `Deadlock`, and the caller rolls the transaction back from its
+//! own thread, which releases them.
 //!
 //! # Owners
 //!
@@ -60,16 +87,21 @@
 //! which counts itself in the thread-local `LATCHES_HELD`, and a request
 //! that may wait `debug_assert!`s the count is zero.
 //!
+//! The checkpoint gate an `Mtr` holds is counted the same way, so a
+//! request that may wait inside an mtr trips the check too.
+//!
 //! # Locking
 //!
-//! The lock-system mutex (`LockSys::table`) is taken with no latch, mtr or
-//! page guard held. It may take the transaction-system mutex inside it,
-//! never the reverse, and is held across a wait only inside its own
-//! condition-variable wait.
+//! The lock-system mutex (`LockSys::table`) may be taken under a tree
+//! latch (a request that cannot wait, a release). While it is held nothing
+//! is acquired except the transaction-system mutex (never the reverse), and
+//! it is never held across a wait other than its own condition-variable
+//! wait, which releases it.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -173,8 +205,31 @@ struct Table {
     queues: HashMap<Rec, Vec<Request>>,
     /// For each owner, the records where it has at least one entry.
     held: HashMap<u64, HashSet<Rec>>,
+    /// How a waiting request removed by another thread ended, by request
+    /// id: set as the entry is removed, taken by its waiter.
+    outcomes: HashMap<u64, Outcome>,
+    /// Each owner's undo-record count, for its deadlock weight (an owner
+    /// without one counts 0).
+    undo: HashMap<u64, Arc<AtomicU64>>,
     next_owner: u64,
     next_request: u64,
+}
+
+/// Why a waiting request was removed by a thread other than its waiter's
+/// (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Its owner was chosen as a deadlock victim.
+    Deadlock,
+}
+
+impl Outcome {
+    /// What the waiter's `lock` call returns.
+    fn result(self) -> Result<Locked> {
+        match self {
+            Outcome::Deadlock => Err(Error::Deadlock),
+        }
+    }
 }
 
 /// The pool's lock system (see the module docs).
@@ -309,6 +364,106 @@ impl Table {
         }
         any
     }
+
+    /// `owner`'s waiting entries, with their records.
+    fn waits_of(&self, owner: u64) -> Vec<(Rec, Request)> {
+        let Some(recs) = self.held.get(&owner) else {
+            return Vec::new();
+        };
+        recs.iter()
+            .flat_map(|rec| {
+                self.queues[rec]
+                    .iter()
+                    .filter(|r| r.owner == owner && !r.granted)
+                    .map(move |r| (rec.clone(), *r))
+            })
+            .collect()
+    }
+
+    /// The owners `owner` waits for: those of the entries its waiting
+    /// entries conflict with, granted or before them in their queue (the
+    /// rule `grant` applies).
+    fn waits_for(&self, owner: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (rec, w) in self.waits_of(owner) {
+            let supremum = rec.1 == LockKey::Supremum;
+            let queue = &self.queues[&rec];
+            let at = queue.iter().position(|r| r.id == w.id).unwrap_or(0);
+            for (j, o) in queue.iter().enumerate() {
+                if o.owner != owner
+                    && (o.granted || j < at)
+                    && conflicts(w.mode, w.kind, o, supremum)
+                    && !out.contains(&o.owner)
+                {
+                    out.push(o.owner);
+                }
+            }
+        }
+        out
+    }
+
+    /// A cycle of the wait-for graph through `start`, as the owners on it
+    /// from `start` on; `None` if there is none. A depth-first search: an
+    /// owner whose successors were all searched is not searched again (no
+    /// path from it leads back to `start`).
+    fn find_cycle(&self, start: u64) -> Option<Vec<u64>> {
+        let mut path = vec![start];
+        let mut seen = HashSet::from([start]);
+        let mut todo = vec![self.waits_for(start)];
+        while let Some(next) = todo.last_mut() {
+            match next.pop() {
+                None => {
+                    todo.pop();
+                    path.pop();
+                }
+                Some(o) if o == start => return Some(path),
+                Some(o) => {
+                    if seen.insert(o) {
+                        path.push(o);
+                        todo.push(self.waits_for(o));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// `owner`'s deadlock weight: its undo records plus its granted locks.
+    fn weight(&self, owner: u64) -> u64 {
+        let undo = self
+            .undo
+            .get(&owner)
+            .map_or(0, |n| n.load(Ordering::Relaxed));
+        let locks = self.held.get(&owner).map_or(0, |recs| {
+            recs.iter()
+                .map(|rec| {
+                    let q = &self.queues[rec];
+                    q.iter().filter(|r| r.owner == owner && r.granted).count()
+                })
+                .sum::<usize>()
+        });
+        undo + locks as u64
+    }
+
+    /// The victim of `cycle`, whose first member is the requester: the
+    /// lightest member, the requester on a tie.
+    fn victim(&self, cycle: &[u64]) -> u64 {
+        let requester = cycle[0];
+        cycle
+            .iter()
+            .copied()
+            .min_by_key(|&o| (self.weight(o), o != requester))
+            .expect("a cycle has members")
+    }
+
+    /// Removes `owner`'s waiting entries, recording `outcome` for their
+    /// waiters, and grants what that unblocked.
+    fn withdraw_waits(&mut self, owner: u64, outcome: Outcome) {
+        for (rec, w) in self.waits_of(owner) {
+            self.outcomes.insert(w.id, outcome);
+            self.remove_where(&rec, |r| r.id == w.id);
+        }
+    }
 }
 
 impl LockSys {
@@ -323,9 +478,17 @@ impl LockSys {
         t.next_owner
     }
 
+    /// Gives `owner` its undo-record count, read for its deadlock weight
+    /// (see the module docs) until `release_all(owner)`.
+    pub(crate) fn set_weight_source(&self, owner: u64, undo: Arc<AtomicU64>) {
+        self.table().undo.insert(owner, undo);
+    }
+
     /// Requests a lock for `owner` on `key` of the tree with meta page
     /// `tree`. Granted at once if covered by a lock `owner` holds or if it
     /// conflicts with no other owner's entry; otherwise `wait` decides.
+    /// Before waiting it runs deadlock detection: `Deadlock` if `owner` is
+    /// the victim, now or later while it waits.
     /// A request that may wait must come with no tree latch held (checked
     /// in debug builds even when it is granted at once, so a test catches
     /// the mistake without needing the contention).
@@ -346,6 +509,10 @@ impl LockSys {
             );
         }
         let supremum = key == LockKey::Supremum;
+        if supremum && kind == LockKind::RecordOnly {
+            // The supremum has no record part: this locks nothing.
+            return Ok(Locked::Granted);
+        }
         let rec = (tree, key);
         let mut t = self.table();
         let queue = t.queues.get(&rec).map_or(&[][..], Vec::as_slice);
@@ -371,14 +538,48 @@ impl LockSys {
             LockWait::Wait(d) => d,
         };
         let id = t.push(&rec, owner, mode, kind, false);
+        // Break every cycle the new wait closes. Each round removes a
+        // victim's waiting entry, so it ends.
+        while let Some(cycle) = t.find_cycle(owner) {
+            let victim = t.victim(&cycle);
+            if victim == owner {
+                if t.remove_where(&rec, |r| r.id == id) {
+                    self.changed.notify_all();
+                }
+                return Err(Error::Deadlock);
+            }
+            t.withdraw_waits(victim, Outcome::Deadlock);
+            // The victim's waiter must wake, whether or not that granted
+            // anything.
+            self.changed.notify_all();
+        }
         let deadline = Instant::now().checked_add(timeout);
+        self.wait(t, &rec, id, kind, deadline)
+    }
+
+    /// Waits until request `id`, queued waiting on `rec`, is granted, is
+    /// removed by another thread (its outcome then decides), or `deadline`
+    /// passes (`None`: no deadline).
+    fn wait(
+        &self,
+        mut t: MutexGuard<'_, Table>,
+        rec: &Rec,
+        id: u64,
+        kind: LockKind,
+        deadline: Option<Instant>,
+    ) -> Result<Locked> {
         loop {
-            let granted = t
-                .find(&rec, id)
-                .expect("a waiting request is removed only by its own thread")
-                .granted;
+            let Some(granted) = t.find(rec, id).map(|r| r.granted) else {
+                // Removed by another thread. With no outcome, the owner's
+                // entries were dropped by `release_all` (its transaction is
+                // ending): the wait ends unanswered, as on a timeout.
+                return match t.outcomes.remove(&id) {
+                    Some(outcome) => outcome.result(),
+                    None => Err(Error::LockWaitTimeout),
+                };
+            };
             if granted {
-                if kind == LockKind::InsertIntention && t.remove_where(&rec, |r| r.id == id) {
+                if kind == LockKind::InsertIntention && t.remove_where(rec, |r| r.id == id) {
                     self.changed.notify_all();
                 }
                 return Ok(Locked::Granted);
@@ -386,7 +587,7 @@ impl LockSys {
             let now = Instant::now();
             t = match deadline {
                 Some(deadline) if now >= deadline => {
-                    if t.remove_where(&rec, |r| r.id == id) {
+                    if t.remove_where(rec, |r| r.id == id) {
                         self.changed.notify_all();
                     }
                     return Err(Error::LockWaitTimeout);
@@ -418,13 +619,17 @@ impl LockSys {
         }
     }
 
-    /// Drops every entry of `owner`, then grants what that unblocked.
+    /// Drops every entry of `owner` and forgets its weight source, then
+    /// grants what that unblocked. Called as the owner's transaction ends,
+    /// so from its own thread, never while it waits; called from another
+    /// thread during a wait, it ends that wait (see `wait`).
     pub(crate) fn release_all(&self, owner: u64) {
         let mut t = self.table();
+        t.undo.remove(&owner);
+        let mut woke = !t.waits_of(owner).is_empty();
         let Some(recs) = t.held.remove(&owner) else {
             return;
         };
-        let mut woke = false;
         for rec in recs {
             woke |= t.remove_where(&rec, |r| r.owner == owner);
         }
@@ -639,12 +844,24 @@ mod tests {
         let sys = Arc::new(LockSys::default());
         let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Shared, RecordOnly));
-        let short = LockWait::Wait(Duration::from_millis(200));
-        let b_wait = spawn_lock(&sys, b, "k", Exclusive, RecordOnly, short);
-        wait_until(|| sys.lock_count() == 2);
-        // C's S is compatible with A but queues behind B's X.
-        let c_wait = spawn_lock(&sys, c, "k", Shared, RecordOnly, LONG);
-        wait_until(|| sys.lock_count() == 3);
+        // B's X, then C's S (compatible with A but behind B's X), queued in
+        // one hold of the table mutex: C is queued before B can time out.
+        let rec = (TREE, k("k"));
+        let (b_id, c_id) = {
+            let mut t = sys.table();
+            let b_id = t.push(&rec, b, Exclusive, RecordOnly, false);
+            (b_id, t.push(&rec, c, Shared, RecordOnly, false))
+        };
+        let now = Instant::now();
+        let waiter = |id, deadline| {
+            let (sys, rec) = (Arc::clone(&sys), rec.clone());
+            thread::spawn(move || {
+                let r = sys.wait(sys.table(), &rec, id, RecordOnly, Some(deadline));
+                (r, Instant::now())
+            })
+        };
+        let b_wait = waiter(b_id, now + Duration::from_millis(200));
+        let c_wait = waiter(c_id, now + Duration::from_secs(2));
         let (rb, b_at) = b_wait.join().unwrap();
         assert!(matches!(rb, Err(Error::LockWaitTimeout)), "{rb:?}");
         let (rc, c_at) = c_wait.join().unwrap();
@@ -775,6 +992,211 @@ mod tests {
             RecordOnly,
             LockWait::Wait(Duration::from_millis(100)),
         );
+    }
+
+    #[test]
+    fn insert_intention_waits_for_gap_granted_behind_it() {
+        let sys = Arc::new(LockSys::default());
+        let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
+        assert!(try_lock(&sys, a, "k", Shared, GapOnly));
+        let b_wait = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, LONG);
+        wait_until(|| sys.lock_count() == 2);
+        // Nothing conflicts with a waiting insert-intention request: C's
+        // gap lock is granted behind it.
+        assert!(try_lock(&sys, c, "k", Shared, GapOnly));
+        sys.release_all(a);
+        // B still waits, for C's gap lock.
+        thread::sleep(Duration::from_millis(100));
+        assert!(!b_wait.is_finished());
+        assert_eq!(sys.lock_count(), 2);
+        let released = Instant::now();
+        sys.release_all(c);
+        let (r, at) = b_wait.join().unwrap();
+        assert_eq!(r.unwrap(), Locked::Granted);
+        assert!(at.duration_since(released) < Duration::from_secs(1));
+        assert_eq!(sys.lock_count(), 0);
+    }
+
+    #[test]
+    fn record_only_on_supremum_makes_no_entry() {
+        let sys = LockSys::default();
+        let (a, b) = (sys.new_owner(), sys.new_owner());
+        for (o, m) in [(a, Exclusive), (b, Exclusive), (a, Shared)] {
+            let r = sys.lock(o, TREE, LockKey::Supremum, m, RecordOnly, LockWait::NoWait);
+            assert_eq!(r.unwrap(), Locked::Granted);
+        }
+        assert_eq!(sys.lock_count(), 0);
+        // It blocks no insert either.
+        let r = sys.lock(
+            b,
+            TREE,
+            LockKey::Supremum,
+            Exclusive,
+            InsertIntention,
+            LockWait::NoWait,
+        );
+        assert_eq!(r.unwrap(), Locked::Granted);
+    }
+
+    #[test]
+    fn release_all_of_a_waiting_owner_ends_its_wait() {
+        let sys = Arc::new(LockSys::default());
+        let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
+        assert!(try_lock(&sys, a, "k", Shared, RecordOnly));
+        let b_wait = spawn_lock(&sys, b, "k", Exclusive, RecordOnly, LONG);
+        wait_until(|| sys.lock_count() == 2);
+        let c_wait = spawn_lock(&sys, c, "k", Shared, RecordOnly, LONG);
+        wait_until(|| sys.lock_count() == 3);
+        // Another thread drops B's waiting request: B's wait ends without
+        // a panic, and C, queued behind it, is granted.
+        sys.release_all(b);
+        let (rb, _) = b_wait.join().unwrap();
+        assert!(rb.is_err(), "{rb:?}");
+        assert_eq!(c_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        assert_eq!(sys.lock_count(), 2);
+    }
+
+    /// Deadlock detection (Task 3).
+    mod deadlock {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::*;
+
+        /// Requests `key` for `owner` in a new thread and waits until its
+        /// entry is queued (the table then holds `count` entries).
+        fn spawn_waiter(
+            sys: &Arc<LockSys>,
+            owner: u64,
+            key: &str,
+            count: usize,
+        ) -> thread::JoinHandle<(Result<Locked>, Instant)> {
+            let h = spawn_lock(sys, owner, key, Exclusive, RecordOnly, LONG);
+            wait_until(|| sys.lock_count() == count);
+            h
+        }
+
+        #[test]
+        fn two_owner_cycle_victim_is_requester_on_tie() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            assert!(try_lock(&sys, a, "k1", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, b, "k2", Exclusive, RecordOnly));
+            let a_wait = spawn_waiter(&sys, a, "k2", 3);
+            let start = Instant::now();
+            let r = sys.lock(b, TREE, k("k1"), Exclusive, RecordOnly, LONG);
+            assert!(matches!(r, Err(Error::Deadlock)), "{r:?}");
+            assert!(start.elapsed() < Duration::from_secs(1));
+            // B's request is gone; A still waits, and gets k2 once B ends.
+            assert_eq!(sys.lock_count(), 3);
+            assert!(!a_wait.is_finished());
+            sys.release_all(b);
+            assert_eq!(a_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
+        #[test]
+        fn two_owner_cycle_lighter_holder_is_victim() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            assert!(try_lock(&sys, a, "k1", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, b, "k2", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, b, "k3", Exclusive, RecordOnly));
+            let a_wait = spawn_waiter(&sys, a, "k2", 4);
+            // B (2 locks) is heavier than A (1): A is the victim, B waits.
+            let b_wait = spawn_lock(&sys, b, "k1", Exclusive, RecordOnly, LONG);
+            let (ra, _) = a_wait.join().unwrap();
+            assert!(matches!(ra, Err(Error::Deadlock)), "{ra:?}");
+            // The victim's locks are kept until its transaction ends.
+            assert_eq!(sys.lock_count(), 4);
+            assert!(!b_wait.is_finished());
+            sys.release_all(a);
+            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
+        #[test]
+        fn weight_counts_undo_records() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            let undo = Arc::new(AtomicU64::new(0));
+            sys.set_weight_source(a, Arc::clone(&undo));
+            assert!(try_lock(&sys, a, "k1", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, b, "k2", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, b, "k3", Exclusive, RecordOnly));
+            // A: 1 lock + 5 undo records outweighs B's 2 locks.
+            undo.store(5, Ordering::Relaxed);
+            let a_wait = spawn_waiter(&sys, a, "k2", 4);
+            let r = sys.lock(b, TREE, k("k1"), Exclusive, RecordOnly, LONG);
+            assert!(matches!(r, Err(Error::Deadlock)), "{r:?}");
+            sys.release_all(b);
+            assert_eq!(a_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
+        #[test]
+        fn three_owner_cycle_detected() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
+            for (o, key) in [(a, "k1"), (b, "k2"), (c, "k3")] {
+                assert!(try_lock(&sys, o, key, Exclusive, RecordOnly));
+            }
+            let a_wait = spawn_waiter(&sys, a, "k2", 4);
+            let b_wait = spawn_waiter(&sys, b, "k3", 5);
+            let r = sys.lock(c, TREE, k("k1"), Exclusive, RecordOnly, LONG);
+            assert!(matches!(r, Err(Error::Deadlock)), "{r:?}");
+            assert!(!a_wait.is_finished() && !b_wait.is_finished());
+            sys.release_all(c);
+            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            sys.release_all(b);
+            assert_eq!(a_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
+        #[test]
+        fn shared_to_exclusive_upgrade() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            assert!(try_lock(&sys, a, "k", Shared, RecordOnly));
+            assert!(try_lock(&sys, b, "k", Shared, RecordOnly));
+            let a_wait = spawn_waiter(&sys, a, "k", 3);
+            let r = sys.lock(b, TREE, k("k"), Exclusive, RecordOnly, LONG);
+            assert!(matches!(r, Err(Error::Deadlock)), "{r:?}");
+            sys.release_all(b);
+            assert_eq!(a_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
+        #[test]
+        fn no_false_deadlock_on_chain() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
+            for (o, key) in [(a, "k1"), (b, "k2"), (c, "k3")] {
+                assert!(try_lock(&sys, o, key, Exclusive, RecordOnly));
+            }
+            // A waits for B, B for C; C waits for nobody.
+            let a_wait = spawn_waiter(&sys, a, "k2", 4);
+            let b_wait = spawn_waiter(&sys, b, "k3", 5);
+            // C's new lock on a free key closes no cycle.
+            assert!(try_lock(&sys, c, "k4", Exclusive, RecordOnly));
+            thread::sleep(Duration::from_millis(100));
+            assert!(!a_wait.is_finished() && !b_wait.is_finished());
+            sys.release_all(c);
+            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            sys.release_all(b);
+            assert_eq!(a_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
+
+        #[test]
+        fn victim_thread_wakes_with_deadlock_within_1s() {
+            let sys = Arc::new(LockSys::default());
+            let (a, b) = (sys.new_owner(), sys.new_owner());
+            assert!(try_lock(&sys, a, "k1", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, b, "k2", Exclusive, RecordOnly));
+            assert!(try_lock(&sys, b, "k3", Exclusive, RecordOnly));
+            let a_wait = spawn_waiter(&sys, a, "k2", 4);
+            let start = Instant::now();
+            let b_wait = spawn_lock(&sys, b, "k1", Exclusive, RecordOnly, LONG);
+            let (ra, at) = a_wait.join().unwrap();
+            assert!(matches!(ra, Err(Error::Deadlock)), "{ra:?}");
+            assert!(at.duration_since(start) < Duration::from_secs(1));
+            sys.release_all(a);
+            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+        }
     }
 
     #[test]
