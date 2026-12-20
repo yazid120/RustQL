@@ -442,9 +442,13 @@ impl Txn {
     /// released before the request. After a grant the holder is read
     /// again, and the request is made again if it is now another active
     /// transaction. If the record is physically removed while the request
-    /// waits, the request already holds the inherited gap lock on the next
-    /// record: if the record is gone it returns `Granted` (the caller
-    /// re-reads), otherwise it is made again from the start.
+    /// waits and is still gone, it returns `Granted` and the caller
+    /// re-reads; if it is back, the request is made again from the start.
+    /// A record or gap request then holds the inherited gap lock on the
+    /// next record, the lock at the record's new position. An
+    /// insert-intention request inherits nothing: its `Granted` means only
+    /// that the gap changed, and the caller must re-run its insert attempt
+    /// (which finds the new next record and requests its gap).
     pub fn lock(
         &self,
         tree: &BTree,
@@ -505,7 +509,8 @@ impl Txn {
     /// clustered tree's, then `tree`'s: clustered first). With `convert`,
     /// still under the latches, an active holder other than this
     /// transaction gets its explicit lock (`LockSys::convert_implicit`).
-    /// `None` for the supremum or a missing record.
+    /// `None` for the supremum or a missing record (for `Clustered`, also
+    /// when the entry `key` itself is gone from `tree`).
     fn holder(
         &self,
         tree: &BTree,
@@ -526,7 +531,13 @@ impl Txn {
             Implicit::Clustered { tree: c, key: ck } => {
                 let cs = c.shared();
                 let s = tree.shared();
-                let latest = c.lookup(ck)?;
+                // The entry itself must still be there: it is removed
+                // (rollback, purge) under the index's exclusive latch,
+                // possibly before its clustered record is.
+                let latest = match tree.lookup(k)? {
+                    Some(_) => c.lookup(ck)?,
+                    None => None,
+                };
                 (Some(cs), s, latest)
             }
         };
@@ -1755,6 +1766,41 @@ mod tests {
             assert_eq!(r.unwrap(), Locked::Granted);
             t2.commit().unwrap();
             Arc::into_inner(t1).unwrap().rollback().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+        }
+
+        /// The Clustered variant of the race: a rollback undoes a row's
+        /// index entry before its clustered record, so in between the
+        /// entry is gone while the clustered record is still the active
+        /// T1's. A savepoint rollback of the entry alone holds that state
+        /// still (deterministic: no hook needed). T2's request through the
+        /// entry must make no lock for T1 on the removed entry.
+        #[test]
+        fn removed_secondary_entry_is_not_converted() {
+            let (_disk, pool) = setup(38);
+            let mut c = BTree::create(Arc::clone(&pool), None).unwrap();
+            let mut ix = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = pool.begin();
+            c.put_version(&t1, b"1", b"a").unwrap();
+            let sp = t1.savepoint();
+            ix.insert(Some(&t1), b"a1", b"").unwrap();
+            // Undo only the entry insert: the clustered record stays T1's.
+            t1.rollback_to(sp).unwrap();
+            assert_eq!(ix.get(b"a1").unwrap(), None);
+            assert_eq!(c.latest(b"1").unwrap().unwrap().trx, t1.id().unwrap());
+            let t2 = pool.begin();
+            let via = Implicit::Clustered {
+                tree: &c,
+                key: b"1",
+            };
+            let (x, ro) = (LockMode::Exclusive, LockKind::RecordOnly);
+            let start = Instant::now();
+            let r = t2.lock(&ix, key("a1"), x, ro, SHORT, via);
+            assert_eq!(r.unwrap(), Locked::Granted);
+            assert!(start.elapsed() < Duration::from_millis(200), "no wait");
+            assert_eq!(pool.lock_count(), 1, "only T2's; none made for T1");
+            t2.commit().unwrap();
+            t1.rollback().unwrap();
             assert_eq!(pool.lock_count(), 0);
         }
 
