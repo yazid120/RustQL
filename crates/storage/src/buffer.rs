@@ -29,7 +29,10 @@
 //! progress. Before the gate come the tree latches (`tree_latch`, one
 //! `RwLock<()>` per tree: B+tree reads hold it shared, writes and rollback
 //! steps exclusively). The latch registry's mutex and the transaction
-//! system's (`crate::txn::TxnSys`) are leaves.
+//! system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
+//! (`crate::lock`) come before everything: they happen with no tree latch
+//! held. The lock system's mutex may take the transaction system's inside
+//! it, never the reverse.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
 //!   released, and only then is the frame lock acquired. The pool never
@@ -77,6 +80,7 @@ use crate::disk::{
 };
 use crate::error::{Error, Result};
 use crate::io::{FileIo, OsFile};
+use crate::lock::LockSys;
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 use crate::recovery;
@@ -134,6 +138,8 @@ pub struct BufferPool {
     latches: Mutex<HashMap<PageId, Weak<RwLock<()>>>>,
     /// Active transaction ids and read views (see `crate::txn`).
     pub(crate) txns: Mutex<TxnSys>,
+    /// The row locks (see `crate::lock`).
+    pub(crate) locks: LockSys,
     /// A commit checkpoints once the log is larger than this.
     checkpoint_bytes: u64,
 }
@@ -237,6 +243,7 @@ impl BufferPool {
             gate: RwLock::new(()),
             latches: Mutex::new(HashMap::new()),
             txns: Mutex::new(TxnSys::default()),
+            locks: LockSys::default(),
             checkpoint_bytes: opts.checkpoint_bytes,
         }
     }
@@ -350,6 +357,12 @@ impl BufferPool {
             self.checkpoint()?;
         }
         Ok(())
+    }
+
+    /// The number of row-lock entries, granted or waiting, held by every
+    /// transaction of this pool (for tests).
+    pub fn lock_count(&self) -> usize {
+        self.locks.lock_count()
     }
 
     /// The latch of the tree with meta page `meta`: one per tree, shared

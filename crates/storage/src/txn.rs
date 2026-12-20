@@ -107,6 +107,14 @@
 //! `Snapshot` can share it. Each rollback step takes the exclusive latch
 //! of the record's tree before its mtr (latch, then checkpoint gate), so
 //! no reader is walking a version chain through the record it removes.
+//!
+//! # Row locks
+//!
+//! Every `Txn` takes a lock-owner id at `begin` (`crate::lock`); its row
+//! locks (`lock`) are held until it ends. Commit releases them once its id
+//! has left `active`; rollback, `abandon` and `Drop` once the last undo
+//! step is done (or has failed: a handle that is gone must not keep its
+//! locks). `rollback_to` keeps them, as InnoDB does.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -116,6 +124,7 @@ use crate::btree::BTree;
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_NEXT_TXN, read_u64};
 use crate::error::{Error, Result};
+use crate::lock::{Latched, LockKey, LockKind, LockMode, LockWait, Locked};
 use crate::mtr::Mtr;
 use crate::mvcc::{ReadView, Snapshot};
 use crate::page::PageId;
@@ -158,6 +167,8 @@ pub struct Txn {
     pool: Arc<BufferPool>,
     /// The transaction id, 0 until the first write.
     id: Arc<AtomicU64>,
+    /// The lock-owner id, from `begin` on (see `crate::lock`).
+    owner: u64,
     state: Mutex<State>,
 }
 
@@ -247,11 +258,13 @@ impl BufferPool {
     }
 
     /// Starts a transaction. Does no I/O: the transaction gets its id, slot
-    /// and undo log at its first write.
+    /// and undo log at its first write. It gets its lock-owner id now, so a
+    /// transaction that never writes can still take row locks.
     pub fn begin(self: &Arc<Self>) -> Txn {
         Txn {
             pool: Arc::clone(self),
             id: Arc::new(AtomicU64::new(0)),
+            owner: self.locks.new_owner(),
             state: Mutex::new(State::default()),
         }
     }
@@ -350,7 +363,7 @@ impl BufferPool {
 }
 
 impl Txn {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn st(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -370,6 +383,36 @@ impl Txn {
             view,
             own: Arc::clone(&self.id),
         }
+    }
+
+    /// Requests a row lock on `key` of `tree` (see `crate::lock`):
+    /// granted at once if this transaction already holds a lock covering
+    /// it or nobody else's lock conflicts; otherwise `wait` decides
+    /// (`LockWaitTimeout`, `LockNotAvailable` or `Locked::Skipped`). The
+    /// lock is held until the transaction ends. Call it with no tree latch
+    /// held: it may wait.
+    pub fn lock(
+        &self,
+        tree: &BTree,
+        key: LockKey,
+        mode: LockMode,
+        kind: LockKind,
+        wait: LockWait,
+    ) -> Result<Locked> {
+        debug_assert!(!self.st().done, "lock in a finished transaction");
+        self.pool
+            .locks
+            .lock(self.owner, tree.meta_page(), key, mode, kind, wait)
+    }
+
+    /// Releases this transaction's record-only and next-key locks on `key`
+    /// of `tree` (READ COMMITTED releases the locks of a row the WHERE
+    /// clause rejected). Only for a row this transaction did not change:
+    /// a write's lock must be kept until the end.
+    pub fn unlock_record(&self, tree: &BTree, key: &[u8]) {
+        self.pool
+            .locks
+            .unlock_record(self.owner, tree.meta_page(), key);
     }
 
     /// Notes, for purge, that secondary-index entry `entry` of tree `index`
@@ -398,12 +441,12 @@ impl Txn {
 
     /// Whether the transaction has written anything.
     pub fn has_writes(&self) -> bool {
-        self.lock().slot.is_some()
+        self.st().slot.is_some()
     }
 
     /// The transaction's current position, for `rollback_to`.
     pub fn savepoint(&self) -> Savepoint {
-        Savepoint(self.lock().log.map_or(0, |l| l.count))
+        Savepoint(self.st().log.map_or(0, |l| l.count))
     }
 
     /// Queues the tree with meta page `meta` to be destroyed once the
@@ -412,7 +455,7 @@ impl Txn {
     /// change that unlinks the tree (e.g. the catalog delete), so a
     /// savepoint taken before that change cancels the drop too.
     pub fn drop_tree_at_commit(&self, meta: PageId) {
-        let mut st = self.lock();
+        let mut st = self.st();
         if !st.drops.iter().any(|&(_, m)| m == meta) {
             let tag = st.log.map_or(0, |l| l.count);
             st.drops.push((tag, meta));
@@ -429,7 +472,7 @@ impl Txn {
             "the mtr belongs to the transaction's pool"
         );
         let (slot, mut log) = {
-            let st = self.lock();
+            let st = self.st();
             debug_assert!(!st.done, "write in a finished transaction");
             (st.slot, st.log)
         };
@@ -493,7 +536,7 @@ impl Txn {
         if let Some(a) = step.fresh.take() {
             a.keep(); // the id stays active until the end
         }
-        let mut st = self.lock();
+        let mut st = self.st();
         st.slot = Some(step.slot);
         st.log = Some(step.log);
         self.id.store(step.id, Ordering::Release);
@@ -509,11 +552,12 @@ impl Txn {
     /// (and dropped nothing) commits with no I/O.
     pub fn commit(self) -> Result<()> {
         let (slot, log, drops) = {
-            let st = self.lock();
+            let st = self.st();
             (st.slot, st.log, st.drops.clone())
         };
         let (Some(slot), Some(log)) = (slot, log) else {
-            self.lock().done = true;
+            self.st().done = true;
+            self.pool.locks.release_all(self.owner);
             if drops.is_empty() {
                 return Ok(());
             }
@@ -530,8 +574,9 @@ impl Txn {
         let end = mtr.commit()?;
         // Logged: from here on the transaction is committed or, if the log
         // never reaches the disk, lost whole. Never roll it back.
-        self.lock().done = true;
+        self.st().done = true;
         self.pool.txns().active.remove(&id);
+        self.pool.locks.release_all(self.owner);
         self.pool.make_durable(end + 1)?;
         let destroyed = self.pool.destroy_trees(drops.into_iter().map(|(_, m)| m));
         self.pool.maybe_checkpoint()?;
@@ -543,13 +588,14 @@ impl Txn {
     /// rolled back, its slot still taken; the next open finishes the job.
     pub fn rollback(self) -> Result<()> {
         let r = self.rollback_all();
-        self.lock().done = true;
+        self.st().done = true;
+        self.pool.locks.release_all(self.owner);
         r
     }
 
     fn rollback_all(&self) -> Result<()> {
         let (slot, log) = {
-            let mut st = self.lock();
+            let mut st = self.st();
             st.drops.clear();
             (st.slot, st.log)
         };
@@ -559,11 +605,11 @@ impl Txn {
         let id = self.id.load(Ordering::Acquire);
         let mut created = Vec::new();
         let r = undo_to(&self.pool, id, slot, &mut log, 0, &mut created);
-        self.lock().log = Some(log);
+        self.st().log = Some(log);
         r?;
         finish_rollback(&self.pool, slot, log)?;
         {
-            let mut st = self.lock();
+            let mut st = self.st();
             st.slot = None;
             st.log = None;
         }
@@ -579,7 +625,7 @@ impl Txn {
     /// nothing.
     pub fn rollback_to(&self, sp: Savepoint) -> Result<()> {
         let (slot, log) = {
-            let st = self.lock();
+            let st = self.st();
             (st.slot, st.log)
         };
         let mut created = Vec::new();
@@ -588,10 +634,10 @@ impl Txn {
         {
             let id = self.id.load(Ordering::Acquire);
             let r = undo_to(&self.pool, id, slot, &mut log, sp.0, &mut created);
-            self.lock().log = Some(log);
+            self.st().log = Some(log);
             r?;
         }
-        self.lock().drops.retain(|&(tag, _)| tag <= sp.0);
+        self.st().drops.retain(|&(tag, _)| tag <= sp.0);
         if created.is_empty() {
             return Ok(());
         }
@@ -603,16 +649,18 @@ impl Txn {
     /// its slot stays taken, and the next open rolls it back. For a
     /// database that must not touch its files any more.
     pub fn abandon(self) {
-        self.lock().done = true;
+        self.st().done = true;
+        self.pool.locks.release_all(self.owner);
     }
 }
 
 impl Drop for Txn {
     /// Best effort: rolls back an unfinished transaction, ignoring errors.
     fn drop(&mut self) {
-        if !self.lock().done {
+        if !self.st().done {
             let _ = self.rollback_all();
-            self.lock().done = true;
+            self.st().done = true;
+            self.pool.locks.release_all(self.owner);
         }
     }
 }
@@ -638,7 +686,7 @@ pub(crate) fn undo_to(
         // the log, so the pop below takes the same record.
         let tree = undo::read(pool, log.last)?.tree;
         let latch = pool.tree_latch(tree);
-        let _x = latch.write().unwrap_or_else(PoisonError::into_inner);
+        let _x = Latched::new(latch.write().unwrap_or_else(PoisonError::into_inner));
         let mut l = *log;
         let mtr = pool.mtr();
         let rec = undo::pop(&mtr, &mut l)?;
@@ -1126,5 +1174,109 @@ mod tests {
         t.insert(Some(&txn), b"b", b"1").unwrap();
         txn.commit().unwrap();
         assert!(pool.wal().durable_lsn() > durable);
+    }
+
+    fn x_lock(txn: &Txn, t: &BTree, key: &[u8]) -> crate::Result<crate::Locked> {
+        use crate::{LockKey, LockKind, LockMode, LockWait};
+        txn.lock(
+            t,
+            LockKey::Key(key.to_vec()),
+            LockMode::Exclusive,
+            LockKind::NextKey,
+            LockWait::NoWait,
+        )
+    }
+
+    #[test]
+    fn commit_releases_locks() {
+        let (_disk, pool) = setup(20);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"a", b"1").unwrap();
+        x_lock(&txn, &t, b"a").unwrap();
+        x_lock(&txn, &t, b"b").unwrap();
+        assert_eq!(pool.lock_count(), 2);
+        let other = pool.begin();
+        assert!(matches!(
+            x_lock(&other, &t, b"a"),
+            Err(crate::Error::LockNotAvailable)
+        ));
+        txn.commit().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(x_lock(&other, &t, b"a").unwrap(), crate::Locked::Granted);
+        other.commit().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn rollback_releases_locks() {
+        let (_disk, pool) = setup(21);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"a", b"1").unwrap();
+        x_lock(&txn, &t, b"a").unwrap();
+        // A savepoint rollback keeps the locks.
+        let sp = txn.savepoint();
+        x_lock(&txn, &t, b"b").unwrap();
+        t.insert(Some(&txn), b"b", b"1").unwrap();
+        txn.rollback_to(sp).unwrap();
+        assert_eq!(pool.lock_count(), 2);
+        txn.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(t.get(b"a").unwrap(), None);
+    }
+
+    #[test]
+    fn dropped_txn_releases_locks() {
+        let (_disk, pool) = setup(22);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"a", b"1").unwrap();
+        x_lock(&txn, &t, b"a").unwrap();
+        drop(txn);
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(t.get(b"a").unwrap(), None);
+        // Without writes, and abandoned.
+        let txn = pool.begin();
+        x_lock(&txn, &t, b"a").unwrap();
+        drop(txn);
+        assert_eq!(pool.lock_count(), 0);
+        let txn = pool.begin();
+        x_lock(&txn, &t, b"a").unwrap();
+        txn.abandon();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn read_only_txn_can_lock() {
+        let (_disk, pool) = setup(23);
+        let t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let end = pool.wal().end_lsn();
+        let txn = pool.begin();
+        x_lock(&txn, &t, b"a").unwrap();
+        let other = pool.begin();
+        assert!(matches!(
+            x_lock(&other, &t, b"a"),
+            Err(crate::Error::LockNotAvailable)
+        ));
+        assert_eq!(txn.id(), None, "locking is not a write");
+        txn.commit().unwrap();
+        assert_eq!(pool.wal().end_lsn(), end, "no I/O");
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(x_lock(&other, &t, b"a").unwrap(), crate::Locked::Granted);
+        other.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn unlock_record_through_txn() {
+        let (_disk, pool) = setup(24);
+        let t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        x_lock(&txn, &t, b"a").unwrap();
+        txn.unlock_record(&t, b"a");
+        assert_eq!(pool.lock_count(), 0);
+        let other = pool.begin();
+        assert_eq!(x_lock(&other, &t, b"a").unwrap(), crate::Locked::Granted);
     }
 }

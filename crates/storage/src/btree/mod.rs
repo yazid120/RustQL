@@ -94,7 +94,9 @@
 //! latch themselves). The latch comes before the checkpoint gate in the
 //! lock order, so it is taken before the operation's mtr. Writers on one
 //! tree are serialized; the latch is not reentrant, so no operation calls
-//! another public one on the same tree.
+//! another public one on the same tree. Every latch guard is a
+//! `crate::lock::Latched`, counted per thread, so a row-lock wait with a
+//! latch held is caught in debug builds.
 
 pub(crate) mod node;
 
@@ -104,6 +106,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
+use crate::lock::Latched;
 use crate::mtr::Mtr;
 use crate::mvcc::{self, ReadMode};
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
@@ -203,14 +206,14 @@ impl BTree {
     }
 
     /// Takes the tree's latch shared (also for purge, around `lookup`).
-    pub(crate) fn shared(&self) -> RwLockReadGuard<'_, ()> {
-        self.latch.read().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn shared(&self) -> Latched<RwLockReadGuard<'_, ()>> {
+        Latched::new(self.latch.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Takes the tree's latch exclusively (also for purge, around
     /// `lookup` and `delete_in`).
-    pub(crate) fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
-        self.latch.write().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn exclusive(&self) -> Latched<RwLockWriteGuard<'_, ()>> {
+        Latched::new(self.latch.write().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Frees every page of the tree, the meta page included. All page ids
@@ -1038,7 +1041,7 @@ impl RangeIter {
         // Separate handles, so a guard can be held while `self` is mutated.
         let pool = Arc::clone(&self.pool);
         let latch = Arc::clone(&self.latch);
-        let _s = latch.read().unwrap_or_else(PoisonError::into_inner);
+        let _s = Latched::new(latch.read().unwrap_or_else(PoisonError::into_inner));
         let mut page = seek_leaf(&pool, self.meta, &self.lower)?;
         let max_hops = pool.page_count();
         let mut hops = 0;
@@ -2003,6 +2006,33 @@ mod tests {
             drop(held);
             assert_eq!(r.join().unwrap(), None);
         });
+    }
+
+    /// Every latch guard counts into the thread's `LATCHES_HELD`, and no
+    /// operation leaves one held: a range scan holds it only per batch.
+    #[test]
+    fn latch_guards_are_counted() {
+        use crate::lock::latches_held;
+        let d = SimDisk::new(14);
+        let pool = sim_pool(&d, 64);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        for i in 0..50u32 {
+            t.insert(None, format!("k{i:03}").as_bytes(), b"v").unwrap();
+        }
+        {
+            let _s = t.shared();
+            assert_eq!(latches_held(), 1);
+        }
+        {
+            let _x = t.exclusive();
+            assert_eq!(latches_held(), 1);
+        }
+        let mut it = t.iter().unwrap();
+        it.next().unwrap().unwrap();
+        assert_eq!(latches_held(), 0, "no latch between next() calls");
+        assert_eq!(it.count(), 49);
+        assert_eq!(t.get(b"k001").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(latches_held(), 0);
     }
 
     /// A write failure while a split evicts a page makes the insert fail as a

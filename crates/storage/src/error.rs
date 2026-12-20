@@ -24,6 +24,12 @@ pub enum Error {
     WalPoisoned,
     /// Every transaction-table slot is taken.
     TooManyTransactions,
+    /// A row-lock wait passed its timeout (MySQL 1205).
+    LockWaitTimeout,
+    /// The lock request was chosen as a deadlock victim (MySQL 1213).
+    Deadlock,
+    /// A `NOWAIT` lock request could not be granted at once (MySQL 3572).
+    LockNotAvailable,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -49,6 +55,17 @@ impl fmt::Display for Error {
                 "the write-ahead log failed after an I/O error; reopen the database to recover"
             ),
             Error::TooManyTransactions => write!(f, "Too many active concurrent transactions"),
+            Error::LockWaitTimeout => {
+                write!(f, "Lock wait timeout exceeded; try restarting transaction")
+            }
+            Error::Deadlock => write!(
+                f,
+                "Deadlock found when trying to get lock; try restarting transaction"
+            ),
+            Error::LockNotAvailable => write!(
+                f,
+                "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set."
+            ),
         }
     }
 }
