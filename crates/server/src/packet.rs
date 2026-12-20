@@ -78,8 +78,17 @@ impl<S: Read + Write> PacketIo<S> {
             if start + len > self.max_packet {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, PacketTooBig));
             }
-            payload.resize(start + len, 0);
-            self.stream.read_exact(&mut payload[start..])?;
+            // Grow the buffer as the bytes arrive, not to the length the
+            // client claims: a header alone must not cost 16 MiB.
+            let got = (&mut self.stream)
+                .take(len as u64)
+                .read_to_end(&mut payload)?;
+            if got < len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed mid-packet",
+                ));
+            }
             if len < MAX_FRAME {
                 return Ok(payload);
             }
@@ -170,6 +179,46 @@ mod tests {
         let mut r = PacketIo::new(Cursor::new(wire));
         r.set_max_packet(MAX_FRAME + 1);
         assert!(is_packet_too_big(&r.read_packet().unwrap_err()));
+    }
+
+    /// A stream that records the largest buffer `read` was handed: what the
+    /// reader had allocated for the bytes still to come.
+    struct Recording {
+        inner: Cursor<Vec<u8>>,
+        largest_buf: usize,
+    }
+
+    impl Read for Recording {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.largest_buf = self.largest_buf.max(buf.len());
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for Recording {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn packet_claiming_16mib_then_eof_is_error_without_presizing() {
+        let mut wire = vec![0xFF, 0xFF, 0xFF, 0];
+        wire.extend_from_slice(&[7; 10]);
+        let mut r = PacketIo::new(Recording {
+            inner: Cursor::new(wire),
+            largest_buf: 0,
+        });
+        let e = r.read_packet().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e:?}");
+        let largest = r.get_mut().largest_buf;
+        assert!(
+            largest <= 64 << 10,
+            "read into a {largest}-byte buffer before the bytes arrived"
+        );
     }
 
     #[test]

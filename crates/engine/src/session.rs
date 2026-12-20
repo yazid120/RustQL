@@ -124,6 +124,13 @@ impl<'db> Session<'db> {
         Exec::new(self.shared, &mut self.state).execute_batch(sql)
     }
 
+    /// Whether the database is broken (a failed commit, rollback or
+    /// statement rollback): every later statement, in every session, fails
+    /// with ERROR 1105 until the database is reopened.
+    pub fn is_database_broken(&self) -> bool {
+        self.shared.is_broken()
+    }
+
     /// Whether this session has a transaction open.
     pub fn in_transaction(&self) -> bool {
         self.state.txn.is_some()

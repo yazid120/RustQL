@@ -1,10 +1,10 @@
 //! One client connection: handshake, authentication, then the command loop.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustql_engine::{
     BatchOutcome, ColumnType, DataType, Database, Error, QueryResult, Session, is_single_statement,
@@ -34,8 +34,16 @@ pub const SERVER_CAPS: u32 = CLIENT_LONG_PASSWORD
     | CLIENT_CONNECT_ATTRS
     | CLIENT_DEPRECATE_EOF;
 
-/// How long the handshake and authentication may take (MySQL's `connect_timeout`).
+/// How long the handshake and authentication may take in all (MySQL's
+/// `connect_timeout`).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The largest packet a client may send before it has logged in.
+pub const HANDSHAKE_MAX_PACKET: usize = 64 << 10;
+
+/// How long one write may block on a client that does not read
+/// (`@@net_write_timeout`).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const COM_QUIT: u8 = 0x01;
 const COM_INIT_DB: u8 = 0x02;
@@ -65,21 +73,13 @@ pub fn status_flags(session: &Session<'_>) -> u16 {
     s
 }
 
-/// The engine's error once the database is broken (a failed commit or rollback).
-const BROKEN_MSG: &str =
-    "Unknown error: database must be reopened after a failed commit or rollback";
-
 /// Set once the broken-database message has been logged.
 static BROKEN_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `e` is the engine's error for a broken database.
-fn is_broken_error(e: &Error) -> bool {
-    e.code() == 1105 && e.to_string().ends_with(BROKEN_MSG)
-}
-
-/// Logs, once per process, that the database is broken when `e` says so.
-fn note_error(e: &Error) {
-    if is_broken_error(e) && !BROKEN_LOGGED.swap(true, Ordering::SeqCst) {
+/// Logs, once per process, that the database is broken if it is (a failed
+/// commit or rollback: every later statement fails until a restart).
+fn note_broken(session: &Session<'_>) {
+    if session.is_database_broken() && !BROKEN_LOGGED.swap(true, Ordering::SeqCst) {
         eprintln!("database broken; restart the server to recover");
     }
 }
@@ -166,7 +166,7 @@ fn is_quiet_end(e: &io::Error) -> bool {
 
 /// Reads one packet; a packet over `max_allowed_packet` is answered with
 /// ERROR 1153 and ends the connection (`Ok(None)`), as does a quiet end.
-fn read_or_close(io: &mut PacketIo<TcpStream>) -> io::Result<Option<Vec<u8>>> {
+fn read_or_close<S: Read + Write>(io: &mut PacketIo<S>) -> io::Result<Option<Vec<u8>>> {
     match io.read_packet() {
         Ok(p) => Ok(Some(p)),
         Err(e) if is_packet_too_big(&e) => {
@@ -177,6 +177,39 @@ fn read_or_close(io: &mut PacketIo<TcpStream>) -> io::Result<Option<Vec<u8>>> {
         }
         Err(e) if is_quiet_end(&e) => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// The stream during the handshake: each read may only wait until `until`
+/// (the socket's read timeout is shrunk to what is left before every read),
+/// so a client trickling bytes cannot stretch the handshake past its
+/// deadline. Once it has passed, reads fail with `TimedOut`.
+struct Deadline<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "handshake deadline passed",
+            ));
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -191,21 +224,57 @@ struct Conn<'db> {
 }
 
 /// Serves one client until it quits, disconnects or idles out. `Err` is an
-/// I/O or protocol error worth logging.
+/// I/O or protocol error worth logging; a timeout (reading or writing) or a
+/// client that went away ends the connection quietly, and the dropped
+/// session rolls back.
 pub fn handle(db: &Database, stream: TcpStream, cfg: &Config) -> io::Result<()> {
+    match serve_client(db, stream, cfg) {
+        Err(e) if is_quiet_end(&e) => Ok(()),
+        r => r,
+    }
+}
+
+fn serve_client(db: &Database, stream: TcpStream, cfg: &Config) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let peer = stream.peer_addr()?.ip();
-    // Bound the handshake too, so a silent client cannot hold a thread forever.
-    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    let mut session = new_session(db, cfg);
+    let Some(caps) = login(&stream, &mut session, peer, cfg)? else {
+        return Ok(());
+    };
     let mut io = PacketIo::new(stream);
     io.set_max_packet(MAX_ALLOWED_PACKET);
-    let mut session = new_session(db, cfg);
+    let mut conn = Conn {
+        db,
+        cfg,
+        io,
+        session,
+        caps,
+    };
+    conn.command_loop()
+}
+
+/// The handshake and authentication, within `CONNECT_TIMEOUT` in all and
+/// with packets of at most `HANDSHAKE_MAX_PACKET`: the negotiated
+/// capabilities once the client is logged in (and has its OK), `None` if
+/// it was refused or went away.
+fn login(
+    stream: &TcpStream,
+    session: &mut Session<'_>,
+    peer: std::net::IpAddr,
+    cfg: &Config,
+) -> io::Result<Option<u32>> {
+    let mut io = PacketIo::new(Deadline {
+        stream,
+        until: Instant::now() + CONNECT_TIMEOUT,
+    });
+    io.set_max_packet(HANDSHAKE_MAX_PACKET);
 
     let mut salt = scramble();
     io.write_packet(&handshake_v10(session.id() as u32, &salt, SERVER_CAPS))?;
     io.flush()?;
     let Some(p) = read_or_close(&mut io)? else {
-        return Ok(());
+        return Ok(None);
     };
     let resp = match parse_handshake_response(&p) {
         Ok(r) => r,
@@ -221,7 +290,7 @@ pub fn handle(db: &Database, stream: TcpStream, cfg: &Config) -> io::Result<()> 
         io.write_packet(&auth_switch_request(&salt))?;
         io.flush()?;
         let Some(answer) = read_or_close(&mut io)? else {
-            return Ok(());
+            return Ok(None);
         };
         auth = answer;
     }
@@ -233,25 +302,19 @@ pub fn handle(db: &Database, stream: TcpStream, cfg: &Config) -> io::Result<()> 
             resp.user
         );
         io.write_packet(&err_packet(1045, "28000", &msg))?;
-        return io.flush();
+        io.flush()?;
+        return Ok(None);
     }
     if let Some(name) = resp.database.as_deref().filter(|n| !n.is_empty())
         && let Err(e) = session.select_db(name)
     {
         io.write_packet(&error_packet(&e))?;
-        return io.flush();
+        io.flush()?;
+        return Ok(None);
     }
-    io.write_packet(&ok_packet(0, 0, status_flags(&session), false))?;
+    io.write_packet(&ok_packet(0, 0, status_flags(session), false))?;
     io.flush()?;
-
-    let mut conn = Conn {
-        db,
-        cfg,
-        io,
-        session,
-        caps: resp.caps & SERVER_CAPS,
-    };
-    conn.command_loop()
+    Ok(Some(resp.caps & SERVER_CAPS))
 }
 
 impl Conn<'_> {
@@ -269,7 +332,10 @@ impl Conn<'_> {
             let Some(p) = read_or_close(&mut self.io)? else {
                 return Ok(());
             };
-            match guarded(|| self.command(&p)) {
+            let outcome = guarded(|| self.command(&p));
+            // Right after the statement that broke it, not one later.
+            note_broken(&self.session);
+            match outcome {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => return Ok(()),
                 Ok(Err(e)) => return Err(e),
@@ -382,7 +448,6 @@ impl Conn<'_> {
             }
         }
         if let Some(e) = error {
-            note_error(&e);
             self.io.write_packet(&error_packet(&e))?;
         }
         Ok(())
@@ -430,11 +495,45 @@ mod tests {
         assert_eq!(r, Err(()));
     }
 
+    /// A client trickling a byte every 50 ms cannot stretch a 300 ms
+    /// deadline: the reads time out once it has passed.
     #[test]
-    fn broken_database_error_is_recognised() {
-        assert!(is_broken_error(&Error::sql(1105, BROKEN_MSG)));
-        assert!(!is_broken_error(&Error::sql(1105, "Unknown error")));
-        assert!(!is_broken_error(&Error::sql(1064, BROKEN_MSG)));
+    fn deadline_bounds_a_trickling_peer() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            for _ in 0..40 {
+                if c.write_all(&[1]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let start = Instant::now();
+        let mut r = Deadline {
+            stream: &stream,
+            until: start + Duration::from_millis(300),
+        };
+        let mut got = 0;
+        let e = loop {
+            let mut b = [0u8; 16];
+            match r.read(&mut b) {
+                Ok(0) => panic!("the peer closed before the deadline"),
+                Ok(n) => got += n,
+                Err(e) => break e,
+            }
+        };
+        assert!(is_timeout(&e), "{e:?}");
+        assert!(got > 0);
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        drop(stream);
+        writer.join().unwrap();
     }
 
     #[test]

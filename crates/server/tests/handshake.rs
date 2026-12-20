@@ -204,3 +204,37 @@ fn wait_timeout_closes_idle_connection() {
         "{e:?}"
     );
 }
+
+#[test]
+fn oversized_handshake_response_is_refused() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let (addr, _db) = start_server(cfg(None));
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut io = rustql_server::packet::PacketIo::new(stream.try_clone().unwrap());
+    let hs = io.read_packet().unwrap();
+    assert_eq!(hs[0], 10);
+    // A handshake response claiming 64 KiB + 1 bytes: only its header is
+    // sent, so the server must refuse it from the length alone.
+    let len = (64 << 10) + 1u32;
+    stream
+        .write_all(&[len as u8, (len >> 8) as u8, (len >> 16) as u8, 1])
+        .unwrap();
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .expect("an ERR packet, not a wait");
+    assert_eq!(head[3], 2, "sequence id after the client's packet");
+    let mut reply = vec![0u8; head[0] as usize | (head[1] as usize) << 8];
+    stream.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[0], 0xFF);
+    assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 1153);
+    // Then the connection is closed.
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "{rest:?}");
+}
