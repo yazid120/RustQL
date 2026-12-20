@@ -41,6 +41,7 @@ const COM_QUIT: u8 = 0x01;
 const COM_INIT_DB: u8 = 0x02;
 const COM_QUERY: u8 = 0x03;
 const COM_PING: u8 = 0x0E;
+const COM_SET_OPTION: u8 = 0x1B;
 const COM_RESET_CONNECTION: u8 = 0x1F;
 
 /// An engine error as an ERR packet: its code, SQLSTATE and message
@@ -305,6 +306,7 @@ impl Conn<'_> {
                 }
             }
             Some(&COM_QUERY) => self.query(&p[1..])?,
+            Some(&COM_SET_OPTION) => self.set_option(&p[1..])?,
             Some(&COM_RESET_CONNECTION) => {
                 let db = self.session.database().map(str::to_string);
                 // Replacing the session drops the old one, which rolls back.
@@ -322,6 +324,26 @@ impl Conn<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// `COM_SET_OPTION`: 0 turns multi-statements on, 1 off (PHP's
+    /// `mysqli::multi_query` sends it). Answered with an EOF packet, as MySQL
+    /// does; anything else is ERROR 1047.
+    fn set_option(&mut self, payload: &[u8]) -> io::Result<()> {
+        match payload {
+            [0, 0] => self.caps |= CLIENT_MULTI_STATEMENTS,
+            [1, 0] => self.caps &= !CLIENT_MULTI_STATEMENTS,
+            _ => {
+                let e = err_packet(1047, "08S01", "Unknown command");
+                return self.io.write_packet(&e);
+            }
+        }
+        let status = status_flags(&self.session);
+        if self.caps & CLIENT_DEPRECATE_EOF != 0 {
+            self.io.write_packet(&ok_packet(0, 0, status, true))
+        } else {
+            self.io.write_packet(&eof_packet(status))
+        }
     }
 
     /// `COM_QUERY`: runs the statements and writes one result per statement

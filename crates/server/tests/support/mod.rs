@@ -248,6 +248,31 @@ impl Client {
         self.raw_command(&[0x1F])
     }
 
+    /// `COM_SET_OPTION` (0 = multi-statements on, 1 = off), answered by an
+    /// EOF packet (an OK with header 0xFE under DEPRECATE_EOF) or an ERR.
+    pub fn set_option(&mut self, option: u16) -> Reply {
+        let mut p = vec![0x1B];
+        p.extend_from_slice(&option.to_le_bytes());
+        self.send(&p).expect("command I/O");
+        let r = self.io.read_packet().expect("command I/O");
+        match r.first() {
+            Some(0xFF) => err_reply(&r),
+            Some(0xFE) if self.is_end(&r) => {
+                let status = if self.caps & CLIENT_DEPRECATE_EOF != 0 {
+                    parse_ok(&r).2
+                } else {
+                    u16::from_le_bytes([r[3], r[4]])
+                };
+                Reply::Ok {
+                    affected: 0,
+                    last_insert_id: 0,
+                    status,
+                }
+            }
+            _ => panic!("unexpected reply {r:?}"),
+        }
+    }
+
     pub fn quit(mut self) {
         let _ = self.send(&[0x01]);
     }

@@ -78,8 +78,11 @@ fn read_var(scope: VarScope, name: &str, ctx: &SessionCtx<'_>) -> Option<Value> 
         "character_set_client"
         | "character_set_connection"
         | "character_set_results"
-        | "character_set_server" => text("utf8mb4"),
-        "collation_connection" | "collation_server" => text("utf8mb4_general_ci"),
+        | "character_set_server"
+        | "character_set_database" => text("utf8mb4"),
+        "collation_connection" | "collation_server" | "collation_database" => {
+            text("utf8mb4_general_ci")
+        }
         "lower_case_table_names" => Value::Int(0),
         "time_zone" => text("SYSTEM"),
         "system_time_zone" => text("UTC"),

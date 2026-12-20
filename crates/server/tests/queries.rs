@@ -274,3 +274,48 @@ fn transaction_status_flags() {
     let (_, _, status) = ok(&mut c, "ROLLBACK");
     assert_eq!(status, SERVER_STATUS_AUTOCOMMIT);
 }
+
+#[test]
+fn status_command_charset_query() {
+    // What the mysql CLI's `status` runs.
+    let (mut c, _db) = connect(ClientOpts::default());
+    assert_eq!(
+        rows(
+            &mut c,
+            "select @@character_set_client, @@character_set_connection, \
+             @@character_set_server, @@character_set_database limit 1"
+        ),
+        [vec![s("utf8mb4"); 4]]
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT @@collation_database"),
+        [vec![s("utf8mb4_general_ci")]]
+    );
+}
+
+#[test]
+fn set_option_toggles_multi_statements() {
+    // PHP's mysqli::multi_query turns multi-statements on with COM_SET_OPTION
+    // on a connection opened without CLIENT_MULTI_STATEMENTS. mysqlnd does not
+    // ask for DEPRECATE_EOF, so the answer is a classic EOF packet there.
+    for deprecate_eof in [true, false] {
+        let (mut c, _db) = connect(ClientOpts {
+            deprecate_eof,
+            ..ClientOpts::default()
+        });
+        assert_eq!(err(&mut c, b"SELECT 1; SELECT 2").0, 1064);
+        match c.set_option(0) {
+            Reply::Ok { status, .. } => assert_eq!(status, SERVER_STATUS_AUTOCOMMIT),
+            r => panic!("eof={deprecate_eof}: {r:?}"),
+        }
+        let r = c.query(b"SELECT 1; SELECT 2");
+        assert_eq!(r.len(), 2, "eof={deprecate_eof}: {r:?}");
+        assert!(matches!(c.set_option(1), Reply::Ok { .. }));
+        assert_eq!(err(&mut c, b"SELECT 1; SELECT 2").0, 1064);
+        match c.set_option(7) {
+            Reply::Err { code, .. } => assert_eq!(code, 1047),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(rows(&mut c, "SELECT 3"), [vec![s("3")]]);
+    }
+}
