@@ -9,13 +9,19 @@
 //!
 //! Owners are session ids. A wait longer than the timeout fails with
 //! ERROR 1205. Lock order (the plan's Global Constraints): the schema
-//! lock, then the purge mutex (`BufferPool::purge_lock`, waited for only
-//! by DDL's full purge, which holds the schema lock exclusive and no row
-//! lock), then the catalog mutex; row-lock waits happen with none of the
-//! three held (the purge mutex's holder never waits for a row lock), and
-//! tree latches, the mtr mutex and the storage locks below them come
-//! after. The schema lock is never taken while holding the catalog mutex
-//! or a tree latch.
+//! lock, then the purge mutex (`BufferPool::purge_lock`), then the catalog
+//! mutex; row-lock waits happen with none of the three held, and tree
+//! latches, the mtr mutex and the storage locks below them come after.
+//! The schema lock is never taken while holding the catalog mutex or a
+//! tree latch.
+//!
+//! The purge mutex is waited for only with no tree latch, mtr or catalog
+//! guard held, and its holder never waits for a row lock (purge's row-lock
+//! requests are `NoWait`), so a wait for it always ends. Its waiters: DDL's
+//! full purge (`Shared::purge_all`, under the exclusive schema lock),
+//! `Database::open` and `Database::purge` (the same full purge), and the
+//! history readers `BufferPool::has_history`, `history_len` and
+//! `history_pages`. The bounded purge step after a commit only tries it.
 
 use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};

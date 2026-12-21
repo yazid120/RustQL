@@ -729,6 +729,35 @@ mod tests {
         assert_eq!(db.pool.lock_count(), 0);
     }
 
+    /// A round stops early at the first locked row: the logs before it are
+    /// purged and counted, the locked row's log stays at the head, and the
+    /// next round finishes once the writer has ended.
+    #[test]
+    fn purge_stops_early_at_locked_row() {
+        let disk = SimDisk::new(10);
+        let mut db = setup(&disk);
+        commit_write(&mut db, b"a", Some(b"a"));
+        commit_write(&mut db, b"b", Some(b"b"));
+        db.pool.purge_all(&mut FirstByte).unwrap();
+        // Two history logs: a's delete, then b's.
+        commit_write(&mut db, b"a", None);
+        commit_write(&mut db, b"b", None);
+        assert_eq!(db.pool.history_len().unwrap(), 2);
+        let w = db.pool.begin();
+        x_record(&w, &db.t, b"b").unwrap();
+        assert_eq!(db.pool.purge(10, &mut FirstByte).unwrap(), 1);
+        assert_eq!(db.pool.history_len().unwrap(), 1, "b's log stays");
+        assert_eq!(db.t.get(b"a").unwrap(), None, "a is gone");
+        assert!(db.t.get(b"b").unwrap().is_some(), "b still delete-marked");
+        assert_eq!(db.pool.lock_count(), 1, "only the writer's lock");
+        w.commit().unwrap();
+        assert_eq!(db.pool.purge(10, &mut FirstByte).unwrap(), 1);
+        assert_eq!(db.pool.history_len().unwrap(), 0);
+        assert_eq!(db.t.get(b"b").unwrap(), None);
+        assert!(entries(&db.ix).is_empty());
+        assert_eq!(db.pool.lock_count(), 0);
+    }
+
     /// Only one purge runs at a time: `purge` skips while another holds
     /// the purge mutex, `purge_all` waits for it, and purges racing on
     /// threads purge each log exactly once.

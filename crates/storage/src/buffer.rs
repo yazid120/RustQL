@@ -36,10 +36,14 @@
 //! system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
 //! (`crate::lock`) come before everything: they happen with no tree latch
 //! and no mtr (checkpoint gate) held. The purge mutex (`purge_lock`) comes
-//! before the tree latches and the mtr mutex: it is waited for
-//! (`purge_all`) only by a thread holding no tree latch, mtr or row lock,
-//! and `purge` only tries it. Its holder makes only row-lock
-//! requests that never wait (`LockWait::NoWait`). So: purge mutex, then
+//! before the tree latches and the mtr mutex: it is waited for only by a
+//! thread holding no tree latch, mtr or (engine) catalog guard, and its
+//! holder makes only row-lock requests that never wait
+//! (`LockWait::NoWait`), so a wait for it always ends. Its waiters are
+//! `purge_all` (the engine's DDL purge, `Database::open` and
+//! `Database::purge`) and the history readers `has_history`,
+//! `history_len` and `history_pages`; `purge` only tries it. A waiter may
+//! hold row locks: the holder never waits for one. So: purge mutex, then
 //! row-lock requests, then tree latches, then the mtr mutex and the rest
 //! as above. The lock system's mutex may be taken
 //! under a tree latch; while it is held nothing is acquired except the

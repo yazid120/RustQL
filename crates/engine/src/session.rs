@@ -501,6 +501,16 @@ impl<'a> Exec<'a> {
                 let r = self
                     .lock_for_ddl()
                     .and_then(|()| self.shared.purge_all())
+                    .and_then(|()| {
+                        // No transaction is open, so nothing holds a row
+                        // lock and the purge emptied the history: no log
+                        // can be left naming a tree this DDL drops.
+                        debug_assert!(
+                            !self.shared.pool.has_history()?,
+                            "history left after DDL's purge"
+                        );
+                        Ok(())
+                    })
                     .and_then(|()| self.in_own_txn(|x| x.run(stmt)));
                 self.release_locks();
                 r

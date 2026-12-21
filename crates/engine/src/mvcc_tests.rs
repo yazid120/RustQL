@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::database::{Database, QueryResult};
 use crate::session::Session;
-use crate::test_util::{TempPath, open_sim, tmp};
+use crate::test_util::{TempPath, err, join_in_time, open_sim, query, run, tmp, wait_for};
 use crate::value::Value;
 
 const TIMEOUT_1205: &str = "ERROR 1205: Lock wait timeout exceeded; try restarting transaction";
@@ -23,16 +23,6 @@ fn setup() -> (TempPath, Database) {
     // Generous: a test that wrongly blocks fails instead of hanging 50 s.
     db.set_lock_wait_timeout(Duration::from_secs(5));
     (g, db)
-}
-
-fn run(s: &mut Session<'_>, sql: &str) {
-    if let Err(e) = s.execute(sql) {
-        panic!("{sql}: {e}");
-    }
-}
-
-fn err(s: &mut Session<'_>, sql: &str) -> String {
-    s.execute(sql).unwrap_err().to_string()
 }
 
 fn ids(s: &mut Session<'_>) -> Vec<i64> {
@@ -96,25 +86,6 @@ fn v_of(s: &mut Session<'_>, id: i64) -> i64 {
     }
 }
 
-/// Polls `f` every 5 ms, failing after 2 s.
-fn wait_for(what: &str, f: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !f() {
-        assert!(Instant::now() < deadline, "timed out waiting: {what}");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Joins `h`, failing if it has not finished within 3 s.
-fn join_in_time<T>(h: thread::ScopedJoinHandle<'_, T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !h.is_finished() {
-        assert!(Instant::now() < deadline, "a session never returned");
-        thread::sleep(Duration::from_millis(5));
-    }
-    h.join().unwrap()
-}
-
 #[test]
 fn second_writer_on_same_row_waits_then_proceeds() {
     let (_g, db) = setup_rows();
@@ -153,14 +124,13 @@ fn writers_on_different_rows_run_concurrently() {
     let mut a = db.session();
     let mut b = db.session();
     run(&mut a, "BEGIN; UPDATE t SET v = 1 WHERE id = 1");
-    let t0 = Instant::now();
+    // A wrong wait would fail with 1205 after setup_rows' 300 ms timeout.
     run(&mut b, "BEGIN; UPDATE t SET v = 2 WHERE id = 2");
     run(&mut b, "INSERT INTO t VALUES (3, 3)");
     run(
         &mut a,
         "INSERT INTO t VALUES (4, 4); DELETE FROM t WHERE id = 4",
     );
-    assert!(t0.elapsed() < Duration::from_millis(250), "B waited");
     assert!(a.in_transaction() && b.in_transaction());
     run(&mut b, "COMMIT");
     run(&mut a, "COMMIT");
@@ -230,8 +200,8 @@ fn second_writer_timeout_keeps_earlier_writes() {
     db.set_lock_wait_timeout(Duration::from_millis(200));
     let mut a = db.session();
     let mut b = db.session();
-    // B writes first and keeps its transaction open; A's write of the same
-    // row times out without disturbing A's earlier write or B's
+    // B writes row 1 first and keeps its transaction open; A's write of
+    // the same row times out without disturbing A's earlier write or B's
     // transaction.
     run(&mut a, "BEGIN; INSERT INTO t VALUES (5, 5)");
     run(&mut b, "BEGIN; INSERT INTO t VALUES (1, 1)");
@@ -251,6 +221,9 @@ fn two_sessions_deadlock_one_gets_1213() {
     let pool = &db.shared.pool;
     let mut a = db.session();
     let mut b = db.session();
+    // A waits first, until B's request closes the cycle: a guard only, so
+    // a slow B never turns A's wait into 1205.
+    run(&mut a, "SET innodb_lock_wait_timeout = 2");
     run(&mut a, "BEGIN; UPDATE t SET v = 10 WHERE id = 1");
     run(&mut b, "BEGIN; UPDATE t SET v = 20 WHERE id = 2");
     let locks = pool.lock_count();
@@ -450,16 +423,6 @@ fn database_is_sync_and_session_is_send() {
 }
 
 // ---- Consistent reads, versioned writes and purge ----
-
-fn query(s: &mut Session<'_>, sql: &str) -> Vec<Vec<Value>> {
-    match s.execute(sql) {
-        Ok(mut r) => match r.pop() {
-            Some(QueryResult::Rows { rows, .. }) => rows,
-            other => panic!("{sql}: expected rows, got {other:?}"),
-        },
-        Err(e) => panic!("{sql}: {e}"),
-    }
-}
 
 fn affected(s: &mut Session<'_>, sql: &str) -> u64 {
     match s.execute(sql) {
@@ -2035,7 +1998,7 @@ mod scan_locks {
 // another locking read.
 
 mod locking_reads {
-    use std::thread::{self, ScopedJoinHandle};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, LockWait, Locked, Txn};
@@ -2044,7 +2007,7 @@ mod locking_reads {
     use crate::database::Database;
     use crate::encoding::encode_key;
     use crate::session::Session;
-    use crate::test_util::{TempPath, tmp};
+    use crate::test_util::{TempPath, join_in_time, tmp, wait_for};
     use crate::value::Value;
 
     const NOWAIT_3572: &str = "ERROR 3572: Statement aborted because lock(s) could not be \
@@ -2126,26 +2089,6 @@ mod locking_reads {
         assert!(t0.elapsed() < Duration::from_millis(250), "{sql}");
     }
 
-    /// Polls `f` until it holds, failing after 2 s.
-    fn wait_until(what: &str, f: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !f() {
-            assert!(Instant::now() < deadline, "timed out waiting: {what}");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    /// Joins `h`, failing if it has not finished within 3 s (its lock
-    /// waits are at most 2 s, so it never runs on for long).
-    fn join_within<T>(h: ScopedJoinHandle<'_, T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !h.is_finished() {
-            assert!(Instant::now() < deadline, "a session never returned");
-            thread::sleep(Duration::from_millis(5));
-        }
-        h.join().unwrap()
-    }
-
     fn rc_begin(s: &mut Session<'_>) {
         run(
             s,
@@ -2179,11 +2122,11 @@ mod locking_reads {
                 let r = b.execute("UPDATE t SET v = 5 WHERE id = 1").map(|_| ());
                 (r.map_err(|e| e.to_string()), t0.elapsed())
             });
-            wait_until("B queues on row 1", || pool.lock_count() == 2);
+            wait_for("B queues on row 1", || pool.lock_count() == 2);
             let t0 = Instant::now();
             run(&mut a, "COMMIT");
             assert!(t0.elapsed() < Duration::from_millis(500));
-            let (r, waited) = join_within(h);
+            let (r, waited) = join_in_time(h);
             r.unwrap();
             assert!(waited < Duration::from_secs(2), "{waited:?}");
         });
@@ -2643,11 +2586,11 @@ mod locking_reads {
                 (a, r)
             });
             // A holds row 1 and waits for row 5.
-            wait_until("A queues on row 5", || pool.lock_count() == 3);
+            wait_for("A queues on row 5", || pool.lock_count() == 3);
             // Under READ COMMITTED the gap before 5 is free.
             at_once(&mut b, "INSERT INTO g VALUES (3, 30)");
             raw.rollback().unwrap();
-            let (mut a, r) = join_within(h);
+            let (mut a, r) = join_in_time(h);
             assert_eq!(r, [1, 3, 9]);
             // Rows 1, 3 and 9: row 5's lock went with its rejection.
             assert_eq!(pool.lock_count(), 3);
@@ -2677,9 +2620,9 @@ mod locking_reads {
             });
             // A's next-key locks on 1 and 5, B's lock on 7 made explicit,
             // and A's request on 7, waiting.
-            wait_until("A queues on row 7", || pool.lock_count() >= base + 4);
+            wait_for("A queues on row 7", || pool.lock_count() >= base + 4);
             run(&mut b, "ROLLBACK");
-            let (mut a, r) = join_within(h);
+            let (mut a, r) = join_in_time(h);
             assert_eq!(r, [1, 5]);
             // Next-key 1 and 5; on 9, the gap lock inherited from 7 and the
             // next-key lock that closes the range now.

@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, ScopedJoinHandle};
+use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -76,4 +78,49 @@ pub(crate) fn power_loss(disk: &rustql_storage::SimDisk, db: crate::Database) {
     drop(db);
     disk.crash();
     disk.set_fail_after(None);
+}
+
+/// Polls `f` every 5 ms, failing after 2 s: a guard, so a wait that never
+/// comes fails instead of hanging.
+pub(crate) fn wait_for(what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Joins `h`, failing if it has not finished within 10 s: a hard deadline
+/// well past any test's lock waits (at most 2 s each), so a regression
+/// fails rather than hangs.
+pub(crate) fn join_in_time<T>(h: ScopedJoinHandle<'_, T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h.is_finished() {
+        assert!(Instant::now() < deadline, "a session never returned");
+        thread::sleep(Duration::from_millis(5));
+    }
+    h.join().unwrap()
+}
+
+/// Runs `sql` in `s`, panicking on an error.
+pub(crate) fn run(s: &mut crate::Session<'_>, sql: &str) {
+    if let Err(e) = s.execute(sql) {
+        panic!("{sql}: {e}");
+    }
+}
+
+/// Runs `sql` in `s`, expecting an error; returns its text.
+pub(crate) fn err(s: &mut crate::Session<'_>, sql: &str) -> String {
+    s.execute(sql).unwrap_err().to_string()
+}
+
+/// The rows of `sql`'s last result, panicking on an error.
+pub(crate) fn query(s: &mut crate::Session<'_>, sql: &str) -> Vec<Vec<crate::Value>> {
+    match s.execute(sql) {
+        Ok(mut r) => match r.pop() {
+            Some(crate::QueryResult::Rows { rows, .. }) => rows,
+            other => panic!("{sql}: expected rows, got {other:?}"),
+        },
+        Err(e) => panic!("{sql}: {e}"),
+    }
 }
