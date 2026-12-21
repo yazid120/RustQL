@@ -16,6 +16,7 @@ pub mod eval;
 mod index;
 #[cfg(test)]
 mod index_tests;
+mod locking_scan;
 mod locks;
 #[cfg(test)]
 mod mvcc_tests;

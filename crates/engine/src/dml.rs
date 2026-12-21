@@ -1,15 +1,16 @@
 //! DML statements: INSERT, UPDATE and DELETE (SELECT lives in `query`).
 //!
 //! Writes happen in two phases: every row is built and checked first (types,
-//! NOT NULL, row size; UPDATE also its duplicate keys), and only then is the
-//! tree touched. INSERT checks keys as it writes each row (`insert_row`),
+//! NOT NULL, row size, keys the statement's own rows repeat), and only then
+//! is the tree touched. INSERT, and an UPDATE for each key it writes, check
+//! keys against other rows as they write (`insert_row`, `add_entries`),
 //! under row locks; a failure partway rolls the statement back (see
 //! `Exec::run_in_txn`), so a constraint error changes nothing.
 //!
 //! Rows are versioned (see `rustql_storage`'s mvcc module). Writes are
-//! *current reads*: they find rows, and check keys, against the latest
-//! versions (`ReadMode::Latest`), which are committed or the writer's own,
-//! since writers are serialized. An INSERT writes a new version (over a
+//! *current reads* of the latest versions: UPDATE and DELETE find their
+//! rows through an access path, X-locking what it scans
+//! (`locking_scan`). An INSERT writes a new version (over a
 //! delete-marked record of the same key, if any), an UPDATE a new version
 //! (for a primary-key change, a delete mark of the old key plus a version
 //! of the new one), a DELETE a delete mark. Secondary entries are never
@@ -19,11 +20,10 @@
 //! `index::leave_entries`).
 
 use std::collections::HashSet;
-use std::ops::Bound;
 use std::sync::Arc;
 
 use rustql_sql::{DataType, Delete, Expr, Insert, LockWaitPolicy, Update};
-use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, ReadMode, TryInsert, Txn};
+use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, TryInsert, Txn};
 
 use crate::catalog::TableDef;
 use crate::database::{QueryResult, Shared};
@@ -31,9 +31,10 @@ use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
 use crate::index::{
-    add_entries, has_null, index_values, latest_record, leave_entries, unique_conflict,
-    unique_violation,
+    add_entries, has_null, index_values, latest_record, leave_entries, unique_violation,
 };
+use crate::locking_scan::{ScanStep, locking_scan};
+use crate::query::access::choose_table_access;
 use crate::session::Exec;
 use crate::types::coerce;
 use crate::value::Value;
@@ -130,11 +131,6 @@ fn types(def: &TableDef) -> Vec<DataType> {
     def.columns.iter().map(|c| c.ty.clone()).collect()
 }
 
-/// Whether `key` holds a live row (a current read).
-fn row_exists(tree: &BTree, key: &[u8]) -> Result<bool> {
-    Ok(tree.get_row(key, &ReadMode::Latest)?.is_some())
-}
-
 /// The row of a delete-marked record under `key`, if that is what `key`
 /// holds: a new version written over it must note its entries for purge.
 fn dead_row(tree: &BTree, key: &[u8], types: &[DataType]) -> Result<Option<Vec<Value>>> {
@@ -153,31 +149,6 @@ fn delete_mark(tree: &mut BTree, txn: &Txn, key: &[u8]) -> Result<()> {
     }
 }
 
-/// Live rows (key and decoded values, latest versions) for which
-/// `selection` is TRUE, in key order: the current read of UPDATE and
-/// DELETE.
-fn matching(
-    tree: &BTree,
-    def: &TableDef,
-    scope: &Scope,
-    selection: Option<&Expr>,
-) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
-    let types = types(def);
-    let mut out = Vec::new();
-    for entry in tree.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)? {
-        let (key, bytes) = entry?;
-        let row = decode_row(&bytes, &types)?;
-        let keep = match selection {
-            Some(cond) => is_true(&eval(cond, scope, &row)?),
-            None => true,
-        };
-        if keep {
-            out.push((key, row));
-        }
-    }
-    Ok(out)
-}
-
 impl Shared {
     pub(crate) fn tree(&self, def: &TableDef) -> Result<BTree> {
         Ok(BTree::open(Arc::clone(&self.pool), def.tree_meta)?)
@@ -185,6 +156,44 @@ impl Shared {
 }
 
 impl Exec<'_> {
+    /// Live rows (clustered key and decoded values, latest versions) of
+    /// `def`'s table for which `selection` is TRUE, in clustered-key order:
+    /// the current read of UPDATE and DELETE. Found through the access
+    /// path `selection` allows (`choose_table_access`), X-locking what it
+    /// scans (`locking_scan`); the whole clause is still evaluated on each
+    /// row the path yields.
+    fn matching(
+        &mut self,
+        def: &TableDef,
+        scope: &Scope,
+        selection: Option<&Expr>,
+    ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+        let access = choose_table_access(def, selection);
+        let mut out = Vec::new();
+        locking_scan(
+            self,
+            def,
+            &access,
+            LockMode::Exclusive,
+            LockWaitPolicy::Wait,
+            &mut |_, key, row| {
+                let keep = match selection {
+                    Some(cond) => is_true(&eval(cond, scope, &row)?),
+                    None => true,
+                };
+                if !keep {
+                    return Ok(ScanStep::Reject);
+                }
+                out.push((key.to_vec(), row));
+                Ok(ScanStep::Keep)
+            },
+        )?;
+        // An index scan yields rows in index order: row numbers in errors,
+        // and which duplicate is reported first, follow the table's order.
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
     /// The next AUTO_INCREMENT value of `def`'s table, handed out for good
     /// (see `Counters`), for a row whose AUTO_INCREMENT column is NULL or 0
     /// (`explicit` None). An explicit value `v` hands out nothing (None)
@@ -461,9 +470,10 @@ impl Exec<'_> {
         let mut tree = self.tree(&def)?;
 
         // Phase 1: compute every changed row; expressions see the old row.
-        // Each change is (old key, new key, encoded new row, new row).
+        // Each change is (old key, new key, encoded new row, new row, old
+        // row).
         let mut changes = Vec::new();
-        let matches = matching(&tree, &def, &scope, upd.selection.as_ref())?;
+        let matches = self.matching(&def, &scope, upd.selection.as_ref())?;
         for (r, (key, old)) in matches.into_iter().enumerate() {
             let rownum = r + 1;
             let mut new = old.clone();
@@ -489,79 +499,60 @@ impl Exec<'_> {
             changes.push((key, new_key, bytes, new, old));
         }
 
-        // Validate new keys before writing anything.
-        let removed: HashSet<&[u8]> = changes.iter().map(|c| c.0.as_slice()).collect();
+        // Keys the new rows repeat among themselves fail here, before any
+        // write. Keys of other rows are checked as they are written
+        // (`insert_row`, `add_entries`), under row locks, as INSERT's are.
         let mut seen: HashSet<&[u8]> = HashSet::new();
-        for (old_key, new_key, _, new, _) in &changes {
+        for (_, new_key, _, new, _) in &changes {
             if !seen.insert(new_key.as_slice()) {
                 return Err(duplicate(&def, new));
             }
-            if new_key != old_key
-                && !removed.contains(new_key.as_slice())
-                && row_exists(&tree, new_key)?
-            {
-                return Err(duplicate(&def, new));
-            }
         }
-
-        // Unique indexes: new values must differ from each other and from
-        // every stored entry of a row that is not being rewritten.
-        let ignore = |ck: &[u8]| removed.contains(ck);
         for idx in def.indexes.iter().filter(|i| i.unique) {
             let mut seen_values: HashSet<Vec<u8>> = HashSet::new();
             for (_, _, _, new, _) in &changes {
                 let values = index_values(idx, new);
-                if has_null(&values) {
-                    continue;
-                }
-                if !seen_values.insert(encode_key(&values))
-                    || unique_conflict(self, &def, idx, &values, &ignore)?
-                {
+                if !has_null(&values) && !seen_values.insert(encode_key(&values)) {
                     return Err(unique_violation(idx, new));
                 }
             }
         }
 
-        // Phase 2: delete-mark moved rows' old keys, write every new
-        // version, add the new entries, then note for purge the entries the
-        // new versions no longer have (after every version write, so after
-        // each row's own). A moved row may land on a key that held a
-        // delete-marked record before this statement: that record's
-        // entries are noted too.
-        let txn = self.txn()?;
-        let types = types(&def);
+        // Phase 2, in this order, so that a value or key another changed
+        // row gives up is free when it is checked:
+        // 1. delete-mark moved rows' old keys;
+        // 2. write the new version of every row that keeps its key (its X
+        //    lock is held);
+        // 3. insert every moved row under its new key with its entries
+        //    (`insert_row`: duplicate checks, insert-intention locks, and
+        //    the entries of a delete-marked record it writes over noted for
+        //    purge);
+        // 4. add the new entries of the rows that kept their key;
+        // 5. note for purge the entries the new versions no longer have
+        //    (after every version write, so after each row's own).
         for (old_key, new_key, _, _, _) in &changes {
             if new_key != old_key {
-                delete_mark(&mut tree, txn, old_key)?;
+                delete_mark(&mut tree, self.txn()?, old_key)?;
             }
         }
-        let mut overwritten = Vec::with_capacity(changes.len());
         for (old_key, new_key, bytes, _, _) in &changes {
-            let dead = if new_key != old_key && !removed.contains(new_key.as_slice()) {
-                dead_row(&tree, new_key, &types)?
-            } else {
-                None
-            };
-            tree.put_version(txn, new_key, bytes)?;
-            overwritten.push(dead);
+            if new_key == old_key {
+                tree.put_version(self.txn()?, new_key, bytes)?;
+            }
+        }
+        for (old_key, new_key, bytes, new, _) in &changes {
+            if new_key != old_key {
+                self.insert_row(&def, &mut tree, new_key, new, bytes)?;
+            }
+        }
+        for (old_key, new_key, _, new, old) in &changes {
+            if new_key == old_key {
+                add_entries(self, &def, &tree, new, new_key, Some(old))?;
+            }
         }
         for (old_key, new_key, _, new, old) in &changes {
             let same_key = new_key == old_key;
-            add_entries(
-                self,
-                &def,
-                &tree,
-                new,
-                new_key,
-                same_key.then_some(old.as_slice()),
-            )?;
-        }
-        for ((old_key, new_key, _, new, old), dead) in changes.iter().zip(&overwritten) {
-            let same_key = new_key == old_key;
             leave_entries(self, &def, old, old_key, same_key.then_some(new.as_slice()))?;
-            if let Some(dead) = dead {
-                leave_entries(self, &def, dead, new_key, Some(new))?;
-            }
         }
         Ok(QueryResult::Affected {
             rows: changes.len() as u64,
@@ -575,7 +566,7 @@ impl Exec<'_> {
             check_columns(cond, &scope, WHERE_CLAUSE)?;
         }
         let mut tree = self.tree(&def)?;
-        let doomed = matching(&tree, &def, &scope, del.selection.as_ref())?;
+        let doomed = self.matching(&def, &scope, del.selection.as_ref())?;
         let txn = self.txn()?;
         for (key, row) in &doomed {
             delete_mark(&mut tree, txn, key)?;

@@ -5,13 +5,15 @@
 //! column type drive an index, so byte order equals SQL order and an index never
 //! changes results. Every conjunct the scan does not fully enforce stays a filter.
 
+use std::ops::Bound;
+
 use rustql_sql::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::catalog::TableDef;
-use crate::eval::{Scope, eval};
-use crate::index::exact;
-use crate::query::bind::BoundTable;
-use crate::query::plan::{Bound1, IndexChoice, Plan};
+use crate::eval::{Scope, WHERE_CLAUSE, eval};
+use crate::index::{exact, key_range};
+use crate::query::bind::{BoundTable, qualify};
+use crate::query::plan::{Bound1, IndexChoice, Plan, split_and, table_scope};
 use crate::value::Value;
 
 /// What one usable conjunct says about one column.
@@ -316,6 +318,79 @@ pub(crate) fn choose_access(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr
         },
         conds,
     )
+}
+
+/// How UPDATE, DELETE and locking reads find one table's rows: the key
+/// range of the index they scan. `eq_unique` marks an equality lookup that
+/// finds at most one live row (all primary-key columns, or all columns of a
+/// unique index with no NULL), which locks differently (see
+/// `locking_scan`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Access {
+    /// Every row of the table tree.
+    Full,
+    /// Table-tree keys within `lower..upper`.
+    Primary {
+        lower: Bound<Vec<u8>>,
+        upper: Bound<Vec<u8>>,
+        eq_unique: bool,
+    },
+    /// Entries of `TableDef::indexes[index]` within `lower..upper`.
+    Secondary {
+        index: usize,
+        lower: Bound<Vec<u8>>,
+        upper: Bound<Vec<u8>>,
+        eq_unique: bool,
+    },
+}
+
+/// The access path for `def`'s rows given a WHERE clause over `def`'s
+/// columns, by the rules of `choose_access`. The caller still evaluates
+/// the whole clause on each row the path yields. A clause that does not
+/// resolve (the caller reports that) gives `Full`.
+pub(crate) fn choose_table_access(def: &TableDef, selection: Option<&Expr>) -> Access {
+    let t = BoundTable {
+        def: def.clone(),
+        label: def.name.to_ascii_lowercase(),
+    };
+    let conds = match selection.map(|e| qualify(e, &table_scope(def, &t.label), WHERE_CLAUSE)) {
+        None => Vec::new(),
+        Some(Ok(e)) => split_and(e),
+        Some(Err(_)) => return Access::Full,
+    };
+    let (
+        Plan::IndexScan {
+            index,
+            single_row,
+            eq,
+            lower,
+            upper,
+            ..
+        },
+        _,
+    ) = choose_access(&t, conds)
+    else {
+        return Access::Full;
+    };
+    let values: Vec<Value> = eq.into_iter().map(|(_, v)| v).collect();
+    let range = key_range(
+        &values,
+        lower.as_ref().map(|b| (&b.value, b.inclusive)),
+        upper.as_ref().map(|b| (&b.value, b.inclusive)),
+    );
+    match index {
+        IndexChoice::Primary => Access::Primary {
+            lower: range.lower,
+            upper: range.upper,
+            eq_unique: single_row,
+        },
+        IndexChoice::Secondary(index) => Access::Secondary {
+            index,
+            lower: range.lower,
+            upper: range.upper,
+            eq_unique: single_row,
+        },
+    }
 }
 
 /// The `IndexScan` over `c` with equalities on its first `n_eq` columns and, unless
@@ -662,6 +737,56 @@ mod tests {
         let (p, rest) = choose(&db, "SELECT 1 FROM t WHERE a > -5");
         assert_eq!(scan(&p), (IA, false, vec![], Some((int(-5), false)), None));
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn table_access_for_writes() {
+        let (_g, db) = setup();
+        let t = db.shared.lookup("t").unwrap();
+        let where_ = |w: &str| {
+            let sql = format!("UPDATE t SET a = 1 WHERE {w}");
+            let Some(Statement::Update(u)) = parse(&sql).unwrap().pop() else {
+                panic!("expected update");
+            };
+            choose_table_access(&t, u.selection.as_ref())
+        };
+        let five = crate::encoding::encode_key(&[int(5)]);
+        let Access::Primary {
+            lower: std::ops::Bound::Included(lo),
+            eq_unique: true,
+            ..
+        } = where_("id = 5 AND a > 1")
+        else {
+            panic!("expected a primary-key lookup");
+        };
+        assert_eq!(lo, five);
+        assert!(matches!(
+            where_("T.ID > 5"),
+            Access::Primary {
+                eq_unique: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            where_("b = 'x'"),
+            Access::Secondary {
+                index: 1,
+                eq_unique: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            where_("a = 1"),
+            Access::Secondary {
+                index: 0,
+                eq_unique: false,
+                ..
+            }
+        ));
+        assert_eq!(where_("a <> 1 OR id = 2"), Access::Full);
+        assert_eq!(choose_table_access(&t, None), Access::Full);
+        // A clause that does not resolve: the caller reports it.
+        assert_eq!(where_("nope = 1"), Access::Full);
     }
 
     #[test]

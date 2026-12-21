@@ -1490,3 +1490,228 @@ mod insert_locks {
         crate::index::check_indexes(&db, "t").unwrap();
     }
 }
+
+// ---- UPDATE and DELETE: index access paths and the locks they scan ----
+//
+// As above, the blocking party is always a raw storage transaction.
+
+mod scan_locks {
+    use std::time::{Duration, Instant};
+
+    use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, LockWait, TryInsert, Txn};
+
+    use super::{TIMEOUT_1205, affected, err, ids, query, run};
+    use crate::database::Database;
+    use crate::encoding::{encode_key, encode_row};
+    use crate::test_util::{TempPath, tmp};
+    use crate::value::Value;
+
+    /// `t (id, v, s)` with an index on `s` and rows (1, 1, 10), (2, 7,
+    /// 20), (3, 7, 30), (4, 4, 40); sessions opened later wait 300 ms for
+    /// a row lock.
+    fn setup() -> (TempPath, Database) {
+        let (g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT, s INT, KEY (s)); \
+             INSERT INTO t VALUES (1, 1, 10), (2, 7, 20), (3, 7, 30), (4, 4, 40)",
+        )
+        .unwrap();
+        db.set_lock_wait_timeout(Duration::from_millis(300));
+        (g, db)
+    }
+
+    fn table(db: &Database, name: &str) -> BTree {
+        let def = db.shared.lookup(name).unwrap();
+        db.shared.tree(&def).unwrap()
+    }
+
+    fn key(id: i64) -> Vec<u8> {
+        encode_key(&[Value::Int(id)])
+    }
+
+    /// The raw transaction X-locks row `id` of `tree` (record only).
+    fn raw_x(raw: &Txn, tree: &BTree, id: i64) -> rustql_storage::Result<()> {
+        raw.lock(
+            tree,
+            LockKey::Key(key(id)),
+            LockMode::Exclusive,
+            LockKind::RecordOnly,
+            LockWait::NoWait,
+            Implicit::Record,
+        )
+        .map(|_| ())
+    }
+
+    /// Runs `sql` in `s`, expecting ERROR 1205 after about the 300 ms wait.
+    fn times_out(s: &mut crate::session::Session<'_>, sql: &str) {
+        let t0 = Instant::now();
+        assert_eq!(err(s, sql), TIMEOUT_1205, "{sql}");
+        let waited = t0.elapsed();
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
+            "{sql}: {waited:?}"
+        );
+    }
+
+    /// Runs `sql` in `s`, expecting it to succeed without waiting.
+    fn at_once(s: &mut crate::session::Session<'_>, sql: &str) {
+        let t0 = Instant::now();
+        run(s, sql);
+        assert!(t0.elapsed() < Duration::from_millis(250), "{sql}");
+    }
+
+    fn vs(s: &mut crate::session::Session<'_>) -> Vec<Vec<Value>> {
+        query(s, "SELECT id, v FROM t ORDER BY id")
+    }
+
+    fn row(id: i64, v: i64) -> Vec<Value> {
+        vec![Value::Int(id), Value::Int(v)]
+    }
+
+    #[test]
+    fn update_by_pk_waits_only_for_that_row() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        raw_x(&raw, &tree, 1).unwrap();
+        let mut s = db.session();
+        at_once(&mut s, "UPDATE t SET v = 0 WHERE id = 2");
+        at_once(&mut s, "DELETE FROM t WHERE id = 4");
+        times_out(&mut s, "UPDATE t SET v = 0 WHERE id = 1");
+        times_out(&mut s, "DELETE FROM t WHERE id = 1");
+        // A primary-key range that reaches row 1.
+        times_out(&mut s, "UPDATE t SET v = 0 WHERE id < 3");
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(vs(&mut s), [row(1, 1), row(2, 0), row(3, 7)]);
+    }
+
+    #[test]
+    fn update_full_scan_rr_locks_supremum() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        run(&mut s, "BEGIN");
+        assert_eq!(affected(&mut s, "UPDATE t SET v = v"), 0);
+        // A next-key lock on each of the four rows, and on the supremum.
+        assert_eq!(pool.lock_count(), 5);
+        let raw = pool.begin();
+        let insert_after_last = |raw: &Txn| {
+            raw.lock(
+                &tree,
+                LockKey::Supremum,
+                LockMode::Exclusive,
+                LockKind::InsertIntention,
+                LockWait::Wait(Duration::from_millis(300)),
+                Implicit::None,
+            )
+        };
+        let t0 = Instant::now();
+        assert!(matches!(
+            insert_after_last(&raw),
+            Err(rustql_storage::Error::LockWaitTimeout)
+        ));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // Every row is locked too.
+        assert!(matches!(
+            raw_x(&raw, &tree, 4),
+            Err(rustql_storage::Error::LockNotAvailable)
+        ));
+        run(&mut s, "COMMIT");
+        insert_after_last(&raw).unwrap();
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn update_rc_releases_rejected_rows() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        run(
+            &mut s,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN",
+        );
+        // `v` has no index: a full scan, which rejects rows 1 and 4.
+        assert_eq!(affected(&mut s, "UPDATE t SET v = 0 WHERE v = 7"), 2);
+        // Only the matched rows stay locked: no gap, no supremum.
+        assert_eq!(pool.lock_count(), 2);
+        let raw = pool.begin();
+        raw_x(&raw, &tree, 1).unwrap();
+        raw_x(&raw, &tree, 4).unwrap();
+        assert!(matches!(
+            raw_x(&raw, &tree, 2),
+            Err(rustql_storage::Error::LockNotAvailable)
+        ));
+        raw.rollback().unwrap();
+        run(&mut s, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(vs(&mut s), [row(1, 1), row(2, 0), row(3, 0), row(4, 4)]);
+    }
+
+    #[test]
+    fn delete_through_secondary_locks_clustered() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        raw_x(&raw, &tree, 3).unwrap();
+        let mut s = db.session();
+        // Row 3's index entry is free; its clustered record is not.
+        times_out(&mut s, "DELETE FROM t WHERE s = 30");
+        times_out(&mut s, "UPDATE t SET v = 0 WHERE s BETWEEN 25 AND 35");
+        // Through the index, other rows are never reached.
+        at_once(&mut s, "DELETE FROM t WHERE s = 20");
+        at_once(&mut s, "UPDATE t SET v = 9 WHERE s > 35");
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(vs(&mut s), [row(1, 1), row(3, 7), row(4, 9)]);
+        crate::index::check_indexes(&db, "t").unwrap();
+    }
+
+    #[test]
+    fn update_pk_change_checks_duplicate() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        run(
+            &mut s,
+            "CREATE TABLE p (id INT PRIMARY KEY, v INT); INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)",
+        );
+        let pids = |s: &mut crate::session::Session<'_>| -> Vec<Vec<Value>> {
+            query(s, "SELECT id, v FROM p ORDER BY id")
+        };
+        // An uncommitted row 5: the key change waits for its writer, as an
+        // INSERT of 5 would.
+        let raw = pool.begin();
+        let mut ptree = table(&db, "p");
+        assert_eq!(
+            ptree
+                .try_insert_version(&raw, &key(5), &encode_row(&[Value::Int(5), Value::Int(50)]))
+                .unwrap(),
+            TryInsert::Inserted
+        );
+        times_out(&mut s, "UPDATE p SET id = 5 WHERE id = 1");
+        raw.commit().unwrap();
+        assert_eq!(
+            err(&mut s, "UPDATE p SET id = 5 WHERE id = 1"),
+            "ERROR 1062: Duplicate entry '5' for key 'PRIMARY'"
+        );
+        // Two changed rows on one key: caught before any write.
+        assert_eq!(
+            err(&mut s, "UPDATE p SET id = 9 WHERE id < 3"),
+            "ERROR 1062: Duplicate entry '9' for key 'PRIMARY'"
+        );
+        // A swap, and a key freed by a delete, are no duplicates.
+        run(&mut s, "UPDATE p SET id = 3 - id WHERE id IN (1, 2)");
+        run(&mut s, "DELETE FROM p WHERE id = 5");
+        run(&mut s, "UPDATE p SET id = 5 WHERE id = 3");
+        assert_eq!(pids(&mut s), [row(1, 2), row(2, 1), row(5, 3)]);
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(ids(&mut s), [1, 2, 3, 4]);
+    }
+}
