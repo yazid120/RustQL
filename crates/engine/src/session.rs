@@ -12,9 +12,14 @@ use crate::database::{QueryResult, Shared, broken_error};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
 use crate::sysvars::{DEFAULT_WAIT_TIMEOUT, set_names};
+use std::time::Duration;
 
 /// Stack size of the worker thread that runs statements (see `Exec::execute`).
 const STATEMENT_STACK: usize = 64 * 1024 * 1024;
+
+/// ERROR 1213: a lock wait closed a deadlock and this transaction is the
+/// victim.
+const DEADLOCK: u16 = 1213;
 
 /// How many committed undo logs the purge step after a commit handles at
 /// most.
@@ -33,9 +38,6 @@ pub(crate) struct SessionState {
     /// Whether the session holds the schema lock shared (until its
     /// transaction ends).
     pub(crate) holds_schema: bool,
-    /// Whether the session holds the write lock (until its transaction
-    /// ends).
-    pub(crate) holds_write: bool,
     /// Whether the session holds the schema lock exclusive (during a DDL
     /// statement).
     pub(crate) holds_schema_exclusive: bool,
@@ -67,16 +69,18 @@ pub(crate) struct SessionState {
     pub(crate) stmt_types: Vec<ColumnType>,
     /// `@@wait_timeout`, in seconds.
     pub(crate) wait_timeout: u64,
+    /// `@@innodb_lock_wait_timeout`: how long this session waits for a lock.
+    pub(crate) lock_wait_timeout: Duration,
 }
 
 impl SessionState {
-    pub(crate) fn new(id: u64) -> SessionState {
+    /// A new session; `lock_wait_timeout` starts at the shared value.
+    pub(crate) fn new(id: u64, lock_wait_timeout: Duration) -> SessionState {
         SessionState {
             id,
             autocommit: true,
             txn: None,
             holds_schema: false,
-            holds_write: false,
             holds_schema_exclusive: false,
             isolation: IsolationLevel::RepeatableRead,
             next_isolation: None,
@@ -88,6 +92,7 @@ impl SessionState {
             stmt_insert_id: 0,
             stmt_types: Vec::new(),
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
+            lock_wait_timeout,
         }
     }
 }
@@ -105,7 +110,7 @@ impl<'db> Session<'db> {
     pub(crate) fn new(shared: &'db Shared) -> Session<'db> {
         Session {
             shared,
-            state: SessionState::new(shared.next_session_id()),
+            state: SessionState::new(shared.next_session_id(), shared.lock_wait_timeout()),
         }
     }
 
@@ -169,6 +174,15 @@ impl<'db> Session<'db> {
     pub fn stmt_insert_id(&self) -> u64 {
         self.state.stmt_insert_id
     }
+
+    /// `Exec::run_test_statement` in this session, on the caller's thread.
+    #[cfg(test)]
+    pub(crate) fn run_test_statement(
+        &mut self,
+        work: impl FnOnce(&mut Exec<'_>) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        Exec::new(self.shared, &mut self.state).run_test_statement(work)
+    }
 }
 
 impl Drop for Session<'_> {
@@ -217,8 +231,7 @@ enum Kind {
     /// transaction of their own.
     Control,
     /// CREATE / DROP of a table or an index: commits any open transaction,
-    /// then runs in its own, holding the schema lock exclusive and the
-    /// write lock.
+    /// then runs in its own, holding the schema lock exclusive.
     Ddl,
     /// SELECT, SHOW, DESCRIBE, EXPLAIN: never start a transaction that
     /// outlives them.
@@ -286,6 +299,11 @@ impl Deref for Exec<'_> {
 }
 
 impl<'a> Exec<'a> {
+    /// The session's lock-wait timeout (`@@innodb_lock_wait_timeout`).
+    pub(crate) fn lock_wait_timeout(&self) -> Duration {
+        self.st.lock_wait_timeout
+    }
+
     pub(crate) fn new(shared: &'a Shared, st: &'a mut SessionState) -> Exec<'a> {
         Exec { shared, st }
     }
@@ -415,17 +433,21 @@ impl<'a> Exec<'a> {
     ///   `ROLLBACK` end the open transaction, or do nothing without one.
     ///   `SET autocommit = 1` commits an open transaction.
     /// - DDL commits an open transaction, then takes the schema lock
-    ///   exclusive and the write lock, purges the whole history (no other
-    ///   transaction or read view can be open then), and runs in its own
-    ///   transaction: committed on success, rolled back on error. Both
-    ///   locks are released at its end.
-    /// - Any other statement first takes the schema lock shared, and a
-    ///   write the write lock, unless its transaction holds them already;
-    ///   the locks are kept until the transaction ends. A lock wait that
-    ///   times out (ERROR 1205) fails the statement before it changes
-    ///   anything; an open transaction stays open.
+    ///   exclusive, purges the whole history (no other transaction or read
+    ///   view can be open then), and runs in its own transaction: committed
+    ///   on success, rolled back on error. The lock is released at its end.
+    /// - Any other statement first takes the schema lock shared, unless its
+    ///   transaction holds it already; it is kept until the transaction
+    ///   ends. A wait for it that times out (ERROR 1205) fails the
+    ///   statement before it changes anything; an open transaction stays
+    ///   open. Writers then run side by side, kept apart by the row locks
+    ///   each statement takes as it reads and writes.
     /// - Inside a transaction, a statement takes a savepoint first and
-    ///   rolls back to it on error, keeping the transaction open.
+    ///   rolls back to it on error, keeping the transaction open (ERROR
+    ///   1205 and 3572 included: the transaction keeps its row locks).
+    ///   Except ERROR 1213: the transaction was a deadlock's victim, and the
+    ///   whole of it is rolled back, its locks released; no transaction is
+    ///   left open.
     /// - With no transaction, under autocommit, a statement runs in a
     ///   transaction of its own (committed on success, rolled back on
     ///   error; a read's is read-only, so its commit does no I/O). Without
@@ -433,7 +455,7 @@ impl<'a> Exec<'a> {
     ///   transaction that stays open, and an error rolls back only the
     ///   statement.
     /// - After a successful commit, once the session's locks are released,
-    ///   a bounded purge step runs if the write lock is free
+    ///   a bounded purge step runs unless another purge is running
     ///   (`purge_step`).
     ///
     /// The open transaction is `self.st.txn`; every write passes it to the
@@ -479,32 +501,74 @@ impl<'a> Exec<'a> {
                 let r = self
                     .lock_for_ddl()
                     .and_then(|()| self.shared.purge_all())
-                    .and_then(|()| self.in_own_txn(stmt));
+                    .and_then(|()| {
+                        // No transaction is open, so nothing holds a row
+                        // lock and the purge emptied the history: no log
+                        // can be left naming a tree this DDL drops.
+                        debug_assert!(
+                            !self.shared.pool.has_history()?,
+                            "history left after DDL's purge"
+                        );
+                        Ok(())
+                    })
+                    .and_then(|()| self.in_own_txn(|x| x.run(stmt)));
                 self.release_locks();
                 r
             }
-            k @ (Kind::Read | Kind::Write) => {
-                let write = k == Kind::Write;
-                self.lock_for(write)?;
-                if self.st.txn.is_none() && self.st.autocommit {
-                    let r = self.in_own_txn(stmt);
-                    self.release_locks();
-                    return r;
-                }
-                if self.st.txn.is_none() {
-                    self.begin_txn();
-                }
-                let sp = self.txn()?.savepoint();
-                let r = self.run(stmt);
-                if r.is_err()
-                    && let Some(txn) = &self.st.txn
-                {
+            Kind::Read | Kind::Write => self.run_dml(|x| x.run(stmt)),
+        }
+    }
+
+    /// Runs `work`, a read or write statement, under the transaction rules
+    /// of `run_in_txn`.
+    fn run_dml(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        self.lock_for()?;
+        if self.st.txn.is_none() && self.st.autocommit {
+            let r = self.in_own_txn(work);
+            self.release_locks();
+            return r;
+        }
+        if self.st.txn.is_none() {
+            self.begin_txn();
+        }
+        let sp = self.txn()?.savepoint();
+        let r = work(self);
+        match &r {
+            Ok(_) => {}
+            // This transaction is a deadlock's victim: the whole of it is
+            // rolled back, releasing its locks, as in MySQL.
+            Err(e) if e.code() == DEADLOCK => {
+                let _ = self.rollback_open();
+            }
+            Err(_) => {
+                if let Some(txn) = &self.st.txn {
                     let undone = txn.rollback_to(sp);
                     let _ = self.ended(undone);
                 }
-                r
             }
         }
+        r
+    }
+
+    /// Runs `work` as one statement of this session, under the same
+    /// transaction rules as SQL statements: for tests of statement paths
+    /// SQL can't reach yet.
+    #[cfg(test)]
+    pub(crate) fn run_test_statement(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        if self.is_broken() {
+            return Err(broken_error());
+        }
+        let r = self.run_dml(work);
+        if std::mem::take(&mut self.st.purge_due) {
+            self.purge_step();
+        }
+        r
     }
 
     /// `SET autocommit`: turning it on commits an open transaction.
@@ -541,46 +605,31 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
-    /// Takes the schema lock shared and, for a write, the write lock,
-    /// unless the session holds them. On a timeout with no transaction
-    /// open, releases what it took, so a failed statement leaves nothing
-    /// held.
-    fn lock_for(&mut self, write: bool) -> Result<()> {
+    /// Takes the schema lock shared, unless the session holds it. (Row
+    /// locks are taken by the statement itself, as it reads and writes.)
+    fn lock_for(&mut self) -> Result<()> {
+        if self.st.holds_schema {
+            return Ok(());
+        }
         let (id, timeout) = (self.st.id, self.lock_wait_timeout());
-        let mut r = Ok(());
-        if !self.st.holds_schema {
-            r = self.schema.lock_shared(id, timeout);
-            self.st.holds_schema = r.is_ok();
-        }
-        if r.is_ok() && write && !self.st.holds_write {
-            r = self.write.lock(id, timeout);
-            self.st.holds_write = r.is_ok();
-        }
-        if r.is_err() && self.st.txn.is_none() {
-            self.release_locks();
-        }
+        let r = self.schema.lock_shared(id, timeout);
+        self.st.holds_schema = r.is_ok();
         r
     }
 
-    /// Takes the schema lock exclusive, then the write lock, for a DDL
-    /// statement (no transaction is open). On a timeout, the caller's
-    /// `release_locks` releases what was taken.
+    /// Takes the schema lock exclusive for a DDL statement (no transaction
+    /// is open).
     fn lock_for_ddl(&mut self) -> Result<()> {
         debug_assert!(self.st.txn.is_none() && !self.st.holds_schema);
         let (id, timeout) = (self.st.id, self.lock_wait_timeout());
         self.schema.lock_exclusive(id, timeout)?;
         self.st.holds_schema_exclusive = true;
-        self.write.lock(id, timeout)?;
-        self.st.holds_write = true;
         Ok(())
     }
 
-    /// Releases the locks the session holds.
+    /// Releases the schema lock the session holds. (Row locks belong to
+    /// its transaction and are released as that ends.)
     fn release_locks(&mut self) {
-        if self.st.holds_write {
-            self.shared.write.unlock(self.st.id);
-            self.st.holds_write = false;
-        }
         if self.st.holds_schema {
             self.shared.schema.unlock_shared(self.st.id);
             self.st.holds_schema = false;
@@ -649,29 +698,23 @@ impl<'a> Exec<'a> {
         ReadMode::Snapshot(txn.snapshot(Arc::clone(view)))
     }
 
-    /// The purge step after a commit: purges at most `PURGE_BATCH` logs if
-    /// the history list is not empty and the write lock is free (never
-    /// waiting for it). An error doesn't fail the statement, whose commit
-    /// has succeeded; one reporting the log poisoned breaks the database,
-    /// as any such error does. Any other error is dropped silently, and the
-    /// next purge retries the same log: a persistent one (a corrupt undo
-    /// page, say) stalls purge for good, the history then grows without
-    /// bound, and DDL and `Database::open`, which run `purge_all`, fail
-    /// with it.
+    /// The purge step after a commit: purges at most `PURGE_BATCH` logs,
+    /// unless another session's purge is running (it never waits for one).
+    /// Writers run alongside it, kept apart by row locks (see
+    /// `rustql_storage`'s purge module). An error doesn't fail the
+    /// statement, whose commit has succeeded; one reporting the log
+    /// poisoned breaks the database, as any such error does. Any other
+    /// error is dropped silently, and the next purge retries the same log:
+    /// a persistent one (a corrupt undo page, say) stalls purge for good,
+    /// the history then grows without bound, and DDL and `Database::open`,
+    /// which run `purge_all`, fail with it.
     fn purge_step(&mut self) {
-        if self.st.holds_write || self.is_broken() {
-            return;
-        }
-        // A read-only commit leaves the history as it was, often empty:
-        // don't take the write lock for nothing. An error here is left to
-        // the purge that next finds history.
-        if !matches!(self.pool.has_history(), Ok(true)) || !self.write.try_lock(self.st.id) {
+        if self.is_broken() {
             return;
         }
         let r = self
             .pool
             .purge(PURGE_BATCH, &mut CatalogKeys::new(self.shared));
-        self.write.unlock(self.st.id);
         if matches!(r, Err(rustql_storage::Error::WalPoisoned)) {
             self.set_broken();
         }
@@ -691,12 +734,15 @@ impl<'a> Exec<'a> {
         self.release_locks();
     }
 
-    /// Runs `stmt` in a transaction of its own (none may be open): commits
+    /// Runs `work` in a transaction of its own (none may be open): commits
     /// on success, rolls back on error. The caller holds and releases the
     /// locks.
-    fn in_own_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
+    fn in_own_txn(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
         self.begin_txn();
-        let r = self.run(stmt);
+        let r = work(self);
         let txn = self.take_txn().expect("the statement's transaction");
         match r {
             Ok(r) => {

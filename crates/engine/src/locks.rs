@@ -1,16 +1,27 @@
-//! The two table-level locks of 5a, both waited on with a timeout.
+//! The schema lock, the engine's one table-level lock, waited on with a
+//! timeout. (Writers are kept apart by row locks: see `rustql_storage`'s
+//! lock module.)
 //!
-//! - `SchemaLock`: every transaction that touches a table holds it shared
-//!   until it ends; DDL takes it exclusive, which waits for every other open
-//!   transaction. A waiting exclusive request blocks new shared requests
-//!   from other sessions, so a stream of readers can't starve DDL.
-//! - `WriteLock`: held by the one transaction allowed to write, from its
-//!   first write statement to its end.
+//! `SchemaLock`: every transaction that touches a table holds it shared
+//! until it ends; DDL takes it exclusive, which waits for every other open
+//! transaction. A waiting exclusive request blocks new shared requests
+//! from other sessions, so a stream of readers can't starve DDL.
 //!
 //! Owners are session ids. A wait longer than the timeout fails with
-//! ERROR 1205. Lock order: schema lock, then write lock, then everything
-//! else (see the plan's Global Constraints); neither is taken while holding
-//! the catalog mutex or a tree latch.
+//! ERROR 1205. Lock order (the plan's Global Constraints): the schema
+//! lock, then the purge mutex (`BufferPool::purge_lock`), then the catalog
+//! mutex; row-lock waits happen with none of the three held, and tree
+//! latches, the mtr mutex and the storage locks below them come after.
+//! The schema lock is never taken while holding the catalog mutex or a
+//! tree latch.
+//!
+//! The purge mutex is waited for only with no tree latch, mtr or catalog
+//! guard held, and its holder never waits for a row lock (purge's row-lock
+//! requests are `NoWait`), so a wait for it always ends. Its waiters: DDL's
+//! full purge (`Shared::purge_all`, under the exclusive schema lock),
+//! `Database::open` and `Database::purge` (the same full purge), and the
+//! history readers `BufferPool::has_history`, `history_len` and
+//! `history_pages`. The bounded purge step after a commit only tries it.
 
 use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -134,54 +145,6 @@ impl SchemaLock {
     }
 }
 
-/// The single write lock (see the module docs). Re-entrant for its holder.
-#[derive(Default)]
-pub(crate) struct WriteLock {
-    holder: Mutex<Option<u64>>,
-    cv: Condvar,
-}
-
-impl WriteLock {
-    fn lock_holder(&self) -> MutexGuard<'_, Option<u64>> {
-        self.holder.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Takes the lock for `owner`, waiting while another session holds it.
-    pub(crate) fn lock(&self, owner: u64, timeout: Duration) -> Result<()> {
-        let guard = self.lock_holder();
-        let blocked = |h: &Option<u64>| h.is_some_and(|x| x != owner);
-        match wait_while(&self.cv, guard, timeout, blocked) {
-            Ok(mut h) => {
-                *h = Some(owner);
-                Ok(())
-            }
-            Err(_) => Err(lock_wait_timeout()),
-        }
-    }
-
-    /// Takes the lock for `owner` if nobody else holds it, without waiting.
-    pub(crate) fn try_lock(&self, owner: u64) -> bool {
-        let mut h = self.lock_holder();
-        match *h {
-            Some(x) => x == owner,
-            None => {
-                *h = Some(owner);
-                true
-            }
-        }
-    }
-
-    /// Releases the lock if `owner` holds it.
-    pub(crate) fn unlock(&self, owner: u64) {
-        let mut h = self.lock_holder();
-        if *h == Some(owner) {
-            *h = None;
-            drop(h);
-            self.cv.notify_all();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,47 +153,6 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(100);
     const LONG: Duration = Duration::from_secs(5);
-
-    #[test]
-    fn write_lock_excludes_and_times_out() {
-        let w = WriteLock::default();
-        w.lock(1, SHORT).unwrap();
-        // Re-entrant for the holder.
-        w.lock(1, SHORT).unwrap();
-        assert!(w.try_lock(1));
-        assert!(!w.try_lock(2));
-        let t0 = Instant::now();
-        assert_eq!(
-            w.lock(2, SHORT).unwrap_err().to_string(),
-            lock_wait_timeout().to_string()
-        );
-        assert!(t0.elapsed() >= Duration::from_millis(80));
-        // Unlocking by a non-holder does nothing.
-        w.unlock(2);
-        assert!(!w.try_lock(2));
-        w.unlock(1);
-        assert!(w.try_lock(2));
-        w.unlock(2);
-    }
-
-    #[test]
-    fn write_lock_waiter_wakes_on_unlock() {
-        let w = WriteLock::default();
-        w.lock(1, SHORT).unwrap();
-        let done = AtomicBool::new(false);
-        thread::scope(|s| {
-            let h = s.spawn(|| {
-                let r = w.lock(2, LONG);
-                done.store(true, Ordering::SeqCst);
-                r
-            });
-            thread::sleep(Duration::from_millis(200));
-            assert!(!done.load(Ordering::SeqCst));
-            w.unlock(1);
-            h.join().unwrap().unwrap();
-        });
-        assert!(!w.try_lock(1));
-    }
 
     #[test]
     fn schema_shared_holders_coexist_and_block_exclusive() {

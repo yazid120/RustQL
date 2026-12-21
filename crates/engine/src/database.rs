@@ -1,17 +1,18 @@
 //! The `Database` handle: opens a file and holds the state its sessions
 //! share; statements run in sessions (see `session.rs`).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rustql_storage::{BufferPool, FileIo, StorageOptions};
+use rustql_storage::{BufferPool, FileIo, PageId, StorageOptions};
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, TableDef};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
-use crate::locks::{SchemaLock, WriteLock};
+use crate::locks::SchemaLock;
 use crate::session::{Exec, Session, SessionState};
 use crate::value::Value;
 
@@ -47,6 +48,10 @@ pub struct Database {
     pub(crate) shared: Shared,
     /// The session `execute` runs in.
     default: SessionState,
+    /// The shared lock-wait timeout the default session last followed; the
+    /// session follows later changes only while it still holds this value
+    /// (it has not run its own `SET innodb_lock_wait_timeout`).
+    default_synced: Duration,
 }
 
 /// The state every session shares.
@@ -58,10 +63,29 @@ pub(crate) struct Shared {
     /// error reporting the log poisoned; cleared only by reopening.
     broken: AtomicBool,
     pub(crate) schema: SchemaLock,
-    pub(crate) write: WriteLock,
     lock_wait_timeout: Mutex<Duration>,
     /// The next session id.
     next_session: AtomicU64,
+    /// Each table's AUTO_INCREMENT and hidden row-id counters, by table
+    /// tree (see `Counters`); nothing else is taken while it is held.
+    counters: Mutex<HashMap<PageId, Counters>>,
+}
+
+/// A table's next AUTO_INCREMENT value and next hidden row id, as MySQL
+/// keeps them: in memory, not transactional. A value is not handed out
+/// again after the transaction that took it rolls back (a rolled-back insert
+/// leaves a gap). Values taken only by statements that failed before writing
+/// any row can be handed out again after a clean restart or a rolled-back
+/// DROP TABLE; no row ever holds such a value. Loaded from the
+/// catalog's `TableDef` the first time a table is used; an INSERT writes
+/// them back to the catalog, redo-only, before it writes a row (see
+/// `Exec::persist_counters`), so after a crash they are above every value a
+/// committed row holds. Values only uncommitted rows held may be handed out
+/// again after a crash, as in MySQL 8.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Counters {
+    pub(crate) auto_inc: u64,
+    pub(crate) row_id: u64,
 }
 
 /// The error every statement gets once the database is broken.
@@ -73,8 +97,8 @@ pub(crate) fn broken_error() -> Error {
 }
 
 impl Shared {
-    /// The catalog, behind its mutex (lock order: after the schema and
-    /// write locks, before any tree latch).
+    /// The catalog, behind its mutex (lock order: after the schema lock
+    /// and the purge mutex, before any tree latch; see `crate::locks`).
     pub(crate) fn catalog(&self) -> MutexGuard<'_, Catalog> {
         self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -94,13 +118,35 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Runs `f` on the counters of `def`'s table, loading them from `def`
+    /// (read from the catalog) if this is their first use.
+    pub(crate) fn with_counters<R>(&self, def: &TableDef, f: impl FnOnce(&mut Counters) -> R) -> R {
+        let mut map = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        let c = map.entry(def.tree_meta).or_insert(Counters {
+            auto_inc: def.next_auto_inc,
+            row_id: def.next_row_id,
+        });
+        f(c)
+    }
+
+    /// Forgets the counters of the table whose tree is `meta` (DROP TABLE:
+    /// the tree's pages may later belong to another table).
+    pub(crate) fn forget_counters(&self, meta: PageId) {
+        self.counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&meta);
+    }
+
     pub(crate) fn next_session_id(&self) -> u64 {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Purges every log no read view needs. The caller holds the write lock
-    /// (or is opening the database). An error reporting the log poisoned
-    /// breaks the database.
+    /// Purges every log no read view needs, waiting for a purge already
+    /// running (writers may run alongside; it stops early at a row one of
+    /// them holds). DDL calls it under the exclusive schema lock, when no
+    /// transaction is open, so it purges everything. An error reporting
+    /// the log poisoned breaks the database.
     pub(crate) fn purge_all(&self) -> Result<()> {
         let r = self.pool.purge_all(&mut CatalogKeys::new(self));
         if matches!(r, Err(rustql_storage::Error::WalPoisoned)) {
@@ -161,14 +207,19 @@ impl Database {
             name,
             broken: AtomicBool::new(false),
             schema: SchemaLock::default(),
-            write: WriteLock::default(),
             lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
             next_session: AtomicU64::new(1),
+            counters: Mutex::new(HashMap::new()),
         };
         // After recovery: nothing is open, so every log goes.
         shared.purge_all()?;
-        let default = SessionState::new(shared.next_session_id());
-        Ok(Database { shared, default })
+        let default_synced = shared.lock_wait_timeout();
+        let default = SessionState::new(shared.next_session_id(), default_synced);
+        Ok(Database {
+            shared,
+            default,
+            default_synced,
+        })
     }
 
     /// A new session: its own autocommit setting and transaction, sharing
@@ -178,9 +229,12 @@ impl Database {
         Session::new(&self.shared)
     }
 
-    /// How long a statement waits for a lock (the schema lock or the write
-    /// lock) before it fails with ERROR 1205; 50 s by default. Applies to
-    /// every session, from their next lock request.
+    /// How long a statement waits for a lock (the schema lock or a row
+    /// lock) before it fails with ERROR 1205; 50 s by default. It is the
+    /// starting value of every session opened after the call, and applies
+    /// to the default session (`execute`) unless that session has run its
+    /// own `SET innodb_lock_wait_timeout`. Sessions already opened with
+    /// `session()` keep their own value.
     pub fn set_lock_wait_timeout(&self, timeout: Duration) {
         *self
             .shared
@@ -195,6 +249,11 @@ impl Database {
     /// statement changes nothing (see `Exec::execute` and
     /// `Exec::run_in_txn`).
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+        let shared = self.shared.lock_wait_timeout();
+        if self.default.lock_wait_timeout == self.default_synced {
+            self.default.lock_wait_timeout = shared;
+        }
+        self.default_synced = shared;
         Exec::new(&self.shared, &mut self.default).execute(sql)
     }
 
@@ -222,20 +281,15 @@ impl Database {
 
     /// Purges every undo log no open read view needs (all of them if none
     /// is open): delete-marked rows and stale index entries are removed
-    /// and the logs' pages freed. Waits for the write lock as a write does
-    /// (ERROR 1205 on timeout). Purge also runs by itself: a bounded step
-    /// after each commit, to the end at open and before each DDL statement.
+    /// and the logs' pages freed. It runs alongside writers and stops early
+    /// at a row one of them holds locked (the rest is purged later). Purge
+    /// also runs by itself: a bounded step after each commit, to the end at
+    /// open and before each DDL statement.
     pub fn purge(&self) -> Result<()> {
         if self.shared.is_broken() {
             return Err(broken_error());
         }
-        let owner = self.shared.next_session_id();
-        self.shared
-            .write
-            .lock(owner, self.shared.lock_wait_timeout())?;
-        let r = self.shared.purge_all();
-        self.shared.write.unlock(owner);
-        r
+        self.shared.purge_all()
     }
 
     /// The database name (the file stem), used by `SHOW TABLES`.

@@ -1,0 +1,134 @@
+# innodb_lock_wait_timeout and the locking-read clauses.
+
+# The harness opens its database with a 5 s lock-wait timeout (the 50 s
+# default is checked by a unit test); the GLOBAL value is always the default.
+query
+SELECT @@innodb_lock_wait_timeout
+----
+5
+
+statement ok
+SET innodb_lock_wait_timeout = 3
+
+query
+SELECT @@innodb_lock_wait_timeout, @@session.innodb_lock_wait_timeout
+----
+3|3
+
+# The global value is the default.
+query
+SELECT @@global.innodb_lock_wait_timeout
+----
+50
+
+statement error ERROR 1231: Variable 'innodb_lock_wait_timeout' can't be set to the value of '0'
+SET innodb_lock_wait_timeout = 0
+
+statement error ERROR 1231: Variable 'innodb_lock_wait_timeout' can't be set to the value of '1073741825'
+SET innodb_lock_wait_timeout = 1073741825
+
+statement ok
+SET innodb_lock_wait_timeout = 1073741824
+
+statement ok
+SET SESSION innodb_lock_wait_timeout = 7
+
+query
+SELECT @@innodb_lock_wait_timeout
+----
+7
+
+statement error ERROR 1227
+SET GLOBAL innodb_lock_wait_timeout = 3
+
+# A failed SET changes nothing.
+query
+SELECT @@innodb_lock_wait_timeout
+----
+7
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+
+# Locking reads return what a plain SELECT returns (the latest committed
+# versions, which a single session's own reads always see).
+query
+SELECT * FROM t WHERE id = 1 FOR UPDATE
+----
+1|10
+
+query
+SELECT * FROM t FOR SHARE NOWAIT
+----
+1|10
+2|20
+3|30
+
+query
+SELECT * FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+----
+1|10
+
+query
+SELECT * FROM t LOCK IN SHARE MODE
+----
+1|10
+2|20
+3|30
+
+query
+SELECT id FROM t WHERE v > 15 FOR UPDATE
+----
+2
+3
+
+query
+SELECT COUNT(*), SUM(v) FROM t WHERE id BETWEEN 2 AND 9 FOR SHARE SKIP LOCKED
+----
+2|50
+
+query
+SELECT a.id, b.id FROM t a JOIN t b ON b.v = a.v + 10 ORDER BY a.id FOR UPDATE
+----
+1|2
+2|3
+
+# A transaction's locking read sees its own changes.
+statement ok
+BEGIN
+
+statement ok
+UPDATE t SET v = 11 WHERE id = 1
+
+statement ok
+DELETE FROM t WHERE id = 3
+
+query
+SELECT * FROM t FOR UPDATE
+----
+1|11
+2|20
+
+statement ok
+ROLLBACK
+
+query
+SELECT * FROM t WHERE id >= 2 FOR UPDATE NOWAIT
+----
+2|20
+3|30
+
+# EXPLAIN ignores the locking clause: the plan is the plain SELECT's.
+query
+EXPLAIN SELECT * FROM t WHERE id = 1 FOR UPDATE
+----
+-> Single-row index lookup on t using PRIMARY (t.id = 1)
+
+statement error ERROR 1235
+SELECT * FROM t FOR UPDATE OF t
+
+statement error ERROR 1064
+SELECT * FROM t LOCK IN SHARE MODE NOWAIT

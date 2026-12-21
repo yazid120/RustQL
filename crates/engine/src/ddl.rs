@@ -403,6 +403,10 @@ impl Exec<'_> {
             // once the transaction's commit is durable (a crash in between
             // leaks them).
             self.catalog().remove(self.st.txn.as_ref(), name)?;
+            // If the DROP rolls back, the counters are loaded again from
+            // the catalog (values handed out since their last persist may
+            // then be handed out again: no row holds them).
+            self.forget_counters(def.tree_meta);
             self.drop_tree_at_commit(def.tree_meta);
             for idx in &def.indexes {
                 self.drop_tree_at_commit(idx.tree_meta);

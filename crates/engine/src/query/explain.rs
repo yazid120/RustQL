@@ -12,6 +12,9 @@ use crate::value::Value;
 
 impl Exec<'_> {
     /// Plans a `SELECT` without running it; one text row per line of the plan tree.
+    /// A locking clause (`FOR UPDATE`, `FOR SHARE`, ...) is ignored: the plan
+    /// is the plain SELECT's (a locking read scans the same access paths),
+    /// and EXPLAIN locks nothing.
     pub(crate) fn explain(&self, sel: &Select) -> Result<QueryResult> {
         let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
         let planned = plan_select(self, &sel)?;

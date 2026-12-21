@@ -1036,6 +1036,93 @@ fn failed_create_index_then_crash() {
     }
 }
 
+/// Two writers' transactions are open side by side (no write lock keeps
+/// them apart now) when the power is lost, while a third session commits
+/// between their statements. After the reopen both open transactions'
+/// changes are gone, the committed ones stay, the history is purged and
+/// both new writers and purge work.
+#[test]
+fn two_writers_active_at_crash() {
+    for seed in 0..16 {
+        let ctx = format!("seed {seed}");
+        let disk = SimDisk::new(seed);
+        let mut db = open_sim(&disk, 32);
+        // A guard: a wrong wait fails fast.
+        db.set_lock_wait_timeout(std::time::Duration::from_secs(2));
+        run(
+            &mut db,
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT, KEY (v)); \
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)",
+        );
+        let mut a = db.session();
+        let mut b = db.session();
+        let mut c = db.session();
+        // Enough rows per writer to split pages, interleaved with the
+        // other writer's.
+        let bulk = |base: i64| -> String {
+            let rows: Vec<String> = (0..150).map(|i| format!("({}, {i})", base + i)).collect();
+            format!("INSERT INTO t VALUES {}", rows.join(", "))
+        };
+        run_s(&mut a, "BEGIN; UPDATE t SET v = 100 WHERE id = 1");
+        run_s(&mut b, "BEGIN; UPDATE t SET v = 200 WHERE id = 3");
+        run_s(&mut c, "UPDATE t SET v = 300 WHERE id = 5");
+        run_s(&mut a, "DELETE FROM t WHERE id = 2");
+        run_s(&mut b, "DELETE FROM t WHERE id = 4");
+        run_s(&mut a, &bulk(1000));
+        run_s(&mut b, &bulk(500));
+        run_s(
+            &mut c,
+            "INSERT INTO t VALUES (7, 7); DELETE FROM t WHERE id = 6",
+        );
+        if seed % 2 == 1 {
+            // Uncommitted pages reach the data file.
+            db.shared.pool.checkpoint().unwrap();
+        }
+        // A's range ends at the supremum, past B's rows.
+        run_s(&mut a, "UPDATE t SET v = v + 1 WHERE id >= 1000");
+        run_s(&mut b, "INSERT INTO t VALUES (8, 8)");
+        run_s(&mut c, "UPDATE t SET v = 70 WHERE id = 7");
+        assert!(a.in_transaction() && b.in_transaction(), "{ctx}");
+        disk.set_fail_after(Some(0));
+        drop((a, b, c));
+        power_loss(&disk, db);
+
+        let mut db = open_sim(&disk, 32);
+        assert!(!db.in_transaction(), "{ctx}");
+        db.set_lock_wait_timeout(std::time::Duration::from_secs(2));
+        assert_eq!(
+            q(&mut db, "SELECT id, v FROM t ORDER BY id"),
+            [(1, 1), (2, 2), (3, 3), (4, 4), (5, 300), (7, 70)]
+                .iter()
+                .map(|&(id, v)| vec![Value::Int(id), Value::Int(v)])
+                .collect::<Vec<_>>(),
+            "{ctx}"
+        );
+        assert_fully_purged(&db, "t", &ctx);
+        check_indexes(&db, "t").unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        // Two writers again, then purge.
+        let mut a = db.session();
+        let mut b = db.session();
+        run_s(
+            &mut a,
+            "BEGIN; DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (9, 9)",
+        );
+        run_s(
+            &mut b,
+            "BEGIN; DELETE FROM t WHERE id = 3; INSERT INTO t VALUES (10, 10)",
+        );
+        run_s(&mut b, "COMMIT");
+        run_s(&mut a, "COMMIT");
+        drop((a, b));
+        db.purge().unwrap();
+        assert_fully_purged(&db, "t", &ctx);
+        assert_eq!(db.shared.pool.lock_count(), 0, "{ctx}");
+        assert_eq!(ids(&mut db), ints(&[2, 4, 5, 7, 9, 10]), "{ctx}");
+        check_indexes(&db, "t").unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        db.close().unwrap();
+    }
+}
+
 #[test]
 fn v1_file_refused_by_database() {
     let (_g, p) = tmp();

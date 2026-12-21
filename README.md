@@ -10,7 +10,10 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 - [x] Milestone 2: Basic SQL (lexer, parser, catalog, `CREATE/DROP TABLE`, `INSERT`, `SELECT ... WHERE`, `UPDATE`, `DELETE`, REPL).
 - [x] Milestone 3: Query power (secondary indexes, joins, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXPLAIN`).
 - [x] Milestone 4: Durability (WAL, checkpoints, crash recovery, transactions).
-- [ ] Milestone 5: Concurrency (MVCC, read views, row locks, deadlock detection). 5a done: sessions, MVCC reads; 5b: row locks, deadlock detection.
+- [ ] Milestone 5: Concurrency (MVCC, read views, row locks, deadlock detection).
+  - [x] 5a: sessions, MVCC reads, purge.
+  - [x] 5b: row locks, locking reads, deadlock detection, concurrent writers.
+  - [ ] 5c: B+tree latch crabbing, concurrent mtrs, disk I/O outside the buffer pool mutex (throughput only, no SQL-visible change).
 - [x] Milestone 6: MySQL wire protocol.
 - [ ] Milestone 7: Advanced (cost-based optimizer, vectorized execution, benchmarks).
 
@@ -32,8 +35,11 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 
 - **Sessions.** `Database::session()` gives a connection with its own autocommit setting, transaction and isolation level; sessions can run statements from different threads. `Database::execute` uses the database's own default session.
 - **Isolation levels.** Plain `SELECT`s are consistent reads from a read view over versioned rows (an undo log of old versions). `REPEATABLE READ` (the default) takes one view at a transaction's first read; `READ COMMITTED` takes a new one for each statement. Set it with `SET [SESSION] TRANSACTION ISOLATION LEVEL ...`: with `SESSION` for every later transaction of the session, without it for the next transaction only (ERROR 1568 inside a transaction). `READ UNCOMMITTED` and `SERIALIZABLE` are refused (ERROR 1235). Writes (`UPDATE`, `DELETE`, the checks of `INSERT`) read the latest committed rows.
-- **Write lock.** Until row locks arrive (5b), one session at a time may write: a writing transaction holds a database-wide write lock until it ends, and DDL also takes the schema lock exclusive. Readers never wait for writers; they wait only for DDL (a running DDL statement, or one waiting for the schema lock, which new readers queue behind). A wait longer than the lock-wait timeout (50 s by default, `Database::set_lock_wait_timeout`) fails with ERROR 1205.
-- **Purge.** Old row versions, delete-marked records and stale index entries are reclaimed by purge once no read view can need them: in small steps after commits, fully at open and before DDL, and on demand with `Database::purge`.
+- **Row locks.** Writers are kept apart by row locks, as in InnoDB, so many sessions can have write transactions open at once; a writer waits only for another that holds a conflicting lock on the same index record or gap. Locks are shared (S) or exclusive (X), on a record only, a gap only, or both (next-key), plus insert-intention locks; they are held until the transaction ends. Inserted rows are locked implicitly (no lock-table entry until another transaction asks for the row). `UPDATE`, `DELETE` and the locking reads `SELECT ... FOR UPDATE` and `SELECT ... FOR SHARE` (or `LOCK IN SHARE MODE`; each optionally `NOWAIT` or `SKIP LOCKED`) lock what they scan: next-key locks under `REPEATABLE READ`, so a repeated locking read sees no phantoms; record locks only under `READ COMMITTED`, released as soon as the `WHERE` clause rejects the row (when the filter is directly over the table scan; rows rejected by joins, or not returned because of `LIMIT`, keep their locks until the transaction ends). A locking `SELECT` that reads the same table twice (a self-join) can, in a rare race, release a lock early that the other reference to the table relied on: it needs a concurrent insert into the scanned gap while the scan waits, plus a `WHERE` clause that rejects the row on revisit; use `REPEATABLE READ` if you need that guarantee. Plain `SELECT`s never wait for a row lock.
+- **Schema lock.** DDL takes the schema lock exclusive, which waits for every open transaction; other statements wait at table level only for DDL (a running DDL statement, or one waiting for the schema lock, which new statements queue behind).
+- **Lock waits and deadlocks.** A lock wait longer than `innodb_lock_wait_timeout` seconds (default 50; `SET [SESSION] innodb_lock_wait_timeout = N`, or `Database::set_lock_wait_timeout`) fails with `ERROR 1205 (HY000): Lock wait timeout exceeded; try restarting transaction`: only the statement is undone, and the transaction stays open with its earlier work and locks. A wait that would close a cycle of waiting transactions is a deadlock: it fails at once, for the cycle member that has done the least work (undo records plus locks held; the requester only on a tie), with `ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction`, and the victim's whole transaction is rolled back. With `NOWAIT`, a locking read fails with ERROR 3572 instead of waiting. See [Watching locks and deadlocks](#watching-locks-and-deadlocks).
+- **AUTO_INCREMENT.** AUTO_INCREMENT values and hidden row ids are handed out outside transactions, as in MySQL: concurrent inserts get distinct values, and a value is not reused after its transaction rolls back. Values taken only by statements that failed before writing any row can be handed out again after a clean restart or a rolled-back `DROP TABLE`; no row ever holds such a value.
+- **Purge.** Old row versions, delete-marked records and stale index entries are reclaimed by purge once no read view can need them: in small steps after commits, fully at open and before DDL, and on demand with `Database::purge`. Purge runs alongside writers and leaves a row another transaction holds locked for a later round.
 - **File format v3.** MVCC changes the record and undo-log formats; files from earlier versions are refused at open and must be recreated.
 
 ## Build, test, bench
@@ -55,8 +61,6 @@ cargo run --release -p rustql-storage --example bench
 ```
 
 The integration tests in `crates/storage/tests/btree_props.rs` are seeded randomized tests comparing the B+tree against `std::collections::BTreeMap` (no external crates) with a structural invariant check, plus reopen-persistence and free-list tests.
-
-**Test status: implemented; test suite pending first run on Linux/WSL.** Milestone 1 was developed on Windows with Smart App Control enabled, so the tests have been compiled, linted and desk-checked but not yet executed.
 
 Note for Windows: with Smart App Control enabled, Windows blocks cargo-built executables, so tests and the bench example compile but will not run. Use Linux or WSL (install `build-essential`) to run them.
 
@@ -164,11 +168,11 @@ rustql> INSERT INTO users VALUES (4, 'a@x.com', 50);
 ERROR 1062: Duplicate entry 'a@x.com' for key 'uq_email'
 ```
 
-Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, subqueries, `UNION`, and functions other than the five aggregates. Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, `ALTER TABLE` (so no `ADD INDEX`), and index-driven `UPDATE`/`DELETE` (they scan the table, though they do maintain indexes).
+Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, subqueries, `UNION`, and functions other than the five aggregates. Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
 
 ## Transactions and crash safety
 
-Every statement runs in a transaction. By default each one commits on its own (autocommit); `BEGIN` (or `START TRANSACTION`) opens a transaction that lasts until `COMMIT` or `ROLLBACK`, and `SET autocommit = 0` makes the first write open one. A statement that fails inside a transaction is undone on its own and the transaction stays open. DDL (`CREATE`/`DROP` of tables and indexes) commits an open transaction first, then runs in its own. Leaving the shell (`exit`, `quit`, `\q` or end of input) rolls back an open transaction, as a MySQL disconnect does.
+Every statement runs in a transaction. By default each one commits on its own (autocommit); `BEGIN` (or `START TRANSACTION`) opens a transaction that lasts until `COMMIT` or `ROLLBACK`, and `SET autocommit = 0` makes the first write open one. A statement that fails inside a transaction is undone on its own and the transaction stays open, except after a deadlock (ERROR 1213), which rolls back the whole transaction. DDL (`CREATE`/`DROP` of tables and indexes) commits an open transaction first, then runs in its own. Leaving the shell (`exit`, `quit`, `\q` or end of input) rolls back an open transaction, as a MySQL disconnect does.
 
 Changes are written ahead to a log next to the database file, `<file>.wal` (`bank.db.wal` for `bank.db`). A `COMMIT` returns once its log record is synced, so a committed transaction survives a crash or power loss: the next open replays the log and rolls back whatever was not committed. A clean exit checkpoints the database and empties the log.
 
@@ -289,3 +293,68 @@ Not supported:
 - `KILL`: Ctrl-C in the mysql client cannot cancel a running query.
 - More than one database per server, `CREATE DATABASE`; GUI tools' `information_schema`, `SHOW VARIABLES` and `SHOW STATUS` queries.
 - Graceful shutdown: stopping the server with Ctrl-C is a crash. Committed transactions are safe in the log, and the next start recovers from it and rolls back what was not committed.
+
+## Watching locks and deadlocks
+
+Start the server as above and open two `mysql.exe` windows on it. Shorten the lock wait in both, so a forgotten wait ends in 10 seconds instead of 50 (`innodb_lock_wait_timeout` is per session):
+
+```
+-- window 1
+mysql> USE demo;
+mysql> CREATE TABLE acct (id INT PRIMARY KEY, balance INT);
+mysql> INSERT INTO acct VALUES (1, 100), (2, 100);
+mysql> SET innodb_lock_wait_timeout = 10;
+
+-- window 2
+mysql> USE demo;
+mysql> SET innodb_lock_wait_timeout = 10;
+```
+
+**A locking read blocks a writer.** Window 1 locks row 1 with `FOR UPDATE`; window 2's `UPDATE` of the same row waits until window 1 commits. A plain `SELECT` in window 2 would not wait: it reads the last committed version.
+
+```
+-- window 1
+mysql> BEGIN;
+mysql> SELECT * FROM acct WHERE id = 1 FOR UPDATE;
++----+---------+
+| id | balance |
++----+---------+
+|  1 |     100 |
++----+---------+
+
+-- window 2: hangs here...
+mysql> UPDATE acct SET balance = balance + 5 WHERE id = 1;
+
+-- window 1
+mysql> COMMIT;
+
+-- window 2: ...and returns once window 1 commits
+Query OK, 1 row affected (4.12 sec)
+```
+
+Had window 1 not committed within 10 seconds, window 2 would have got `ERROR 1205 (HY000): Lock wait timeout exceeded; try restarting transaction`, with its transaction still open.
+
+**A deadlock.** Each window updates one row, then the other's. Window 1's second update waits for window 2; window 2's second update would wait for window 1, closing a cycle, so it fails at once and its whole transaction is rolled back. That lets window 1's update through. (The victim is the transaction that has done the least work, here a tie, which goes against the one whose request closed the cycle.)
+
+```
+-- window 1
+mysql> BEGIN;
+mysql> UPDATE acct SET balance = balance - 10 WHERE id = 1;
+
+-- window 2
+mysql> BEGIN;
+mysql> UPDATE acct SET balance = balance - 20 WHERE id = 2;
+
+-- window 1: hangs here...
+mysql> UPDATE acct SET balance = balance + 10 WHERE id = 2;
+
+-- window 2
+mysql> UPDATE acct SET balance = balance + 20 WHERE id = 1;
+ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction
+
+-- window 1: ...and returns
+Query OK, 1 row affected (2.87 sec)
+mysql> COMMIT;
+```
+
+Window 2 is no longer in a transaction: its first update is gone too, and the application should retry the whole transaction. The same happens to a second session inserting a key that a first session has inserted but not committed: it waits, then gets `ERROR 1062` if the first commits, or inserts if the first rolls back.

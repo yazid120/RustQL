@@ -17,6 +17,7 @@ use crate::eval::{Scope, eval};
 use crate::query::aggregate::map_expr;
 use crate::session::{Exec, check_isolation};
 use crate::value::Value;
+use std::time::Duration;
 
 /// The server version (`@@version`, `VERSION()`).
 pub(crate) const SERVER_VERSION: &str = "8.0.30-RustQL";
@@ -26,6 +27,10 @@ const USER: &str = "root@localhost";
 
 /// `@@wait_timeout`'s default, in seconds.
 pub(crate) const DEFAULT_WAIT_TIMEOUT: u64 = 28800;
+
+/// `@@innodb_lock_wait_timeout`'s default and range, in seconds.
+const DEFAULT_LOCK_WAIT_TIMEOUT_SECS: u64 = 50;
+const MAX_LOCK_WAIT_TIMEOUT_SECS: i64 = 1_073_741_824;
 
 /// The character sets `SET NAMES` accepts (all of them handled as utf8mb4).
 const CHARSETS: [&str; 5] = ["utf8", "utf8mb3", "utf8mb4", "latin1", "default"];
@@ -40,6 +45,7 @@ pub(crate) struct SessionCtx<'a> {
     pub(crate) connection_id: u64,
     pub(crate) last_insert_id: u64,
     pub(crate) wait_timeout: u64,
+    pub(crate) lock_wait_timeout: u64,
 }
 
 fn text(s: &str) -> Value {
@@ -90,6 +96,11 @@ fn read_var(scope: VarScope, name: &str, ctx: &SessionCtx<'_>) -> Option<Value> 
             ctx.wait_timeout
         } else {
             DEFAULT_WAIT_TIMEOUT
+        }),
+        "innodb_lock_wait_timeout" => int(if session {
+            ctx.lock_wait_timeout
+        } else {
+            DEFAULT_LOCK_WAIT_TIMEOUT_SECS
         }),
         "interactive_timeout" => int(DEFAULT_WAIT_TIMEOUT),
         "net_write_timeout" => Value::Int(60),
@@ -219,6 +230,7 @@ pub(crate) fn rewrite_session_exprs(sel: &Select, ctx: &SessionCtx<'_>) -> Resul
         order_by,
         limit: sel.limit,
         offset: sel.offset,
+        lock: sel.lock,
     })
 }
 
@@ -240,6 +252,7 @@ enum SetAction {
     Autocommit(bool),
     Isolation(IsolationLevel),
     WaitTimeout(u64),
+    LockWaitTimeout(u64),
     /// A known variable the server accepts and ignores.
     Ignore,
 }
@@ -292,6 +305,12 @@ fn set_action(name: &str, v: &Value) -> Result<SetAction> {
             Value::Int(n) if *n >= 1 => Ok(SetAction::WaitTimeout(n.unsigned_abs())),
             _ => Err(cannot_set(name, v)),
         },
+        "innodb_lock_wait_timeout" => match v {
+            Value::Int(n) if (1..=MAX_LOCK_WAIT_TIMEOUT_SECS).contains(n) => {
+                Ok(SetAction::LockWaitTimeout(n.unsigned_abs()))
+            }
+            _ => Err(cannot_set(name, v)),
+        },
         _ => Ok(SetAction::Ignore),
     }
 }
@@ -306,6 +325,7 @@ impl Exec<'_> {
             connection_id: self.st.id,
             last_insert_id: self.st.last_insert_id,
             wait_timeout: self.st.wait_timeout,
+            lock_wait_timeout: self.st.lock_wait_timeout.as_secs(),
         }
     }
 
@@ -344,6 +364,9 @@ impl Exec<'_> {
                     self.set_isolation(IsolationScope::Session, level)?;
                 }
                 SetAction::WaitTimeout(n) => self.st.wait_timeout = n,
+                SetAction::LockWaitTimeout(n) => {
+                    self.st.lock_wait_timeout = Duration::from_secs(n);
+                }
                 SetAction::Ignore => {}
             }
         }
@@ -424,6 +447,108 @@ mod tests {
             }
         );
         assert!(!db.in_transaction());
+    }
+
+    #[test]
+    fn session_lock_wait_timeout_bounds_schema_lock_wait() {
+        use std::time::{Duration, Instant};
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        assert_eq!(
+            one(&mut db, "SELECT @@innodb_lock_wait_timeout"),
+            QueryResult::Rows {
+                columns: vec!["@@innodb_lock_wait_timeout".into()],
+                rows: vec![vec![Value::Int(50)]],
+            }
+        );
+        // The shared value is only the starting point of a new session.
+        db.set_lock_wait_timeout(Duration::from_secs(30));
+        let mut a = db.session();
+        a.execute("BEGIN; SELECT * FROM t").unwrap();
+        let mut b = db.session();
+        b.execute("SET innodb_lock_wait_timeout = 1").unwrap();
+        let start = Instant::now();
+        let e = b.execute("CREATE INDEX ix ON t (v)").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "ERROR 1205: Lock wait timeout exceeded; try restarting transaction"
+        );
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(900) && waited < Duration::from_secs(10),
+            "{waited:?}"
+        );
+        // A session that did not set it keeps the shared value.
+        let mut c = db.session();
+        let r = c
+            .execute("SELECT @@innodb_lock_wait_timeout")
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            r,
+            QueryResult::Rows {
+                columns: vec!["@@innodb_lock_wait_timeout".into()],
+                rows: vec![vec![Value::Int(30)]],
+            }
+        );
+    }
+
+    #[test]
+    fn set_lock_wait_timeout_after_open_applies_to_default_session() {
+        use std::time::{Duration, Instant};
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        // A session opened before the call keeps its own value.
+        let mut before = db.session();
+        db.set_lock_wait_timeout(Duration::from_millis(300));
+        let r = before
+            .execute("SELECT @@innodb_lock_wait_timeout")
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            r,
+            QueryResult::Rows {
+                columns: vec!["@@innodb_lock_wait_timeout".into()],
+                rows: vec![vec![Value::Int(50)]],
+            }
+        );
+        drop(before);
+        // Another session's open transaction (its shared schema lock) makes
+        // the default session's DDL wait.
+        let owner = db.shared.next_session_id();
+        db.shared
+            .schema
+            .lock_shared(owner, Duration::from_secs(1))
+            .unwrap();
+        let start = Instant::now();
+        let e = db.execute("CREATE INDEX ix ON t (v)").unwrap_err();
+        let waited = start.elapsed();
+        db.shared.schema.unlock_shared(owner);
+        assert_eq!(
+            e.to_string(),
+            "ERROR 1205: Lock wait timeout exceeded; try restarting transaction"
+        );
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(10),
+            "{waited:?}"
+        );
+        db.execute("CREATE INDEX ix ON t (v)").unwrap();
+        // A SET in the default session wins over later shared changes.
+        db.execute("SET innodb_lock_wait_timeout = 7").unwrap();
+        db.set_lock_wait_timeout(Duration::from_millis(300));
+        assert_eq!(
+            one(&mut db, "SELECT @@innodb_lock_wait_timeout"),
+            QueryResult::Rows {
+                columns: vec!["@@innodb_lock_wait_timeout".into()],
+                rows: vec![vec![Value::Int(7)]],
+            }
+        );
     }
 
     #[test]

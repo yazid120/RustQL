@@ -1,12 +1,16 @@
 //! Helpers for secondary index keys: entry encoding, exact literal
 //! conversion and byte ranges for index scans.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rustql_sql::DataType;
-use rustql_storage::{BTree, IndexKeys, PageId, ReadMode};
+use rustql_sql::{DataType, LockWaitPolicy};
+use rustql_storage::{
+    BTree, Implicit, IndexKeys, LatestVersion, LockKey, LockKind, LockMode, PageId, ReadMode,
+    TryInsert, UniqueCheck,
+};
 
 use crate::catalog::{IndexDef, TableDef};
 #[cfg(test)]
@@ -263,48 +267,112 @@ pub(crate) fn open_tree(db: &Shared, idx: &IndexDef) -> Result<BTree> {
     Ok(BTree::open(Arc::clone(&db.pool), idx.tree_meta)?)
 }
 
-/// Bytes of the version header in front of the row in a table record
-/// (`rustql_storage`'s `VERSION_HDR`): `trx_id` u64, `roll_ptr` u64, then
-/// flags u8 whose bit 0 is the delete mark.
-const VERSION_HDR: usize = 17;
-const FLAG_DELETED: u8 = 1;
-
-/// The row bytes of the latest record of `key` in the table tree `table`,
-/// delete-marked or not, and whether it is delete-marked.
-pub(crate) fn latest_record(table: &BTree, key: &[u8]) -> Result<Option<(bool, Vec<u8>)>> {
-    let Some(rec) = table.get(key)? else {
-        return Ok(None);
-    };
-    match rec.get(..VERSION_HDR) {
-        Some(hdr) if hdr[VERSION_HDR - 1] & !FLAG_DELETED == 0 => Ok(Some((
-            hdr[VERSION_HDR - 1] & FLAG_DELETED != 0,
-            rec[VERSION_HDR..].to_vec(),
-        ))),
-        _ => Err(Error::Storage(rustql_storage::Error::Corrupt(
-            "malformed versioned record header".to_string(),
-        ))),
-    }
-}
-
-/// Adds, with undo, the entry of `row` (stored under `ck`) to every index
-/// of `def`, except those `old` (the version it replaces under the same
-/// `ck`, if any) already has.
+/// Adds, with undo, the entry of `row` (stored under `ck` in `table`, the
+/// tree of `def`) to every index of `def`, except those `old` (the version
+/// it replaces under the same `ck`, if any) already has (see
+/// `insert_entry`).
 pub(crate) fn add_entries(
-    db: &Exec<'_>,
+    db: &mut Exec<'_>,
     def: &TableDef,
+    table: &BTree,
     row: &[Value],
     ck: &[u8],
     old: Option<&[Value]>,
 ) -> Result<()> {
-    let txn = db.txn()?;
+    let types: Vec<DataType> = def.columns.iter().map(|c| c.ty.clone()).collect();
     for idx in &def.indexes {
-        let key = entry_key(idx, row, ck);
-        if old.is_some_and(|o| entry_key(idx, o, ck) == key) {
+        if old.is_some_and(|o| entry_key(idx, o, ck) == entry_key(idx, row, ck)) {
             continue;
         }
-        open_tree(db, idx)?.insert(Some(txn), &key, ck)?;
+        insert_entry(db, table, &types, idx, row, ck)?;
     }
     Ok(())
+}
+
+/// Inserts, with undo, the entry of `row` (stored under `ck` in `table`,
+/// whose column types are `types`) into `idx` through
+/// `BTree::try_insert_entry`, looping as `TryInsert` requires:
+///
+/// - a unique index (unless the values hold a NULL) checks for a live row
+///   with the same values; `Exists(e)` takes an S next-key lock on the
+///   entry `e` (its row's writer, if active, is waited for), then checks
+///   that row again: still live is ERROR 1062 (`unique_violation`);
+/// - `GapLocked(n)` takes an X insert-intention lock on `n`.
+///
+/// After each lock, whatever it returned, the insert is tried again.
+fn insert_entry(
+    db: &mut Exec<'_>,
+    table: &BTree,
+    types: &[DataType],
+    idx: &IndexDef,
+    row: &[Value],
+    ck: &[u8],
+) -> Result<()> {
+    let mut tree = open_tree(db, idx)?;
+    let key = entry_key(idx, row, ck);
+    let values = index_values(idx, row);
+    let prefix = encode_key(&values);
+    let unique = idx.unique && !has_null(&values);
+    // A row that fails to decode inside `live` (which can't fail) is
+    // reported after the call.
+    let failed: Cell<Option<Error>> = Cell::new(None);
+    let live = |_: &[u8], latest: Option<&LatestVersion>| match latest {
+        Some(l) if !l.deleted => match decode_row(&l.row, types) {
+            Ok(r) => encode_key(&index_values(idx, &r)) == prefix,
+            Err(e) => {
+                failed.set(Some(e));
+                true
+            }
+        },
+        _ => false,
+    };
+    loop {
+        let check = unique.then_some(UniqueCheck {
+            prefix_len: prefix.len(),
+            clustered: table,
+            live: &live,
+        });
+        let r = tree.try_insert_entry(db.txn()?, &key, ck, check)?;
+        if let Some(e) = failed.take() {
+            return Err(e);
+        }
+        match r {
+            TryInsert::Inserted => return Ok(()),
+            TryInsert::Exists(entry) => {
+                // The entry's clustered key follows the values it shares.
+                let other = entry.get(prefix.len()..).unwrap_or_default();
+                db.lock_row(
+                    &tree,
+                    LockKey::Key(entry.clone()),
+                    LockMode::Shared,
+                    LockKind::NextKey,
+                    LockWaitPolicy::Wait,
+                    Implicit::Clustered {
+                        tree: table,
+                        key: other,
+                    },
+                )?;
+                let latest = table.latest(other)?;
+                let still = live(other, latest.as_ref());
+                if let Some(e) = failed.take() {
+                    return Err(e);
+                }
+                if still {
+                    return Err(unique_violation(idx, row));
+                }
+            }
+            TryInsert::GapLocked(next) => {
+                db.lock_row(
+                    &tree,
+                    next,
+                    LockMode::Exclusive,
+                    LockKind::InsertIntention,
+                    LockWaitPolicy::Wait,
+                    Implicit::None,
+                )?;
+            }
+        }
+    }
 }
 
 /// Leaves in place the entries of `old`, a version of the row stored under

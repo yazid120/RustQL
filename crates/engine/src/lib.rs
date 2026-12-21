@@ -6,6 +6,8 @@ mod batch_tests;
 pub mod catalog;
 mod coltype;
 #[cfg(test)]
+mod concurrency_tests;
+#[cfg(test)]
 mod crash_tests;
 mod database;
 mod ddl;
@@ -16,10 +18,12 @@ pub mod eval;
 mod index;
 #[cfg(test)]
 mod index_tests;
+mod locking_scan;
 mod locks;
 #[cfg(test)]
 mod mvcc_tests;
 mod query;
+mod rowlock;
 mod session;
 mod sysvars;
 #[cfg(test)]

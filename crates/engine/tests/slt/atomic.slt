@@ -126,20 +126,21 @@ SELECT * FROM z
 2|5
 3|5
 
-# A failed INSERT does not consume AUTO_INCREMENT values.
+# A failed INSERT consumes the AUTO_INCREMENT values it took (MySQL).
 statement ok
 CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
 
 statement ok
 INSERT INTO ai (v) VALUES (1), (2)
 
+# The NULL takes 3 before the duplicate fails the statement.
 statement error ERROR 1062: Duplicate entry '1' for key 'PRIMARY'
 INSERT INTO ai VALUES (NULL, 3), (1, 4)
 
 statement ok
 INSERT INTO ai (v) VALUES (5)
 
-# An explicit high id in a failed statement does not move the counter either.
+# An explicit high id in a failed statement moves the counter past it.
 statement error ERROR 1062: Duplicate entry '1' for key 'PRIMARY'
 INSERT INTO ai VALUES (100, 6), (1, 7)
 
@@ -151,8 +152,8 @@ SELECT * FROM ai
 ----
 1|1
 2|2
-3|5
-4|8
+4|5
+101|8
 
 # DROP TABLE with an unknown name drops nothing.
 statement error ERROR 1051: Unknown table 'nope'

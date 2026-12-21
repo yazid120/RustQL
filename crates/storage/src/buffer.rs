@@ -26,10 +26,29 @@
 //! or frame lock. Before all of them comes the checkpoint gate (an
 //! `RwLock<()>`): every mtr holds it shared for its life, and `checkpoint`
 //! takes it exclusively, so a checkpoint never runs with an mtr in
-//! progress. Before the gate come the tree latches (`tree_latch`, one
+//! progress. Before the gate comes the mtr mutex (`mtr_lock`): every mtr
+//! holds it for its life, so mtrs run one at a time, pool-wide, and a
+//! thread never opens an mtr while it has one open (it would wait for
+//! itself; debug builds panic instead). Before the mtr mutex come the tree
+//! latches (`tree_latch`, one
 //! `RwLock<()>` per tree: B+tree reads hold it shared, writes and rollback
 //! steps exclusively). The latch registry's mutex and the transaction
-//! system's (`crate::txn::TxnSys`) are leaves.
+//! system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
+//! (`crate::lock`) come before everything: they happen with no tree latch
+//! and no mtr (checkpoint gate) held. The purge mutex (`purge_lock`) comes
+//! before the tree latches and the mtr mutex: it is waited for only by a
+//! thread holding no tree latch, mtr or (engine) catalog guard, and its
+//! holder makes only row-lock requests that never wait
+//! (`LockWait::NoWait`), so a wait for it always ends. Its waiters are
+//! `purge_all` (the engine's DDL purge, `Database::open` and
+//! `Database::purge`) and the history readers `has_history`,
+//! `history_len` and `history_pages`; `purge` only tries it. A waiter may
+//! hold row locks: the holder never waits for one. So: purge mutex, then
+//! row-lock requests, then tree latches, then the mtr mutex and the rest
+//! as above. The lock system's mutex may be taken
+//! under a tree latch; while it is held nothing is acquired except the
+//! transaction system's mutex (never the reverse), and it is held across
+//! no wait other than its own condition-variable wait.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
 //!   released, and only then is the frame lock acquired. The pool never
@@ -77,6 +96,7 @@ use crate::disk::{
 };
 use crate::error::{Error, Result};
 use crate::io::{FileIo, OsFile};
+use crate::lock::LockSys;
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 use crate::recovery;
@@ -128,12 +148,21 @@ pub struct BufferPool {
     /// How a commit makes its record durable (see `crate::txn`). A leaf
     /// lock.
     pub(crate) flush: Mutex<FlushPolicy>,
+    /// Serializes mtrs: each holds it from creation until it commits or
+    /// drops, before the checkpoint gate (see the module docs).
+    pub(crate) mtr_lock: Mutex<()>,
     /// The checkpoint gate: mtrs hold it shared, `checkpoint` exclusively.
     pub(crate) gate: RwLock<()>,
     /// The latch of each open tree, by meta page (a leaf lock).
     latches: Mutex<HashMap<PageId, Weak<RwLock<()>>>>,
     /// Active transaction ids and read views (see `crate::txn`).
     pub(crate) txns: Mutex<TxnSys>,
+    /// The row locks (see `crate::lock`).
+    pub(crate) locks: LockSys,
+    /// Lets one purge run at a time (see `crate::purge`): `purge` takes it
+    /// with `try_lock`, `purge_all` waits for it. Taken before any tree
+    /// latch, row-lock request or mtr (see the module docs).
+    pub(crate) purge_lock: Mutex<()>,
     /// A commit checkpoints once the log is larger than this.
     checkpoint_bytes: u64,
 }
@@ -234,9 +263,12 @@ impl BufferPool {
             wal,
             imaged: Mutex::new(HashSet::new()),
             flush: Mutex::new(opts.flush),
+            mtr_lock: Mutex::new(()),
             gate: RwLock::new(()),
             latches: Mutex::new(HashMap::new()),
             txns: Mutex::new(TxnSys::default()),
+            locks: LockSys::default(),
+            purge_lock: Mutex::new(()),
             checkpoint_bytes: opts.checkpoint_bytes,
         }
     }
@@ -350,6 +382,12 @@ impl BufferPool {
             self.checkpoint()?;
         }
         Ok(())
+    }
+
+    /// The number of row-lock entries, granted or waiting, held by every
+    /// transaction of this pool (for tests).
+    pub fn lock_count(&self) -> usize {
+        self.locks.lock_count()
     }
 
     /// The latch of the tree with meta page `meta`: one per tree, shared

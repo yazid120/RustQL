@@ -1,13 +1,16 @@
 //! DML statements: INSERT, UPDATE and DELETE (SELECT lives in `query`).
 //!
 //! Writes happen in two phases: every row is built and checked first (types,
-//! NOT NULL, row size, duplicate keys), and only then is the tree touched, so a
-//! constraint error changes nothing.
+//! NOT NULL, row size, keys the statement's own rows repeat), and only then
+//! is the tree touched. INSERT, and an UPDATE for each key it writes, check
+//! keys against other rows as they write (`insert_row`, `add_entries`),
+//! under row locks; a failure partway rolls the statement back (see
+//! `Exec::run_in_txn`), so a constraint error changes nothing.
 //!
 //! Rows are versioned (see `rustql_storage`'s mvcc module). Writes are
-//! *current reads*: they find rows, and check keys, against the latest
-//! versions (`ReadMode::Latest`), which are committed or the writer's own,
-//! since writers are serialized. An INSERT writes a new version (over a
+//! *current reads* of the latest versions: UPDATE and DELETE find their
+//! rows through an access path, X-locking what it scans
+//! (`locking_scan`). An INSERT writes a new version (over a
 //! delete-marked record of the same key, if any), an UPDATE a new version
 //! (for a primary-key change, a delete mark of the old key plus a version
 //! of the new one), a DELETE a delete mark. Secondary entries are never
@@ -17,21 +20,19 @@
 //! `index::leave_entries`).
 
 use std::collections::HashSet;
-use std::ops::Bound;
 use std::sync::Arc;
 
-use rustql_sql::{DataType, Delete, Expr, Insert, Update};
-use rustql_storage::{BTree, ReadMode, Txn};
+use rustql_sql::{DataType, Delete, Expr, Insert, LockWaitPolicy, Update};
+use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, TryInsert, Txn};
 
 use crate::catalog::TableDef;
 use crate::database::{QueryResult, Shared};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
-use crate::index::{
-    add_entries, has_null, index_values, latest_record, leave_entries, unique_conflict,
-    unique_violation,
-};
+use crate::index::{add_entries, has_null, index_values, leave_entries, unique_violation};
+use crate::locking_scan::{ScanStep, locking_scan};
+use crate::query::access::choose_table_access;
 use crate::session::Exec;
 use crate::types::coerce;
 use crate::value::Value;
@@ -128,16 +129,20 @@ fn types(def: &TableDef) -> Vec<DataType> {
     def.columns.iter().map(|c| c.ty.clone()).collect()
 }
 
-/// Whether `key` holds a live row (a current read).
-fn row_exists(tree: &BTree, key: &[u8]) -> Result<bool> {
-    Ok(tree.get_row(key, &ReadMode::Latest)?.is_some())
-}
-
-/// The row of a delete-marked record under `key`, if that is what `key`
-/// holds: a new version written over it must note its entries for purge.
-fn dead_row(tree: &BTree, key: &[u8], types: &[DataType]) -> Result<Option<Vec<Value>>> {
-    match latest_record(tree, key)? {
-        Some((true, bytes)) => Ok(Some(decode_row(&bytes, types)?)),
+/// The row of the delete-marked record under `key` that `txn` is about to
+/// write over, if any: one it X-locks (`Txn::x_locks_record`, the
+/// condition `BTree::try_insert_version` writes over a delete-marked
+/// record on). The lock keeps that record as read here until the write:
+/// nobody else may change it, and purge, which needs the same X lock,
+/// can't remove it. A delete-marked record `txn` doesn't X-lock is not
+/// read: `try_insert_version` won't write over it (it returns `Exists`),
+/// and purge may remove it meanwhile, which turns the write into a fresh
+/// insert with no dead row.
+fn dead_row(txn: &Txn, tree: &BTree, key: &[u8], types: &[DataType]) -> Result<Option<Vec<Value>>> {
+    match tree.latest(key)? {
+        Some(l) if l.deleted && txn.x_locks_record(tree, key, l.trx) => {
+            Ok(Some(decode_row(&l.row, types)?))
+        }
         _ => Ok(None),
     }
 }
@@ -151,31 +156,6 @@ fn delete_mark(tree: &mut BTree, txn: &Txn, key: &[u8]) -> Result<()> {
     }
 }
 
-/// Live rows (key and decoded values, latest versions) for which
-/// `selection` is TRUE, in key order: the current read of UPDATE and
-/// DELETE.
-fn matching(
-    tree: &BTree,
-    def: &TableDef,
-    scope: &Scope,
-    selection: Option<&Expr>,
-) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
-    let types = types(def);
-    let mut out = Vec::new();
-    for entry in tree.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)? {
-        let (key, bytes) = entry?;
-        let row = decode_row(&bytes, &types)?;
-        let keep = match selection {
-            Some(cond) => is_true(&eval(cond, scope, &row)?),
-            None => true,
-        };
-        if keep {
-            out.push((key, row));
-        }
-    }
-    Ok(out)
-}
-
 impl Shared {
     pub(crate) fn tree(&self, def: &TableDef) -> Result<BTree> {
         Ok(BTree::open(Arc::clone(&self.pool), def.tree_meta)?)
@@ -183,8 +163,108 @@ impl Shared {
 }
 
 impl Exec<'_> {
+    /// Live rows (clustered key and decoded values, latest versions) of
+    /// `def`'s table for which `selection` is TRUE, in clustered-key order:
+    /// the current read of UPDATE and DELETE. Found through the access
+    /// path `selection` allows (`choose_table_access`), X-locking what it
+    /// scans (`locking_scan`); the whole clause is still evaluated on each
+    /// row the path yields.
+    fn matching(
+        &mut self,
+        def: &TableDef,
+        scope: &Scope,
+        selection: Option<&Expr>,
+    ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+        let access = choose_table_access(def, selection);
+        let mut out = Vec::new();
+        locking_scan(
+            self,
+            def,
+            &access,
+            LockMode::Exclusive,
+            LockWaitPolicy::Wait,
+            &mut |_, key, row| {
+                let keep = match selection {
+                    Some(cond) => is_true(&eval(cond, scope, &row)?),
+                    None => true,
+                };
+                if !keep {
+                    return Ok(ScanStep::Reject);
+                }
+                out.push((key.to_vec(), row));
+                Ok(ScanStep::Keep)
+            },
+        )?;
+        // An index scan yields rows in index order: row numbers in errors,
+        // and which duplicate is reported first, follow the table's order.
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// The next AUTO_INCREMENT value of `def`'s table, handed out for good
+    /// (see `Counters`), for a row whose AUTO_INCREMENT column is NULL or 0
+    /// (`explicit` None). An explicit value `v` hands out nothing (None)
+    /// and moves the counter past it: `max(counter, v + 1)`.
+    pub(crate) fn alloc_auto_inc(
+        &self,
+        def: &TableDef,
+        explicit: Option<u64>,
+    ) -> Result<Option<u64>> {
+        Ok(self.with_counters(def, |c| match explicit {
+            None => {
+                let n = c.auto_inc;
+                c.auto_inc = n.saturating_add(1);
+                Some(n)
+            }
+            Some(v) => {
+                c.auto_inc = c.auto_inc.max(v.saturating_add(1));
+                None
+            }
+        }))
+    }
+
+    /// The next hidden row id of `def`'s table, handed out for good (see
+    /// `Counters`); ERROR 1467 once the 6-byte ids run out.
+    pub(crate) fn alloc_row_id(&self, def: &TableDef) -> Result<u64> {
+        self.with_counters(def, |c| {
+            if c.row_id >= ROW_ID_LIMIT {
+                return Err(Error::sql(
+                    1467,
+                    "Failed to read auto-increment value from storage engine",
+                ));
+            }
+            c.row_id += 1;
+            Ok(c.row_id - 1)
+        })
+    }
+
+    /// Writes `def`'s table's counters to its catalog entry, each the
+    /// larger of the stored and the in-memory value, redo-only (not undone
+    /// by any rollback). The entry is read again under the catalog mutex,
+    /// so a stale `def` is never written. INSERT calls it before writing
+    /// any row: a commit makes the log durable up to its commit record, so
+    /// a committed row's values are below the counters recovery finds.
+    pub(crate) fn persist_counters(&self, def: &TableDef) -> Result<()> {
+        let mem = self.with_counters(def, |c| *c);
+        let mut catalog = self.catalog();
+        let Some(mut stored) = catalog.get(&def.name)? else {
+            return Ok(());
+        };
+        if stored.tree_meta != def.tree_meta {
+            return Ok(());
+        }
+        let auto_inc = stored.next_auto_inc.max(mem.auto_inc);
+        let row_id = stored.next_row_id.max(mem.row_id);
+        if (auto_inc, row_id) == (stored.next_auto_inc, stored.next_row_id) {
+            return Ok(());
+        }
+        stored.next_auto_inc = auto_inc;
+        stored.next_row_id = row_id;
+        catalog.put(None, &stored)
+    }
+
     pub(crate) fn insert(&mut self, ins: &Insert) -> Result<QueryResult> {
-        let mut def = self.lookup(&ins.table)?;
+        let def = self.lookup(&ins.table)?;
         let targets: Vec<usize> = match &ins.columns {
             None => (0..def.columns.len()).collect(),
             Some(names) => {
@@ -202,7 +282,6 @@ impl Exec<'_> {
             }
         };
         let auto = def.columns.iter().position(|c| c.auto_increment);
-        let (start_auto, start_row_id) = (def.next_auto_inc, def.next_row_id);
         // The first AUTO_INCREMENT value generated (not given), for
         // `LAST_INSERT_ID()`.
         let mut first_generated = None;
@@ -232,22 +311,21 @@ impl Exec<'_> {
                     *slot = coerce(v, &col.ty, &col.name, rownum)?;
                 }
             }
+            // Values are handed out for good, even if the statement fails.
             if let Some(a) = auto
                 && let (Some(slot), Some(col)) = (row.get_mut(a), def.columns.get(a))
             {
-                match slot {
-                    Value::Null | Value::Int(0) => {
-                        let n = i64::try_from(def.next_auto_inc)
-                            .map_err(|_| out_of_range(&col.name, rownum))?;
-                        *slot = coerce(Value::Int(n), &col.ty, &col.name, rownum)?;
-                        first_generated.get_or_insert(def.next_auto_inc);
-                        def.next_auto_inc = def.next_auto_inc.saturating_add(1);
-                    }
-                    Value::Int(v) if *v > 0 => {
-                        let next = (*v as u64) + 1;
-                        def.next_auto_inc = def.next_auto_inc.max(next);
-                    }
-                    _ => {}
+                let explicit = match *slot {
+                    Value::Null | Value::Int(0) => Some(None),
+                    Value::Int(v) if v > 0 => Some(Some(v as u64)),
+                    _ => None,
+                };
+                if let Some(explicit) = explicit
+                    && let Some(n) = self.alloc_auto_inc(&def, explicit)?
+                {
+                    first_generated.get_or_insert(n);
+                    let n = i64::try_from(n).map_err(|_| out_of_range(&col.name, rownum))?;
+                    *slot = coerce(Value::Int(n), &col.ty, &col.name, rownum)?;
                 }
             }
             for (i, (v, col)) in row.iter().zip(&def.columns).enumerate() {
@@ -264,22 +342,14 @@ impl Exec<'_> {
                 }
             }
             let key = if def.primary_key.is_empty() {
-                if def.next_row_id >= ROW_ID_LIMIT {
-                    return Err(Error::sql(
-                        1467,
-                        "Failed to read auto-increment value from storage engine",
-                    ));
-                }
-                let key = row_id_key(def.next_row_id);
-                def.next_row_id += 1;
-                key
+                row_id_key(self.alloc_row_id(&def)?)
             } else {
                 pk_key(&def, &row)
             };
             let bytes = encode_checked(&key, &row)?;
-            if !def.primary_key.is_empty()
-                && (batch_keys.contains(&key) || row_exists(&tree, &key)?)
-            {
+            // Duplicates within the statement fail here, before any write;
+            // those of stored rows fail in `insert_row`.
+            if !def.primary_key.is_empty() && batch_keys.contains(&key) {
                 return Err(duplicate(&def, &row));
             }
             for (idx, seen) in def.indexes.iter().zip(batch_unique.iter_mut()) {
@@ -287,12 +357,7 @@ impl Exec<'_> {
                     continue;
                 }
                 let values = index_values(idx, &row);
-                if has_null(&values) {
-                    continue;
-                }
-                if !seen.insert(encode_key(&values))
-                    || unique_conflict(self, &def, idx, &values, &|_| false)?
-                {
+                if !has_null(&values) && !seen.insert(encode_key(&values)) {
                     return Err(unique_violation(idx, &row));
                 }
             }
@@ -300,20 +365,14 @@ impl Exec<'_> {
             prepared.push((key, bytes, row));
         }
 
-        // Phase 2: write. A key may hold a delete-marked record; its row's
-        // entries that the new row lacks are noted for purge.
-        let txn = self.txn()?;
-        let types = types(&def);
-        for (key, bytes, row) in &prepared {
-            let dead = dead_row(&tree, key, &types)?;
-            tree.put_version(txn, key, bytes)?;
-            add_entries(self, &def, row, key, None)?;
-            if let Some(dead) = &dead {
-                leave_entries(self, &def, dead, key, Some(row))?;
-            }
+        // The counters reach the log before any row that holds their values.
+        if auto.is_some() || def.primary_key.is_empty() {
+            self.persist_counters(&def)?;
         }
-        if def.next_auto_inc != start_auto || def.next_row_id != start_row_id {
-            self.catalog().put(self.st.txn.as_ref(), &def)?;
+
+        // Phase 2: write, checking keys under row locks.
+        for (key, bytes, row) in &prepared {
+            self.insert_row(&def, &mut tree, key, row, bytes)?;
         }
         if let Some(id) = first_generated {
             self.st.stmt_insert_id = id;
@@ -322,6 +381,80 @@ impl Exec<'_> {
         Ok(QueryResult::Affected {
             rows: prepared.len() as u64,
         })
+    }
+
+    /// Inserts `row` (encoded `bytes`) under `key` of `tree`, `def`'s table,
+    /// then its index entries (`add_entries`), checking for duplicates as
+    /// it writes, through `BTree::try_insert_version` and the loop
+    /// `TryInsert` requires:
+    ///
+    /// - `Exists(k)`: an S next-key lock on `k` (its writer, if active, is
+    ///   waited for), then `k` is read again: live is ERROR 1062;
+    ///   delete-marked takes an X record-only lock on it, to write over it;
+    /// - `GapLocked(n)`: an X insert-intention lock on `n`.
+    ///
+    /// After each lock, whatever it returned, the insert is tried again.
+    /// A key that held a delete-marked record: that row's entries the new
+    /// row lacks are noted for purge (`dead_row`).
+    pub(crate) fn insert_row(
+        &mut self,
+        def: &TableDef,
+        tree: &mut BTree,
+        key: &[u8],
+        row: &[Value],
+        bytes: &[u8],
+    ) -> Result<()> {
+        let types = types(def);
+        loop {
+            // Read only under this transaction's X lock on the record,
+            // which keeps it as read until `try_insert_version` writes
+            // over it (see `dead_row`).
+            let dead = dead_row(self.txn()?, tree, key, &types)?;
+            match tree.try_insert_version(self.txn()?, key, bytes)? {
+                TryInsert::Inserted => {
+                    add_entries(self, def, tree, row, key, None)?;
+                    if let Some(dead) = &dead {
+                        leave_entries(self, def, dead, key, Some(row))?;
+                    }
+                    return Ok(());
+                }
+                TryInsert::Exists(k) => {
+                    self.lock_row(
+                        tree,
+                        LockKey::Key(k.clone()),
+                        LockMode::Shared,
+                        LockKind::NextKey,
+                        LockWaitPolicy::Wait,
+                        Implicit::Record,
+                    )?;
+                    match tree.latest(&k)? {
+                        Some(l) if !l.deleted => return Err(duplicate(def, row)),
+                        Some(_) => {
+                            self.lock_row(
+                                tree,
+                                LockKey::Key(k),
+                                LockMode::Exclusive,
+                                LockKind::RecordOnly,
+                                LockWaitPolicy::Wait,
+                                Implicit::Record,
+                            )?;
+                        }
+                        // Removed while we waited (its insert rolled back).
+                        None => {}
+                    }
+                }
+                TryInsert::GapLocked(next) => {
+                    self.lock_row(
+                        tree,
+                        next,
+                        LockMode::Exclusive,
+                        LockKind::InsertIntention,
+                        LockWaitPolicy::Wait,
+                        Implicit::None,
+                    )?;
+                }
+            }
+        }
     }
 
     pub(crate) fn update(&mut self, upd: &Update) -> Result<QueryResult> {
@@ -341,9 +474,10 @@ impl Exec<'_> {
         let mut tree = self.tree(&def)?;
 
         // Phase 1: compute every changed row; expressions see the old row.
-        // Each change is (old key, new key, encoded new row, new row).
+        // Each change is (old key, new key, encoded new row, new row, old
+        // row).
         let mut changes = Vec::new();
-        let matches = matching(&tree, &def, &scope, upd.selection.as_ref())?;
+        let matches = self.matching(&def, &scope, upd.selection.as_ref())?;
         for (r, (key, old)) in matches.into_iter().enumerate() {
             let rownum = r + 1;
             let mut new = old.clone();
@@ -369,72 +503,60 @@ impl Exec<'_> {
             changes.push((key, new_key, bytes, new, old));
         }
 
-        // Validate new keys before writing anything.
-        let removed: HashSet<&[u8]> = changes.iter().map(|c| c.0.as_slice()).collect();
+        // Keys the new rows repeat among themselves fail here, before any
+        // write. Keys of other rows are checked as they are written
+        // (`insert_row`, `add_entries`), under row locks, as INSERT's are.
         let mut seen: HashSet<&[u8]> = HashSet::new();
-        for (old_key, new_key, _, new, _) in &changes {
+        for (_, new_key, _, new, _) in &changes {
             if !seen.insert(new_key.as_slice()) {
                 return Err(duplicate(&def, new));
             }
-            if new_key != old_key
-                && !removed.contains(new_key.as_slice())
-                && row_exists(&tree, new_key)?
-            {
-                return Err(duplicate(&def, new));
-            }
         }
-
-        // Unique indexes: new values must differ from each other and from
-        // every stored entry of a row that is not being rewritten.
-        let ignore = |ck: &[u8]| removed.contains(ck);
         for idx in def.indexes.iter().filter(|i| i.unique) {
             let mut seen_values: HashSet<Vec<u8>> = HashSet::new();
             for (_, _, _, new, _) in &changes {
                 let values = index_values(idx, new);
-                if has_null(&values) {
-                    continue;
-                }
-                if !seen_values.insert(encode_key(&values))
-                    || unique_conflict(self, &def, idx, &values, &ignore)?
-                {
+                if !has_null(&values) && !seen_values.insert(encode_key(&values)) {
                     return Err(unique_violation(idx, new));
                 }
             }
         }
 
-        // Phase 2: delete-mark moved rows' old keys, write every new
-        // version, add the new entries, then note for purge the entries the
-        // new versions no longer have (after every version write, so after
-        // each row's own). A moved row may land on a key that held a
-        // delete-marked record before this statement: that record's
-        // entries are noted too.
-        let txn = self.txn()?;
-        let types = types(&def);
+        // Phase 2, in this order, so that a value or key another changed
+        // row gives up is free when it is checked:
+        // 1. delete-mark moved rows' old keys;
+        // 2. write the new version of every row that keeps its key (its X
+        //    lock is held);
+        // 3. insert every moved row under its new key with its entries
+        //    (`insert_row`: duplicate checks, insert-intention locks, and
+        //    the entries of a delete-marked record it writes over noted for
+        //    purge);
+        // 4. add the new entries of the rows that kept their key;
+        // 5. note for purge the entries the new versions no longer have
+        //    (after every version write, so after each row's own).
         for (old_key, new_key, _, _, _) in &changes {
             if new_key != old_key {
-                delete_mark(&mut tree, txn, old_key)?;
+                delete_mark(&mut tree, self.txn()?, old_key)?;
             }
         }
-        let mut overwritten = Vec::with_capacity(changes.len());
         for (old_key, new_key, bytes, _, _) in &changes {
-            let dead = if new_key != old_key && !removed.contains(new_key.as_slice()) {
-                dead_row(&tree, new_key, &types)?
-            } else {
-                None
-            };
-            tree.put_version(txn, new_key, bytes)?;
-            overwritten.push(dead);
+            if new_key == old_key {
+                tree.put_version(self.txn()?, new_key, bytes)?;
+            }
+        }
+        for (old_key, new_key, bytes, new, _) in &changes {
+            if new_key != old_key {
+                self.insert_row(&def, &mut tree, new_key, new, bytes)?;
+            }
+        }
+        for (old_key, new_key, _, new, old) in &changes {
+            if new_key == old_key {
+                add_entries(self, &def, &tree, new, new_key, Some(old))?;
+            }
         }
         for (old_key, new_key, _, new, old) in &changes {
             let same_key = new_key == old_key;
-            add_entries(self, &def, new, new_key, same_key.then_some(old.as_slice()))?;
-        }
-        for ((old_key, new_key, _, new, old), dead) in changes.iter().zip(&overwritten) {
-            let same_key = new_key == old_key;
             leave_entries(self, &def, old, old_key, same_key.then_some(new.as_slice()))?;
-            if let Some(dead) = dead {
-                leave_entries(self, &def, dead, new_key, Some(new))?;
-            }
         }
         Ok(QueryResult::Affected {
             rows: changes.len() as u64,
@@ -448,7 +570,7 @@ impl Exec<'_> {
             check_columns(cond, &scope, WHERE_CLAUSE)?;
         }
         let mut tree = self.tree(&def)?;
-        let doomed = matching(&tree, &def, &scope, del.selection.as_ref())?;
+        let doomed = self.matching(&def, &scope, del.selection.as_ref())?;
         let txn = self.txn()?;
         for (key, row) in &doomed {
             delete_mark(&mut tree, txn, key)?;
@@ -640,7 +762,8 @@ mod tests {
             ids(&mut db, "SELECT id FROM a"),
             vec![i(1), i(2), i(5), i(10), i(11), i(12), i(13)]
         );
-        // A failed statement does not consume counter values.
+        // A failed statement consumes the values it took (MySQL): the NULL
+        // got 14 before the duplicate failed the statement.
         assert!(
             db.execute("INSERT INTO a VALUES (NULL, 'k'), (1, 'dup')")
                 .is_err()
@@ -648,7 +771,7 @@ mod tests {
         db.execute("INSERT INTO a (v) VALUES ('m')").unwrap();
         assert_eq!(
             rows(&mut db, "SELECT id FROM a WHERE v = 'm'"),
-            vec![vec![i(14)]]
+            vec![vec![i(15)]]
         );
         db.close().unwrap();
     }

@@ -1,0 +1,197 @@
+# UPDATE and DELETE through every access path give the same results as a
+# full scan: primary-key equality and range, secondary equality, unique
+# secondary equality, and no usable index.
+
+statement ok
+CREATE TABLE a (id INT PRIMARY KEY, k INT, u VARCHAR(5), w INT, KEY ik (k), UNIQUE KEY iu (u))
+
+statement ok
+INSERT INTO a VALUES (1, 10, 'a', 1), (2, 10, 'b', 2), (3, 20, 'c', 3), (4, 20, NULL, 4), (5, 30, 'e', 5), (6, NULL, 'f', 6)
+
+# Primary-key equality, with an extra filter.
+statement ok
+UPDATE a SET w = w + 100 WHERE id = 3
+
+statement ok
+UPDATE a SET w = 0 WHERE id = 3 AND k = 99
+
+statement ok
+UPDATE a SET w = 0 WHERE id = 42
+
+query
+SELECT id, w FROM a ORDER BY id
+----
+1|1
+2|2
+3|103
+4|4
+5|5
+6|6
+
+# Primary-key range, both ends and BETWEEN.
+statement ok
+UPDATE a SET w = w * 2 WHERE id > 1 AND id <= 3
+
+statement ok
+UPDATE a SET w = w + 1 WHERE id BETWEEN 5 AND 100
+
+query
+SELECT id, w FROM a ORDER BY id
+----
+1|1
+2|4
+3|206
+4|4
+5|6
+6|7
+
+# Secondary equality, plus a filter it does not cover.
+statement ok
+UPDATE a SET w = -w WHERE k = 10
+
+statement ok
+UPDATE a SET w = 1000 WHERE k = 20 AND w < 100
+
+query
+SELECT id, k, w FROM a ORDER BY id
+----
+1|10|-1
+2|10|-4
+3|20|206
+4|20|1000
+5|30|6
+6|NULL|7
+
+# Secondary IS NULL and range.
+statement ok
+UPDATE a SET w = 77 WHERE k IS NULL
+
+statement ok
+UPDATE a SET w = w + 1 WHERE k >= 20 AND k < 30
+
+query
+SELECT id, w FROM a ORDER BY id
+----
+1|-1
+2|-4
+3|207
+4|1001
+5|6
+6|77
+
+# Unique secondary equality: one live row, and a value nobody has.
+statement ok
+UPDATE a SET w = 500 WHERE u = 'e'
+
+statement ok
+UPDATE a SET w = 0 WHERE u = 'zz'
+
+# Changing the indexed column the scan uses.
+statement ok
+UPDATE a SET k = k + 1 WHERE k = 10
+
+statement ok
+UPDATE a SET u = 'x' WHERE u = 'c'
+
+query
+SELECT id, k, u, w FROM a ORDER BY id
+----
+1|11|a|-1
+2|11|b|-4
+3|20|x|207
+4|20|NULL|1001
+5|30|e|500
+6|NULL|f|77
+
+# No usable index.
+statement ok
+UPDATE a SET w = 1 WHERE w < 0 OR id = 6
+
+query
+SELECT id, w FROM a ORDER BY id
+----
+1|1
+2|1
+3|207
+4|1001
+5|500
+6|1
+
+# A primary-key change through a secondary index.
+statement ok
+UPDATE a SET id = id + 100 WHERE k = 11
+
+query
+SELECT id, k FROM a WHERE k = 11 ORDER BY id
+----
+101|11
+102|11
+
+statement error ERROR 1062: Duplicate entry '3' for key 'PRIMARY'
+UPDATE a SET id = 3 WHERE u = 'e'
+
+statement error ERROR 1062: Duplicate entry 'f' for key 'iu'
+UPDATE a SET u = 'f' WHERE id = 3
+
+# DELETE through each path.
+statement ok
+DELETE FROM a WHERE id = 4
+
+statement ok
+DELETE FROM a WHERE id >= 102 AND id < 200
+
+statement ok
+DELETE FROM a WHERE u = 'x'
+
+statement ok
+DELETE FROM a WHERE k = 30
+
+query
+SELECT id, k, u, w FROM a ORDER BY id
+----
+6|NULL|f|1
+101|11|a|1
+
+statement ok
+DELETE FROM a WHERE w = 1 AND u IS NOT NULL
+
+query
+SELECT COUNT(*) FROM a
+----
+0
+
+# A deleted key can be used again, by INSERT and by a key change.
+statement ok
+INSERT INTO a VALUES (4, 1, 'a', 1), (5, 2, 'b', 2)
+
+statement ok
+UPDATE a SET id = 6, u = 'f' WHERE id = 5
+
+query
+SELECT id, k, u, w FROM a ORDER BY id
+----
+4|1|a|1
+6|2|f|2
+
+# A table without a primary key, through its index and without.
+statement ok
+CREATE TABLE h (x INT, y INT, KEY iy (y))
+
+statement ok
+INSERT INTO h VALUES (1, 5), (2, 5), (3, 6), (4, NULL)
+
+statement ok
+UPDATE h SET x = x * 10 WHERE y = 5
+
+statement ok
+DELETE FROM h WHERE y > 5
+
+statement ok
+UPDATE h SET y = 9 WHERE x = 4
+
+query
+SELECT x, y FROM h ORDER BY x
+----
+4|9
+10|5
+20|5

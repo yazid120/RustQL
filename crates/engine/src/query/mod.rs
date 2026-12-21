@@ -9,20 +9,25 @@ pub(crate) mod keys;
 pub(crate) mod plan;
 
 use rustql_sql::Select;
+use rustql_storage::ReadMode;
 
 use crate::coltype::fill_from_rows;
 use crate::database::QueryResult;
 use crate::error::Result;
 use crate::query::exec::build;
 use crate::query::plan::{Planned, plan_select};
+use crate::rowlock::lock_mode;
 use crate::session::Exec;
 use crate::sysvars::rewrite_session_exprs;
 
 impl Exec<'_> {
     /// Plans and runs a `SELECT`, collecting the top operator's rows. A
     /// consistent read: it reads through the transaction's read view.
-    /// System variables and session functions are replaced by their values
-    /// first (`rewrite_session_exprs`).
+    /// A locking read (`FOR UPDATE`, `FOR SHARE`) is a current read
+    /// instead: it locks what it scans in every table it reads and reads
+    /// the latest versions, without making a read view (see
+    /// `exec::build`). System variables and session functions are replaced
+    /// by their values first (`rewrite_session_exprs`).
     pub(crate) fn select(&mut self, sel: &Select) -> Result<QueryResult> {
         let sel = rewrite_session_exprs(sel, &self.session_ctx())?;
         let Planned {
@@ -31,8 +36,15 @@ impl Exec<'_> {
             visible,
             mut types,
         } = plan_select(self, &sel)?;
-        let mode = self.read_mode();
-        let mut top = build(&plan, self, &mode)?;
+        let mode = match sel.lock {
+            Some(_) => ReadMode::Latest,
+            None => self.read_mode(),
+        };
+        let lock = match &sel.lock {
+            Some(l) => Some(self.row_locking(lock_mode(l.mode), l.wait)?),
+            None => None,
+        };
+        let mut top = build(&plan, self.shared, &mode, lock.as_ref())?;
         let mut rows = Vec::new();
         while let Some(mut row) = top.next()? {
             row.truncate(visible);

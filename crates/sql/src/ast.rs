@@ -229,6 +229,28 @@ pub struct Select {
     pub order_by: Vec<OrderItem>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    /// `FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE`.
+    pub lock: Option<LockClause>,
+}
+
+/// A locking read's clause: `FOR {UPDATE | SHARE} [NOWAIT | SKIP LOCKED]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockClause {
+    pub mode: LockStrength,
+    pub wait: LockWaitPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockStrength {
+    Share,
+    Update,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWaitPolicy {
+    Wait,
+    NoWait,
+    SkipLocked,
 }
 
 #[derive(Debug, Clone, PartialEq)]
