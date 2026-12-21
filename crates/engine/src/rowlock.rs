@@ -15,13 +15,89 @@
 //!
 //! Under autocommit the statement's own transaction ends with it either way.
 
-use rustql_sql::LockWaitPolicy;
-use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, LockWait, Locked, NewLock};
+use std::time::Duration;
+
+use rustql_sql::{IsolationLevel, LockStrength, LockWaitPolicy};
+use rustql_storage::{
+    BTree, Implicit, LockKey, LockKind, LockMode, LockWait, Locked, NewLock, Txn,
+};
 
 use crate::error::Result;
 use crate::session::Exec;
 
+/// The storage wait of a statement's `policy`: `Wait` waits at most
+/// `timeout`.
+fn lock_wait(policy: LockWaitPolicy, timeout: Duration) -> LockWait {
+    match policy {
+        LockWaitPolicy::Wait => LockWait::Wait(timeout),
+        LockWaitPolicy::NoWait => LockWait::NoWait,
+        LockWaitPolicy::SkipLocked => LockWait::SkipLocked,
+    }
+}
+
+/// How one statement's scans lock the rows they read (`locking_scan`):
+/// the open transaction, the lock mode, what a conflict does, and whether
+/// READ COMMITTED's early release applies. Made by `Exec::row_locking`;
+/// it borrows the transaction only, so operators can hold it while the
+/// statement runs.
+pub(crate) struct RowLocking<'a> {
+    pub(crate) txn: &'a Txn,
+    pub(crate) mode: LockMode,
+    pub(crate) wait: LockWaitPolicy,
+    pub(crate) timeout: Duration,
+    pub(crate) read_committed: bool,
+}
+
+impl RowLocking<'_> {
+    /// Requests a lock of this statement's mode on `key` of `tree`, as
+    /// `Exec::lock_row_new` does. Call it with no tree latch held.
+    pub(crate) fn lock(
+        &self,
+        tree: &BTree,
+        key: LockKey,
+        kind: LockKind,
+        implicit: Implicit<'_>,
+    ) -> Result<(Locked, Option<NewLock>)> {
+        let wait = lock_wait(self.wait, self.timeout);
+        Ok(self
+            .txn
+            .lock_new(tree, key, self.mode, kind, wait, implicit)?)
+    }
+
+    /// Gives back `created`, locks this statement's requests newly
+    /// created (`Txn::release_new`).
+    pub(crate) fn release(&self, created: Vec<NewLock>) {
+        for lock in created {
+            self.txn.release_new(lock);
+        }
+    }
+}
+
+/// The lock mode of a locking read's `FOR SHARE` / `FOR UPDATE`.
+pub(crate) fn lock_mode(strength: LockStrength) -> LockMode {
+    match strength {
+        LockStrength::Share => LockMode::Shared,
+        LockStrength::Update => LockMode::Exclusive,
+    }
+}
+
 impl Exec<'_> {
+    /// The `RowLocking` of a statement of the open transaction that locks
+    /// in `mode` with `wait`.
+    pub(crate) fn row_locking(
+        &self,
+        mode: LockMode,
+        wait: LockWaitPolicy,
+    ) -> Result<RowLocking<'_>> {
+        Ok(RowLocking {
+            txn: self.txn()?,
+            mode,
+            wait,
+            timeout: self.lock_wait_timeout(),
+            read_committed: self.st.txn_isolation == IsolationLevel::ReadCommitted,
+        })
+    }
+
     /// Requests a row lock on `key` of `tree` for the open transaction
     /// (see `rustql_storage::Txn::lock`). `LockWaitPolicy::Wait` waits at
     /// most the session's lock-wait timeout (ERROR 1205), `NoWait` fails at
@@ -52,14 +128,8 @@ impl Exec<'_> {
         wait: LockWaitPolicy,
         implicit: Implicit<'_>,
     ) -> Result<(Locked, Option<NewLock>)> {
-        let wait = match wait {
-            LockWaitPolicy::Wait => LockWait::Wait(self.lock_wait_timeout()),
-            LockWaitPolicy::NoWait => LockWait::NoWait,
-            LockWaitPolicy::SkipLocked => LockWait::SkipLocked,
-        };
-        Ok(self
-            .txn()?
-            .lock_new(tree, key, mode, kind, wait, implicit)?)
+        self.row_locking(mode, wait)?
+            .lock(tree, key, kind, implicit)
     }
 }
 

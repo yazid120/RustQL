@@ -373,22 +373,35 @@ pub(crate) fn choose_table_access(def: &TableDef, selection: Option<&Expr>) -> A
         return Access::Full;
     };
     let values: Vec<Value> = eq.into_iter().map(|(_, v)| v).collect();
+    index_access(index, single_row, &values, lower.as_ref(), upper.as_ref())
+}
+
+/// The `Access` of an `IndexScan` (or an index lookup) through `index`:
+/// the leading index columns equal `eq`, the next one within the optional
+/// bounds; `eq_unique` marks a lookup that finds at most one row.
+pub(crate) fn index_access(
+    index: IndexChoice,
+    eq_unique: bool,
+    eq: &[Value],
+    lower: Option<&Bound1>,
+    upper: Option<&Bound1>,
+) -> Access {
     let range = key_range(
-        &values,
-        lower.as_ref().map(|b| (&b.value, b.inclusive)),
-        upper.as_ref().map(|b| (&b.value, b.inclusive)),
+        eq,
+        lower.map(|b| (&b.value, b.inclusive)),
+        upper.map(|b| (&b.value, b.inclusive)),
     );
     match index {
         IndexChoice::Primary => Access::Primary {
             lower: range.lower,
             upper: range.upper,
-            eq_unique: single_row,
+            eq_unique,
         },
         IndexChoice::Secondary(index) => Access::Secondary {
             index,
             lower: range.lower,
             upper: range.upper,
-            eq_unique: single_row,
+            eq_unique,
         },
     }
 }

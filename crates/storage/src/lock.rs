@@ -889,22 +889,6 @@ impl LockSys {
         }
     }
 
-    /// Drops `owner`'s granted record-only and next-key locks on `key` of
-    /// `tree` (READ COMMITTED's early release), then grants what that
-    /// unblocked.
-    pub(crate) fn unlock_record(&self, owner: u64, tree: PageId, key: &[u8]) {
-        let rec = (tree, LockKey::Key(key.to_vec()));
-        let mut t = self.table();
-        let woke = t.remove_where(&rec, |r| {
-            r.owner == owner
-                && r.granted
-                && matches!(r.kind, LockKind::NextKey | LockKind::RecordOnly)
-        });
-        if woke {
-            self.changed.notify_all();
-        }
-    }
-
     /// Drops every entry of `owner` and forgets its weight source, then
     /// grants what that unblocked. Called as the owner's transaction ends,
     /// so from its own thread, never while it waits; called from another
@@ -1197,33 +1181,6 @@ mod tests {
     }
 
     #[test]
-    fn unlock_record_releases_only_record_locks() {
-        let sys = LockSys::default();
-        let (a, b) = (sys.new_owner(), sys.new_owner());
-        assert!(try_lock(&sys, a, "k", Shared, NextKey));
-        assert!(try_lock(&sys, a, "k", Exclusive, GapOnly));
-        assert!(try_lock(&sys, a, "j", Exclusive, RecordOnly));
-        assert_eq!(sys.lock_count(), 3);
-        sys.unlock_record(a, TREE, b"k");
-        assert_eq!(sys.lock_count(), 2);
-        // The record is free, the gap is still A's.
-        assert!(try_lock(&sys, b, "k", Exclusive, RecordOnly));
-        assert!(!try_lock(&sys, b, "k", Exclusive, InsertIntention));
-        // Another key's lock is untouched.
-        assert!(!try_lock(&sys, b, "j", Shared, RecordOnly));
-        // Another tree's key of the same bytes is untouched.
-        let other = PageId(8);
-        assert_eq!(
-            sys.lock(a, other, k("k"), Exclusive, RecordOnly, LockWait::NoWait)
-                .unwrap(),
-            Locked::Granted
-        );
-        sys.unlock_record(a, TREE, b"k");
-        let r = sys.lock(b, other, k("k"), Shared, RecordOnly, LockWait::NoWait);
-        assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
-    }
-
-    #[test]
     fn request_entry_reports_new_entries_only() {
         let sys = LockSys::default();
         let (a, b) = (sys.new_owner(), sys.new_owner());
@@ -1256,13 +1213,17 @@ mod tests {
     }
 
     #[test]
-    fn unlock_record_wakes_waiter() {
+    fn release_entry_wakes_waiter() {
         let sys = Arc::new(LockSys::default());
         let (a, b) = (sys.new_owner(), sys.new_owner());
-        assert!(try_lock(&sys, a, "k", Exclusive, RecordOnly));
+        let (r, id) = sys
+            .request_entry(a, TREE, k("k"), Exclusive, RecordOnly, LockWait::NoWait)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r, Locked::Granted);
         let waiter = spawn_lock(&sys, b, "k", Exclusive, RecordOnly, LONG);
         wait_until(|| sys.lock_count() == 2);
-        sys.unlock_record(a, TREE, b"k");
+        sys.release_entry(a, TREE, &k("k"), id.expect("a new entry"));
         assert_eq!(waiter.join().unwrap().0.unwrap(), Locked::Granted);
         assert_eq!(sys.lock_count(), 1);
     }

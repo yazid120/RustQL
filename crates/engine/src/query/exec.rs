@@ -1,6 +1,13 @@
 //! The executor: pull-based operators built from a plan. Each `next` returns one row;
 //! only the hash-join build side, the nested-loop right side, the rows one index
 //! lookup finds, `Aggregate`, `Sort` and `Distinct` hold rows in memory.
+//!
+//! A locking read (`SELECT ... FOR UPDATE / FOR SHARE`) is built with a
+//! `RowLocking`: then every table read, joined tables included, is a
+//! `LockingCursor` that locks each record it scans and reads its latest
+//! version once the lock is granted (see `locking_scan`). A `Filter`
+//! directly over such a scan reports each row it rejects (`reject_last`),
+//! which READ COMMITTED unlocks at once.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
@@ -15,9 +22,12 @@ use crate::encoding::decode_row;
 use crate::error::{Error, Result};
 use crate::eval::{Scope, eval, is_true};
 use crate::index::{KeyRange, entry_row, exact, key_range, open_tree};
+use crate::locking_scan::LockingCursor;
+use crate::query::access::{Access, index_access};
 use crate::query::aggregate::AggState;
 use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::{IndexChoice, Plan, table_scope};
+use crate::rowlock::RowLocking;
 use crate::value::Value;
 
 pub(crate) type Row = Vec<Value>;
@@ -26,10 +36,53 @@ pub(crate) type Row = Vec<Value>;
 pub(crate) trait Operator {
     /// The next row, or `None` once the input is exhausted.
     fn next(&mut self) -> Result<Option<Row>>;
+
+    /// The row `next` just returned was rejected by the WHERE clause: a
+    /// locking scan gives back under READ COMMITTED the locks it took for
+    /// it. Nothing for other operators.
+    fn reject_last(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
-/// Turns a plan into a tree of operators that read tables through `mode`.
-pub(crate) fn build(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<Box<dyn Operator>> {
+/// An operator whose rows may borrow the statement's `RowLocking`.
+type Op<'a> = Box<dyn Operator + 'a>;
+
+/// Turns a plan into a tree of operators that read tables through `mode`,
+/// or, with `lock`, as a locking read: every table read locks what it scans
+/// and reads latest versions (`mode` is then unused).
+pub(crate) fn build<'a>(
+    plan: &Plan,
+    db: &'a Shared,
+    mode: &ReadMode,
+    lock: Option<&'a RowLocking<'a>>,
+) -> Result<Op<'a>> {
+    if let Some(lock) = lock {
+        let scan = match plan {
+            Plan::TableScan { table, .. } => Some((table, Access::Full)),
+            Plan::IndexScan {
+                table,
+                index,
+                single_row,
+                eq,
+                lower,
+                upper,
+                ..
+            } => {
+                let values: Vec<Value> = eq.iter().map(|(_, v)| v.clone()).collect();
+                let access =
+                    index_access(*index, *single_row, &values, lower.as_ref(), upper.as_ref());
+                Some((table, access))
+            }
+            _ => None,
+        };
+        if let Some((table, access)) = scan {
+            return Ok(Box::new(LockingScan {
+                cursor: LockingCursor::open(db, table, &access)?,
+                lock,
+            }));
+        }
+    }
     Ok(match plan {
         Plan::SingleRow => Box::new(SingleRow { done: false }),
         Plan::TableScan { table, .. } => Box::new(TableScan {
@@ -76,8 +129,17 @@ pub(crate) fn build(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<Box<dyn
                 .collect::<Option<Vec<_>>>()
                 .filter(|t| t.len() == keys.len())
                 .ok_or_else(|| Error::sql(1105, "Unknown error: lookup on a missing index"))?;
+            let locked = lock.map(|lock| LockedLookup {
+                db,
+                lock,
+                table: table.clone(),
+                index: *index,
+                // Equal values on every column of a unique index (a NULL
+                // finds nothing, see `lookup`).
+                eq_unique: keys.len() == columns.len() && index.unique(table),
+            });
             Box::new(IndexNestedLoopJoin {
-                left: build(left, db, mode)?,
+                left: build(left, db, mode, lock)?,
                 reader: IndexReader::open(db, table, *index, mode)?,
                 keys: keys.clone(),
                 key_types,
@@ -90,10 +152,11 @@ pub(crate) fn build(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<Box<dyn
                 right_width: table.columns.len(),
                 found: Vec::new(),
                 current: None,
+                locked,
             })
         }
         Plan::Filter { input, cond } => Box::new(Filter {
-            input: build(input, db, mode)?,
+            input: build(input, db, mode, lock)?,
             cond: cond.clone(),
             scope: input.scope(),
         }),
@@ -103,8 +166,8 @@ pub(crate) fn build(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<Box<dyn
             kind,
             cond,
         } => Box::new(NestedLoopJoin {
-            left: build(left, db, mode)?,
-            right: Some(build(right, db, mode)?),
+            left: build(left, db, mode, lock)?,
+            right: Some(build(right, db, mode, lock)?),
             right_rows: Vec::new(),
             left_join: *kind == JoinKind::Left,
             cond: cond.clone(),
@@ -119,8 +182,8 @@ pub(crate) fn build(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<Box<dyn
             keys,
             residual,
         } => Box::new(HashJoin {
-            left: build(left, db, mode)?,
-            right: Some(build(right, db, mode)?),
+            left: build(left, db, mode, lock)?,
+            right: Some(build(right, db, mode, lock)?),
             table: HashMap::new(),
             left_join: *kind == JoinKind::Left,
             left_keys: keys.iter().map(|(l, _)| l.clone()).collect(),
@@ -133,23 +196,23 @@ pub(crate) fn build(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<Box<dyn
             current: None,
         }),
         Plan::Project { input, exprs } => Box::new(Project {
-            input: build(input, db, mode)?,
+            input: build(input, db, mode, lock)?,
             exprs: exprs.clone(),
             scope: input.scope(),
         }),
         Plan::Aggregate { input, group, aggs } => Box::new(Aggregate {
-            input: Some(build(input, db, mode)?),
+            input: Some(build(input, db, mode, lock)?),
             group: group.clone(),
             aggs: aggs.clone(),
             scope: input.scope(),
             groups: BTreeMap::new().into_iter(),
         }),
         Plan::Distinct { input } => Box::new(Distinct {
-            input: build(input, db, mode)?,
+            input: build(input, db, mode, lock)?,
             seen: HashSet::new(),
         }),
         Plan::Sort { input, keys } => Box::new(Sort {
-            input: Some(build(input, db, mode)?),
+            input: Some(build(input, db, mode, lock)?),
             keys: keys.clone(),
             scope: input.scope(),
             sorted: Vec::new().into_iter(),
@@ -159,7 +222,7 @@ pub(crate) fn build(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<Box<dyn
             count,
             offset,
         } => Box::new(Limit {
-            input: build(input, db, mode)?,
+            input: build(input, db, mode, lock)?,
             count: *count,
             offset: *offset,
             emitted: 0,
@@ -190,7 +253,7 @@ fn passes(cond: Option<&Expr>, scope: &Scope, row: &[Value]) -> Result<bool> {
 }
 
 /// Every remaining row of `input`.
-fn drain(mut input: Box<dyn Operator>) -> Result<Vec<Row>> {
+fn drain(mut input: Op<'_>) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     while let Some(row) = input.next()? {
         rows.push(row);
@@ -310,18 +373,36 @@ impl Operator for IndexScan {
     }
 }
 
-struct Filter {
-    input: Box<dyn Operator>,
+/// A locking read's scan of one table (`LockingCursor`): its live rows'
+/// latest versions, each locked before it is read.
+struct LockingScan<'a> {
+    cursor: LockingCursor,
+    lock: &'a RowLocking<'a>,
+}
+
+impl Operator for LockingScan<'_> {
+    fn next(&mut self) -> Result<Option<Row>> {
+        Ok(self.cursor.next(self.lock)?.map(|(_, row)| row))
+    }
+
+    fn reject_last(&mut self) -> Result<()> {
+        self.cursor.reject_last(self.lock)
+    }
+}
+
+struct Filter<'a> {
+    input: Op<'a>,
     cond: Expr,
     scope: Scope,
 }
 
-impl Operator for Filter {
+impl Operator for Filter<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         while let Some(row) = self.input.next()? {
             if is_true(&eval(&self.cond, &self.scope, &row)?) {
                 return Ok(Some(row));
             }
+            self.input.reject_last()?;
         }
         Ok(None)
     }
@@ -366,10 +447,10 @@ fn probe_next(
     }
 }
 
-struct NestedLoopJoin {
-    left: Box<dyn Operator>,
+struct NestedLoopJoin<'a> {
+    left: Op<'a>,
     /// The right input until it has been read into `right_rows`.
-    right: Option<Box<dyn Operator>>,
+    right: Option<Op<'a>>,
     right_rows: Vec<Row>,
     left_join: bool,
     cond: Option<Expr>,
@@ -379,7 +460,7 @@ struct NestedLoopJoin {
     current: Option<Probe>,
 }
 
-impl Operator for NestedLoopJoin {
+impl Operator for NestedLoopJoin<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(right) = self.right.take() {
             self.right_rows = drain(right)?;
@@ -413,10 +494,10 @@ impl Operator for NestedLoopJoin {
     }
 }
 
-struct HashJoin {
-    left: Box<dyn Operator>,
+struct HashJoin<'a> {
+    left: Op<'a>,
     /// The right input until it has been read into `table`.
-    right: Option<Box<dyn Operator>>,
+    right: Option<Op<'a>>,
     /// Right rows by key, in right-input order within a bucket.
     table: HashMap<Vec<u8>, Vec<Row>>,
     left_join: bool,
@@ -444,8 +525,8 @@ fn key_of(exprs: &[Expr], scope: &Scope, row: &[Value]) -> Result<Option<Vec<u8>
     Ok(Some(hash_key(&values)))
 }
 
-impl HashJoin {
-    fn build_table(&mut self, mut right: Box<dyn Operator>) -> Result<()> {
+impl HashJoin<'_> {
+    fn build_table(&mut self, mut right: Op<'_>) -> Result<()> {
         while let Some(row) = right.next()? {
             if let Some(key) = key_of(&self.right_keys, &self.right_scope, &row)? {
                 self.table.entry(key).or_default().push(row);
@@ -455,7 +536,7 @@ impl HashJoin {
     }
 }
 
-impl Operator for HashJoin {
+impl Operator for HashJoin<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(right) = self.right.take() {
             self.build_table(right)?;
@@ -499,8 +580,8 @@ impl Operator for HashJoin {
 /// For each left row, looks the right table up through an index on the left row's
 /// `keys` (converted exactly to the index column types), keeps the found rows that
 /// pass `right_filter`, then joins them like a nested loop over those rows.
-struct IndexNestedLoopJoin {
-    left: Box<dyn Operator>,
+struct IndexNestedLoopJoin<'a> {
+    left: Op<'a>,
     reader: IndexReader,
     /// Left-input exprs, one per leading index column.
     keys: Vec<Expr>,
@@ -517,9 +598,21 @@ struct IndexNestedLoopJoin {
     /// The right rows found for the current left row.
     found: Vec<Row>,
     current: Option<Probe>,
+    /// A locking read's: the lookups lock what they scan.
+    locked: Option<LockedLookup<'a>>,
 }
 
-impl IndexNestedLoopJoin {
+/// How an index nested-loop join of a locking read looks rows up: a
+/// `LockingCursor` per left row over the index range of its key values.
+struct LockedLookup<'a> {
+    db: &'a Shared,
+    lock: &'a RowLocking<'a>,
+    table: TableDef,
+    index: IndexChoice,
+    eq_unique: bool,
+}
+
+impl IndexNestedLoopJoin<'_> {
     /// The right rows for `left` that pass `right_filter`. A key that is NULL or does
     /// not convert exactly to its column type finds nothing.
     fn lookup(&self, left: &[Value]) -> Result<Vec<Row>> {
@@ -531,6 +624,18 @@ impl IndexNestedLoopJoin {
             }
         }
         let mut rows = Vec::new();
+        if let Some(l) = &self.locked {
+            let access = index_access(l.index, l.eq_unique, &values, None, None);
+            let mut cursor = LockingCursor::open(l.db, &l.table, &access)?;
+            while let Some((_, row)) = cursor.next(l.lock)? {
+                if passes(self.right_filter.as_ref(), &self.right_scope, &row)? {
+                    rows.push(row);
+                } else {
+                    cursor.reject_last(l.lock)?;
+                }
+            }
+            return Ok(rows);
+        }
         for entry in self.reader.range(&key_range(&values, None, None))? {
             let Some(row) = self.reader.row(entry)? else {
                 continue;
@@ -543,7 +648,7 @@ impl IndexNestedLoopJoin {
     }
 }
 
-impl Operator for IndexNestedLoopJoin {
+impl Operator for IndexNestedLoopJoin<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         loop {
             if self.current.is_none() {
@@ -575,13 +680,13 @@ impl Operator for IndexNestedLoopJoin {
     }
 }
 
-struct Project {
-    input: Box<dyn Operator>,
+struct Project<'a> {
+    input: Op<'a>,
     exprs: Vec<Expr>,
     scope: Scope,
 }
 
-impl Operator for Project {
+impl Operator for Project<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         let Some(row) = self.input.next()? else {
             return Ok(None);
@@ -598,9 +703,9 @@ impl Operator for Project {
 /// group together and `1` meets `1.0`), then returns one row per group in key order:
 /// the group values (of the group's first row) followed by the finished aggregates.
 /// Without group expressions there is exactly one group, even for no input.
-struct Aggregate {
+struct Aggregate<'a> {
     /// The input until it has been read into `groups`.
-    input: Option<Box<dyn Operator>>,
+    input: Option<Op<'a>>,
     group: Vec<Expr>,
     aggs: Vec<Expr>,
     /// Scope of the input rows.
@@ -608,8 +713,8 @@ struct Aggregate {
     groups: btree_map::IntoIter<Vec<u8>, (Row, AggState)>,
 }
 
-impl Aggregate {
-    fn fill(&mut self, mut input: Box<dyn Operator>) -> Result<()> {
+impl Aggregate<'_> {
+    fn fill(&mut self, mut input: Op<'_>) -> Result<()> {
         let mut groups: BTreeMap<Vec<u8>, (Row, AggState)> = BTreeMap::new();
         if self.group.is_empty() {
             groups.insert(Vec::new(), (Vec::new(), AggState::new(&self.aggs)));
@@ -634,7 +739,7 @@ impl Aggregate {
     }
 }
 
-impl Operator for Aggregate {
+impl Operator for Aggregate<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(input) = self.input.take() {
             self.fill(input)?;
@@ -649,12 +754,12 @@ impl Operator for Aggregate {
 
 /// Drops rows equal (by normalized key, so `1` meets `1.0` and NULL meets NULL) to an
 /// earlier row; the first occurrence wins.
-struct Distinct {
-    input: Box<dyn Operator>,
+struct Distinct<'a> {
+    input: Op<'a>,
     seen: HashSet<Vec<u8>>,
 }
 
-impl Operator for Distinct {
+impl Operator for Distinct<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         while let Some(row) = self.input.next()? {
             if self.seen.insert(hash_key(&row)) {
@@ -666,9 +771,9 @@ impl Operator for Distinct {
 }
 
 /// Reads its whole input, then returns it stably sorted by `keys` (`true` = descending).
-struct Sort {
+struct Sort<'a> {
     /// The input until it has been read and sorted.
-    input: Option<Box<dyn Operator>>,
+    input: Option<Op<'a>>,
     keys: Vec<(Expr, bool)>,
     scope: Scope,
     sorted: std::vec::IntoIter<Row>,
@@ -688,8 +793,8 @@ fn compare_keys(a: &[Value], b: &[Value], desc: &[bool]) -> Ordering {
         .unwrap_or(Ordering::Equal)
 }
 
-impl Sort {
-    fn sort(&mut self, mut input: Box<dyn Operator>) -> Result<()> {
+impl Sort<'_> {
+    fn sort(&mut self, mut input: Op<'_>) -> Result<()> {
         let mut keyed: Vec<(Vec<Value>, Row)> = Vec::new();
         while let Some(row) = input.next()? {
             let mut key = Vec::with_capacity(self.keys.len());
@@ -707,7 +812,7 @@ impl Sort {
     }
 }
 
-impl Operator for Sort {
+impl Operator for Sort<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(input) = self.input.take() {
             self.sort(input)?;
@@ -717,15 +822,15 @@ impl Operator for Sort {
 }
 
 /// Skips `offset` rows, then returns at most `count`, never pulling past the last one.
-struct Limit {
-    input: Box<dyn Operator>,
+struct Limit<'a> {
+    input: Op<'a>,
     count: u64,
     /// Rows still to skip.
     offset: u64,
     emitted: u64,
 }
 
-impl Operator for Limit {
+impl Operator for Limit<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         if self.emitted >= self.count {
             return Ok(None);
@@ -840,7 +945,7 @@ mod tests {
         assert_eq!(collect(Box::new(project)), vec![vec![i(6), i(0)]]);
     }
 
-    fn nested(left: Vec<Row>, right: Vec<Row>, left_join: bool) -> NestedLoopJoin {
+    fn nested(left: Vec<Row>, right: Vec<Row>, left_join: bool) -> NestedLoopJoin<'static> {
         NestedLoopJoin {
             left: rows(left),
             right: Some(rows(right)),
@@ -890,7 +995,12 @@ mod tests {
         assert_eq!(pulls.get(), 3);
     }
 
-    fn hash(left: Vec<Row>, right: Vec<Row>, left_join: bool, residual: Option<Expr>) -> HashJoin {
+    fn hash(
+        left: Vec<Row>,
+        right: Vec<Row>,
+        left_join: bool,
+        residual: Option<Expr>,
+    ) -> HashJoin<'static> {
         let (ls, rs) = (scope("l", &["a", "x"]), scope("r", &["b", "y"]));
         HashJoin {
             left: rows(left),

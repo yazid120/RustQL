@@ -622,16 +622,6 @@ impl Txn {
             .release_entry(self.owner, lock.tree, &lock.key, lock.id);
     }
 
-    /// Releases this transaction's record-only and next-key locks on `key`
-    /// of `tree` (READ COMMITTED releases the locks of a row the WHERE
-    /// clause rejected). Only for a row this transaction did not change:
-    /// a write's lock must be kept until the end.
-    pub fn unlock_record(&self, tree: &BTree, key: &[u8]) {
-        self.pool
-            .locks
-            .unlock_record(self.owner, tree.meta_page(), key);
-    }
-
     /// Notes, for purge, that secondary-index entry `entry` of tree `index`
     /// was left in place for the row `row_key` of table `table`: appends a
     /// `LeftEntry` undo record in its own mtr. It counts as a write (the
@@ -1510,18 +1500,6 @@ mod tests {
         assert_eq!(x_lock(&other, &t, b"a").unwrap(), crate::Locked::Granted);
         other.rollback().unwrap();
         assert_eq!(pool.lock_count(), 0);
-    }
-
-    #[test]
-    fn unlock_record_through_txn() {
-        let (_disk, pool) = setup(24);
-        let t = BTree::create(Arc::clone(&pool), None).unwrap();
-        let txn = pool.begin();
-        x_lock(&txn, &t, b"a").unwrap();
-        txn.unlock_record(&t, b"a");
-        assert_eq!(pool.lock_count(), 0);
-        let other = pool.begin();
-        assert_eq!(x_lock(&other, &t, b"a").unwrap(), crate::Locked::Granted);
     }
 
     #[test]

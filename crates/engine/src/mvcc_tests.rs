@@ -1833,3 +1833,676 @@ mod scan_locks {
         assert_eq!(ids(&mut s), [1, 2, 3, 4]);
     }
 }
+
+// ---- Locking reads: SELECT ... FOR UPDATE / FOR SHARE ----
+//
+// Locking reads take no write lock, so two sessions can conflict on a
+// row lock. A writer (UPDATE, INSERT) still holds the write lock while it
+// waits for a row lock; the locking-read session never needs that lock to
+// commit or roll back (`end_open` commits and releases; the purge step
+// after it only `try_lock`s the write lock).
+
+mod locking_reads {
+    use std::thread::{self, ScopedJoinHandle};
+    use std::time::{Duration, Instant};
+
+    use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, LockWait, Locked, Txn};
+
+    use super::{TIMEOUT_1205, err, query, run};
+    use crate::database::Database;
+    use crate::encoding::encode_key;
+    use crate::session::Session;
+    use crate::test_util::{TempPath, tmp};
+    use crate::value::Value;
+
+    const NOWAIT_3572: &str = "ERROR 3572: Statement aborted because lock(s) could not be \
+                               acquired immediately and NOWAIT is set.";
+
+    /// `t (id, v, s)` with an index on `s` and rows (1, 1, 10), (2, 7,
+    /// 20), (3, 7, 30), (4, 4, 40); `g (id, v)` with rows (1, 10), (5,
+    /// 50), (9, 90); sessions opened later wait 300 ms for a row lock.
+    fn setup() -> (TempPath, Database) {
+        let (g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT, s INT, KEY (s)); \
+             INSERT INTO t VALUES (1, 1, 10), (2, 7, 20), (3, 7, 30), (4, 4, 40); \
+             CREATE TABLE g (id INT PRIMARY KEY, v INT); \
+             INSERT INTO g VALUES (1, 10), (5, 50), (9, 90)",
+        )
+        .unwrap();
+        db.set_lock_wait_timeout(Duration::from_millis(300));
+        (g, db)
+    }
+
+    fn table(db: &Database, name: &str) -> BTree {
+        let def = db.shared.lookup(name).unwrap();
+        db.shared.tree(&def).unwrap()
+    }
+
+    fn key(id: i64) -> Vec<u8> {
+        encode_key(&[Value::Int(id)])
+    }
+
+    /// The first column of each row of `sql`, as integers.
+    fn ints(s: &mut Session<'_>, sql: &str) -> Vec<i64> {
+        query(s, sql)
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Int(i) => i,
+                ref v => panic!("{sql}: expected an int, got {v:?}"),
+            })
+            .collect()
+    }
+
+    /// A raw transaction's request on `key` of `tree`, without waiting.
+    fn raw_lock(raw: &Txn, tree: &BTree, key: LockKey, kind: LockKind) -> bool {
+        match raw.lock(
+            tree,
+            key,
+            LockMode::Exclusive,
+            kind,
+            LockWait::NoWait,
+            Implicit::None,
+        ) {
+            Ok(Locked::Granted) => true,
+            Err(rustql_storage::Error::LockNotAvailable) => false,
+            r => panic!("unexpected {r:?}"),
+        }
+    }
+
+    /// The raw transaction X-locks row `id` of `tree` (record only).
+    fn raw_x(raw: &Txn, tree: &BTree, id: i64) -> bool {
+        raw_lock(raw, tree, LockKey::Key(key(id)), LockKind::RecordOnly)
+    }
+
+    /// Runs `sql` in `s`, expecting ERROR 1205 after about the 300 ms wait.
+    fn times_out(s: &mut Session<'_>, sql: &str) {
+        let t0 = Instant::now();
+        assert_eq!(err(s, sql), TIMEOUT_1205, "{sql}");
+        let waited = t0.elapsed();
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
+            "{sql}: {waited:?}"
+        );
+    }
+
+    /// Runs `sql` in `s`, expecting it to succeed without waiting.
+    fn at_once(s: &mut Session<'_>, sql: &str) {
+        let t0 = Instant::now();
+        run(s, sql);
+        assert!(t0.elapsed() < Duration::from_millis(250), "{sql}");
+    }
+
+    /// Polls `f` until it holds, failing after 2 s.
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Joins `h`, failing if it has not finished within 3 s (its lock
+    /// waits are at most 2 s, so it never runs on for long).
+    fn join_within<T>(h: ScopedJoinHandle<'_, T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !h.is_finished() {
+            assert!(Instant::now() < deadline, "a session never returned");
+            thread::sleep(Duration::from_millis(5));
+        }
+        h.join().unwrap()
+    }
+
+    fn rc_begin(s: &mut Session<'_>) {
+        run(
+            s,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN",
+        );
+    }
+
+    #[test]
+    fn for_update_blocks_update() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "BEGIN");
+        assert_eq!(
+            query(&mut a, "SELECT id, v FROM t WHERE id = 1 FOR UPDATE"),
+            [[Value::Int(1), Value::Int(1)]]
+        );
+        times_out(&mut b, "UPDATE t SET v = 0 WHERE id = 1");
+        at_once(&mut b, "UPDATE t SET v = 0 WHERE id = 2");
+        run(&mut a, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+        at_once(&mut b, "UPDATE t SET v = 0 WHERE id = 1");
+
+        // A's commit wakes a waiting UPDATE (which holds the write lock as
+        // it waits: A's commit does not need it).
+        run(&mut a, "BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE");
+        b.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+        thread::scope(|sc| {
+            let h = sc.spawn(move || {
+                let t0 = Instant::now();
+                let r = b.execute("UPDATE t SET v = 5 WHERE id = 1").map(|_| ());
+                (r.map_err(|e| e.to_string()), t0.elapsed())
+            });
+            wait_until("B queues on row 1", || pool.lock_count() == 2);
+            let t0 = Instant::now();
+            run(&mut a, "COMMIT");
+            assert!(t0.elapsed() < Duration::from_millis(500));
+            let (r, waited) = join_within(h);
+            r.unwrap();
+            assert!(waited < Duration::from_secs(2), "{waited:?}");
+        });
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(ints(&mut a, "SELECT v FROM t WHERE id = 1"), [5]);
+    }
+
+    #[test]
+    fn for_share_compatible_with_for_share() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "BEGIN");
+        assert_eq!(ints(&mut a, "SELECT id FROM t WHERE id = 1 FOR SHARE"), [1]);
+        run(&mut b, "BEGIN");
+        let t0 = Instant::now();
+        assert_eq!(
+            ints(&mut b, "SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE"),
+            [1]
+        );
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        assert_eq!(pool.lock_count(), 2);
+        run(&mut a, "COMMIT");
+        run(&mut b, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn for_share_blocks_for_update() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR SHARE");
+        times_out(&mut b, "SELECT * FROM t WHERE id = 1 FOR UPDATE");
+        times_out(&mut b, "UPDATE t SET v = 0 WHERE id = 1");
+        at_once(&mut b, "SELECT * FROM t WHERE id = 2 FOR UPDATE");
+        run(&mut a, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+        at_once(&mut b, "SELECT * FROM t WHERE id = 1 FOR UPDATE");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn rr_range_for_update_blocks_insert_in_range_only() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut a = db.session();
+        let mut b = db.session();
+        run(
+            &mut a,
+            "CREATE TABLE r (id INT PRIMARY KEY, v INT); \
+             INSERT INTO r VALUES (10, 10), (20, 20), (30, 30)",
+        );
+        run(&mut a, "BEGIN");
+        assert_eq!(
+            ints(
+                &mut a,
+                "SELECT id FROM r WHERE id BETWEEN 10 AND 20 FOR UPDATE"
+            ),
+            [10, 20]
+        );
+        times_out(&mut b, "INSERT INTO r VALUES (15, 15)");
+        at_once(&mut b, "INSERT INTO r VALUES (100, 100)");
+        run(&mut a, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+        at_once(&mut b, "INSERT INTO r VALUES (15, 15)");
+        assert_eq!(ints(&mut b, "SELECT id FROM r"), [10, 15, 20, 30, 100]);
+    }
+
+    #[test]
+    fn rc_range_for_update_does_not_block_insert() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut a = db.session();
+        let mut b = db.session();
+        run(
+            &mut a,
+            "CREATE TABLE r (id INT PRIMARY KEY, v INT); \
+             INSERT INTO r VALUES (10, 10), (20, 20), (30, 30)",
+        );
+        rc_begin(&mut a);
+        assert_eq!(
+            ints(
+                &mut a,
+                "SELECT id FROM r WHERE id BETWEEN 10 AND 20 FOR UPDATE"
+            ),
+            [10, 20]
+        );
+        // Record locks only: no gap, no range end.
+        assert_eq!(pool.lock_count(), 2);
+        at_once(&mut b, "INSERT INTO r VALUES (15, 15)");
+        at_once(&mut b, "INSERT INTO r VALUES (25, 25)");
+        times_out(&mut b, "UPDATE r SET v = 0 WHERE id = 20");
+        run(&mut a, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn rc_rejected_rows_unlocked() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        rc_begin(&mut s);
+        // `v` has no index: a full scan that rejects rows 1 and 4.
+        assert_eq!(
+            ints(&mut s, "SELECT id FROM t WHERE v = 7 FOR UPDATE"),
+            [2, 3]
+        );
+        assert_eq!(pool.lock_count(), 2);
+        // Through the index on `s`: rows 2 and 3 gain their entries' locks
+        // (their clustered records' are held already).
+        assert_eq!(
+            ints(
+                &mut s,
+                "SELECT id FROM t WHERE s BETWEEN 10 AND 40 AND v = 7 FOR UPDATE"
+            ),
+            [2, 3]
+        );
+        assert_eq!(pool.lock_count(), 4);
+        let raw = pool.begin();
+        assert!(raw_x(&raw, &tree, 1));
+        assert!(raw_x(&raw, &tree, 4));
+        assert!(!raw_x(&raw, &tree, 2));
+        raw.rollback().unwrap();
+        run(&mut s, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+
+        // Under REPEATABLE READ every scanned row stays locked, and the
+        // supremum closes the range.
+        run(
+            &mut s,
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; BEGIN",
+        );
+        assert_eq!(
+            ints(&mut s, "SELECT id FROM t WHERE v = 7 FOR UPDATE"),
+            [2, 3]
+        );
+        assert_eq!(pool.lock_count(), 5);
+        run(&mut s, "ROLLBACK");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    /// A delete-marked row (kept from purge by an older read view) is
+    /// scanned and skipped: READ COMMITTED gives its lock back,
+    /// REPEATABLE READ keeps it.
+    #[test]
+    fn rc_skipped_deleted_row_unlocked() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut old = db.session();
+        run(&mut old, "BEGIN; SELECT * FROM t");
+        run(&mut db.session(), "DELETE FROM t WHERE id = 4");
+        let mut s = db.session();
+        rc_begin(&mut s);
+        assert_eq!(ints(&mut s, "SELECT id FROM t FOR UPDATE"), [1, 2, 3]);
+        assert_eq!(pool.lock_count(), 3);
+        run(&mut s, "COMMIT");
+        run(
+            &mut s,
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; BEGIN",
+        );
+        assert_eq!(ints(&mut s, "SELECT id FROM t FOR UPDATE"), [1, 2, 3]);
+        // Rows 1 to 4 and the supremum.
+        assert_eq!(pool.lock_count(), 5);
+        run(&mut s, "COMMIT");
+        run(&mut old, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn nowait_gives_3572() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        assert!(raw_x(&raw, &tree, 1));
+        let mut s = db.session();
+        for sql in [
+            "SELECT * FROM t WHERE id = 1 FOR UPDATE NOWAIT",
+            "SELECT * FROM t WHERE id = 1 FOR SHARE NOWAIT",
+            "SELECT * FROM t FOR UPDATE NOWAIT",
+        ] {
+            let t0 = Instant::now();
+            assert_eq!(err(&mut s, sql), NOWAIT_3572, "{sql}");
+            assert!(t0.elapsed() < Duration::from_millis(250), "{sql}");
+        }
+        assert_eq!(
+            ints(&mut s, "SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT"),
+            [2]
+        );
+        // Inside a transaction only the statement fails.
+        run(&mut s, "BEGIN; SELECT id FROM t WHERE id = 2 FOR UPDATE");
+        assert_eq!(
+            err(&mut s, "SELECT * FROM t WHERE id = 1 FOR UPDATE NOWAIT"),
+            NOWAIT_3572
+        );
+        assert!(s.in_transaction());
+        assert_eq!(pool.lock_count(), 2);
+        run(&mut s, "COMMIT");
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn skip_locked_returns_unlocked_rows() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        assert!(raw_x(&raw, &tree, 2));
+        let mut s = db.session();
+        let t0 = Instant::now();
+        assert_eq!(
+            ints(&mut s, "SELECT id FROM t FOR UPDATE SKIP LOCKED"),
+            [1, 3, 4]
+        );
+        assert_eq!(
+            ints(
+                &mut s,
+                "SELECT id FROM t ORDER BY id LIMIT 1 FOR SHARE SKIP LOCKED"
+            ),
+            [1]
+        );
+        assert_eq!(
+            ints(
+                &mut s,
+                "SELECT id FROM t WHERE id = 2 FOR UPDATE SKIP LOCKED"
+            ),
+            Vec::<i64>::new()
+        );
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        assert_eq!(pool.lock_count(), 1);
+        // In a transaction: next-key locks on rows 1, 3 and 4 and the
+        // supremum; nothing for row 2.
+        run(&mut s, "BEGIN");
+        assert_eq!(
+            ints(&mut s, "SELECT id FROM t FOR UPDATE SKIP LOCKED"),
+            [1, 3, 4]
+        );
+        assert_eq!(pool.lock_count(), 5);
+        run(&mut s, "ROLLBACK");
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn skip_locked_through_index_leaves_no_entry_lock() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let def = db.shared.lookup("t").unwrap();
+        let index = crate::index::open_tree(&db.shared, &def.indexes[0]).unwrap();
+        let pool = &db.shared.pool;
+        // Row 3's clustered record is locked; its entry (30, 3) is free.
+        let raw = pool.begin();
+        assert!(raw_x(&raw, &tree, 3));
+        let mut s = db.session();
+        run(&mut s, "BEGIN");
+        assert_eq!(
+            ints(
+                &mut s,
+                "SELECT id FROM t WHERE s >= 10 FOR UPDATE SKIP LOCKED"
+            ),
+            [1, 2, 4]
+        );
+        // Entries and clustered records of rows 1, 2 and 4, and the
+        // index's supremum; the raw transaction's lock on row 3.
+        assert_eq!(pool.lock_count(), 8);
+        // The entry lock row 3 got before its clustered record was found
+        // locked was given back.
+        let mut entry = encode_key(&[Value::Int(30)]);
+        entry.extend_from_slice(&key(3));
+        let other = pool.begin();
+        assert!(raw_lock(
+            &other,
+            &index,
+            LockKey::Key(entry),
+            LockKind::RecordOnly
+        ));
+        other.rollback().unwrap();
+        run(&mut s, "ROLLBACK");
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn skip_locked_range_end_gives_up_gap() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        // Row 3, the first after the range, is locked.
+        let raw = pool.begin();
+        assert!(raw_x(&raw, &tree, 3));
+        let mut s = db.session();
+        run(&mut s, "BEGIN");
+        let t0 = Instant::now();
+        assert_eq!(
+            ints(
+                &mut s,
+                "SELECT id FROM t WHERE id <= 2 FOR UPDATE SKIP LOCKED"
+            ),
+            [1, 2]
+        );
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        // Rows 1 and 2 only: the range end was skipped, so the gap before
+        // row 3 is open to inserts.
+        assert_eq!(pool.lock_count(), 3);
+        let other = pool.begin();
+        assert!(raw_lock(
+            &other,
+            &tree,
+            LockKey::Key(key(3)),
+            LockKind::InsertIntention
+        ));
+        other.rollback().unwrap();
+        run(&mut s, "ROLLBACK");
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn locking_read_sees_latest_committed() {
+        let (_g, db) = setup();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "BEGIN");
+        assert_eq!(ints(&mut a, "SELECT v FROM t WHERE id = 1"), [1]);
+        run(
+            &mut b,
+            "UPDATE t SET v = 100 WHERE id = 1; DELETE FROM t WHERE id = 4",
+        );
+        // The consistent read keeps its snapshot; the locking read reads
+        // the latest committed versions.
+        assert_eq!(ints(&mut a, "SELECT v FROM t WHERE id = 1"), [1]);
+        assert_eq!(
+            ints(&mut a, "SELECT v FROM t WHERE id = 1 FOR SHARE"),
+            [100]
+        );
+        assert_eq!(ints(&mut a, "SELECT id FROM t FOR UPDATE"), [1, 2, 3]);
+        assert_eq!(ints(&mut a, "SELECT id FROM t"), [1, 2, 3, 4]);
+        run(&mut a, "COMMIT");
+        // A locking read first does not fix the snapshot of later
+        // consistent reads.
+        run(&mut a, "BEGIN; SELECT id FROM t WHERE id = 2 FOR UPDATE");
+        run(&mut b, "UPDATE t SET v = 200 WHERE id = 1");
+        assert_eq!(ints(&mut a, "SELECT v FROM t WHERE id = 1"), [200]);
+        run(&mut a, "COMMIT");
+        assert_eq!(db.shared.pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn autocommit_locking_read_releases() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        assert_eq!(ints(&mut s, "SELECT id FROM t FOR UPDATE"), [1, 2, 3, 4]);
+        assert!(!s.in_transaction());
+        assert_eq!(pool.lock_count(), 0);
+        let raw = pool.begin();
+        assert!(raw_x(&raw, &tree, 1));
+        raw.rollback().unwrap();
+        // With autocommit off the read opens a transaction that keeps them.
+        run(&mut s, "SET autocommit = 0");
+        assert_eq!(
+            ints(&mut s, "SELECT id FROM t WHERE id = 1 FOR UPDATE"),
+            [1]
+        );
+        assert!(s.in_transaction());
+        assert_eq!(pool.lock_count(), 1);
+        run(&mut s, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn join_locks_every_table() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        run(
+            &mut s,
+            "CREATE TABLE u (id INT PRIMARY KEY, tid INT, KEY (tid)); \
+             INSERT INTO u VALUES (100, 2), (101, 3)",
+        );
+        let utree = table(&db, "u");
+        let tree = table(&db, "t");
+        let sql = "SELECT t.id, u.id FROM t JOIN u ON u.tid = t.id WHERE t.id = 2 FOR UPDATE";
+        let plan: Vec<String> = query(&mut s, &format!("EXPLAIN {sql}"))
+            .into_iter()
+            .flatten()
+            .map(|v| v.to_string())
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("Index lookup on u using tid")),
+            "{plan:?}"
+        );
+        run(&mut s, "BEGIN");
+        assert_eq!(query(&mut s, sql), [[Value::Int(2), Value::Int(100)]]);
+        let raw = pool.begin();
+        assert!(!raw_x(&raw, &tree, 2));
+        assert!(!raw_x(&raw, &utree, 100));
+        // Row 101 was never reached through the index.
+        assert!(raw_x(&raw, &utree, 101));
+        raw.rollback().unwrap();
+        run(&mut s, "COMMIT");
+        // A hash join's sides are locked too.
+        run(&mut s, "BEGIN");
+        assert_eq!(
+            query(
+                &mut s,
+                "SELECT t.id, g.id FROM t JOIN g ON g.v = t.s FOR UPDATE"
+            ),
+            [[Value::Int(1), Value::Int(1)]]
+        );
+        let gtree = table(&db, "g");
+        let raw = pool.begin();
+        assert!(!raw_x(&raw, &gtree, 9));
+        assert!(!raw_x(&raw, &tree, 4));
+        raw.rollback().unwrap();
+        run(&mut s, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn explain_ignores_lock_clause() {
+        let (_g, db) = setup();
+        let mut s = db.session();
+        run(&mut s, "BEGIN");
+        let plain = query(&mut s, "EXPLAIN SELECT * FROM t WHERE s = 20");
+        let locking = query(&mut s, "EXPLAIN SELECT * FROM t WHERE s = 20 FOR UPDATE");
+        assert_eq!(plain, locking);
+        assert_eq!(db.shared.pool.lock_count(), 0);
+        run(&mut s, "COMMIT");
+    }
+
+    /// READ COMMITTED: a key that enters the gap before a record while the
+    /// scan waits for that record's lock is visited first; the record's
+    /// lock, taken before the scan went back, is given back with the
+    /// record when the WHERE clause rejects it.
+    #[test]
+    fn rc_scan_visits_key_inserted_while_waiting() {
+        let (_g, db) = setup();
+        let gtree = table(&db, "g");
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        assert!(raw_x(&raw, &gtree, 5));
+        let mut a = db.session();
+        let mut b = db.session();
+        a.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+        rc_begin(&mut a);
+        thread::scope(|sc| {
+            let h = sc.spawn(move || {
+                let r = ints(&mut a, "SELECT id FROM g WHERE v <> 50 FOR UPDATE");
+                (a, r)
+            });
+            // A holds row 1 and waits for row 5.
+            wait_until("A queues on row 5", || pool.lock_count() == 3);
+            // Under READ COMMITTED the gap before 5 is free.
+            at_once(&mut b, "INSERT INTO g VALUES (3, 30)");
+            raw.rollback().unwrap();
+            let (mut a, r) = join_within(h);
+            assert_eq!(r, [1, 3, 9]);
+            // Rows 1, 3 and 9: row 5's lock went with its rejection.
+            assert_eq!(pool.lock_count(), 3);
+            run(&mut a, "COMMIT");
+        });
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    /// REPEATABLE READ: the record closing the range is removed (its
+    /// insert rolled back) while the scan waits for it; the scan then
+    /// closes the range at the new next record.
+    #[test]
+    fn rr_scan_closes_range_at_new_next_record() {
+        let (_g, db) = setup();
+        let gtree = table(&db, "g");
+        let pool = &db.shared.pool;
+        let mut a = db.session();
+        let mut b = db.session();
+        a.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+        run(&mut b, "BEGIN; INSERT INTO g VALUES (7, 70)");
+        let base = pool.lock_count();
+        run(&mut a, "BEGIN");
+        thread::scope(|sc| {
+            let h = sc.spawn(move || {
+                let r = ints(&mut a, "SELECT id FROM g WHERE id <= 5 FOR UPDATE");
+                (a, r)
+            });
+            // A's next-key locks on 1 and 5, B's lock on 7 made explicit,
+            // and A's request on 7, waiting.
+            wait_until("A queues on row 7", || pool.lock_count() >= base + 4);
+            run(&mut b, "ROLLBACK");
+            let (mut a, r) = join_within(h);
+            assert_eq!(r, [1, 5]);
+            // Next-key 1 and 5; on 9, the gap lock inherited from 7 and the
+            // next-key lock that closes the range now.
+            assert_eq!(pool.lock_count(), 4);
+            let raw = pool.begin();
+            assert!(!raw_lock(
+                &raw,
+                &gtree,
+                LockKey::Key(key(9)),
+                LockKind::InsertIntention
+            ));
+            raw.rollback().unwrap();
+            run(&mut a, "COMMIT");
+        });
+        assert_eq!(pool.lock_count(), 0);
+    }
+}
