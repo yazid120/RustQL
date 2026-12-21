@@ -1,14 +1,15 @@
 //! The `Database` handle: opens a file and holds the state its sessions
 //! share; statements run in sessions (see `session.rs`).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rustql_storage::{BufferPool, FileIo, StorageOptions};
+use rustql_storage::{BufferPool, FileIo, PageId, StorageOptions};
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, TableDef};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
 use crate::locks::{SchemaLock, WriteLock};
@@ -66,6 +67,24 @@ pub(crate) struct Shared {
     lock_wait_timeout: Mutex<Duration>,
     /// The next session id.
     next_session: AtomicU64,
+    /// Each table's AUTO_INCREMENT and hidden row-id counters, by table
+    /// tree (see `Counters`); nothing else is taken while it is held.
+    counters: Mutex<HashMap<PageId, Counters>>,
+}
+
+/// A table's next AUTO_INCREMENT value and next hidden row id, as MySQL
+/// keeps them: in memory, not transactional. A value handed out is never
+/// handed out again, whatever happens to the statement or transaction that
+/// took it (a failed or rolled-back insert leaves a gap). Loaded from the
+/// catalog's `TableDef` the first time a table is used; an INSERT writes
+/// them back to the catalog, redo-only, before it writes a row (see
+/// `Exec::persist_counters`), so after a crash they are above every value a
+/// committed row holds. Values only uncommitted rows held may be handed out
+/// again after a crash, as in MySQL 8.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Counters {
+    pub(crate) auto_inc: u64,
+    pub(crate) row_id: u64,
 }
 
 /// The error every statement gets once the database is broken.
@@ -96,6 +115,26 @@ impl Shared {
             .lock_wait_timeout
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `f` on the counters of `def`'s table, loading them from `def`
+    /// (read from the catalog) if this is their first use.
+    pub(crate) fn with_counters<R>(&self, def: &TableDef, f: impl FnOnce(&mut Counters) -> R) -> R {
+        let mut map = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        let c = map.entry(def.tree_meta).or_insert(Counters {
+            auto_inc: def.next_auto_inc,
+            row_id: def.next_row_id,
+        });
+        f(c)
+    }
+
+    /// Forgets the counters of the table whose tree is `meta` (DROP TABLE:
+    /// the tree's pages may later belong to another table).
+    pub(crate) fn forget_counters(&self, meta: PageId) {
+        self.counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&meta);
     }
 
     pub(crate) fn next_session_id(&self) -> u64 {
@@ -168,6 +207,7 @@ impl Database {
             write: WriteLock::default(),
             lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
             next_session: AtomicU64::new(1),
+            counters: Mutex::new(HashMap::new()),
         };
         // After recovery: nothing is open, so every log goes.
         shared.purge_all()?;

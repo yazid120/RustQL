@@ -1050,3 +1050,162 @@ fn next_level_inside_txn_1568() {
     // The transaction stays open.
     assert!(a.in_transaction());
 }
+
+// AUTO_INCREMENT and hidden row-id counters are not transactional (Task 6
+// of milestone 5b): a value handed out is never handed out again, whatever
+// happens to the statement or transaction that took it.
+
+/// The first column of `sql`'s rows, as integers.
+fn ints(s: &mut Session<'_>, sql: &str) -> Vec<i64> {
+    match s.execute(sql).unwrap().pop() {
+        Some(QueryResult::Rows { rows, .. }) => rows
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Int(i) => i,
+                ref v => panic!("expected an int, got {v:?}"),
+            })
+            .collect(),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+/// The hidden row ids of `table`, in key order (latest versions).
+fn row_ids(db: &Database, table: &str) -> Vec<u64> {
+    let def = db.shared.lookup(table).unwrap();
+    let tree = db.shared.tree(&def).unwrap();
+    tree.rows(
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Unbounded,
+        rustql_storage::ReadMode::Latest,
+    )
+    .unwrap()
+    .map(|e| {
+        let (key, _) = e.unwrap();
+        let mut b = [0u8; 8];
+        b[2..].copy_from_slice(&key);
+        u64::from_be_bytes(b)
+    })
+    .collect()
+}
+
+#[test]
+fn auto_increment_rollback_leaves_gap() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    run(
+        &mut a,
+        "CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT)",
+    );
+    run(&mut a, "BEGIN; INSERT INTO ai (v) VALUES (1)");
+    assert_eq!(ints(&mut a, "SELECT LAST_INSERT_ID()"), [1]);
+    run(&mut a, "ROLLBACK");
+    run(&mut a, "INSERT INTO ai (v) VALUES (2)");
+    assert_eq!(ints(&mut a, "SELECT id FROM ai"), [2]);
+    // Autocommit off: the same.
+    run(
+        &mut a,
+        "SET autocommit = 0; INSERT INTO ai (v) VALUES (3); ROLLBACK",
+    );
+    run(&mut a, "INSERT INTO ai (v) VALUES (4); COMMIT");
+    assert_eq!(ints(&mut a, "SELECT id FROM ai"), [2, 4]);
+}
+
+#[test]
+fn failed_insert_consumes_values() {
+    let (_g, p) = tmp();
+    let db = Database::open(&p).unwrap();
+    {
+        let mut a = db.session();
+        run(
+            &mut a,
+            "CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT)",
+        );
+        run(&mut a, "INSERT INTO ai (v) VALUES (1), (2)");
+        assert_eq!(ints(&mut a, "SELECT id FROM ai"), [1, 2]);
+        // The two NULLs take 3 and 4 before the duplicate fails the statement.
+        assert_eq!(
+            err(&mut a, "INSERT INTO ai VALUES (NULL, 3), (NULL, 4), (1, 5)"),
+            "ERROR 1062: Duplicate entry '1' for key 'PRIMARY'"
+        );
+        // DDL rewrites the table's definition from the catalog: the values
+        // handed out above stay used.
+        run(&mut a, "CREATE INDEX iv ON ai (v)");
+        run(&mut a, "INSERT INTO ai (v) VALUES (6)");
+        assert_eq!(ints(&mut a, "SELECT id FROM ai"), [1, 2, 5]);
+    }
+    db.close().unwrap();
+    let db = Database::open(&p).unwrap();
+    let mut a = db.session();
+    run(&mut a, "INSERT INTO ai (v) VALUES (7)");
+    assert_eq!(ints(&mut a, "SELECT id FROM ai"), [1, 2, 5, 6]);
+}
+
+#[test]
+fn hidden_row_id_not_reused_after_rollback() {
+    let (_g, p) = tmp();
+    let db = Database::open(&p).unwrap();
+    {
+        let mut a = db.session();
+        run(&mut a, "CREATE TABLE h (x INT)");
+        run(&mut a, "BEGIN; INSERT INTO h VALUES (1); ROLLBACK");
+        run(&mut a, "INSERT INTO h VALUES (2)");
+        // A failed statement consumes its row ids too.
+        assert_eq!(
+            err(&mut a, "INSERT INTO h VALUES (3), (4, 5)"),
+            "ERROR 1136: Column count doesn't match value count at row 2"
+        );
+        run(&mut a, "INSERT INTO h VALUES (4)");
+    }
+    assert_eq!(row_ids(&db, "h"), [2, 4]);
+    db.close().unwrap();
+    let db = Database::open(&p).unwrap();
+    db.session().execute("INSERT INTO h VALUES (5)").unwrap();
+    assert_eq!(row_ids(&db, "h"), [2, 4, 5]);
+}
+
+#[test]
+fn counters_survive_crash() {
+    let q = |db: &mut Database, sql: &str| match db.execute(sql).unwrap().pop() {
+        Some(QueryResult::Rows { rows, .. }) => rows
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Int(i) => i,
+                ref v => panic!("expected an int, got {v:?}"),
+            })
+            .collect::<Vec<i64>>(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    for seed in 0..8 {
+        let disk = rustql_storage::SimDisk::new(seed);
+        let mut db = open_sim(&disk, 32);
+        db.execute(
+            "CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT); \
+             CREATE TABLE h (x INT); \
+             INSERT INTO ai (v) VALUES (1), (2), (3); \
+             INSERT INTO h VALUES (1), (2)",
+        )
+        .unwrap();
+        // A rolled-back insert leaves a gap; the next committed row is
+        // above it.
+        db.execute("BEGIN; INSERT INTO ai (v) VALUES (4); ROLLBACK")
+            .unwrap();
+        db.execute("INSERT INTO ai (v) VALUES (5)").unwrap();
+        assert_eq!(q(&mut db, "SELECT id FROM ai"), [1, 2, 3, 5]);
+        // Uncommitted at the crash: these ids may be handed out again.
+        db.execute("BEGIN; INSERT INTO ai (v) VALUES (6); INSERT INTO h VALUES (3)")
+            .unwrap();
+        crate::test_util::power_loss(&disk, db);
+        let mut db = open_sim(&disk, 32);
+        assert_eq!(q(&mut db, "SELECT id FROM ai"), [1, 2, 3, 5], "seed {seed}");
+        assert_eq!(row_ids(&db, "h"), [1, 2], "seed {seed}");
+        // New ids are above every id a committed row got.
+        db.execute("INSERT INTO ai (v) VALUES (7); INSERT INTO h VALUES (4)")
+            .unwrap();
+        let ai = q(&mut db, "SELECT id FROM ai");
+        assert_eq!(ai[..4], [1, 2, 3, 5], "seed {seed}");
+        assert!(ai.len() == 5 && ai[4] > 5, "seed {seed}: {ai:?}");
+        let h = row_ids(&db, "h");
+        assert!(h.len() == 3 && h[2] > 2, "seed {seed}: {h:?}");
+        db.close().unwrap();
+    }
+}

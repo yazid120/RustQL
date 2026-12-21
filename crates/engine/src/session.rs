@@ -17,6 +17,10 @@ use std::time::Duration;
 /// Stack size of the worker thread that runs statements (see `Exec::execute`).
 const STATEMENT_STACK: usize = 64 * 1024 * 1024;
 
+/// ERROR 1213: a lock wait closed a deadlock and this transaction is the
+/// victim.
+const DEADLOCK: u16 = 1213;
+
 /// How many committed undo logs the purge step after a commit handles at
 /// most.
 const PURGE_BATCH: usize = 8;
@@ -173,6 +177,16 @@ impl<'db> Session<'db> {
     /// 0 if it generated none.
     pub fn stmt_insert_id(&self) -> u64 {
         self.state.stmt_insert_id
+    }
+
+    /// `Exec::run_test_statement` in this session, on the caller's thread.
+    #[cfg(test)]
+    pub(crate) fn run_test_statement(
+        &mut self,
+        write: bool,
+        work: impl FnOnce(&mut Exec<'_>) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        Exec::new(self.shared, &mut self.state).run_test_statement(write, work)
     }
 }
 
@@ -435,7 +449,11 @@ impl<'a> Exec<'a> {
     ///   times out (ERROR 1205) fails the statement before it changes
     ///   anything; an open transaction stays open.
     /// - Inside a transaction, a statement takes a savepoint first and
-    ///   rolls back to it on error, keeping the transaction open.
+    ///   rolls back to it on error, keeping the transaction open (ERROR
+    ///   1205 and 3572 included: the transaction keeps its row locks).
+    ///   Except ERROR 1213: the transaction was a deadlock's victim, and the
+    ///   whole of it is rolled back, its locks released; no transaction is
+    ///   left open.
     /// - With no transaction, under autocommit, a statement runs in a
     ///   transaction of its own (committed on success, rolled back on
     ///   error; a read's is read-only, so its commit does no I/O). Without
@@ -489,32 +507,66 @@ impl<'a> Exec<'a> {
                 let r = self
                     .lock_for_ddl()
                     .and_then(|()| self.shared.purge_all())
-                    .and_then(|()| self.in_own_txn(stmt));
+                    .and_then(|()| self.in_own_txn(|x| x.run(stmt)));
                 self.release_locks();
                 r
             }
-            k @ (Kind::Read | Kind::Write) => {
-                let write = k == Kind::Write;
-                self.lock_for(write)?;
-                if self.st.txn.is_none() && self.st.autocommit {
-                    let r = self.in_own_txn(stmt);
-                    self.release_locks();
-                    return r;
-                }
-                if self.st.txn.is_none() {
-                    self.begin_txn();
-                }
-                let sp = self.txn()?.savepoint();
-                let r = self.run(stmt);
-                if r.is_err()
-                    && let Some(txn) = &self.st.txn
-                {
+            k @ (Kind::Read | Kind::Write) => self.run_dml(k == Kind::Write, |x| x.run(stmt)),
+        }
+    }
+
+    /// Runs `work`, a read or write statement, under the transaction rules
+    /// of `run_in_txn`.
+    fn run_dml(
+        &mut self,
+        write: bool,
+        work: impl FnOnce(&mut Self) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        self.lock_for(write)?;
+        if self.st.txn.is_none() && self.st.autocommit {
+            let r = self.in_own_txn(work);
+            self.release_locks();
+            return r;
+        }
+        if self.st.txn.is_none() {
+            self.begin_txn();
+        }
+        let sp = self.txn()?.savepoint();
+        let r = work(self);
+        match &r {
+            Ok(_) => {}
+            // This transaction is a deadlock's victim: the whole of it is
+            // rolled back, releasing its locks, as in MySQL.
+            Err(e) if e.code() == DEADLOCK => {
+                let _ = self.rollback_open();
+            }
+            Err(_) => {
+                if let Some(txn) = &self.st.txn {
                     let undone = txn.rollback_to(sp);
                     let _ = self.ended(undone);
                 }
-                r
             }
         }
+        r
+    }
+
+    /// Runs `work` as one read (`write` false) or write statement of this
+    /// session, under the same transaction rules as SQL statements: for
+    /// tests of statement paths SQL can't reach yet.
+    #[cfg(test)]
+    pub(crate) fn run_test_statement(
+        &mut self,
+        write: bool,
+        work: impl FnOnce(&mut Self) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        if self.is_broken() {
+            return Err(broken_error());
+        }
+        let r = self.run_dml(write, work);
+        if std::mem::take(&mut self.st.purge_due) {
+            self.purge_step();
+        }
+        r
     }
 
     /// `SET autocommit`: turning it on commits an open transaction.
@@ -701,12 +753,15 @@ impl<'a> Exec<'a> {
         self.release_locks();
     }
 
-    /// Runs `stmt` in a transaction of its own (none may be open): commits
+    /// Runs `work` in a transaction of its own (none may be open): commits
     /// on success, rolls back on error. The caller holds and releases the
     /// locks.
-    fn in_own_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
+    fn in_own_txn(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
         self.begin_txn();
-        let r = self.run(stmt);
+        let r = work(self);
         let txn = self.take_txn().expect("the statement's transaction");
         match r {
             Ok(r) => {

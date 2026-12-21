@@ -20,6 +20,7 @@ mod locks;
 #[cfg(test)]
 mod mvcc_tests;
 mod query;
+mod rowlock;
 mod session;
 mod sysvars;
 #[cfg(test)]

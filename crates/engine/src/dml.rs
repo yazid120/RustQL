@@ -183,8 +183,70 @@ impl Shared {
 }
 
 impl Exec<'_> {
+    /// The next AUTO_INCREMENT value of `def`'s table, handed out for good
+    /// (see `Counters`), for a row whose AUTO_INCREMENT column is NULL or 0
+    /// (`explicit` None). An explicit value `v` hands out nothing (None)
+    /// and moves the counter past it: `max(counter, v + 1)`.
+    pub(crate) fn alloc_auto_inc(
+        &self,
+        def: &TableDef,
+        explicit: Option<u64>,
+    ) -> Result<Option<u64>> {
+        Ok(self.with_counters(def, |c| match explicit {
+            None => {
+                let n = c.auto_inc;
+                c.auto_inc = n.saturating_add(1);
+                Some(n)
+            }
+            Some(v) => {
+                c.auto_inc = c.auto_inc.max(v.saturating_add(1));
+                None
+            }
+        }))
+    }
+
+    /// The next hidden row id of `def`'s table, handed out for good (see
+    /// `Counters`); ERROR 1467 once the 6-byte ids run out.
+    pub(crate) fn alloc_row_id(&self, def: &TableDef) -> Result<u64> {
+        self.with_counters(def, |c| {
+            if c.row_id >= ROW_ID_LIMIT {
+                return Err(Error::sql(
+                    1467,
+                    "Failed to read auto-increment value from storage engine",
+                ));
+            }
+            c.row_id += 1;
+            Ok(c.row_id - 1)
+        })
+    }
+
+    /// Writes `def`'s table's counters to its catalog entry, each the
+    /// larger of the stored and the in-memory value, redo-only (not undone
+    /// by any rollback). The entry is read again under the catalog mutex,
+    /// so a stale `def` is never written. INSERT calls it before writing
+    /// any row: a commit makes the log durable up to its commit record, so
+    /// a committed row's values are below the counters recovery finds.
+    pub(crate) fn persist_counters(&self, def: &TableDef) -> Result<()> {
+        let mem = self.with_counters(def, |c| *c);
+        let mut catalog = self.catalog();
+        let Some(mut stored) = catalog.get(&def.name)? else {
+            return Ok(());
+        };
+        if stored.tree_meta != def.tree_meta {
+            return Ok(());
+        }
+        let auto_inc = stored.next_auto_inc.max(mem.auto_inc);
+        let row_id = stored.next_row_id.max(mem.row_id);
+        if (auto_inc, row_id) == (stored.next_auto_inc, stored.next_row_id) {
+            return Ok(());
+        }
+        stored.next_auto_inc = auto_inc;
+        stored.next_row_id = row_id;
+        catalog.put(None, &stored)
+    }
+
     pub(crate) fn insert(&mut self, ins: &Insert) -> Result<QueryResult> {
-        let mut def = self.lookup(&ins.table)?;
+        let def = self.lookup(&ins.table)?;
         let targets: Vec<usize> = match &ins.columns {
             None => (0..def.columns.len()).collect(),
             Some(names) => {
@@ -202,7 +264,6 @@ impl Exec<'_> {
             }
         };
         let auto = def.columns.iter().position(|c| c.auto_increment);
-        let (start_auto, start_row_id) = (def.next_auto_inc, def.next_row_id);
         // The first AUTO_INCREMENT value generated (not given), for
         // `LAST_INSERT_ID()`.
         let mut first_generated = None;
@@ -232,22 +293,21 @@ impl Exec<'_> {
                     *slot = coerce(v, &col.ty, &col.name, rownum)?;
                 }
             }
+            // Values are handed out for good, even if the statement fails.
             if let Some(a) = auto
                 && let (Some(slot), Some(col)) = (row.get_mut(a), def.columns.get(a))
             {
-                match slot {
-                    Value::Null | Value::Int(0) => {
-                        let n = i64::try_from(def.next_auto_inc)
-                            .map_err(|_| out_of_range(&col.name, rownum))?;
-                        *slot = coerce(Value::Int(n), &col.ty, &col.name, rownum)?;
-                        first_generated.get_or_insert(def.next_auto_inc);
-                        def.next_auto_inc = def.next_auto_inc.saturating_add(1);
-                    }
-                    Value::Int(v) if *v > 0 => {
-                        let next = (*v as u64) + 1;
-                        def.next_auto_inc = def.next_auto_inc.max(next);
-                    }
-                    _ => {}
+                let explicit = match *slot {
+                    Value::Null | Value::Int(0) => Some(None),
+                    Value::Int(v) if v > 0 => Some(Some(v as u64)),
+                    _ => None,
+                };
+                if let Some(explicit) = explicit
+                    && let Some(n) = self.alloc_auto_inc(&def, explicit)?
+                {
+                    first_generated.get_or_insert(n);
+                    let n = i64::try_from(n).map_err(|_| out_of_range(&col.name, rownum))?;
+                    *slot = coerce(Value::Int(n), &col.ty, &col.name, rownum)?;
                 }
             }
             for (i, (v, col)) in row.iter().zip(&def.columns).enumerate() {
@@ -264,15 +324,7 @@ impl Exec<'_> {
                 }
             }
             let key = if def.primary_key.is_empty() {
-                if def.next_row_id >= ROW_ID_LIMIT {
-                    return Err(Error::sql(
-                        1467,
-                        "Failed to read auto-increment value from storage engine",
-                    ));
-                }
-                let key = row_id_key(def.next_row_id);
-                def.next_row_id += 1;
-                key
+                row_id_key(self.alloc_row_id(&def)?)
             } else {
                 pk_key(&def, &row)
             };
@@ -300,6 +352,11 @@ impl Exec<'_> {
             prepared.push((key, bytes, row));
         }
 
+        // The counters reach the log before any row that holds their values.
+        if auto.is_some() || def.primary_key.is_empty() {
+            self.persist_counters(&def)?;
+        }
+
         // Phase 2: write. A key may hold a delete-marked record; its row's
         // entries that the new row lacks are noted for purge.
         let txn = self.txn()?;
@@ -311,9 +368,6 @@ impl Exec<'_> {
             if let Some(dead) = &dead {
                 leave_entries(self, &def, dead, key, Some(row))?;
             }
-        }
-        if def.next_auto_inc != start_auto || def.next_row_id != start_row_id {
-            self.catalog().put(self.st.txn.as_ref(), &def)?;
         }
         if let Some(id) = first_generated {
             self.st.stmt_insert_id = id;
@@ -640,7 +694,8 @@ mod tests {
             ids(&mut db, "SELECT id FROM a"),
             vec![i(1), i(2), i(5), i(10), i(11), i(12), i(13)]
         );
-        // A failed statement does not consume counter values.
+        // A failed statement consumes the values it took (MySQL): the NULL
+        // got 14 before the duplicate failed the statement.
         assert!(
             db.execute("INSERT INTO a VALUES (NULL, 'k'), (1, 'dup')")
                 .is_err()
@@ -648,7 +703,7 @@ mod tests {
         db.execute("INSERT INTO a (v) VALUES ('m')").unwrap();
         assert_eq!(
             rows(&mut db, "SELECT id FROM a WHERE v = 'm'"),
-            vec![vec![i(14)]]
+            vec![vec![i(15)]]
         );
         db.close().unwrap();
     }

@@ -73,6 +73,15 @@ impl From<rustql_storage::Error> for Error {
             rustql_storage::Error::TooManyTransactions => {
                 Error::sql(1637, "Too many active concurrent transactions")
             }
+            rustql_storage::Error::LockWaitTimeout => crate::locks::lock_wait_timeout(),
+            rustql_storage::Error::Deadlock => Error::sql(
+                1213,
+                "Deadlock found when trying to get lock; try restarting transaction",
+            ),
+            rustql_storage::Error::LockNotAvailable => Error::sql(
+                3572,
+                "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.",
+            ),
             e => Error::Storage(e),
         }
     }
