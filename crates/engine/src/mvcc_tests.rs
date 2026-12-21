@@ -623,9 +623,10 @@ fn unique_checks_latest_version() {
     crate::index::check_indexes(&db, "u").unwrap();
 }
 
-/// A statement that fails in its checks (phase 1), before writing
-/// anything, inside a transaction with a read view. Review Focus 3 proper,
-/// a failure partway through the writes, is
+/// A statement that fails on a duplicate key inside a transaction with a
+/// read view: since INSERT checks keys as it writes (`insert_row`), after
+/// writing rows 2 and 3, which the statement's rollback undoes. Review
+/// Focus 3 proper, a storage failure partway through the writes, is
 /// `failed_update_mid_write_inside_snapshot_txn`.
 #[test]
 fn duplicate_key_inside_snapshot_txn() {
@@ -1207,5 +1208,285 @@ fn counters_survive_crash() {
         let h = row_ids(&db, "h");
         assert!(h.len() == 3 && h[2] > 2, "seed {seed}: {h:?}");
         db.close().unwrap();
+    }
+}
+
+// ---- INSERT's duplicate-check and insert-intention locks ----
+//
+// The blocking party is always a raw storage transaction: a session that
+// waits for a row lock still holds the engine write lock (until Task 10),
+// so another session could never get far enough to block it.
+
+mod insert_locks {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, LockWait, TryInsert, Txn};
+
+    use super::{TIMEOUT_1205, err, ids, run};
+    use crate::database::Database;
+    use crate::encoding::{encode_key, encode_row};
+    use crate::test_util::{TempPath, tmp};
+    use crate::value::Value;
+
+    const DUP_5: &str = "ERROR 1062: Duplicate entry '5' for key 'PRIMARY'";
+
+    /// `t` with rows 1 and 10; sessions opened later wait 300 ms for a
+    /// row lock.
+    fn setup() -> (TempPath, Database) {
+        let (g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (10, 10)",
+        )
+        .unwrap();
+        db.set_lock_wait_timeout(Duration::from_millis(300));
+        (g, db)
+    }
+
+    fn table(db: &Database, name: &str) -> BTree {
+        let def = db.shared.lookup(name).unwrap();
+        db.shared.tree(&def).unwrap()
+    }
+
+    fn key(id: i64) -> Vec<u8> {
+        encode_key(&[Value::Int(id)])
+    }
+
+    /// The raw transaction inserts row `(id, v)` of `t`.
+    fn raw_insert(raw: &Txn, tree: &mut BTree, id: i64, v: i64) {
+        let row = encode_row(&[Value::Int(id), Value::Int(v)]);
+        assert_eq!(
+            tree.try_insert_version(raw, &key(id), &row).unwrap(),
+            TryInsert::Inserted
+        );
+    }
+
+    /// Runs `sql` in `s` and returns its error text and how long it took.
+    fn timed_err(s: &mut crate::session::Session<'_>, sql: &str) -> (String, Duration) {
+        let t0 = Instant::now();
+        let e = err(s, sql);
+        (e, t0.elapsed())
+    }
+
+    #[test]
+    fn insert_waits_for_gap_lock() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        raw.lock(
+            &tree,
+            LockKey::Key(key(10)),
+            LockMode::Shared,
+            LockKind::GapOnly,
+            LockWait::NoWait,
+            Implicit::None,
+        )
+        .unwrap();
+        let mut s = db.session();
+        let (e, waited) = timed_err(&mut s, "INSERT INTO t VALUES (5, 5)");
+        assert_eq!(e, TIMEOUT_1205);
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        assert_eq!(ids(&mut s), [1, 10]);
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+        run(&mut s, "INSERT INTO t VALUES (5, 5)");
+        assert_eq!(ids(&mut s), [1, 5, 10]);
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn insert_into_other_gap_proceeds() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        raw.lock(
+            &tree,
+            LockKey::Key(key(10)),
+            LockMode::Shared,
+            LockKind::GapOnly,
+            LockWait::NoWait,
+            Implicit::None,
+        )
+        .unwrap();
+        let mut s = db.session();
+        let t0 = Instant::now();
+        // Below 1 and above 10: other gaps than (1, 10).
+        run(&mut s, "INSERT INTO t VALUES (0, 0), (20, 20)");
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        assert_eq!(ids(&mut s), [0, 1, 10, 20]);
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn insert_over_uncommitted_insert_waits() {
+        let (_g, db) = setup();
+        let mut tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        raw_insert(&raw, &mut tree, 5, 50);
+        let mut s = db.session();
+        let (e, waited) = timed_err(&mut s, "INSERT INTO t VALUES (5, 5)");
+        assert_eq!(e, TIMEOUT_1205);
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        // Inside a transaction too; the transaction stays open.
+        run(&mut s, "BEGIN; INSERT INTO t VALUES (7, 7)");
+        assert_eq!(err(&mut s, "INSERT INTO t VALUES (5, 5)"), TIMEOUT_1205);
+        assert!(s.in_transaction());
+        run(&mut s, "COMMIT");
+        raw.rollback().unwrap();
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(ids(&mut s), [1, 7, 10]);
+    }
+
+    /// The raw transaction inserts row 5 and ends (`commit`) after 200 ms
+    /// while the session's INSERT of 5 waits; returns the INSERT's result
+    /// and how long it waited.
+    fn insert_while_holder_ends(db: &Database, commit: bool) -> (Result<(), String>, Duration) {
+        let pool = &db.shared.pool;
+        let raw = pool.begin();
+        raw_insert(&raw, &mut table(db, "t"), 5, 50);
+        let mut s = db.session();
+        s.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+        thread::scope(|sc| {
+            let ender = sc.spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                if commit {
+                    raw.commit().unwrap();
+                } else {
+                    raw.rollback().unwrap();
+                }
+            });
+            let t0 = Instant::now();
+            let r = s
+                .execute("INSERT INTO t VALUES (5, 5)")
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let waited = t0.elapsed();
+            ender.join().unwrap();
+            (r, waited)
+        })
+    }
+
+    #[test]
+    fn insert_duplicate_after_holder_commits_is_1062() {
+        let (_g, db) = setup();
+        let (r, waited) = insert_while_holder_ends(&db, true);
+        assert_eq!(r.unwrap_err(), DUP_5);
+        assert!(
+            waited >= Duration::from_millis(150) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        assert_eq!(ids(&mut db.session()), [1, 5, 10]);
+        assert_eq!(db.shared.pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn insert_after_holder_rolls_back_succeeds() {
+        let (_g, db) = setup();
+        let (r, waited) = insert_while_holder_ends(&db, false);
+        r.unwrap();
+        assert!(
+            waited >= Duration::from_millis(150) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        let mut s = db.session();
+        assert_eq!(ids(&mut s), [1, 5, 10]);
+        assert_eq!(
+            super::query(&mut s, "SELECT v FROM t WHERE id = 5"),
+            [[Value::Int(5)]]
+        );
+        assert_eq!(db.shared.pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn unique_secondary_duplicate_waits_then_1062() {
+        let (_g, mut db) = setup();
+        db.execute("CREATE TABLE u (id INT PRIMARY KEY, e INT UNIQUE)")
+            .unwrap();
+        let def = db.shared.lookup("u").unwrap();
+        let mut index = crate::index::open_tree(&db.shared, &def.indexes[0]).unwrap();
+        let pool = &db.shared.pool;
+
+        // Uncommitted row (5, 7) and its entry; the session's (6, 7) times
+        // out on the entry.
+        let raw = pool.begin();
+        let mut tree = table(&db, "u");
+        raw_insert(&raw, &mut tree, 5, 7);
+        let mut entry = encode_key(&[Value::Int(7)]);
+        entry.extend_from_slice(&key(5));
+        assert_eq!(
+            index.try_insert_entry(&raw, &entry, &key(5), None).unwrap(),
+            TryInsert::Inserted
+        );
+        let mut s = db.session();
+        let (e, waited) = timed_err(&mut s, "INSERT INTO u VALUES (6, 7)");
+        assert_eq!(e, TIMEOUT_1205);
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        assert!(super::query(&mut s, "SELECT id FROM u").is_empty());
+
+        // Once the holder commits, the waiting INSERT is a duplicate.
+        s.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+        thread::scope(|sc| {
+            let ender = sc.spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                raw.commit().unwrap();
+            });
+            let t0 = Instant::now();
+            let e = err(&mut s, "INSERT INTO u VALUES (6, 7)");
+            let waited = t0.elapsed();
+            ender.join().unwrap();
+            assert_eq!(e, "ERROR 1062: Duplicate entry '7' for key 'e'");
+            assert!(
+                waited >= Duration::from_millis(150) && waited < Duration::from_secs(2),
+                "{waited:?}"
+            );
+        });
+        assert_eq!(
+            super::query(&mut s, "SELECT id, e FROM u"),
+            [[Value::Int(5), Value::Int(7)]]
+        );
+        assert_eq!(pool.lock_count(), 0);
+        crate::index::check_indexes(&db, "u").unwrap();
+    }
+
+    #[test]
+    fn statement_failing_midway_changes_nothing() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        let dup = "ERROR 1062: Duplicate entry '10' for key 'PRIMARY'";
+        // Autocommit: rows 2 and 3 are written, then row 10 fails.
+        assert_eq!(
+            err(&mut s, "INSERT INTO t VALUES (2, 2), (3, 3), (10, 0)"),
+            dup
+        );
+        assert!(!s.in_transaction());
+        assert_eq!(ids(&mut s), [1, 10]);
+        assert_eq!(pool.lock_count(), 0);
+        // Inside BEGIN: only the statement is undone.
+        run(&mut s, "BEGIN; INSERT INTO t VALUES (4, 4)");
+        assert_eq!(
+            err(&mut s, "INSERT INTO t VALUES (2, 2), (3, 3), (10, 0)"),
+            dup
+        );
+        assert!(s.in_transaction());
+        assert_eq!(ids(&mut s), [1, 4, 10]);
+        run(&mut s, "COMMIT");
+        assert_eq!(ids(&mut db.session()), [1, 4, 10]);
+        assert_eq!(pool.lock_count(), 0);
+        crate::index::check_indexes(&db, "t").unwrap();
     }
 }

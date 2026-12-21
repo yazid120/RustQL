@@ -1,8 +1,10 @@
 //! DML statements: INSERT, UPDATE and DELETE (SELECT lives in `query`).
 //!
 //! Writes happen in two phases: every row is built and checked first (types,
-//! NOT NULL, row size, duplicate keys), and only then is the tree touched, so a
-//! constraint error changes nothing.
+//! NOT NULL, row size; UPDATE also its duplicate keys), and only then is the
+//! tree touched. INSERT checks keys as it writes each row (`insert_row`),
+//! under row locks; a failure partway rolls the statement back (see
+//! `Exec::run_in_txn`), so a constraint error changes nothing.
 //!
 //! Rows are versioned (see `rustql_storage`'s mvcc module). Writes are
 //! *current reads*: they find rows, and check keys, against the latest
@@ -20,8 +22,8 @@ use std::collections::HashSet;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rustql_sql::{DataType, Delete, Expr, Insert, Update};
-use rustql_storage::{BTree, ReadMode, Txn};
+use rustql_sql::{DataType, Delete, Expr, Insert, LockWaitPolicy, Update};
+use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, ReadMode, TryInsert, Txn};
 
 use crate::catalog::TableDef;
 use crate::database::{QueryResult, Shared};
@@ -329,9 +331,9 @@ impl Exec<'_> {
                 pk_key(&def, &row)
             };
             let bytes = encode_checked(&key, &row)?;
-            if !def.primary_key.is_empty()
-                && (batch_keys.contains(&key) || row_exists(&tree, &key)?)
-            {
+            // Duplicates within the statement fail here, before any write;
+            // those of stored rows fail in `insert_row`.
+            if !def.primary_key.is_empty() && batch_keys.contains(&key) {
                 return Err(duplicate(&def, &row));
             }
             for (idx, seen) in def.indexes.iter().zip(batch_unique.iter_mut()) {
@@ -339,12 +341,7 @@ impl Exec<'_> {
                     continue;
                 }
                 let values = index_values(idx, &row);
-                if has_null(&values) {
-                    continue;
-                }
-                if !seen.insert(encode_key(&values))
-                    || unique_conflict(self, &def, idx, &values, &|_| false)?
-                {
+                if !has_null(&values) && !seen.insert(encode_key(&values)) {
                     return Err(unique_violation(idx, &row));
                 }
             }
@@ -357,17 +354,9 @@ impl Exec<'_> {
             self.persist_counters(&def)?;
         }
 
-        // Phase 2: write. A key may hold a delete-marked record; its row's
-        // entries that the new row lacks are noted for purge.
-        let txn = self.txn()?;
-        let types = types(&def);
+        // Phase 2: write, checking keys under row locks.
         for (key, bytes, row) in &prepared {
-            let dead = dead_row(&tree, key, &types)?;
-            tree.put_version(txn, key, bytes)?;
-            add_entries(self, &def, row, key, None)?;
-            if let Some(dead) = &dead {
-                leave_entries(self, &def, dead, key, Some(row))?;
-            }
+            self.insert_row(&def, &mut tree, key, row, bytes)?;
         }
         if let Some(id) = first_generated {
             self.st.stmt_insert_id = id;
@@ -376,6 +365,83 @@ impl Exec<'_> {
         Ok(QueryResult::Affected {
             rows: prepared.len() as u64,
         })
+    }
+
+    /// Inserts `row` (encoded `bytes`) under `key` of `tree`, `def`'s table,
+    /// then its index entries (`add_entries`), checking for duplicates as
+    /// it writes, through `BTree::try_insert_version` and the loop
+    /// `TryInsert` requires:
+    ///
+    /// - `Exists(k)`: an S next-key lock on `k` (its writer, if active, is
+    ///   waited for), then `k` is read again: live is ERROR 1062;
+    ///   delete-marked takes an X record-only lock on it, to write over it;
+    /// - `GapLocked(n)`: an X insert-intention lock on `n`.
+    ///
+    /// After each lock, whatever it returned, the insert is tried again.
+    /// A key that held a delete-marked record: that row's entries the new
+    /// row lacks are noted for purge.
+    ///
+    /// The statement holds the engine write lock across these waits, and
+    /// the row-lock deadlock detector can't see a wait for it (until Task
+    /// 10 drops it).
+    pub(crate) fn insert_row(
+        &mut self,
+        def: &TableDef,
+        tree: &mut BTree,
+        key: &[u8],
+        row: &[Value],
+        bytes: &[u8],
+    ) -> Result<()> {
+        let types = types(def);
+        loop {
+            // Stable once it matters: `try_insert_version` writes over a
+            // delete-marked record only under this transaction's X lock.
+            let dead = dead_row(tree, key, &types)?;
+            match tree.try_insert_version(self.txn()?, key, bytes)? {
+                TryInsert::Inserted => {
+                    add_entries(self, def, tree, row, key, None)?;
+                    if let Some(dead) = &dead {
+                        leave_entries(self, def, dead, key, Some(row))?;
+                    }
+                    return Ok(());
+                }
+                TryInsert::Exists(k) => {
+                    self.lock_row(
+                        tree,
+                        LockKey::Key(k.clone()),
+                        LockMode::Shared,
+                        LockKind::NextKey,
+                        LockWaitPolicy::Wait,
+                        Implicit::Record,
+                    )?;
+                    match tree.latest(&k)? {
+                        Some(l) if !l.deleted => return Err(duplicate(def, row)),
+                        Some(_) => {
+                            self.lock_row(
+                                tree,
+                                LockKey::Key(k),
+                                LockMode::Exclusive,
+                                LockKind::RecordOnly,
+                                LockWaitPolicy::Wait,
+                                Implicit::Record,
+                            )?;
+                        }
+                        // Removed while we waited (its insert rolled back).
+                        None => {}
+                    }
+                }
+                TryInsert::GapLocked(next) => {
+                    self.lock_row(
+                        tree,
+                        next,
+                        LockMode::Exclusive,
+                        LockKind::InsertIntention,
+                        LockWaitPolicy::Wait,
+                        Implicit::None,
+                    )?;
+                }
+            }
+        }
     }
 
     pub(crate) fn update(&mut self, upd: &Update) -> Result<QueryResult> {
@@ -481,7 +547,14 @@ impl Exec<'_> {
         }
         for (old_key, new_key, _, new, old) in &changes {
             let same_key = new_key == old_key;
-            add_entries(self, &def, new, new_key, same_key.then_some(old.as_slice()))?;
+            add_entries(
+                self,
+                &def,
+                &tree,
+                new,
+                new_key,
+                same_key.then_some(old.as_slice()),
+            )?;
         }
         for ((old_key, new_key, _, new, old), dead) in changes.iter().zip(&overwritten) {
             let same_key = new_key == old_key;

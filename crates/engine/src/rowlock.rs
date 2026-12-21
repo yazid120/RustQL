@@ -28,13 +28,6 @@ impl Exec<'_> {
     /// once (ERROR 3572), `SkipLocked` returns `Locked::Skipped`; a wait
     /// that closes a deadlock with this transaction as the victim is ERROR
     /// 1213. Call it with no tree latch held.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by INSERT, UPDATE, DELETE and locking reads from Task 7"
-        )
-    )]
     pub(crate) fn lock_row(
         &mut self,
         tree: &BTree,
