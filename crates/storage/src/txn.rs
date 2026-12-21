@@ -403,6 +403,15 @@ impl BufferPool {
     }
 }
 
+/// A lock entry one request newly created (`Txn::lock_new`), which
+/// `Txn::release_new` can give back early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLock {
+    tree: PageId,
+    key: LockKey,
+    id: u64,
+}
+
 impl Txn {
     fn st(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -463,7 +472,29 @@ impl Txn {
         wait: LockWait,
         implicit: Implicit<'_>,
     ) -> Result<Locked> {
+        Ok(self.lock_new(tree, key, mode, kind, wait, implicit)?.0)
+    }
+
+    /// `lock`, also returning the lock the request newly created, if it
+    /// did: `None` when a lock this transaction already held covered it
+    /// (from an earlier statement, or earlier in this one), for an
+    /// insert-intention request, and when the record was removed while the
+    /// request waited. Only a new lock may be given back early
+    /// (`release_new`): READ COMMITTED's release of a row the WHERE clause
+    /// rejected, InnoDB's `new_rec_locks`.
+    pub fn lock_new(
+        &self,
+        tree: &BTree,
+        key: LockKey,
+        mode: LockMode,
+        kind: LockKind,
+        wait: LockWait,
+        implicit: Implicit<'_>,
+    ) -> Result<(Locked, Option<NewLock>)> {
         debug_assert!(!self.st().done, "lock in a finished transaction");
+        // A round re-run because the holder changed finds the entry an
+        // earlier round created, and creates none.
+        let mut created = None;
         loop {
             let trx = self.holder(tree, &key, implicit, true)?;
             #[cfg(test)]
@@ -472,7 +503,7 @@ impl Txn {
                     f();
                 }
             });
-            let requested = self.pool.locks.request(
+            let requested = self.pool.locks.request_entry(
                 self.owner,
                 tree.meta_page(),
                 key.clone(),
@@ -480,7 +511,7 @@ impl Txn {
                 kind,
                 wait,
             )?;
-            let Some(r) = requested else {
+            let Some((r, id)) = requested else {
                 // Moved: the record was removed while we waited, and its
                 // gap lock on the next record is ours now. If the record
                 // is gone, that is the lock at its position; if it is back
@@ -489,11 +520,14 @@ impl Txn {
                     LockKey::Key(k) => tree.get(k)?.is_none(),
                     LockKey::Supremum => false,
                 };
+                // Whatever was on the record moved off it.
+                created = None;
                 if gone {
-                    return Ok(Locked::Granted);
+                    return Ok((Locked::Granted, None));
                 }
                 continue;
             };
+            created = id.or(created);
             if r == Locked::Granted && trx.is_some() {
                 let now = self.holder(tree, &key, implicit, false)?;
                 if now != trx
@@ -504,7 +538,12 @@ impl Txn {
                     continue;
                 }
             }
-            return Ok(r);
+            let new = created.map(|id| NewLock {
+                tree: tree.meta_page(),
+                key,
+                id,
+            });
+            return Ok((r, new));
         }
     }
 
@@ -570,6 +609,17 @@ impl Txn {
             *owner = NO_OWNER;
         }
         self.pool.locks.release_all(self.owner);
+    }
+
+    /// Releases `lock`, a lock `lock_new` created for this transaction, if
+    /// it is still on its record (READ COMMITTED's release of a row the
+    /// WHERE clause rejected). Locks the transaction held before are kept.
+    /// Only for a row this transaction did not change: a write's lock must
+    /// be kept until the end.
+    pub fn release_new(&self, lock: NewLock) {
+        self.pool
+            .locks
+            .release_entry(self.owner, lock.tree, &lock.key, lock.id);
     }
 
     /// Releases this transaction's record-only and next-key locks on `key`

@@ -16,7 +16,7 @@
 //! Under autocommit the statement's own transaction ends with it either way.
 
 use rustql_sql::LockWaitPolicy;
-use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, LockWait, Locked};
+use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, LockWait, Locked, NewLock};
 
 use crate::error::Result;
 use crate::session::Exec;
@@ -37,12 +37,29 @@ impl Exec<'_> {
         wait: LockWaitPolicy,
         implicit: Implicit<'_>,
     ) -> Result<Locked> {
+        Ok(self.lock_row_new(tree, key, mode, kind, wait, implicit)?.0)
+    }
+
+    /// `lock_row`, also returning the lock the request newly created, if
+    /// any (see `rustql_storage::Txn::lock_new`): the only lock READ
+    /// COMMITTED may give back early (`Txn::release_new`).
+    pub(crate) fn lock_row_new(
+        &mut self,
+        tree: &BTree,
+        key: LockKey,
+        mode: LockMode,
+        kind: LockKind,
+        wait: LockWaitPolicy,
+        implicit: Implicit<'_>,
+    ) -> Result<(Locked, Option<NewLock>)> {
         let wait = match wait {
             LockWaitPolicy::Wait => LockWait::Wait(self.lock_wait_timeout()),
             LockWaitPolicy::NoWait => LockWait::NoWait,
             LockWaitPolicy::SkipLocked => LockWait::SkipLocked,
         };
-        Ok(self.txn()?.lock(tree, key, mode, kind, wait, implicit)?)
+        Ok(self
+            .txn()?
+            .lock_new(tree, key, mode, kind, wait, implicit)?)
     }
 }
 

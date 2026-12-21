@@ -658,7 +658,9 @@ impl LockSys {
     ///
     /// A request that may wait must come with no tree latch held (checked
     /// in debug builds even when it is granted at once, so a test catches
-    /// the mistake without needing the contention).
+    /// the mistake without needing the contention). `Txn::lock_new` uses
+    /// `request_entry`.
+    #[cfg(test)]
     pub(crate) fn request(
         &self,
         owner: u64,
@@ -668,6 +670,24 @@ impl LockSys {
         kind: LockKind,
         wait: LockWait,
     ) -> Result<Option<Locked>> {
+        Ok(self
+            .request_entry(owner, tree, key, mode, kind, wait)?
+            .map(|(r, _)| r))
+    }
+
+    /// `request`, also returning the id of the entry a grant created:
+    /// `None` when a lock `owner` already held covered the request (or for
+    /// an insert-intention request, which keeps no entry). The id names
+    /// that entry only (`release_entry`).
+    pub(crate) fn request_entry(
+        &self,
+        owner: u64,
+        tree: PageId,
+        key: LockKey,
+        mode: LockMode,
+        kind: LockKind,
+        wait: LockWait,
+    ) -> Result<Option<(Locked, Option<u64>)>> {
         if let LockWait::Wait(_) = wait {
             debug_assert_eq!(
                 latches_held(),
@@ -678,23 +698,22 @@ impl LockSys {
         let supremum = key == LockKey::Supremum;
         if supremum && kind == LockKind::RecordOnly {
             // The supremum has no record part: this locks nothing.
-            return Ok(Some(Locked::Granted));
+            return Ok(Some((Locked::Granted, None)));
         }
         let rec = (tree, key);
         let mut t = self.table();
         if t.covered(&rec, owner, mode, kind) {
-            return Ok(Some(Locked::Granted));
+            return Ok(Some((Locked::Granted, None)));
         }
         if !t.must_wait(&rec, owner, mode, kind) {
             // A granted insert-intention lock blocks nothing: not kept.
-            if kind != LockKind::InsertIntention {
-                t.push(&rec, owner, mode, kind, true);
-            }
-            return Ok(Some(Locked::Granted));
+            let id =
+                (kind != LockKind::InsertIntention).then(|| t.push(&rec, owner, mode, kind, true));
+            return Ok(Some((Locked::Granted, id)));
         }
         let timeout = match wait {
             LockWait::NoWait => return Err(Error::LockNotAvailable),
-            LockWait::SkipLocked => return Ok(Some(Locked::Skipped)),
+            LockWait::SkipLocked => return Ok(Some((Locked::Skipped, None))),
             LockWait::Wait(d) => d,
         };
         let id = t.push(&rec, owner, mode, kind, false);
@@ -714,7 +733,10 @@ impl LockSys {
             self.changed.notify_all();
         }
         let deadline = Instant::now().checked_add(timeout);
-        self.wait(t, &rec, id, kind, deadline)
+        let kept = kind != LockKind::InsertIntention;
+        Ok(self
+            .wait(t, &rec, id, kind, deadline)?
+            .map(|r| (r, (kept && r == Locked::Granted).then_some(id))))
     }
 
     /// Waits until request `id`, queued waiting on `rec`, is granted, is
@@ -852,6 +874,18 @@ impl LockSys {
         };
         for r in queue.iter().filter(|r| r.granted && has_gap(r.kind)) {
             t.add_granted(&to, r.owner, r.mode, LockKind::GapOnly);
+        }
+    }
+
+    /// Drops `owner`'s granted entry `id` on `key` of `tree`, one that
+    /// `request_entry` created, if it is still there (a removal of its
+    /// record may have moved it to the next record as a gap lock, which
+    /// stays), then grants what that unblocked.
+    pub(crate) fn release_entry(&self, owner: u64, tree: PageId, key: &LockKey, id: u64) {
+        let rec = (tree, key.clone());
+        let mut t = self.table();
+        if t.remove_where(&rec, |r| r.id == id && r.owner == owner && r.granted) {
+            self.changed.notify_all();
         }
     }
 
@@ -1187,6 +1221,38 @@ mod tests {
         sys.unlock_record(a, TREE, b"k");
         let r = sys.lock(b, other, k("k"), Shared, RecordOnly, LockWait::NoWait);
         assert!(matches!(r, Err(Error::LockNotAvailable)), "{r:?}");
+    }
+
+    #[test]
+    fn request_entry_reports_new_entries_only() {
+        let sys = LockSys::default();
+        let (a, b) = (sys.new_owner(), sys.new_owner());
+        let req = |mode, kind| {
+            sys.request_entry(a, TREE, k("k"), mode, kind, LockWait::NoWait)
+                .unwrap()
+                .unwrap()
+        };
+        // A new entry, then requests it covers: no new entry.
+        let (r, s_id) = req(Shared, RecordOnly);
+        assert_eq!(r, Locked::Granted);
+        let s_id = s_id.expect("a new entry");
+        assert_eq!(req(Shared, RecordOnly), (Locked::Granted, None));
+        // A stronger request is a new entry beside the old one.
+        let (_, x_id) = req(Exclusive, RecordOnly);
+        let x_id = x_id.expect("a new entry");
+        assert_ne!(x_id, s_id);
+        assert_eq!(req(Shared, RecordOnly), (Locked::Granted, None));
+        assert_eq!(req(Exclusive, InsertIntention), (Locked::Granted, None));
+        assert_eq!(sys.lock_count(), 2);
+        // Releasing the new X entry keeps the S one A held before.
+        sys.release_entry(a, TREE, &k("k"), x_id);
+        assert_eq!(sys.lock_count(), 1);
+        assert!(try_lock(&sys, b, "k", Shared, RecordOnly));
+        assert!(!try_lock(&sys, b, "k", Exclusive, RecordOnly));
+        // Another owner's id, or one already gone, releases nothing.
+        sys.release_entry(b, TREE, &k("k"), s_id);
+        sys.release_entry(a, TREE, &k("k"), x_id);
+        assert!(!try_lock(&sys, b, "k", Exclusive, RecordOnly));
     }
 
     #[test]

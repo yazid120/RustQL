@@ -1653,6 +1653,124 @@ mod scan_locks {
         assert_eq!(vs(&mut s), [row(1, 1), row(2, 0), row(3, 0), row(4, 4)]);
     }
 
+    /// `s` (READ COMMITTED, in BEGIN) runs one statement that locks row
+    /// `id` of `t` record-only in `mode`, outside any scan.
+    fn session_lock(s: &mut crate::session::Session<'_>, tree: &BTree, id: i64, mode: LockMode) {
+        s.run_test_statement(false, |x| {
+            x.lock_row(
+                tree,
+                LockKey::Key(key(id)),
+                mode,
+                LockKind::RecordOnly,
+                rustql_sql::LockWaitPolicy::Wait,
+                Implicit::Record,
+            )?;
+            Ok(crate::database::QueryResult::Affected { rows: 0 })
+        })
+        .unwrap();
+    }
+
+    /// The raw transaction's X request on row `id` waits 300 ms and times
+    /// out.
+    fn raw_x_times_out(raw: &Txn, tree: &BTree, id: i64) {
+        let t0 = Instant::now();
+        let r = raw.lock(
+            tree,
+            LockKey::Key(key(id)),
+            LockMode::Exclusive,
+            LockKind::RecordOnly,
+            LockWait::Wait(Duration::from_millis(300)),
+            Implicit::Record,
+        );
+        assert!(
+            matches!(r, Err(rustql_storage::Error::LockWaitTimeout)),
+            "{r:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn rc_reject_keeps_lock_from_earlier_statement() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        run(
+            &mut s,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN",
+        );
+        // An earlier statement X-locks row 4 (it matches, changes nothing).
+        assert_eq!(affected(&mut s, "UPDATE t SET v = v WHERE id = 4"), 0);
+        // And another one row 1, outside any scan.
+        session_lock(&mut s, &tree, 1, LockMode::Exclusive);
+        assert_eq!(pool.lock_count(), 2);
+        // A full scan rejects rows 1 and 4: their locks were not its own.
+        assert_eq!(affected(&mut s, "UPDATE t SET v = 0 WHERE v = 7"), 2);
+        assert_eq!(pool.lock_count(), 4);
+        let raw = pool.begin();
+        raw_x_times_out(&raw, &tree, 4);
+        raw_x_times_out(&raw, &tree, 1);
+        // The same through a secondary index.
+        assert_eq!(affected(&mut s, "DELETE FROM t WHERE s <= 40 AND v = 9"), 0);
+        raw_x_times_out(&raw, &tree, 4);
+        raw.rollback().unwrap();
+        run(&mut s, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn rc_reject_releases_only_new_locks() {
+        let (_g, db) = setup();
+        let tree = table(&db, "t");
+        let pool = &db.shared.pool;
+        let mut s = db.session();
+        run(
+            &mut s,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN",
+        );
+        // An earlier S lock on row 1; the scan's X lock on it is new.
+        session_lock(&mut s, &tree, 1, LockMode::Shared);
+        assert_eq!(affected(&mut s, "UPDATE t SET v = 0 WHERE v = 7"), 2);
+        // Rows 2 and 3 (X), plus row 1's earlier S: the new X on row 1,
+        // and row 4's, were given back.
+        assert_eq!(pool.lock_count(), 3);
+        let raw = pool.begin();
+        raw_x(&raw, &tree, 4).unwrap();
+        assert!(matches!(
+            raw_x(&raw, &tree, 1),
+            Err(rustql_storage::Error::LockNotAvailable)
+        ));
+        raw.lock(
+            &tree,
+            LockKey::Key(key(1)),
+            LockMode::Shared,
+            LockKind::RecordOnly,
+            LockWait::NoWait,
+            Implicit::Record,
+        )
+        .unwrap();
+        raw.rollback().unwrap();
+        // Through a secondary index: both the entry's and the clustered
+        // record's new locks of a rejected row are given back.
+        run(&mut s, "COMMIT; BEGIN");
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(
+            affected(
+                &mut s,
+                "UPDATE t SET v = 5 WHERE s BETWEEN 10 AND 40 AND v = 0"
+            ),
+            2
+        );
+        // Rows 2 and 3: an entry lock and a clustered lock each.
+        assert_eq!(pool.lock_count(), 4);
+        let raw = pool.begin();
+        raw_x(&raw, &tree, 1).unwrap();
+        raw_x(&raw, &tree, 4).unwrap();
+        raw.rollback().unwrap();
+        run(&mut s, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+    }
+
     #[test]
     fn delete_through_secondary_locks_clustered() {
         let (_g, db) = setup();

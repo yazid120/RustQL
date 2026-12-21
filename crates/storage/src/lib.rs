@@ -29,6 +29,6 @@ pub use mtr::{Mtr, MtrGuard};
 pub use mvcc::{LatestVersion, ReadMode, ReadView, Snapshot};
 pub use page::{PAGE_LSN_OFFSET, PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 pub use purge::IndexKeys;
-pub use txn::{FlushPolicy, Savepoint, Txn};
+pub use txn::{FlushPolicy, NewLock, Savepoint, Txn};
 pub use undo::UndoOp;
 pub use wal::{Lsn, Record, Wal, log_path};

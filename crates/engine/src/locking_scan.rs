@@ -14,8 +14,11 @@
 //! - Once its locks are granted, the row is read again (`BTree::latest`):
 //!   a delete-marked row, or one the entry no longer matches, is skipped,
 //!   its locks kept. Each live row goes to the caller's `visit`; under READ
-//!   COMMITTED a row it rejects has its locks released at once (unless
-//!   this transaction wrote it: its implicit lock stays anyway).
+//!   COMMITTED a row it rejects gives back at once the locks this scan's
+//!   requests newly created (`Txn::lock_new`, InnoDB's `new_rec_locks`):
+//!   a lock the transaction already held, from an earlier statement or
+//!   earlier in this one, stays, and nothing is given back for a row this
+//!   transaction wrote.
 //! - Under REPEATABLE READ the range is closed by a lock on the first
 //!   record after it (`key_after` of the range's end, the supremum for a
 //!   full scan): next-key, or gap-only for an `eq_unique` lookup that
@@ -35,7 +38,7 @@
 use std::ops::Bound;
 
 use rustql_sql::{DataType, IsolationLevel, LockWaitPolicy};
-use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, Locked};
+use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, Locked, NewLock};
 
 use crate::catalog::{IndexDef, TableDef};
 use crate::encoding::decode_row;
@@ -90,6 +93,15 @@ fn implicit<'a>(through_index: bool, table: &'a BTree, ck: &'a [u8]) -> Implicit
     } else {
         Implicit::Record
     }
+}
+
+/// Gives back `created`, locks this scan's requests newly created.
+fn release(exec: &Exec<'_>, created: Vec<NewLock>) -> Result<()> {
+    let txn = exec.txn()?;
+    for lock in created {
+        txn.release_new(lock);
+    }
+    Ok(())
 }
 
 /// Whether `key` is below the range end `upper`.
@@ -224,8 +236,12 @@ pub(crate) fn locking_scan(
         } else {
             LockKind::NextKey
         };
+        // The locks this row's requests newly created: under READ
+        // COMMITTED, the only ones a rejected row gives back (a lock the
+        // transaction held before stays).
+        let mut created: Vec<NewLock> = Vec::new();
         let entry = LockKey::Key(k.clone());
-        let mut granted = exec.lock_row(
+        let (mut granted, new) = exec.lock_row_new(
             tree,
             entry,
             mode,
@@ -233,8 +249,10 @@ pub(crate) fn locking_scan(
             wait,
             implicit(through_index, &table, &ck),
         )?;
+        created.extend(new);
         if granted == Locked::Granted && through_index {
-            granted = exec.lock_row(
+            let new;
+            (granted, new) = exec.lock_row_new(
                 &table,
                 LockKey::Key(ck.clone()),
                 mode,
@@ -242,8 +260,11 @@ pub(crate) fn locking_scan(
                 wait,
                 Implicit::Record,
             )?;
+            created.extend(new);
             if granted == Locked::Skipped && !rr {
-                exec.txn()?.unlock_record(tree, &k);
+                release(exec, created)?;
+                from = Bound::Excluded(k);
+                continue;
             }
         }
         if granted == Locked::Skipped {
@@ -273,11 +294,7 @@ pub(crate) fn locking_scan(
                 Ok(own.is_some() && table.latest(&ck)?.map(|l| l.trx) == own)
             };
             if visit(exec, &ck, row)? == ScanStep::Reject && !rr && !wrote()? {
-                let txn = exec.txn()?;
-                txn.unlock_record(tree, &k);
-                if through_index {
-                    txn.unlock_record(&table, &ck);
-                }
+                release(exec, created)?;
             }
             if s.eq_unique {
                 // At most one live row has these values.
