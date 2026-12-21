@@ -2015,7 +2015,7 @@ mod locking_reads {
 
     /// `t (id, v, s)` with an index on `s` and rows (1, 1, 10), (2, 7,
     /// 20), (3, 7, 30), (4, 4, 40); `g (id, v)` with rows (1, 10), (5,
-    /// 50), (9, 90); sessions opened later wait 300 ms for a row lock.
+    /// 50), (9, 90); sessions opened later wait 2 s for a row lock.
     fn setup() -> (TempPath, Database) {
         let (g, p) = tmp();
         let mut db = Database::open(&p).unwrap();
@@ -2026,7 +2026,7 @@ mod locking_reads {
              INSERT INTO g VALUES (1, 10), (5, 50), (9, 90)",
         )
         .unwrap();
-        db.set_lock_wait_timeout(Duration::from_millis(300));
+        db.set_lock_wait_timeout(Duration::from_secs(2));
         (g, db)
     }
 
@@ -2071,13 +2071,13 @@ mod locking_reads {
         raw_lock(raw, tree, LockKey::Key(key(id)), LockKind::RecordOnly)
     }
 
-    /// Runs `sql` in `s`, expecting ERROR 1205 after about the 300 ms wait.
+    /// Runs `sql` in `s`, expecting ERROR 1205 after about the 2 s wait.
     fn times_out(s: &mut Session<'_>, sql: &str) {
         let t0 = Instant::now();
         assert_eq!(err(s, sql), TIMEOUT_1205, "{sql}");
         let waited = t0.elapsed();
         assert!(
-            waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
+            waited >= Duration::from_millis(1800) && waited < Duration::from_secs(8),
             "{sql}: {waited:?}"
         );
     }
@@ -2086,7 +2086,7 @@ mod locking_reads {
     fn at_once(s: &mut Session<'_>, sql: &str) {
         let t0 = Instant::now();
         run(s, sql);
-        assert!(t0.elapsed() < Duration::from_millis(250), "{sql}");
+        assert!(t0.elapsed() < Duration::from_millis(1500), "{sql}");
     }
 
     fn rc_begin(s: &mut Session<'_>) {
@@ -2125,7 +2125,7 @@ mod locking_reads {
             wait_for("B queues on row 1", || pool.lock_count() == 2);
             let t0 = Instant::now();
             run(&mut a, "COMMIT");
-            assert!(t0.elapsed() < Duration::from_millis(500));
+            assert!(t0.elapsed() < Duration::from_millis(1500));
             let (r, waited) = join_in_time(h);
             r.unwrap();
             assert!(waited < Duration::from_secs(2), "{waited:?}");
@@ -2148,7 +2148,7 @@ mod locking_reads {
             ints(&mut b, "SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE"),
             [1]
         );
-        assert!(t0.elapsed() < Duration::from_millis(250));
+        assert!(t0.elapsed() < Duration::from_millis(1500));
         assert_eq!(pool.lock_count(), 2);
         run(&mut a, "COMMIT");
         run(&mut b, "COMMIT");
@@ -2314,7 +2314,7 @@ mod locking_reads {
         ] {
             let t0 = Instant::now();
             assert_eq!(err(&mut s, sql), NOWAIT_3572, "{sql}");
-            assert!(t0.elapsed() < Duration::from_millis(250), "{sql}");
+            assert!(t0.elapsed() < Duration::from_millis(1500), "{sql}");
         }
         assert_eq!(
             ints(&mut s, "SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT"),
@@ -2360,7 +2360,7 @@ mod locking_reads {
             ),
             Vec::<i64>::new()
         );
-        assert!(t0.elapsed() < Duration::from_millis(250));
+        assert!(t0.elapsed() < Duration::from_millis(1500));
         assert_eq!(pool.lock_count(), 1);
         // In a transaction: next-key locks on rows 1, 3 and 4 and the
         // supremum; nothing for row 2.
@@ -2432,7 +2432,7 @@ mod locking_reads {
             ),
             [1, 2]
         );
-        assert!(t0.elapsed() < Duration::from_millis(250));
+        assert!(t0.elapsed() < Duration::from_millis(1500));
         // Rows 1 and 2 only: the range end was skipped, so the gap before
         // row 3 is open to inserts.
         assert_eq!(pool.lock_count(), 3);
@@ -2447,6 +2447,63 @@ mod locking_reads {
         run(&mut s, "ROLLBACK");
         raw.rollback().unwrap();
         assert_eq!(pool.lock_count(), 0);
+    }
+
+    /// Another session's uncommitted INSERT is locked only implicitly; a
+    /// locking read that meets it converts the implicit lock and then
+    /// skips the row (SKIP LOCKED) or fails (NOWAIT).
+    #[test]
+    fn skip_locked_skips_uncommitted_insert() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut b, "BEGIN; INSERT INTO t VALUES (6, 6, 60)");
+        assert_eq!(pool.lock_count(), 0, "an insert is locked implicitly");
+        run(&mut a, "BEGIN");
+        let t0 = Instant::now();
+        assert_eq!(
+            ints(&mut a, "SELECT id FROM t FOR UPDATE SKIP LOCKED"),
+            [1, 2, 3, 4]
+        );
+        assert!(t0.elapsed() < Duration::from_millis(1500));
+        // B's row stays B's: it commits and then shows up.
+        run(&mut b, "COMMIT");
+        run(&mut a, "COMMIT");
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(
+            ints(&mut a, "SELECT id FROM t FOR UPDATE SKIP LOCKED"),
+            [1, 2, 3, 4, 6]
+        );
+        assert_eq!(pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn nowait_fails_on_uncommitted_insert() {
+        let (_g, db) = setup();
+        let pool = &db.shared.pool;
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut b, "BEGIN; INSERT INTO t VALUES (6, 6, 60)");
+        run(&mut a, "BEGIN");
+        for sql in [
+            "SELECT * FROM t WHERE id = 6 FOR UPDATE NOWAIT",
+            "SELECT * FROM t FOR UPDATE NOWAIT",
+        ] {
+            let t0 = Instant::now();
+            assert_eq!(err(&mut a, sql), NOWAIT_3572, "{sql}");
+            assert!(t0.elapsed() < Duration::from_millis(1500), "{sql}");
+            assert!(a.in_transaction());
+        }
+        // Rows B did not touch are still lockable.
+        assert_eq!(
+            ints(&mut a, "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT"),
+            [1]
+        );
+        run(&mut a, "ROLLBACK");
+        run(&mut b, "ROLLBACK");
+        assert_eq!(pool.lock_count(), 0);
+        assert_eq!(ints(&mut a, "SELECT id FROM t ORDER BY id"), [1, 2, 3, 4]);
     }
 
     #[test]

@@ -266,6 +266,9 @@ impl LockingCursor {
     fn end(&mut self, lk: &RowLocking<'_>) {
         self.done = true;
         let left = std::mem::take(&mut self.revisit);
+        // No `wrote` guard as in `release_rc`: rows this transaction wrote stay
+        // protected by its implicit lock, its trx id still being the latest
+        // writer.
         if lk.read_committed {
             for (_, created) in left {
                 lk.release(created);
@@ -337,7 +340,12 @@ impl LockingCursor {
             return Ok(None);
         }
         // A key that entered the gap before `k` while we waited comes
-        // first; `k` is visited again after it.
+        // first; `k` is visited again after it. Known limitation: `created`
+        // is stashed per scan, so under READ COMMITTED a self-join's other
+        // reference to this table can have relied on a lock the revisit then
+        // releases (rare race: an insert into the gap while waiting, and a
+        // WHERE that rejects the row on revisit). The real fix is
+        // per-statement NewLock ownership.
         if first_key(self.scanned(), &self.from)? != LockKey::Key(k.clone()) {
             self.revisit.insert(k, created);
             return Ok(None);

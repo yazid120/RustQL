@@ -153,10 +153,12 @@ fn two_connections_deadlock_one_gets_1213_40001() {
     assert_eq!(rows(&mut b, "SELECT v FROM t ORDER BY id"), want);
 }
 
-/// A connection that disappears while waiting for a row lock: once its
-/// wait ends, its session rolls back and releases the locks it held.
+/// A connection that disappears while its worker waits for a row lock: the
+/// wait is not cancelled, as in MySQL; the worker waits on until
+/// `innodb_lock_wait_timeout`, then its session rolls back and releases the
+/// locks it held.
 #[test]
-fn dropped_waiting_connection_releases_locks() {
+fn dropped_connection_releases_locks() {
     let (addr, db) = start_server_with(Config::default(), |db| {
         db.set_lock_wait_timeout(Duration::from_secs(2));
     });

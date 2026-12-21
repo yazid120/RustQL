@@ -72,9 +72,11 @@ pub(crate) struct Shared {
 }
 
 /// A table's next AUTO_INCREMENT value and next hidden row id, as MySQL
-/// keeps them: in memory, not transactional. A value handed out is never
-/// handed out again, whatever happens to the statement or transaction that
-/// took it (a failed or rolled-back insert leaves a gap). Loaded from the
+/// keeps them: in memory, not transactional. A value is not handed out
+/// again after the transaction that took it rolls back (a rolled-back insert
+/// leaves a gap). Values taken only by statements that failed before writing
+/// any row can be handed out again after a clean restart or a rolled-back
+/// DROP TABLE; no row ever holds such a value. Loaded from the
 /// catalog's `TableDef` the first time a table is used; an INSERT writes
 /// them back to the catalog, redo-only, before it writes a row (see
 /// `Exec::persist_counters`), so after a crash they are above every value a

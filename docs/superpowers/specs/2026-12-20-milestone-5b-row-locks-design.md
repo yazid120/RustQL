@@ -302,8 +302,9 @@ Under REPEATABLE READ ("RR") and READ COMMITTED ("RC"):
 
 - A pool-wide mtr mutex: every mtr holds it from start to commit. Lock order: schema lock
   → (row lock waits, with nothing held) → tree latch → mtr mutex → checkpoint gate →
-  pool mutex → frame lock → WAL mutex. The lock-system mutex and the transaction-system
-  mutex are leaves (taken with nothing else of theirs, never across a wait).
+  pool mutex → frame lock → WAL mutex. The lock-system mutex may take the
+  transaction-system mutex inside it, never the reverse. Neither is held across a wait
+  except the lock-system mutex inside its own condvar wait.
 - Readers take no mtr and are unaffected.
 - 5c replaces this with concurrent mtrs and a page-latch order.
 
