@@ -1,5 +1,5 @@
-//! Multi-session tests: session state, the schema lock and the write lock.
-//! Then consistent reads, versioned writes and purge.
+//! Multi-session tests: session state, the schema lock and writers kept
+//! apart by row locks. Then consistent reads, versioned writes and purge.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,31 +69,131 @@ fn sessions_have_own_state() {
     assert_eq!(ids(&mut db.session()), [2]);
 }
 
+/// Row-lock tests: `t` holds rows (1, 0) and (2, 0), and sessions opened
+/// later wait 300 ms for a lock, so a wrong wait fails with 1205 instead of
+/// hanging.
+fn setup_rows() -> (TempPath, Database) {
+    let (g, mut db) = setup();
+    db.execute("INSERT INTO t VALUES (1, 0), (2, 0)").unwrap();
+    db.set_lock_wait_timeout(Duration::from_millis(300));
+    (g, db)
+}
+
+fn v_of(s: &mut Session<'_>, id: i64) -> i64 {
+    match s
+        .execute(&format!("SELECT v FROM t WHERE id = {id}"))
+        .unwrap()
+        .pop()
+    {
+        Some(QueryResult::Rows { rows, .. }) => match rows.as_slice() {
+            [r] => match r[0] {
+                Value::Int(v) => v,
+                ref v => panic!("expected an int, got {v:?}"),
+            },
+            _ => panic!("expected one row, got {rows:?}"),
+        },
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+/// Polls `f` every 5 ms, failing after 2 s.
+fn wait_for(what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Joins `h`, failing if it has not finished within 3 s.
+fn join_in_time<T>(h: thread::ScopedJoinHandle<'_, T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !h.is_finished() {
+        assert!(Instant::now() < deadline, "a session never returned");
+        thread::sleep(Duration::from_millis(5));
+    }
+    h.join().unwrap()
+}
+
 #[test]
-fn second_writer_waits_then_proceeds() {
-    let (_g, db) = setup();
+fn second_writer_on_same_row_waits_then_proceeds() {
+    let (_g, db) = setup_rows();
+    let pool = &db.shared.pool;
     let mut a = db.session();
-    run(&mut a, "BEGIN; INSERT INTO t VALUES (1, 1)");
+    let mut b = db.session();
+    b.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+    run(&mut a, "BEGIN; UPDATE t SET v = 1 WHERE id = 1");
+    let locks = pool.lock_count();
     let done = AtomicBool::new(false);
     thread::scope(|s| {
-        let b = s.spawn(|| {
-            let mut b = db.session();
+        let h = s.spawn(|| {
             let t0 = Instant::now();
-            let r = b.execute("INSERT INTO t VALUES (2, 2)").map(|_| ());
+            let r = b.execute("UPDATE t SET v = 2 WHERE id = 1").map(|_| ());
             done.store(true, Ordering::SeqCst);
             (r.map_err(|e| e.to_string()), t0.elapsed())
         });
-        thread::sleep(Duration::from_millis(300));
+        wait_for("B queues on row 1", || pool.lock_count() > locks);
+        thread::sleep(Duration::from_millis(100));
         assert!(
             !done.load(Ordering::SeqCst),
-            "B's INSERT did not wait for A's write lock"
+            "B's UPDATE did not wait for A's row lock"
         );
         run(&mut a, "COMMIT");
-        let (r, waited) = b.join().unwrap();
+        let (r, waited) = join_in_time(h);
         r.unwrap();
-        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
     });
-    assert_eq!(ids(&mut a), [1, 2]);
+    assert_eq!(v_of(&mut a, 1), 2);
+    assert_eq!(pool.lock_count(), 0);
+}
+
+#[test]
+fn writers_on_different_rows_run_concurrently() {
+    let (_g, db) = setup_rows();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut a, "BEGIN; UPDATE t SET v = 1 WHERE id = 1");
+    let t0 = Instant::now();
+    run(&mut b, "BEGIN; UPDATE t SET v = 2 WHERE id = 2");
+    run(&mut b, "INSERT INTO t VALUES (3, 3)");
+    run(
+        &mut a,
+        "INSERT INTO t VALUES (4, 4); DELETE FROM t WHERE id = 4",
+    );
+    assert!(t0.elapsed() < Duration::from_millis(250), "B waited");
+    assert!(a.in_transaction() && b.in_transaction());
+    run(&mut b, "COMMIT");
+    run(&mut a, "COMMIT");
+    assert_eq!(ids(&mut a), [1, 2, 3]);
+    assert_eq!((v_of(&mut a, 1), v_of(&mut a, 2)), (1, 2));
+    assert_eq!(db.shared.pool.lock_count(), 0);
+}
+
+/// No lost update: B's `v = v + 1` waits for A's and reads A's committed
+/// value once it gets the lock.
+#[test]
+fn same_row_second_writer_sees_first_commit() {
+    let (_g, db) = setup_rows();
+    let pool = &db.shared.pool;
+    let mut a = db.session();
+    let mut b = db.session();
+    b.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+    // B's snapshot is older than A's update: its UPDATE still reads the
+    // latest committed version.
+    run(&mut b, "BEGIN; SELECT * FROM t");
+    run(&mut a, "BEGIN; UPDATE t SET v = v + 1 WHERE id = 1");
+    let locks = pool.lock_count();
+    thread::scope(|s| {
+        let h = s.spawn(|| {
+            let r = b.execute("UPDATE t SET v = v + 1 WHERE id = 1").map(|_| ());
+            r.and_then(|()| b.execute("COMMIT").map(|_| ()))
+                .map_err(|e| e.to_string())
+        });
+        wait_for("B queues on row 1", || pool.lock_count() > locks);
+        run(&mut a, "COMMIT");
+        join_in_time(h).unwrap();
+    });
+    assert_eq!(v_of(&mut a, 1), 2);
 }
 
 #[test]
@@ -104,10 +204,11 @@ fn second_writer_times_out_1205() {
     let mut b = db.session();
     run(&mut a, "BEGIN; INSERT INTO t VALUES (1, 1)");
     let t0 = Instant::now();
+    // The same row: B's duplicate check waits for A's insert.
     assert_eq!(
         err(
             &mut b,
-            "BEGIN; SELECT * FROM t; INSERT INTO t VALUES (2, 2)"
+            "BEGIN; SELECT * FROM t; INSERT INTO t VALUES (1, 2)"
         ),
         TIMEOUT_1205
     );
@@ -129,15 +230,109 @@ fn second_writer_timeout_keeps_earlier_writes() {
     db.set_lock_wait_timeout(Duration::from_millis(200));
     let mut a = db.session();
     let mut b = db.session();
-    // B writes first and keeps its transaction open; A's write times out
-    // without disturbing A's own transaction or B's.
-    run(&mut a, "BEGIN; SELECT * FROM t");
+    // B writes first and keeps its transaction open; A's write of the same
+    // row times out without disturbing A's earlier write or B's
+    // transaction.
+    run(&mut a, "BEGIN; INSERT INTO t VALUES (5, 5)");
     run(&mut b, "BEGIN; INSERT INTO t VALUES (1, 1)");
-    assert_eq!(err(&mut a, "INSERT INTO t VALUES (2, 2)"), TIMEOUT_1205);
+    assert_eq!(err(&mut a, "INSERT INTO t VALUES (1, 2)"), TIMEOUT_1205);
     assert!(a.in_transaction());
     run(&mut b, "INSERT INTO t VALUES (3, 3); COMMIT");
     run(&mut a, "INSERT INTO t VALUES (2, 2); COMMIT");
-    assert_eq!(ids(&mut b), [1, 2, 3]);
+    assert_eq!(ids(&mut b), [1, 2, 3, 5]);
+}
+
+/// A locks row 1 then row 2, B row 2 then row 1: exactly one of them gets
+/// 1213 with its whole transaction rolled back; the other proceeds and
+/// commits.
+#[test]
+fn two_sessions_deadlock_one_gets_1213() {
+    let (_g, db) = setup_rows();
+    let pool = &db.shared.pool;
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut a, "BEGIN; UPDATE t SET v = 10 WHERE id = 1");
+    run(&mut b, "BEGIN; UPDATE t SET v = 20 WHERE id = 2");
+    let locks = pool.lock_count();
+    let (ra, rb) = thread::scope(|s| {
+        let ha = s.spawn(|| {
+            let r = a.execute("UPDATE t SET v = 11 WHERE id = 2").map(|_| ());
+            (r.map_err(|e| e.to_string()), a.in_transaction())
+        });
+        wait_for("A queues on row 2", || pool.lock_count() > locks);
+        let r = b.execute("UPDATE t SET v = 21 WHERE id = 1").map(|_| ());
+        let rb = (r.map_err(|e| e.to_string()), b.in_transaction());
+        (join_in_time(ha), rb)
+    });
+    const DEADLOCK: &str =
+        "ERROR 1213: Deadlock found when trying to get lock; try restarting transaction";
+    let (winner, (v1, v2)) = match (&ra.0, &rb.0) {
+        (Ok(()), Err(e)) if e == DEADLOCK => (&mut a, (10, 11)),
+        (Err(e), Ok(())) if e == DEADLOCK => (&mut b, (21, 20)),
+        _ => panic!("expected exactly one 1213: A {ra:?}, B {rb:?}"),
+    };
+    // The victim's transaction is gone; the winner's is still open.
+    let victim_open = if ra.0.is_ok() { rb.1 } else { ra.1 };
+    assert!(!victim_open, "the victim's transaction was rolled back");
+    assert!(winner.in_transaction());
+    run(winner, "COMMIT");
+    let mut c = db.session();
+    assert_eq!((v_of(&mut c, 1), v_of(&mut c, 2)), (v1, v2));
+    assert!(!a.in_transaction() && !b.in_transaction());
+    assert_eq!(pool.lock_count(), 0);
+}
+
+/// Two open transactions insert AUTO_INCREMENT rows side by side (no write
+/// lock serialises them now): every value is handed out once, and the
+/// rolled-back one leaves a gap.
+#[test]
+fn concurrent_inserts_get_distinct_auto_increment_values() {
+    let (_g, mut db) = setup();
+    db.execute("CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, s INT)")
+        .unwrap();
+    db.set_lock_wait_timeout(Duration::from_millis(300));
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut a, "BEGIN; INSERT INTO ai (s) VALUES (1)");
+    run(&mut b, "BEGIN; INSERT INTO ai (s) VALUES (2), (2)");
+    run(&mut a, "INSERT INTO ai (s) VALUES (1)");
+    let (ia, ib) = (a.stmt_insert_id(), b.stmt_insert_id());
+    assert_eq!((ia, ib), (4, 2));
+    run(&mut b, "ROLLBACK");
+    run(&mut a, "COMMIT");
+    match a.execute("SELECT id FROM ai ORDER BY id").unwrap().pop() {
+        Some(QueryResult::Rows { rows, .. }) => {
+            assert_eq!(rows, [[Value::Int(1)], [Value::Int(4)]]);
+        }
+        other => panic!("expected rows, got {other:?}"),
+    }
+    run(&mut b, "INSERT INTO ai (s) VALUES (3)");
+    assert_eq!(b.stmt_insert_id(), 5);
+}
+
+/// Purge runs alongside writers: it skips a delete-marked row a writer
+/// holds (here, an insert writing over it), and removes it once the
+/// writer has ended.
+#[test]
+fn purge_skips_row_a_writer_holds() {
+    let (_g, db) = setup_rows();
+    let mut a = db.session();
+    let mut c = db.session();
+    // C's read view keeps the delete from being purged at its commit.
+    run(&mut c, "BEGIN; SELECT * FROM t");
+    run(&mut a, "DELETE FROM t WHERE id = 1");
+    run(&mut a, "BEGIN; INSERT INTO t VALUES (1, 5)");
+    // C's commit runs a purge step, which stops at row 1 too.
+    run(&mut c, "COMMIT");
+    db.purge().unwrap();
+    assert_eq!(history_len(&db), 1, "the delete's log stays at the head");
+    run(&mut a, "ROLLBACK");
+    assert_eq!(table_records(&db), 2, "1 is delete-marked again");
+    db.purge().unwrap();
+    assert_eq!(history_len(&db), 0);
+    assert_eq!(table_records(&db), 1);
+    assert_eq!(ids(&mut a), [2]);
+    assert_eq!(db.shared.pool.lock_count(), 0);
 }
 
 #[test]
@@ -1213,9 +1408,9 @@ fn counters_survive_crash() {
 
 // ---- INSERT's duplicate-check and insert-intention locks ----
 //
-// The blocking party is always a raw storage transaction: a session that
-// waits for a row lock still holds the engine write lock (until Task 10),
-// so another session could never get far enough to block it.
+// The blocking party is a raw storage transaction, so each test controls
+// exactly which lock is held (two-session tests are at the top of this
+// file).
 
 mod insert_locks {
     use std::thread;
@@ -1656,7 +1851,7 @@ mod scan_locks {
     /// `s` (READ COMMITTED, in BEGIN) runs one statement that locks row
     /// `id` of `t` record-only in `mode`, outside any scan.
     fn session_lock(s: &mut crate::session::Session<'_>, tree: &BTree, id: i64, mode: LockMode) {
-        s.run_test_statement(false, |x| {
+        s.run_test_statement(|x| {
             x.lock_row(
                 tree,
                 LockKey::Key(key(id)),
@@ -1836,11 +2031,8 @@ mod scan_locks {
 
 // ---- Locking reads: SELECT ... FOR UPDATE / FOR SHARE ----
 //
-// Locking reads take no write lock, so two sessions can conflict on a
-// row lock. A writer (UPDATE, INSERT) still holds the write lock while it
-// waits for a row lock; the locking-read session never needs that lock to
-// commit or roll back (`end_open` commits and releases; the purge step
-// after it only `try_lock`s the write lock).
+// Two sessions conflict on row locks: a locking read against a writer or
+// another locking read.
 
 mod locking_reads {
     use std::thread::{self, ScopedJoinHandle};
@@ -1978,8 +2170,7 @@ mod locking_reads {
         assert_eq!(pool.lock_count(), 0);
         at_once(&mut b, "UPDATE t SET v = 0 WHERE id = 1");
 
-        // A's commit wakes a waiting UPDATE (which holds the write lock as
-        // it waits: A's commit does not need it).
+        // A's commit wakes a waiting UPDATE.
         run(&mut a, "BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE");
         b.execute("SET innodb_lock_wait_timeout = 2").unwrap();
         thread::scope(|sc| {

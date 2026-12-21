@@ -84,7 +84,8 @@ fn writer_times_out_1205() {
     ok(&mut a, "CREATE TABLE t (id INT PRIMARY KEY)");
     ok(&mut a, "BEGIN");
     ok(&mut a, "INSERT INTO t VALUES (1)");
-    match b.query(b"INSERT INTO t VALUES (2)").as_slice() {
+    // The same row: B's duplicate check waits for A's uncommitted insert.
+    match b.query(b"INSERT INTO t VALUES (1)").as_slice() {
         [Reply::Err { code, state, msg }] => {
             assert_eq!((*code, state.as_str()), (1205, "HY000"));
             assert!(msg.starts_with("Lock wait timeout exceeded"), "{msg}");

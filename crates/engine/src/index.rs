@@ -267,29 +267,6 @@ pub(crate) fn open_tree(db: &Shared, idx: &IndexDef) -> Result<BTree> {
     Ok(BTree::open(Arc::clone(&db.pool), idx.tree_meta)?)
 }
 
-/// Bytes of the version header in front of the row in a table record
-/// (`rustql_storage`'s `VERSION_HDR`): `trx_id` u64, `roll_ptr` u64, then
-/// flags u8 whose bit 0 is the delete mark.
-const VERSION_HDR: usize = 17;
-const FLAG_DELETED: u8 = 1;
-
-/// The row bytes of the latest record of `key` in the table tree `table`,
-/// delete-marked or not, and whether it is delete-marked.
-pub(crate) fn latest_record(table: &BTree, key: &[u8]) -> Result<Option<(bool, Vec<u8>)>> {
-    let Some(rec) = table.get(key)? else {
-        return Ok(None);
-    };
-    match rec.get(..VERSION_HDR) {
-        Some(hdr) if hdr[VERSION_HDR - 1] & !FLAG_DELETED == 0 => Ok(Some((
-            hdr[VERSION_HDR - 1] & FLAG_DELETED != 0,
-            rec[VERSION_HDR..].to_vec(),
-        ))),
-        _ => Err(Error::Storage(rustql_storage::Error::Corrupt(
-            "malformed versioned record header".to_string(),
-        ))),
-    }
-}
-
 /// Adds, with undo, the entry of `row` (stored under `ck` in `table`, the
 /// tree of `def`) to every index of `def`, except those `old` (the version
 /// it replaces under the same `ck`, if any) already has (see

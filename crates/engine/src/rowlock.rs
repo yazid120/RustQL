@@ -197,7 +197,7 @@ mod tests {
     /// One statement of `s` that X-locks row `id` (record only).
     fn lock(s: &mut Session<'_>, tree: &BTree, id: i64, wait: LockWaitPolicy) -> Result<Locked> {
         let mut out = None;
-        s.run_test_statement(false, |x| {
+        s.run_test_statement(|x| {
             let r = x.lock_row(
                 tree,
                 key(id),

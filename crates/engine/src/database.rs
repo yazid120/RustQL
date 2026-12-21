@@ -12,7 +12,7 @@ use rustql_storage::{BufferPool, FileIo, PageId, StorageOptions};
 use crate::catalog::{Catalog, TableDef};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
-use crate::locks::{SchemaLock, WriteLock};
+use crate::locks::SchemaLock;
 use crate::session::{Exec, Session, SessionState};
 use crate::value::Value;
 
@@ -63,7 +63,6 @@ pub(crate) struct Shared {
     /// error reporting the log poisoned; cleared only by reopening.
     broken: AtomicBool,
     pub(crate) schema: SchemaLock,
-    pub(crate) write: WriteLock,
     lock_wait_timeout: Mutex<Duration>,
     /// The next session id.
     next_session: AtomicU64,
@@ -96,8 +95,8 @@ pub(crate) fn broken_error() -> Error {
 }
 
 impl Shared {
-    /// The catalog, behind its mutex (lock order: after the schema and
-    /// write locks, before any tree latch).
+    /// The catalog, behind its mutex (lock order: after the schema lock
+    /// and the purge mutex, before any tree latch; see `crate::locks`).
     pub(crate) fn catalog(&self) -> MutexGuard<'_, Catalog> {
         self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -141,9 +140,11 @@ impl Shared {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Purges every log no read view needs. The caller holds the write lock
-    /// (or is opening the database). An error reporting the log poisoned
-    /// breaks the database.
+    /// Purges every log no read view needs, waiting for a purge already
+    /// running (writers may run alongside; it stops early at a row one of
+    /// them holds). DDL calls it under the exclusive schema lock, when no
+    /// transaction is open, so it purges everything. An error reporting
+    /// the log poisoned breaks the database.
     pub(crate) fn purge_all(&self) -> Result<()> {
         let r = self.pool.purge_all(&mut CatalogKeys::new(self));
         if matches!(r, Err(rustql_storage::Error::WalPoisoned)) {
@@ -204,7 +205,6 @@ impl Database {
             name,
             broken: AtomicBool::new(false),
             schema: SchemaLock::default(),
-            write: WriteLock::default(),
             lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
             next_session: AtomicU64::new(1),
             counters: Mutex::new(HashMap::new()),
@@ -227,7 +227,7 @@ impl Database {
         Session::new(&self.shared)
     }
 
-    /// How long a statement waits for a lock (the schema lock or the write
+    /// How long a statement waits for a lock (the schema lock or a row
     /// lock) before it fails with ERROR 1205; 50 s by default. It is the
     /// starting value of every session opened after the call, and applies
     /// to the default session (`execute`) unless that session has run its
@@ -279,20 +279,15 @@ impl Database {
 
     /// Purges every undo log no open read view needs (all of them if none
     /// is open): delete-marked rows and stale index entries are removed
-    /// and the logs' pages freed. Waits for the write lock as a write does
-    /// (ERROR 1205 on timeout). Purge also runs by itself: a bounded step
-    /// after each commit, to the end at open and before each DDL statement.
+    /// and the logs' pages freed. It runs alongside writers and stops early
+    /// at a row one of them holds locked (the rest is purged later). Purge
+    /// also runs by itself: a bounded step after each commit, to the end at
+    /// open and before each DDL statement.
     pub fn purge(&self) -> Result<()> {
         if self.shared.is_broken() {
             return Err(broken_error());
         }
-        let owner = self.shared.next_session_id();
-        self.shared
-            .write
-            .lock(owner, self.shared.lock_wait_timeout())?;
-        let r = self.shared.purge_all();
-        self.shared.write.unlock(owner);
-        r
+        self.shared.purge_all()
     }
 
     /// The database name (the file stem), used by `SHOW TABLES`.

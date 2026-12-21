@@ -122,8 +122,9 @@
 //! - `Txn::lock` reading an `Implicit::Clustered` holder: the clustered
 //!   tree shared, then the index shared, held together;
 //! - purge's `LeftEntry`: the table tree shared to read the row's
-//!   versions, released, then the index exclusive to delete the entry:
-//!   never both at once;
+//!   versions, released; then, to delete the entry, the table tree shared
+//!   (to check the row's latest record has not changed) and the index
+//!   exclusive, held together;
 //! - rollback (`crate::txn::undo_to`): one tree's exclusive latch per
 //!   undo record, never two.
 //!
@@ -137,7 +138,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
-use crate::lock::{Latched, LockKey, LockKind, LockMode};
+use crate::lock::{Latched, LockKey};
 use crate::mtr::Mtr;
 use crate::mvcc::{self, LatestVersion, ReadMode};
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId};
@@ -561,15 +562,7 @@ impl BTree {
         let _x = self.exclusive();
         if let Some(old) = self.lookup(key)? {
             let v = mvcc::decode_version(&old)?;
-            let x_locked = txn.id() == Some(v.trx)
-                || self.pool.locks.holds(
-                    txn.owner(),
-                    self.meta,
-                    &LockKey::Key(key.to_vec()),
-                    LockMode::Exclusive,
-                    LockKind::RecordOnly,
-                );
-            if !(v.deleted && x_locked) {
+            if !(v.deleted && txn.x_locks_record(self, key, v.trx)) {
                 return Ok(TryInsert::Exists(key.to_vec()));
             }
             self.write_version(txn, key, Some(old), row, false)?;

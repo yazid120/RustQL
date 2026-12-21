@@ -35,7 +35,13 @@
 //! steps exclusively). The latch registry's mutex and the transaction
 //! system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
 //! (`crate::lock`) come before everything: they happen with no tree latch
-//! and no mtr (checkpoint gate) held. The lock system's mutex may be taken
+//! and no mtr (checkpoint gate) held. The purge mutex (`purge_lock`) comes
+//! before the tree latches and the mtr mutex: it is waited for
+//! (`purge_all`) only by a thread holding no tree latch, mtr or row lock,
+//! and `purge` only tries it. Its holder makes only row-lock
+//! requests that never wait (`LockWait::NoWait`). So: purge mutex, then
+//! row-lock requests, then tree latches, then the mtr mutex and the rest
+//! as above. The lock system's mutex may be taken
 //! under a tree latch; while it is held nothing is acquired except the
 //! transaction system's mutex (never the reverse), and it is held across
 //! no wait other than its own condition-variable wait.
@@ -149,6 +155,10 @@ pub struct BufferPool {
     pub(crate) txns: Mutex<TxnSys>,
     /// The row locks (see `crate::lock`).
     pub(crate) locks: LockSys,
+    /// Lets one purge run at a time (see `crate::purge`): `purge` takes it
+    /// with `try_lock`, `purge_all` waits for it. Taken before any tree
+    /// latch, row-lock request or mtr (see the module docs).
+    pub(crate) purge_lock: Mutex<()>,
     /// A commit checkpoints once the log is larger than this.
     checkpoint_bytes: u64,
 }
@@ -254,6 +264,7 @@ impl BufferPool {
             latches: Mutex::new(HashMap::new()),
             txns: Mutex::new(TxnSys::default()),
             locks: LockSys::default(),
+            purge_lock: Mutex::new(()),
             checkpoint_bytes: opts.checkpoint_bytes,
         }
     }

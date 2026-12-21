@@ -338,9 +338,9 @@ impl BufferPool {
     /// committed (its log is in the history list), are visible to every
     /// live read view, so none needs anything older than them. A view made
     /// after this returns true sees `trx` too: `trx` is no longer active,
-    /// and `high` only grows. An id still in `active` is never purgeable
-    /// (a commit between its commit mtr and leaving `active`; the caller
-    /// runs no writer alongside purge, so this is only a guard).
+    /// and `high` only grows. An id still in `active` is never purgeable:
+    /// a commit running alongside purge has pushed its log onto the
+    /// history list (its commit mtr) but not yet left `active`.
     pub(crate) fn purgeable(&self, trx: u64) -> bool {
         if self.txns().active.contains_key(&trx) {
             return false;
@@ -358,22 +358,37 @@ impl BufferPool {
             .filter(|&o| o != NO_OWNER)
     }
 
+    /// The purge mutex, held by the history readers below: a log page they
+    /// pin could not be freed by a purge running alongside
+    /// (`Mtr::free_page` refuses a pinned page).
+    fn no_purge(&self) -> MutexGuard<'_, ()> {
+        self.purge_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The number of committed logs in the history list, awaiting purge.
+    /// Waits for a running purge to finish.
     pub fn history_len(&self) -> Result<usize> {
+        let _p = self.no_purge();
         undo::history_len(self, self.trx_sys())
     }
 
     /// Whether the history list holds any committed log (it reads only the
-    /// list's head, unlike `history_len`, which walks the list).
+    /// list's head, unlike `history_len`, which walks the list). Waits for
+    /// a running purge to finish.
     pub fn has_history(&self) -> Result<bool> {
+        let _p = self.no_purge();
         Ok(undo::history_head(self, self.trx_sys())?.is_some())
     }
 
     /// Testing aid, not part of the stable API: the pages held by the undo
     /// logs of committed transactions in the history list, which stay
-    /// allocated until purge frees them.
+    /// allocated until purge frees them. Waits for a running purge to
+    /// finish.
     #[doc(hidden)]
     pub fn history_pages(&self) -> Result<u64> {
+        let _p = self.no_purge();
         undo::history_pages(self, self.trx_sys())
     }
 
@@ -609,6 +624,24 @@ impl Txn {
             *owner = NO_OWNER;
         }
         self.pool.locks.release_all(self.owner);
+    }
+
+    /// Whether this transaction X-locks the record `key` of `tree`, whose
+    /// latest version `writer` wrote: implicitly (it is `writer`) or with a
+    /// granted explicit lock covering an X record-only request. Such a
+    /// record can be neither changed nor removed (purge needs that X lock
+    /// too) by anyone else until this transaction ends. It is what
+    /// `BTree::try_insert_version` requires to write over a delete-marked
+    /// record.
+    pub fn x_locks_record(&self, tree: &BTree, key: &[u8], writer: u64) -> bool {
+        self.id() == Some(writer)
+            || self.pool.locks.holds(
+                self.owner,
+                tree.meta_page(),
+                &LockKey::Key(key.to_vec()),
+                LockMode::Exclusive,
+                LockKind::RecordOnly,
+            )
     }
 
     /// Releases `lock`, a lock `lock_new` created for this transaction, if

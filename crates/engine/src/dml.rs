@@ -30,9 +30,7 @@ use crate::database::{QueryResult, Shared};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
-use crate::index::{
-    add_entries, has_null, index_values, latest_record, leave_entries, unique_violation,
-};
+use crate::index::{add_entries, has_null, index_values, leave_entries, unique_violation};
 use crate::locking_scan::{ScanStep, locking_scan};
 use crate::query::access::choose_table_access;
 use crate::session::Exec;
@@ -131,11 +129,20 @@ fn types(def: &TableDef) -> Vec<DataType> {
     def.columns.iter().map(|c| c.ty.clone()).collect()
 }
 
-/// The row of a delete-marked record under `key`, if that is what `key`
-/// holds: a new version written over it must note its entries for purge.
-fn dead_row(tree: &BTree, key: &[u8], types: &[DataType]) -> Result<Option<Vec<Value>>> {
-    match latest_record(tree, key)? {
-        Some((true, bytes)) => Ok(Some(decode_row(&bytes, types)?)),
+/// The row of the delete-marked record under `key` that `txn` is about to
+/// write over, if any: one it X-locks (`Txn::x_locks_record`, the
+/// condition `BTree::try_insert_version` writes over a delete-marked
+/// record on). The lock keeps that record as read here until the write:
+/// nobody else may change it, and purge, which needs the same X lock,
+/// can't remove it. A delete-marked record `txn` doesn't X-lock is not
+/// read: `try_insert_version` won't write over it (it returns `Exists`),
+/// and purge may remove it meanwhile, which turns the write into a fresh
+/// insert with no dead row.
+fn dead_row(txn: &Txn, tree: &BTree, key: &[u8], types: &[DataType]) -> Result<Option<Vec<Value>>> {
+    match tree.latest(key)? {
+        Some(l) if l.deleted && txn.x_locks_record(tree, key, l.trx) => {
+            Ok(Some(decode_row(&l.row, types)?))
+        }
         _ => Ok(None),
     }
 }
@@ -388,11 +395,7 @@ impl Exec<'_> {
     ///
     /// After each lock, whatever it returned, the insert is tried again.
     /// A key that held a delete-marked record: that row's entries the new
-    /// row lacks are noted for purge.
-    ///
-    /// The statement holds the engine write lock across these waits, and
-    /// the row-lock deadlock detector can't see a wait for it (until Task
-    /// 10 drops it).
+    /// row lacks are noted for purge (`dead_row`).
     pub(crate) fn insert_row(
         &mut self,
         def: &TableDef,
@@ -403,9 +406,10 @@ impl Exec<'_> {
     ) -> Result<()> {
         let types = types(def);
         loop {
-            // Stable once it matters: `try_insert_version` writes over a
-            // delete-marked record only under this transaction's X lock.
-            let dead = dead_row(tree, key, &types)?;
+            // Read only under this transaction's X lock on the record,
+            // which keeps it as read until `try_insert_version` writes
+            // over it (see `dead_row`).
+            let dead = dead_row(self.txn()?, tree, key, &types)?;
             match tree.try_insert_version(self.txn()?, key, bytes)? {
                 TryInsert::Inserted => {
                     add_entries(self, def, tree, row, key, None)?;
