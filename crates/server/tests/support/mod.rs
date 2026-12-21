@@ -277,6 +277,14 @@ impl Client {
         let _ = self.send(&[0x01]);
     }
 
+    /// Sends `COM_QUERY` without reading the reply (the connection is then
+    /// usually dropped, as a client that dies mid-statement).
+    pub fn send_query(&mut self, sql: &[u8]) {
+        let mut p = vec![0x03];
+        p.extend_from_slice(sql);
+        self.send(&p).expect("query I/O");
+    }
+
     /// Sends `COM_QUERY` and reads every result until one without MORE_RESULTS_EXISTS.
     pub fn query(&mut self, sql: &[u8]) -> Vec<Reply> {
         self.try_query(sql).expect("query I/O")

@@ -6,6 +6,8 @@ mod batch_tests;
 pub mod catalog;
 mod coltype;
 #[cfg(test)]
+mod concurrency_tests;
+#[cfg(test)]
 mod crash_tests;
 mod database;
 mod ddl;
