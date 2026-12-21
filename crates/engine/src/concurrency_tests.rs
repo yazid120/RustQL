@@ -295,6 +295,15 @@ fn transfer(s: &mut Session<'_>, from: u64, to: u64, amount: i64) -> Result<bool
     Ok(true)
 }
 
+/// Sets its flag when dropped, unwinding included.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     moved: AtomicU64,
@@ -377,6 +386,10 @@ fn stress_transfers() {
             }
             checks
         });
+        // Stops the reader on every way out of this closure, a panicking
+        // worker or a tripped deadline included: the scope joins the
+        // reader before it propagates the panic.
+        let stop_reader = StopOnDrop(stop);
         let deadline = Instant::now() + STRESS_DEADLINE;
         while !workers.iter().all(|h| h.is_finished()) {
             assert!(Instant::now() < deadline, "the transfers never finished");
@@ -385,7 +398,7 @@ fn stress_transfers() {
         for h in workers {
             h.join().unwrap();
         }
-        stop.store(true, Ordering::SeqCst);
+        drop(stop_reader);
         assert!(join_in_time(r) > 0);
     });
     let elapsed = t0.elapsed();
