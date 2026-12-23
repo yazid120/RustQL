@@ -179,7 +179,7 @@ Several 5b paths are correct today only because every writer takes the tree latc
 
 - **Frame states:** free, reading, ready, writing.
   - The page table maps a page to its frame as soon as a read starts, with the frame in the reading state.
-  - Another fetcher of the same page finds the mapping and waits on a condvar until the frame is ready or the read fails. A failed read removes the mapping, frees the frame, and wakes the waiters with the error.
+  - Another fetcher of the same page finds the mapping and waits on a condvar until the frame is ready or the read fails. A failed read removes the mapping, frees the frame, and wakes the waiters; each waiter retries the lookup (and so the read), getting its own read's error if the failure persists, or the page if it was transient.
 - **Miss** (`pin_page`): claim a victim and map the page as reading under the pool mutex. Release the mutex. Read from disk. Re-take the mutex, mark the frame ready and notify.
 - **Eviction of a dirty victim** (`claim_victim`):
   - Under the pool mutex, pick a frame with `pin_count == 0` and mark it writing, so nobody can pin it or reuse it.

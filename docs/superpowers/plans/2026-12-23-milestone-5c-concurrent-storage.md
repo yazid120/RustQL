@@ -49,7 +49,7 @@
 
 1. **A crash between the undo mtr and the index mtr** (Task 7): the undo record exists but its index change never happened. Recovery's rollback must skip it cleanly. Expected: the database reopens, the transaction is rolled back, and no error occurs. Test: `crash_between_undo_and_index_change_rolls_back` (Task 7).
 2. **An optimistic delete must never leave a node that the pessimistic path would have merged** (Task 10). Expected: `check_invariants` holds after any mix of concurrent deletes. Test: `optimistic_delete_respects_merge_threshold` (Task 10).
-3. **A failed disk read while other threads wait for the same page** (Task 3). Expected: every waiter gets the error, the page is unmapped, the frame is reusable, and a later fetch retries the read. Test: `failed_read_wakes_all_waiters` (Task 3).
+3. **A failed disk read while other threads wait for the same page** (Task 3). Expected: the issuer gets the error, every waiter wakes and retries (getting an error while the failure persists), the page is unmapped, the frame is reusable, and a later fetch retries the read. Test: `failed_read_wakes_all_waiters` (Task 3).
 4. **The group-commit leader's fsync fails** (Task 2). Expected: every waiting `flush_to` returns the error, the log is poisoned, and no waiter hangs. Test: `leader_fsync_failure_fails_all_waiters` (Task 2).
 5. **A range scan running alongside splits and merges on the same tree** (Tasks 9/10). Expected: every key committed before the scan started appears exactly once, and none is missing. Test: `range_scan_during_concurrent_splits_sees_each_key_once` (Task 10).
 
