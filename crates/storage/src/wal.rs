@@ -271,8 +271,8 @@ fn scan_file(file: &mut dyn FileIo, base_lsn: Lsn) -> Result<(Vec<(Lsn, Record)>
 /// Because the leader drops the bytes only after they are in the file,
 /// `read_at` always finds a record either in the buffer or in the file.
 ///
-/// **Poison.** After an I/O failure in `flush_to`, `write_to`, `truncate_to`
-/// or `reset`, what reached the file is unknown. The failing thread poisons
+/// **Poison.** After an I/O failure (or a panic) in `flush_to`, `write_to`,
+/// `truncate_to` or `reset`, what reached the file is unknown. The failing thread poisons
 /// the log, clears `flushing`, wakes every waiter and returns its error; the
 /// waiters, and every later operation, fail with `Error::WalPoisoned` until
 /// the database is reopened (and recovered).
@@ -293,6 +293,41 @@ pub struct Wal {
 
 #[cfg(test)]
 type SyncHook = Box<dyn Fn() + Send + Sync>;
+
+/// The claimed file (`flushing` set): one thread's right to do log I/O.
+/// `release` hands it back. Dropped without `release` (the I/O panicked),
+/// it poisons the log, clears `flushing` and wakes every waiter, so they
+/// fail with `Error::WalPoisoned` instead of waiting forever.
+///
+/// Declare it before the state guard it comes with (`let (claim, g)`), so
+/// that an unwind drops the guard first and the claim can lock the state.
+struct FileClaim<'a> {
+    wal: &'a Wal,
+}
+
+impl FileClaim<'_> {
+    /// Hands the file back: clears `flushing`, poisons the log if the I/O
+    /// failed, and wakes every waiter.
+    fn release(self, mut g: MutexGuard<'_, State>, failed: bool) {
+        g.flushing = false;
+        if failed {
+            g.poisoned = true;
+        }
+        drop(g);
+        self.wal.durable_cv.notify_all();
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for FileClaim<'_> {
+    fn drop(&mut self) {
+        let mut g = self.wal.lock_state();
+        g.poisoned = true;
+        g.flushing = false;
+        drop(g);
+        self.wal.durable_cv.notify_all();
+    }
+}
 
 impl Wal {
     /// Opens a log file, creating the header if the file is empty (or holds
@@ -349,9 +384,13 @@ impl Wal {
     }
 
     /// Waits until either `done` holds (returns `None`) or the file is free,
-    /// then claims it by setting `flushing` (returns the guard). Fails if
-    /// the log is poisoned, also when that happens while waiting.
-    fn claim_file(&self, done: impl Fn(&State) -> bool) -> Result<Option<MutexGuard<'_, State>>> {
+    /// then claims it by setting `flushing` (returns the claim and the state
+    /// guard). Fails if the log is poisoned, also when that happens while
+    /// waiting.
+    fn claim_file(
+        &self,
+        done: impl Fn(&State) -> bool,
+    ) -> Result<Option<(FileClaim<'_>, MutexGuard<'_, State>)>> {
         let mut g = self.lock_state();
         loop {
             g.check()?;
@@ -360,26 +399,15 @@ impl Wal {
             }
             if !g.flushing {
                 g.flushing = true;
-                return Ok(Some(g));
+                return Ok(Some((FileClaim { wal: self }, g)));
             }
             g = self.durable_cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     /// Claims the file unconditionally (for `truncate_to` and `reset`).
-    fn claim_file_now(&self) -> Result<MutexGuard<'_, State>> {
+    fn claim_file_now(&self) -> Result<(FileClaim<'_>, MutexGuard<'_, State>)> {
         Ok(self.claim_file(|_| false)?.expect("never done"))
-    }
-
-    /// Hands the file back: clears `flushing`, poisons the log if the I/O
-    /// failed, and wakes every waiter.
-    fn release_file(&self, mut g: MutexGuard<'_, State>, failed: bool) {
-        g.flushing = false;
-        if failed {
-            g.poisoned = true;
-        }
-        drop(g);
-        self.durable_cv.notify_all();
     }
 
     /// Buffers `recs` and returns each record's LSN. Does not touch the file,
@@ -418,6 +446,10 @@ impl Wal {
     /// A no-op if that much is already durable. Concurrent callers share
     /// one fsync (see [`Wal`]).
     pub fn flush_to(&self, lsn: Lsn) -> Result<()> {
+        debug_assert!(
+            !crate::buffer::pool_mutex_held(),
+            "WAL flush under the buffer pool mutex"
+        );
         self.write_out(lsn, true)
     }
 
@@ -425,6 +457,10 @@ impl Wal {
     /// file does not already hold everything below `lsn`. The records then
     /// survive a process crash but not a power loss (`FlushPolicy::NoSync`).
     pub fn write_to(&self, lsn: Lsn) -> Result<()> {
+        debug_assert!(
+            !crate::buffer::pool_mutex_held(),
+            "WAL write under the buffer pool mutex"
+        );
         self.write_out(lsn, false)
     }
 
@@ -437,7 +473,7 @@ impl Wal {
                 s.written >= lsn
             }
         };
-        let Some(g) = self.claim_file(done)? else {
+        let Some((claim, g)) = self.claim_file(done)? else {
             return Ok(());
         };
         let start = g.written;
@@ -453,7 +489,7 @@ impl Wal {
                 g.durable = g.written;
             }
         }
-        self.release_file(g, r.is_err());
+        claim.release(g, r.is_err());
         r
     }
 
@@ -474,9 +510,12 @@ impl Wal {
     /// Reads the record that starts at `lsn`, from the unflushed buffer or
     /// the file. Fails with `Corrupt` if no valid record starts there.
     ///
-    /// A concurrent `truncate_to` or `reset` may remove the record between
-    /// the check and the file read; the frame's LSN and CRC checks then
-    /// report it as missing rather than return another record.
+    /// A concurrent `reset` may remove the record between the check and the
+    /// file read; it moves `base_lsn` past every old LSN, so the frame's LSN
+    /// and CRC checks then report the record as missing rather than return
+    /// another one. `truncate_to` keeps `base_lsn`, so a reader racing it
+    /// could find a *new* record appended at the same LSN: it is
+    /// recovery-only, and must not run alongside readers.
     pub fn read_at(&self, lsn: Lsn) -> Result<Record> {
         let bad = || Error::Corrupt(format!("no log record at lsn {lsn}"));
         let (off, file_end) = {
@@ -522,17 +561,19 @@ impl Wal {
     }
 
     /// Durably cuts the log at `lsn`, dropping buffered bytes beyond it too.
+    /// Recovery-only: it keeps `base_lsn`, so it must not race `read_at`
+    /// (see there).
     pub fn truncate_to(&self, lsn: Lsn) -> Result<()> {
-        let mut g = self.claim_file_now()?;
+        let (claim, mut g) = self.claim_file_now()?;
         if lsn < g.base_lsn || lsn > g.end_lsn() {
-            self.release_file(g, false);
+            claim.release(g, false);
             return Err(Error::Corrupt(format!("cannot truncate log to lsn {lsn}")));
         }
         if lsn > g.written {
             // The cut lies inside the unflushed buffer: the file is untouched.
             let keep = (lsn - g.written) as usize;
             g.buf.truncate(keep);
-            self.release_file(g, false);
+            claim.release(g, false);
             return Ok(());
         }
         // Later appends land at the cut, so the new state applies at once.
@@ -549,7 +590,7 @@ impl Wal {
         if r.is_ok() {
             g.durable = lsn;
         }
-        self.release_file(g, r.is_err());
+        claim.release(g, r.is_err());
         r
     }
 
@@ -562,7 +603,7 @@ impl Wal {
     /// longer match (so they are never replayed, and the next open cuts
     /// them), never the old base with an empty log (LSNs going back).
     pub fn reset(&self) -> Result<()> {
-        let mut g = self.claim_file_now()?;
+        let (claim, mut g) = self.claim_file_now()?;
         let base = g.end_lsn();
         g.base_lsn = base;
         g.written = base;
@@ -579,7 +620,7 @@ impl Wal {
         if r.is_ok() {
             g.durable = base;
         }
-        self.release_file(g, r.is_err());
+        claim.release(g, r.is_err());
         r
     }
 
@@ -976,6 +1017,52 @@ mod tests {
             wal.flush_to(wal.end_lsn() + 1),
             Err(Error::WalPoisoned)
         ));
+        assert!(matches!(
+            wal.append(&[Record::MtrEnd]),
+            Err(Error::WalPoisoned)
+        ));
+    }
+
+    /// A panic inside the leader's I/O poisons the log: a waiter queued
+    /// behind it fails instead of waiting forever for `flushing` to clear.
+    #[test]
+    fn leader_panic_fails_waiters() {
+        use std::sync::mpsc;
+        let disk = SimDisk::new(1);
+        let wal = std::sync::Arc::new(new_wal(&disk));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        wal.set_sync_hook(move || {
+            entered_tx.lock().unwrap().send(()).unwrap();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(30));
+            // `resume_unwind` skips the panic hook: no noise in test output.
+            std::panic::resume_unwind(Box::new("injected leader panic"));
+        });
+        let target = wal.append(&[Record::Commit { txn: 1 }]).unwrap()[0] + 1;
+        let leader = {
+            let wal = wal.clone();
+            std::thread::spawn(move || wal.flush_to(target))
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("leader reached its fsync");
+        let waiter = {
+            let wal = wal.clone();
+            std::thread::spawn(move || wal.flush_to(target))
+        };
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !leader.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "leader finished");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(leader.join().is_err(), "the leader panicked");
+        assert!(matches!(join_within(waiter), Err(Error::WalPoisoned)));
         assert!(matches!(
             wal.append(&[Record::MtrEnd]),
             Err(Error::WalPoisoned)

@@ -72,6 +72,7 @@ impl DiskManager {
     /// Reads page `id` into `buf`. Bytes past the end of the file read as
     /// zeros: such a page was allocated but never written.
     pub fn read_page(&mut self, id: PageId, buf: &mut PageBuf) -> Result<()> {
+        assert_no_pool_mutex();
         let n = self.file.read_at(id.0 * PAGE_SIZE as u64, buf)?;
         buf[n..].fill(0);
         Ok(())
@@ -79,18 +80,29 @@ impl DiskManager {
 
     /// Writes `buf` to page `id`.
     pub fn write_page(&mut self, id: PageId, buf: &PageBuf) -> Result<()> {
+        assert_no_pool_mutex();
         self.file.write_at(id.0 * PAGE_SIZE as u64, buf)
     }
 
     /// The data file's length in bytes.
     pub(crate) fn len(&mut self) -> Result<u64> {
+        assert_no_pool_mutex();
         self.file.len()
     }
 
     /// Flushes the file to stable storage.
     pub fn sync(&mut self) -> Result<()> {
+        assert_no_pool_mutex();
         self.file.sync()
     }
+}
+
+/// No data-file I/O happens under a buffer pool's mutex (a debug check).
+fn assert_no_pool_mutex() {
+    debug_assert!(
+        !crate::buffer::pool_mutex_held(),
+        "data-file I/O under the buffer pool mutex"
+    );
 }
 
 /// Checks only the magic and format version in the first bytes of the file
