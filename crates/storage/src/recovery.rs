@@ -7,7 +7,8 @@
 //!    history. The log is cut durably (`truncate_to`) just past the last
 //!    `MtrEnd`, dropping a group whose end never reached the file. The
 //!    highest transaction id in a complete group's `Commit` is tracked, so
-//!    the header's `next_txn_id` can be raised past it.
+//!    the transaction system can start past it as well as past the
+//!    header's `next_txn_id` (see `crate::txn`).
 //! 2. **Redo.** Every complete group is replayed in log order through
 //!    `BufferPool::redo_group` (no logging). `Commit` records need no
 //!    action: the commit's slot and history changes are in its pages.
@@ -702,6 +703,75 @@ mod tests {
         let id = txn.id().unwrap();
         assert!(id > 40, "got {id}");
         txn.commit().unwrap();
+    }
+
+    /// Commits `n` one-write transactions into `t`, keys from `from` on,
+    /// returning their ids.
+    fn commit_each(pool: &Arc<BufferPool>, t: &mut BTree, from: u32, n: u32) -> Vec<u64> {
+        (from..from + n)
+            .map(|i| {
+                let txn = pool.begin();
+                t.insert(Some(&txn), &key(i), b"v").unwrap();
+                let id = txn.id().unwrap();
+                txn.commit().unwrap();
+                id
+            })
+            .collect()
+    }
+
+    /// The id a new writer gets after reopening.
+    fn first_id_after_reopen(disk: &SimDisk) -> u64 {
+        let pool = open(disk);
+        let mut t = root_tree(&pool);
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"after", b"1").unwrap();
+        let id = txn.id().unwrap();
+        txn.commit().unwrap();
+        id
+    }
+
+    /// Ids handed out past the header's last persisted value (a margin
+    /// ahead) and committed in the log are never reused after a crash.
+    #[test]
+    fn next_txn_survives_crash_above_logged_ids() {
+        let disk = SimDisk::new(15);
+        let pool = open(&disk);
+        let mut t = base_tree(&pool, 0);
+        // Enough to cross the persisted margin at least once.
+        let ids = commit_each(&pool, &mut t, 0, 600);
+        drop(t);
+        crash(&disk, pool);
+        let max = *ids.iter().max().unwrap();
+        let id = first_id_after_reopen(&disk);
+        assert!(id > max, "got {id}, max seen {max}");
+    }
+
+    /// A checkpoint persists the exact counter; ids after it, and a crash
+    /// with none after it, still never go back.
+    #[test]
+    fn next_txn_survives_checkpoint_then_crash() {
+        let disk = SimDisk::new(16);
+        let pool = open(&disk);
+        let mut t = base_tree(&pool, 0);
+        let mut ids = commit_each(&pool, &mut t, 0, 10);
+        pool.checkpoint().unwrap();
+        // Crash right after the checkpoint: nothing in the log.
+        drop(t);
+        crash(&disk, pool);
+        let max = *ids.iter().max().unwrap();
+        let id = first_id_after_reopen(&disk);
+        assert!(id > max, "got {id}, max seen {max}");
+        ids.push(id);
+        // Checkpoint, then more commits (crossing the margin again), crash.
+        let pool = open(&disk);
+        let mut t = root_tree(&pool);
+        pool.checkpoint().unwrap();
+        ids.extend(commit_each(&pool, &mut t, 100, 300));
+        drop(t);
+        crash(&disk, pool);
+        let max = *ids.iter().max().unwrap();
+        let id = first_id_after_reopen(&disk);
+        assert!(id > max, "got {id}, max seen {max}");
     }
 
     /// Ruling R4: after a log I/O failure the pool refuses work until it is

@@ -16,10 +16,9 @@
 //! log:
 //!
 //! - at the transaction's first write, it takes its id from the pool's
-//!   in-memory counter (`TxnSys::next`, started from the header's
-//!   `next_txn_id` at open) and the mtr stores the next one in the
-//!   header; it then appends the record (which creates the log's first
-//!   page) and claims a free slot naming the log;
+//!   in-memory counter (`BufferPool::alloc_txn_id`; see "The transaction
+//!   system" below); it then appends the record (which creates the log's
+//!   first page) and claims a free slot naming the log;
 //! - every later write appends the record and stores the log's new end in
 //!   the slot. The slot always names the log's last record: that is where
 //!   recovery's rollback starts.
@@ -89,12 +88,28 @@
 //! guard takes the id back out of `active`; the id stays burned (`next`
 //! never goes back, though the failed mtr restores the header's copy), so
 //! no later transaction gets it while views that count it as committed
-//! exist. After a reopen the header's value may reuse a burned id: no
-//! version carries it and no view survives a restart. A rollback that
+//! exist. After a reopen a burned id may be reused: no version carries it
+//! and no view survives a restart. A rollback that
 //! fails (or `abandon`) leaves its id active: its versions stay in the
 //! trees until the next open rolls them back. Its locks are released all
 //! the same, its owner marked `NO_OWNER` first, so no implicit lock is
 //! ever made in its name (see `crate::lock`).
+//!
+//! Ids are allocated in memory; the header's `next_txn_id` is only a
+//! persisted upper bound, written a `TXN_ID_MARGIN` ahead. `TxnSys` keeps
+//! `persisted`, a lower bound on the header's committed value. An id below
+//! it is handed out with no page access. An id at or past it makes the
+//! allocating mtr latch the header (before the mutex, as the latch order
+//! requires; then the bound is checked again) and write `id +
+//! TXN_ID_MARGIN` there. `persisted` is raised to that value only when the
+//! mtr commits: a rolled-back mtr undoes the write, and `persisted` never
+//! claims it. A checkpoint writes the exact `next` into the header and
+//! lowers `persisted` to it (lowering is always safe). Open starts `next`
+//! past both the header's value and every id committed in the log, so no
+//! id that a version, the history list or a slot can carry is handed out
+//! again: each one is below the header (the write covering it was logged
+//! before the id's own first write, or the checkpoint flushed it) or in the
+//! log's `Commit` records.
 //!
 //! A committing id leaves `active` before the commit is made durable
 //! (`make_durable`, the log fsync under `FlushPolicy::Sync`), so a view
@@ -196,10 +211,20 @@ pub(crate) struct TxnSys {
     /// The next id to be assigned: above every id handed out, burned ones
     /// included. Never decreases.
     next: u64,
+    /// A lower bound on the header's `next_txn_id` as committed (in the
+    /// log, or on disk since a checkpoint): ids below it may be handed out
+    /// without writing the header. Raised only once the mtr that wrote the
+    /// header has committed; lowered by `checkpoint`. 0 until open sets it.
+    persisted: u64,
     /// Every read view made, for purge; dead ones are pruned as views are
     /// made.
     views: Vec<Weak<ReadView>>,
 }
+
+/// How far ahead of the next id the header's `next_txn_id` is written when
+/// the in-memory counter reaches it (see "The transaction system" in the
+/// module docs): one header write per this many ids.
+pub(crate) const TXN_ID_MARGIN: u64 = 256;
 
 /// The lock owner `TxnSys::active` names for a transaction whose locks
 /// are released (lock-owner ids start at 1): no implicit lock is ever made
@@ -305,13 +330,80 @@ impl BufferPool {
         self.txns.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the next id to be assigned from the header, once recovery is
-    /// done (open step 5).
-    pub(crate) fn init_txn_sys(&self) -> Result<()> {
-        let next = read_u64(&self.fetch_read(PageId::HEADER)?[..], HDR_NEXT_TXN);
+    /// Starts the in-memory transaction system once recovery is done (open
+    /// step 5): the next id is past both the header's `next_txn_id` and
+    /// `max_txn`, the highest id committed in the log; the header's value
+    /// is what is persisted.
+    pub(crate) fn init_txn_sys(&self, max_txn: u64) -> Result<()> {
+        let stored = read_u64(&self.fetch_read(PageId::HEADER)?[..], HDR_NEXT_TXN);
         let mut sys = self.txns();
-        sys.next = sys.next.max(next);
+        sys.next = sys.next.max(stored).max(max_txn + 1);
+        sys.persisted = stored;
         Ok(())
+    }
+
+    /// Allocates a transaction id inside `mtr` and adds it to the active
+    /// set under `owner`, in one hold of the transaction-system mutex (see
+    /// the module docs). Ids come from memory. Only when the id reaches the
+    /// persisted bound does `mtr` write the header's `next_txn_id`, a
+    /// `TXN_ID_MARGIN` ahead; the bound follows once `mtr` commits
+    /// (`Mtr::commit_lsns` calls `next_txn_persisted`), so a rollback,
+    /// which undoes the write, leaves it as it was.
+    pub(crate) fn alloc_txn_id(&self, mtr: &Mtr<'_>, owner: u64) -> Result<u64> {
+        {
+            let mut sys = self.txns();
+            if sys.next < sys.persisted {
+                let id = sys.next;
+                sys.next = id + 1;
+                sys.active.insert(id, owner);
+                return Ok(id);
+            }
+        }
+        // The header is latched before the mutex (page latch, then leaf
+        // mutex), then the bound checked again: another mtr may have
+        // persisted past it meanwhile. Then the header, unchanged, goes
+        // back (unless this mtr held it already).
+        let held = mtr.holds(PageId::HEADER);
+        let mut h = mtr.fetch_write(PageId::HEADER)?;
+        let (id, wrote) = {
+            let mut sys = self.txns();
+            let id = sys.next;
+            sys.next = id + 1;
+            sys.active.insert(id, owner);
+            let wrote = id >= sys.persisted;
+            if wrote {
+                let v = read_u64(&h[..], HDR_NEXT_TXN).max(id + TXN_ID_MARGIN);
+                h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&v.to_le_bytes());
+                mtr.set_next_txn_persisted(v);
+            }
+            (id, wrote)
+        };
+        drop(h);
+        if !wrote && !held {
+            mtr.release_early(PageId::HEADER);
+        }
+        Ok(id)
+    }
+
+    /// The mtr that wrote `v` into the header's `next_txn_id` has
+    /// committed: ids below `v` need no header write. Called with the
+    /// header still latched and the checkpoint gate held, so no other
+    /// header write or checkpoint comes in between.
+    pub(crate) fn next_txn_persisted(&self, v: u64) {
+        let mut sys = self.txns();
+        sys.persisted = sys.persisted.max(v);
+    }
+
+    /// Checkpoint: the exact counter, to be written into the header (which
+    /// the checkpoint then flushes), and the new persisted bound. `None`
+    /// before open has started the transaction system.
+    pub(crate) fn next_txn_for_checkpoint(&self) -> Option<u64> {
+        let mut sys = self.txns();
+        if sys.next == 0 {
+            return None;
+        }
+        sys.persisted = sys.next;
+        Some(sys.next)
     }
 
     /// A read view of the transactions committed now, registered with the
@@ -721,26 +813,16 @@ impl Txn {
         let mut fresh = None;
         if id == 0 {
             // Ids come from the in-memory counter, which never goes back:
-            // if this mtr fails, the header's bump is undone but the id
-            // stays burned, so no later transaction reuses it. The id joins
-            // `active` in the same mutex hold that allocates it, so no view
-            // has `high` past it without listing it (see the module docs);
-            // the guard takes it back out if anything below fails.
-            let mut h = mtr.fetch_write(PageId::HEADER)?;
-            let stored = read_u64(&h[..], HDR_NEXT_TXN);
-            id = {
-                let mut sys = self.pool.txns();
-                let id = sys.next.max(stored);
-                sys.next = id + 1;
-                sys.active.insert(id, self.owner);
-                id
-            };
+            // if this mtr fails, any header write it made is undone but the
+            // id stays burned, so no later transaction reuses it. The id
+            // joins `active` in the same mutex hold that allocates it, so no
+            // view has `high` past it without listing it (see the module
+            // docs); the guard takes it back out if anything below fails.
+            id = self.pool.alloc_txn_id(mtr, self.owner)?;
             fresh = Some(ActiveId {
                 pool: Some(Arc::clone(&self.pool)),
                 id,
             });
-            h[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&(id + 1).to_le_bytes());
-            drop(h);
             #[cfg(test)]
             first_write_hook(id);
         }
@@ -1039,16 +1121,16 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    use super::Txn;
+    use super::{TXN_ID_MARGIN, Txn};
     use crate::btree::BTree;
     use crate::buffer::BufferPool;
     use crate::disk::{HDR_FREE_HEAD, HDR_NEXT_TXN, read_u64};
     use crate::io::SimDisk;
-    use crate::page::PageId;
-    use crate::test_util::sim_pool;
+    use crate::page::{PAGE_USABLE, PageBuf, PageId};
+    use crate::test_util::{join_within, sim_pool};
     use crate::txn::FlushPolicy;
     use crate::undo::{self, UndoOp};
-    use crate::wal::Record;
+    use crate::wal::{Lsn, Record};
 
     fn setup(seed: u64) -> (SimDisk, Arc<BufferPool>) {
         let disk = SimDisk::new(seed);
@@ -1076,8 +1158,10 @@ mod tests {
         format!("k{i:05}").into_bytes()
     }
 
+    /// The next id the transaction system will hand out (in memory: the
+    /// header's copy is only a persisted upper bound).
     fn next_txn_id(pool: &BufferPool) -> u64 {
-        read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_NEXT_TXN)
+        pool.txns().next
     }
 
     fn slots(pool: &BufferPool) -> Vec<(usize, u64, undo::UndoLog)> {
@@ -1174,6 +1258,151 @@ mod tests {
         txn.commit().unwrap();
         assert!(slots(&pool).is_empty());
         assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "2"), kv("c", "3")]);
+    }
+
+    /// Writers on many threads each get distinct ids, increasing on each
+    /// thread.
+    #[test]
+    fn txn_ids_unique_across_threads() {
+        const THREADS: usize = 8;
+        const PER_THREAD: u32 = 200;
+        let disk = SimDisk::new(40);
+        let pool = sim_pool(&disk, 256);
+        pool.set_flush_policy(FlushPolicy::NoSync);
+        let meta = BTree::create(Arc::clone(&pool), None).unwrap().meta_page();
+        let handles: Vec<_> = (0..THREADS)
+            .map(|n| {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    let mut t = BTree::open(Arc::clone(&pool), meta).unwrap();
+                    let mut ids = Vec::new();
+                    for i in 0..PER_THREAD {
+                        let txn = pool.begin();
+                        let k = format!("t{n}-{i:05}");
+                        t.insert(Some(&txn), k.as_bytes(), b"v").unwrap();
+                        ids.push(txn.id().unwrap());
+                        txn.commit().unwrap();
+                    }
+                    ids
+                })
+            })
+            .collect();
+        let mut all = BTreeSet::new();
+        for h in handles {
+            let ids = join_within(h);
+            assert!(ids.windows(2).all(|w| w[0] < w[1]), "increasing: {ids:?}");
+            for id in ids {
+                assert!(all.insert(id), "id {id} handed out twice");
+            }
+        }
+        assert_eq!(all.len(), THREADS * PER_THREAD as usize);
+        assert!(next_txn_id(&pool) > *all.last().unwrap());
+        let t = BTree::open(Arc::clone(&pool), meta).unwrap();
+        t.check_invariants().unwrap();
+        assert_eq!(contents(&t).len(), all.len());
+        // Every page is the header, the trx_sys page, the tree's, a
+        // history log's or free.
+        let used = 2 + t.reachable_pages().unwrap() + pool.history_pages().unwrap();
+        assert_eq!(
+            pool.page_count(),
+            used + free_pages(&pool).len() as u64,
+            "page accounting"
+        );
+    }
+
+    /// The header's `next_txn_id` as each record of the log from `from` on
+    /// leaves it, starting from `start` (the header's bytes at `from`):
+    /// one entry per header record that changed it.
+    fn header_next_txn_writes(pool: &BufferPool, start: PageBuf, from: Lsn) -> Vec<u64> {
+        let wal = pool.wal();
+        wal.flush_to(wal.end_lsn()).unwrap();
+        let mut h = start;
+        let mut out = Vec::new();
+        for (_, rec) in wal.scan().unwrap().into_iter().filter(|(l, _)| *l >= from) {
+            let before = read_u64(&h[..], HDR_NEXT_TXN);
+            match rec {
+                Record::PageImage { page, bytes } if page == PageId::HEADER => {
+                    h[..PAGE_USABLE].copy_from_slice(&bytes[..]);
+                }
+                Record::PageDiff { page, ranges } if page == PageId::HEADER => {
+                    for (off, data) in ranges {
+                        let off = off as usize;
+                        h[off..off + data.len()].copy_from_slice(&data);
+                    }
+                }
+                _ => continue,
+            }
+            let after = read_u64(&h[..], HDR_NEXT_TXN);
+            if after != before {
+                out.push(after);
+            }
+        }
+        out
+    }
+
+    /// Ids come from memory: the header's copy is written only when the
+    /// counter reaches it, a margin ahead.
+    #[test]
+    fn next_txn_persisted_with_margin() {
+        let (_disk, pool) = setup(41);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let start = *pool.fetch_read(PageId::HEADER).unwrap();
+        let from = pool.wal().end_lsn();
+        let mut ids = Vec::new();
+        for i in 0..300 {
+            let txn = pool.begin();
+            t.insert(Some(&txn), &key(i), b"v").unwrap();
+            ids.push(txn.id().unwrap());
+            txn.commit().unwrap();
+        }
+        let max = *ids.iter().max().unwrap();
+        let stored = read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_NEXT_TXN);
+        assert!(
+            stored >= 300 && stored > max,
+            "stored {stored}, max id {max}"
+        );
+        let writes = header_next_txn_writes(&pool, start, from);
+        assert!(
+            !writes.is_empty() && writes.len() <= 2,
+            "header next_txn_id writes: {writes:?}"
+        );
+        assert!(
+            writes.windows(2).all(|w| w[1] >= w[0] + TXN_ID_MARGIN),
+            "a margin apart: {writes:?}"
+        );
+    }
+
+    /// A first write whose mtr fails takes no id back, and its margin
+    /// write is undone with it: the next writer still persists past its id.
+    #[test]
+    fn failed_first_write_keeps_margin_conservative() {
+        let (_disk, pool) = setup(42);
+        let t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let stored = || read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_NEXT_TXN);
+        let before = stored();
+        let n = next_txn_id(&pool);
+        let txn = pool.begin();
+        {
+            // The first write's mtr crosses the margin, then rolls back.
+            let mtr = pool.mtr();
+            t.put_in(&mtr, b"a", b"1").unwrap();
+            let op = UndoOp::Put {
+                key: b"a".to_vec(),
+                old: None,
+            };
+            let step = txn.log_undo(&mtr, t.meta_page(), op).unwrap();
+            assert_eq!(step.txn_id(), n);
+            drop(step);
+        }
+        assert_eq!(stored(), before, "the margin write was rolled back");
+        assert_eq!(next_txn_id(&pool), n + 1, "the id stays burned");
+        let txn2 = pool.begin();
+        let mut t = t;
+        t.insert(Some(&txn2), b"b", b"2").unwrap();
+        assert_eq!(txn2.id(), Some(n + 1));
+        assert!(stored() > n + 1, "the next writer persisted past its id");
+        txn2.commit().unwrap();
+        drop(txn);
     }
 
     #[test]

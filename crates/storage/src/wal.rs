@@ -660,7 +660,7 @@ pub fn log_path(data: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::io::SimDisk;
-    use crate::test_util::{join_result, join_within};
+    use crate::test_util::{GUARD, join_result, join_within};
 
     fn samples() -> Vec<Record> {
         vec![
@@ -904,10 +904,7 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         wal.set_sync_hook(move || {
             entered_tx.lock().unwrap().send(()).unwrap();
-            let _ = release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(30));
+            let _ = release_rx.lock().unwrap().recv_timeout(GUARD);
         });
         let target = wal.append(&[Record::Commit { txn: 1 }]).unwrap()[0] + 1;
         let leader = {
@@ -915,7 +912,7 @@ mod tests {
             std::thread::spawn(move || wal.flush_to(target))
         };
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(30))
+            .recv_timeout(GUARD)
             .expect("leader reached its fsync");
         // The leader holds the file in its fsync: this append must not wait.
         let other = wal.append(&[Record::Commit { txn: 2 }]).unwrap()[0];
@@ -1026,10 +1023,7 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         wal.set_sync_hook(move || {
             entered_tx.lock().unwrap().send(()).unwrap();
-            let _ = release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(30));
+            let _ = release_rx.lock().unwrap().recv_timeout(GUARD);
             // `resume_unwind` skips the panic hook: no noise in test output.
             std::panic::resume_unwind(Box::new("injected leader panic"));
         });
@@ -1039,7 +1033,7 @@ mod tests {
             std::thread::spawn(move || wal.flush_to(target))
         };
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(30))
+            .recv_timeout(GUARD)
             .expect("leader reached its fsync");
         let waiter = {
             let wal = wal.clone();

@@ -128,6 +128,9 @@ struct State {
     txn: Option<Record>,
     /// Pages this mtr added to the pool's `imaged` set.
     newly_imaged: Vec<PageId>,
+    /// The header's `next_txn_id` this mtr wrote (`alloc_txn_id`), for the
+    /// transaction system's persisted bound once it commits.
+    next_txn_persisted: Option<u64>,
 }
 
 /// A mini-transaction over a [`BufferPool`]; see the module docs.
@@ -207,10 +210,12 @@ impl<'a> Mtr<'a> {
     /// latch held.
     pub fn fetch_read(&self, id: PageId) -> Result<MtrReadGuard<'_>> {
         let frame = self.latch(id, Mode::Shared)?;
+        let bytes = self.pool.frame(frame).read();
+        self.add_guard(id);
         Ok(MtrReadGuard {
             mtr: self,
             id,
-            bytes: Some(self.pool.frame(frame).read()),
+            bytes: Some(bytes),
         })
     }
 
@@ -250,15 +255,17 @@ impl<'a> Mtr<'a> {
 
     /// The frame of page `id` latched in `mode` through the memo: the
     /// latch held, or (on the first fetch) a new pin and latch, recorded.
-    /// Counts one more guard on the page.
+    /// The caller counts the guard (`add_guard`) once it holds the page's
+    /// bytes: taking them can panic (a guard on the page is alive), and a
+    /// count left raised would then trip `release`'s check while the
+    /// thread unwinds, aborting the process.
     fn latch(&self, id: PageId, mode: Mode) -> Result<usize> {
-        if let Some(e) = self.state.borrow_mut().pages.get_mut(&id) {
+        if let Some(e) = self.state.borrow().pages.get(&id) {
             assert!(
                 !(mode == Mode::Exclusive && e.mode == Mode::Shared),
                 "page {} is S-latched in this mtr: taking it X would wait for itself",
                 id.0
             );
-            e.guards += 1;
             return Ok(e.frame);
         }
         let frame = self.pool.pin_page(id, true)?;
@@ -281,15 +288,23 @@ impl<'a> Mtr<'a> {
                 before,
                 changed: false,
                 grown: false,
-                guards: 1,
+                guards: 0,
             },
         );
         Ok(frame)
     }
 
+    /// Counts one more live guard on page `id` (in the memo).
+    fn add_guard(&self, id: PageId) {
+        if let Some(e) = self.state.borrow_mut().pages.get_mut(&id) {
+            e.guards += 1;
+        }
+    }
+
     fn fetch(&self, id: PageId, fresh: bool) -> Result<MtrGuard<'_>> {
         let frame = self.latch(id, Mode::Exclusive)?;
         let bytes = self.pool.frame(frame).write();
+        self.add_guard(id);
         let start = Box::new(**bytes);
         Ok(MtrGuard {
             mtr: self,
@@ -362,10 +377,20 @@ impl<'a> Mtr<'a> {
 
     /// Pushes page `id` onto the free list: its bytes `0..8` get the old
     /// head, and the header's `free_list_head` becomes `id`. Fails with
-    /// `PagePinned` if anyone else holds the page.
+    /// `PagePinned` if anyone else holds the page, or if a guard of this
+    /// mtr on it is still alive.
     pub fn free_page(&self, id: PageId) -> Result<()> {
         if id == PageId::HEADER {
             return Err(Error::PageOutOfBounds(id));
+        }
+        if self
+            .state
+            .borrow()
+            .pages
+            .get(&id)
+            .is_some_and(|e| e.guards > 0)
+        {
+            return Err(Error::PagePinned(id));
         }
         let mut h = self.fetch_write(PageId::HEADER)?;
         if id.0 >= read_u64(&h[..], HDR_PAGE_COUNT) {
@@ -395,6 +420,13 @@ impl<'a> Mtr<'a> {
         self.state.borrow_mut().txn = Some(rec);
     }
 
+    /// Records that this mtr wrote `v` into the header's `next_txn_id`: the
+    /// transaction system's persisted bound is raised to it at commit
+    /// (`BufferPool::next_txn_persisted`), never if the mtr rolls back.
+    pub(crate) fn set_next_txn_persisted(&self, v: u64) {
+        self.state.borrow_mut().next_txn_persisted = Some(v);
+    }
+
     /// Appends the group (transaction record, page records, `MtrEnd`) to the
     /// log buffer, stamps the `MtrEnd`'s LSN into every changed page, then
     /// releases every latch and pin of the memo. Returns that LSN, the
@@ -419,7 +451,11 @@ impl<'a> Mtr<'a> {
         if recs.is_empty() {
             // Nothing changed: the memo's latches are released as they are.
             self.committed.set(true);
-            self.release(self.state.take());
+            let st = self.state.take();
+            if let Some(v) = st.next_txn_persisted {
+                self.pool.next_txn_persisted(v); // the header held it already
+            }
+            self.release(st);
             return Ok((None, self.pool.wal().end_lsn()));
         }
         recs.push(Record::MtrEnd);
@@ -434,7 +470,12 @@ impl<'a> Mtr<'a> {
             set_page_lsn(&mut self.pool.frame(e.frame).write(), end);
         }
         // Dirty since the change (`mtr_keep`); the header mirror was
-        // refreshed as the header's guard dropped.
+        // refreshed as the header's guard dropped. The header's new
+        // `next_txn_id` is in the log: the bound follows, still under the
+        // header's latch and the gate.
+        if let Some(v) = st.next_txn_persisted {
+            self.pool.next_txn_persisted(v);
+        }
         self.release(st);
         Ok((has_txn.then_some(lsns[0]), end))
     }
@@ -678,6 +719,17 @@ mod tests {
             .collect();
         mtr.commit().unwrap();
         ids
+    }
+
+    /// Page accounting after a test that allocated `ids` (and freed none)
+    /// on a fresh pool: the file grew by exactly them, the free list is
+    /// empty and no page is left pinned.
+    fn assert_accounting(pool: &BufferPool, ids: &[PageId]) {
+        assert_eq!(pool.page_count(), 2 + ids.len() as u64, "page count");
+        assert_eq!(free_head(pool), 0, "free list");
+        for &id in ids.iter().chain(&[PageId::HEADER, PageId(1)]) {
+            assert_eq!(pool.pin_count(id), 0, "page {} left pinned", id.0);
+        }
     }
 
     #[test]
@@ -1052,6 +1104,50 @@ mod tests {
         mtr.commit().unwrap();
     }
 
+    /// Freeing a page while this mtr's own guard on it is alive is refused,
+    /// as freeing a page someone else holds is.
+    #[test]
+    fn free_page_rejects_own_live_guard() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let id = alloc(&pool, 1, 1)[0];
+        let mtr = pool.mtr();
+        let mut g = mtr.fetch_write(id).unwrap();
+        g[0] = 7;
+        assert!(matches!(mtr.free_page(id), Err(Error::PagePinned(x)) if x == id));
+        drop(g);
+        mtr.free_page(id).unwrap();
+        mtr.commit().unwrap();
+        assert_eq!(free_head(&pool), id.0);
+    }
+
+    /// A fetch that panics because a guard on the page is alive leaves the
+    /// memo's guard count as it was: the mtr then drops (rolls back)
+    /// cleanly instead of tripping its "no guard outlives" check.
+    #[test]
+    fn panicking_fetch_keeps_guard_count() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let p = alloc(&pool, 1, 5)[0];
+        let mtr = pool.mtr();
+        let mut g = mtr.fetch_write(p).unwrap();
+        g[0] = 6;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(mtr.fetch_write(p));
+        }));
+        let msg = r.expect_err("a second writer on the page panics");
+        let msg = msg
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| msg.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(msg.contains("written while in use"), "{msg}");
+        drop(g);
+        drop(mtr); // rollback: must not panic
+        assert_eq!(page(&pool, p)[0], 5, "rolled back");
+        assert_accounting(&pool, &[p]);
+    }
+
     /// Spawns a thread that reads page `id` through the pool and, once it
     /// has read it and dropped its guard, sends its first byte and page LSN.
     fn spawn_reader(pool: &Arc<BufferPool>, id: PageId) -> mpsc::Receiver<(u8, Lsn)> {
@@ -1094,6 +1190,33 @@ mod tests {
             .recv_timeout(GUARD)
             .expect("the reader ran after commit");
         assert_eq!(b, 0xAB, "the reader sees the committed change");
+        assert_accounting(&pool, &[p]);
+    }
+
+    /// A reader blocked on a page changed by an mtr that then rolls back
+    /// gets the page's before-image, never the discarded change.
+    #[test]
+    fn rolled_back_mtr_reader_sees_before_image() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let p = alloc(&pool, 1, 3)[0];
+        let lsn = page_lsn(&page(&pool, p));
+        let mtr = pool.mtr();
+        mtr.fetch_write(p).unwrap()[0] = 0xEE;
+        let read = spawn_reader(&pool, p);
+        assert!(
+            matches!(
+                read.recv_timeout(BLOCKED_WINDOW),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a reader got the page while the mtr holds it"
+        );
+        drop(mtr); // rollback
+        let seen = read
+            .recv_timeout(GUARD)
+            .expect("the reader ran after the rollback");
+        assert_eq!(seen, (3, lsn), "the before-image and its LSN");
+        assert_accounting(&pool, &[p]);
     }
 
     /// By the time another thread can read a changed page, the commit has
@@ -1118,6 +1241,7 @@ mod tests {
             .recv_timeout(GUARD)
             .expect("the reader ran after commit");
         assert_eq!((b, lsn), (0xCD, end), "the change and its end LSN");
+        assert_accounting(&pool, &[p]);
     }
 
     /// An X latch on a page the mtr did not change can be released before
@@ -1139,6 +1263,7 @@ mod tests {
         mtr.commit().unwrap();
         assert_eq!(page(&pool, q)[0], 9);
         assert_eq!(pool.pin_count(p), 0, "the early release unpinned it");
+        assert_accounting(&pool, &ids);
     }
 
     /// Releasing a page the mtr changed would publish an unlogged change.
@@ -1195,6 +1320,7 @@ mod tests {
         assert!(join_within(x), "commit released S");
         pool.unpin(frame);
         assert_eq!(pool.pin_count(p), 0);
+        assert_accounting(&pool, &[p]);
     }
 
     /// An mtr that holds a page S cannot take it X: it would wait for

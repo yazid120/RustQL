@@ -72,8 +72,9 @@
 //!   no thread can observe a frame before its bytes are loaded. A failed
 //!   read unmaps the page and frees the frame; the waiters retry.
 //! - Guards (and mtrs, at commit or rollback) release their page latch
-//!   before unpinning, so a frame with `pin_count == 0` has no latch holder and nobody about to acquire it. Only
-//!   such frames (and not in I/O) are eviction victims. A dirty victim is
+//!   before unpinning, so a frame with `pin_count == 0` has no latch
+//!   holder and nobody about to acquire it. Only such frames (and not in
+//!   I/O) are eviction victims. A dirty victim is
 //!   marked writing, so nobody can pin or reuse it; the evictor then copies
 //!   it under its shared latch, flushes the log past its LSN and writes it,
 //!   all without the mutex, and only then unmaps it. A fetcher of that page
@@ -339,12 +340,14 @@ impl BufferPool {
     ///    replayed. Redo can rebuild the header page from its image.
     /// 4. Validate the header (`page_count`, `free_list_head`, `trx_sys`)
     ///    against the file, or bootstrap it in a logged mtr if it is still
-    ///    all zeros (a brand-new database). `next_txn_id` is raised past
-    ///    every transaction id in the log.
+    ///    all zeros (a brand-new database).
     /// 5. Recovery's rollback: every transaction still holding a slot in
     ///    the transaction-system page is rolled back from its undo log.
-    ///    Then the in-memory transaction system starts at `next_txn_id`.
-    /// 6. Checkpoint: everything is on disk and the log is empty.
+    ///    Then the in-memory transaction system starts past both the
+    ///    header's `next_txn_id` and every transaction id committed in the
+    ///    log, with the header's value as its persisted bound.
+    /// 6. Checkpoint: everything is on disk (the exact next id in the
+    ///    header) and the log is empty.
     pub fn open_with(
         data: Box<dyn FileIo>,
         log: Box<dyn FileIo>,
@@ -363,7 +366,7 @@ impl BufferPool {
         let max_txn = recovery::recover(&pool)?;
         pool.finish_header(max_txn)?;
         recovery::rollback_active(&pool)?;
-        pool.init_txn_sys()?;
+        pool.init_txn_sys(max_txn)?;
         pool.checkpoint()?;
         Ok(pool)
     }
@@ -408,10 +411,12 @@ impl BufferPool {
         }
     }
 
-    /// Open step 4: bootstraps an all-zero header page, or validates it;
-    /// then makes sure `next_txn_id` is above `max_txn`.
+    /// Open step 4: bootstraps an all-zero header page (its `next_txn_id`
+    /// past `max_txn`), or validates it. A validated header's
+    /// `next_txn_id` is left as it is: the transaction system starts past
+    /// `max_txn` in memory (`init_txn_sys`).
     fn finish_header(&self, max_txn: u64) -> Result<()> {
-        let (zero, magic, version, count, free, next, sys) = {
+        let (zero, magic, version, count, free, sys) = {
             let h = self.fetch_read(PageId::HEADER)?;
             (
                 h[..PAGE_USABLE].iter().all(|&b| b == 0),
@@ -419,7 +424,6 @@ impl BufferPool {
                 read_u32(&h[..], HDR_VERSION),
                 read_u64(&h[..], HDR_PAGE_COUNT),
                 read_u64(&h[..], HDR_FREE_HEAD),
-                read_u64(&h[..], HDR_NEXT_TXN),
                 read_u64(&h[..], HDR_TRX_SYS),
             )
         };
@@ -453,12 +457,6 @@ impl BufferPool {
                 "data file of {len} bytes is longer than its {count} pages"
             )));
         }
-        if next <= max_txn {
-            let mtr = self.mtr();
-            mtr.fetch_write(PageId::HEADER)?[HDR_NEXT_TXN..HDR_NEXT_TXN + 8]
-                .copy_from_slice(&(max_txn + 1).to_le_bytes());
-            mtr.commit()?;
-        }
         Ok(())
     }
 
@@ -485,17 +483,21 @@ impl BufferPool {
         Ok(())
     }
 
-    /// A sharp checkpoint: makes the log durable, writes and syncs every
-    /// dirty page, then empties the log (its `base_lsn` becomes the end
-    /// LSN) and clears the `imaged` set, so each page's next change is
-    /// logged in full. It takes the checkpoint gate exclusively, so it
-    /// waits for every mtr in progress and none starts until it is done.
-    /// Open transactions don't matter: their undo is in pages, which the
+    /// A sharp checkpoint: stores the transaction system's exact next id
+    /// in the header, makes the log durable, writes and syncs every dirty
+    /// page, then empties the log (its `base_lsn` becomes the end LSN) and
+    /// clears the `imaged` set, so each page's next change is logged in
+    /// full. It takes the checkpoint gate exclusively, so it waits for
+    /// every mtr in progress and none starts until it is done. Open
+    /// transactions don't matter: their undo is in pages, which the
     /// checkpoint writes like any other. The calling thread must hold no
     /// page guard or open mtr.
     pub fn checkpoint(&self) -> Result<()> {
         let _level = LevelHeld::acquire(Level::Gate, "checkpoint gate");
         let _gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(next) = self.next_txn_for_checkpoint() {
+            self.store_next_txn(next)?;
+        }
         self.wal.flush_to(self.wal.end_lsn())?;
         self.flush_all()?;
         if self.lock_inner().meta.iter().any(|m| m.dirty) {
@@ -508,6 +510,31 @@ impl BufferPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        Ok(())
+    }
+
+    /// Writes `next` into the header's `next_txn_id` without logging, for
+    /// `checkpoint` (under its exclusive gate, so no mtr holds the header).
+    /// The header is dirtied and flushed with the rest; the log needs no
+    /// record of it. A crash before the flush leaves the old value on disk,
+    /// and the log it would have emptied, whose committed ids open steps
+    /// past anyway. An mtr that changes the header after the checkpoint
+    /// logs it in full (the `imaged` set is cleared), this value included.
+    fn store_next_txn(&self, next: u64) -> Result<()> {
+        let frame = self.pin_page(PageId::HEADER, false)?;
+        let mut pin = FramePin {
+            pool: self,
+            frame,
+            id: PageId::HEADER,
+            mark_dirty: false,
+        };
+        let mut g = self.frames[frame].exclusive();
+        if read_u64(&g[..], HDR_NEXT_TXN) != next {
+            g[HDR_NEXT_TXN..HDR_NEXT_TXN + 8].copy_from_slice(&next.to_le_bytes());
+            pin.mark_dirty = true;
+        }
+        drop(g);
+        drop(pin);
         Ok(())
     }
 
@@ -928,6 +955,12 @@ impl BufferPool {
     pub(crate) fn pin_page(&self, id: PageId, checked: bool) -> Result<usize> {
         let mut inner = self.lock_inner();
         let f = loop {
+            // A cached page is pinned before the bounds check. That leaves
+            // a window: a page grown by an mtr that rolled back stays
+            // mapped between its `unlock_x` and `mtr_release` (which then
+            // unmaps it), so a thread naming that id could pin it there.
+            // No legitimate caller can: nothing links to a grown page
+            // until its mtr commits, so the id is only a guess.
             if let Some(&f) = inner.page_table.get(&id) {
                 if inner.meta[f].state == FrameState::Ready {
                     let m = &mut inner.meta[f];
