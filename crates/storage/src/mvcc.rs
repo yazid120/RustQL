@@ -525,7 +525,8 @@ mod tests {
     /// The invariant, pinned at every point of a first write between the
     /// id's allocation and the end of its undo logging: a view made there
     /// either has `high <= id` or lists the id as active, so it can never
-    /// see the write. Also for a first write that then fails.
+    /// see the write. Also for a first write whose undo mtr then fails
+    /// (its record can't fit an undo page), after the id was allocated.
     #[test]
     fn view_during_first_write_lists_the_id() {
         use std::cell::RefCell;
@@ -546,7 +547,13 @@ mod tests {
             });
         }
         let failed = pool.begin();
-        assert!(t.put_version(&failed, b"k", &[0; 4100]).is_err());
+        let huge = vec![0u8; crate::page::PAGE_USABLE];
+        assert!(
+            failed
+                .leave_entry(t.meta_page(), t.meta_page(), b"k", &huge)
+                .is_err()
+        );
+        assert_eq!(failed.id(), None);
         let writer = pool.begin();
         t.put_version(&writer, b"k", b"dirty").unwrap();
         let lone = pool.begin();
@@ -554,7 +561,11 @@ mod tests {
             .unwrap();
         FIRST_WRITE_HOOK.with(|h| *h.borrow_mut() = None);
         let views = views.borrow();
-        assert_eq!(views.len(), 6, "two hook points per first write");
+        assert_eq!(
+            views.len(),
+            5,
+            "two hook points per first write, one before the failed one failed"
+        );
         for (id, v) in views.iter() {
             assert!(v.high > *id, "the id was allocated");
             assert!(v.active.contains(id), "a view made mid-write lists {id}");

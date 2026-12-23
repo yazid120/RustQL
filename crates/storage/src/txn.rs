@@ -11,49 +11,73 @@
 //! # Writes
 //!
 //! B+tree writes take the transaction explicitly (`Option<&Txn>`; `None`
-//! is redo-only). With a transaction, the write's own mtr also calls
-//! `log_undo`, so the change and its undo record are atomic in the redo
-//! log:
+//! is redo-only). With a transaction, a write first calls `log_undo`,
+//! which appends the undo record in an mtr of its own (the *undo mtr*) and
+//! commits it; only then does the write open its *index mtr* and change
+//! the tree. The undo record is therefore always in the log before the
+//! change it describes, as in InnoDB:
 //!
-//! - at the transaction's first write, it takes its id from the pool's
-//!   in-memory counter (`BufferPool::alloc_txn_id`; see "The transaction
-//!   system" below); it then appends the record (which creates the log's
-//!   first page) and claims a free slot naming the log;
-//! - every later write appends the record and stores the log's new end in
-//!   the slot. The slot always names the log's last record: that is where
-//!   recovery's rollback starts.
+//! - at the transaction's first write, the undo mtr X-latches the
+//!   transaction-system page and finds a free slot, takes the id from the
+//!   pool's in-memory counter (`BufferPool::alloc_txn_id`; see "The
+//!   transaction system" below), creates the log's first page, names it in
+//!   the slot, and appends the record;
+//! - every later write's undo mtr appends the record and stores the log's
+//!   new end in the log's first page (`crate::undo`): the
+//!   transaction-system page is not touched again until the transaction
+//!   ends.
 //!
-//! `log_undo` works on a copy of the transaction's state; `logged` stores
-//! it back once the mtr has committed. A failed mtr restores its pages, so
-//! the copy is simply dropped and the handle stays as it was.
+//! `log_undo` stores the new state in the handle once its mtr has
+//! committed; a failed undo mtr restores its pages and leaves the handle
+//! as it was. A write whose index mtr then fails (an I/O error, a crash)
+//! leaves an undo record whose change never happened: rollback skips it
+//! (see below).
+//!
+//! The write computes the undo record from the record it is about to
+//! change, read under the tree latch it holds; once its index mtr has the
+//! page, it checks the record is still that one (the tree latch, and from
+//! row locks on, the row lock, keep it so).
 //!
 //! # Commit
 //!
-//! One mtr frees the slot and appends the log to the tail of the history
-//! list, carrying `Record::Commit { txn }`. Making the log durable through
+//! One mtr appends the log to the tail of the history list and frees the
+//! slot, carrying `Record::Commit { txn }`. Making the log durable through
 //! it (per the `FlushPolicy`) is the commit's durability point. The trees
 //! queued for dropping are then destroyed, and the pool checkpoints if its
 //! log has grown too large.
 //!
 //! # Rollback
 //!
-//! `undo_to` walks the log backwards, one mtr per record. Each mtr pops the
-//! last record (`undo::pop`, which frees a page the pop empties), applies
-//! the record's inverse to its tree, logging no undo, and stores the
-//! shorter log in the slot. The inverses:
+//! `undo_to` walks the log backwards, two mtrs per record, InnoDB's order:
+//! it reads the last record, applies its inverse to its tree in an index
+//! mtr, logging no undo, and commits; only then does an undo mtr pop the
+//! record (`undo::pop`, which frees a page the pop empties). No undo page
+//! is latched while tree pages are. The inverses:
 //!
-//! - `Put { old: None }` and `Version { old: None }` delete the key; once
-//!   the step's mtr has committed, still under the latch, the key's row
-//!   locks move to the gap it leaves (`LockSys::on_remove`);
-//! - `Put { old: Some(v) }`, `Version { old: Some(v) }` and `Del { old: v }`
-//!   put `v` back;
+//! - `Put { old: None }` deletes the key; `Version { old: None }` deletes
+//!   it if its record is still the one the write made (this transaction's,
+//!   with no roll pointer); once the index mtr has committed, still under
+//!   the latch, the key's row locks move to the gap it leaves
+//!   (`LockSys::on_remove`);
+//! - `Version { old: Some(v) }` puts `v` back if the key's record points
+//!   at this undo record (its roll pointer);
+//! - `Put { old: Some(v) }` and `Del { old: v }` put `v` back;
 //! - `CreateTree` queues the tree to be destroyed after the rollback (no
 //!   undo step frees a tree's pages itself);
 //! - `LeftEntry` (bookkeeping for purge) does nothing.
 //!
+//! **A record whose change is absent is skipped**, and that counts as
+//! success: the key is absent for an insert, the record does not point at
+//! the undo record for a version write (a `Put { old: Some }` or `Del`
+//! whose change is absent finds `v` there already: putting it back
+//! changes nothing). This covers a write whose index mtr failed or never
+//! ran (a crash between the two mtrs), and a rollback step that crashed
+//! between its index mtr and its pop: run again, it skips the inverse and
+//! pops.
+//!
 //! A rollback interrupted at any point (an I/O error, a crash) leaves a
-//! shorter but consistent log in the slot, so it can simply be run again:
-//! this replaces M4's compensation log records. A full rollback ends with
+//! shorter but consistent log, so it can simply be run again: this
+//! replaces M4's compensation log records. A full rollback ends with
 //! one mtr that frees the slot and the log's first page (the only page an
 //! emptied log keeps), then flushes the log, then destroys the trees whose
 //! creation it undid. A crash before they are destroyed leaks their pages;
@@ -70,8 +94,9 @@
 //! # Recovery
 //!
 //! After redo, every slot still taken belongs to a transaction that never
-//! ended: `crate::recovery` rolls each one back with `undo_to` and
-//! `finish_rollback`, as a full rollback would.
+//! ended: `crate::recovery` reads its log's end from the log's first page
+//! and rolls it back with `undo_to` and `finish_rollback`, as a full
+//! rollback would.
 //!
 //! # The transaction system
 //!
@@ -84,9 +109,10 @@
 //! rolls back. `log_undo` allocates the id (bumping `next`) and inserts it
 //! into `active` in one hold of the mutex, then arms an `ActiveId` guard.
 //! The id leaves `active` once the commit mtr has committed or a full
-//! rollback has finished. If the first write fails at any later point, the
-//! guard takes the id back out of `active`; the id stays burned (`next`
-//! never goes back, though the failed mtr restores the header's copy), so
+//! rollback has finished. If the first write's undo mtr fails at any
+//! later point, the guard takes the id back out of `active`; the id stays
+//! burned (`next` never goes back, though the failed mtr restores the
+//! header's copy), so
 //! no later transaction gets it while views that count it as committed
 //! exist. After a reopen a burned id may be reused: no version carries it
 //! and no view survives a restart. A rollback that
@@ -151,7 +177,7 @@ use crate::error::{Error, Result};
 use crate::latch::Level;
 use crate::lock::{Implicit, Latched, LockKey, LockKind, LockMode, LockWait, Locked};
 use crate::mtr::Mtr;
-use crate::mvcc::{LatestVersion, ReadView, Snapshot};
+use crate::mvcc::{LatestVersion, ReadView, Snapshot, decode_version};
 use crate::page::PageId;
 use crate::undo::{self, RollPtr, UndoLog, UndoOp, UndoRec};
 use crate::wal::{Lsn, Record};
@@ -231,15 +257,10 @@ pub(crate) const TXN_ID_MARGIN: u64 = 256;
 /// in its name.
 const NO_OWNER: u64 = 0;
 
-/// What a write's mtr did to its transaction, stored by `Txn::logged` once
-/// that mtr has committed.
+/// The undo record `Txn::log_undo` appended (its undo mtr committed).
 pub(crate) struct UndoStep {
     id: u64,
-    slot: usize,
-    log: UndoLog,
-    /// Set when this step allocated the id: dropped without `logged` (the
-    /// mtr failed), it takes the id back out of the active set.
-    fresh: Option<ActiveId>,
+    roll_ptr: RollPtr,
 }
 
 /// A freshly allocated id in the active set, taken back out on drop
@@ -300,7 +321,7 @@ impl UndoStep {
 
     /// Where the record just appended is.
     pub(crate) fn roll_ptr(&self) -> RollPtr {
-        self.log.last
+        self.roll_ptr
     }
 }
 
@@ -760,15 +781,12 @@ impl Txn {
         row_key: &[u8],
         entry: &[u8],
     ) -> Result<()> {
-        let mtr = self.pool.mtr();
         let op = UndoOp::LeftEntry {
             table,
             row_key: row_key.to_vec(),
             entry: entry.to_vec(),
         };
-        let step = self.log_undo(&mtr, index, op)?;
-        mtr.commit()?;
-        self.logged(step);
+        self.log_undo(index, op)?;
         Ok(())
     }
 
@@ -795,79 +813,76 @@ impl Txn {
         }
     }
 
-    /// Inside `mtr`: appends the undo record for `op` on `tree` to this
-    /// transaction's log, first taking an id, a slot and a log if this is
-    /// its first write, and stores the log's new end in the slot. The
-    /// returned step is applied with `logged` once `mtr` has committed.
-    pub(crate) fn log_undo(&self, mtr: &Mtr<'_>, tree: PageId, op: UndoOp) -> Result<UndoStep> {
-        debug_assert!(
-            std::ptr::eq(mtr.pool(), &*self.pool),
-            "the mtr belongs to the transaction's pool"
-        );
-        let (slot, mut log) = {
+    /// Appends the undo record for `op` on `tree` to this transaction's
+    /// log in an undo mtr of its own, and commits it (see "Writes" in the
+    /// module docs). At the first write the same mtr X-latches the
+    /// transaction-system page and finds a free slot (`Level::TrxSys`),
+    /// allocates the id (the header, `Level::Alloc`, if it crosses the
+    /// margin), creates the log's first page (from the header held) and
+    /// names it in the slot: the transaction-system latch before the
+    /// allocator's. Every later write latches only the log's pages. The
+    /// handle is updated once the mtr has committed. Call it with no mtr
+    /// open, before the index mtr of the change it describes.
+    pub(crate) fn log_undo(&self, tree: PageId, op: UndoOp) -> Result<UndoStep> {
+        let (slot, log) = {
             let st = self.st();
             debug_assert!(!st.done, "write in a finished transaction");
             (st.slot, st.log)
         };
+        let mtr = self.pool.mtr();
         let mut id = self.id.load(Ordering::Acquire);
         let mut fresh = None;
-        if id == 0 {
-            // Ids come from the in-memory counter, which never goes back:
-            // if this mtr fails, any header write it made is undone but the
-            // id stays burned, so no later transaction reuses it. The id
-            // joins `active` in the same mutex hold that allocates it, so no
-            // view has `high` past it without listing it (see the module
-            // docs); the guard takes it back out if anything below fails.
-            id = self.pool.alloc_txn_id(mtr, self.owner)?;
-            fresh = Some(ActiveId {
-                pool: Some(Arc::clone(&self.pool)),
-                id,
-            });
-            #[cfg(test)]
-            first_write_hook(id);
-        }
+        let (slot, mut log) = match (slot, log) {
+            (Some(slot), Some(log)) => (slot, log),
+            _ => {
+                let sys = self.pool.trx_sys();
+                let slot = undo::find_free_slot(&mtr, sys)?;
+                // Ids come from the in-memory counter, which never goes
+                // back: if this mtr fails, any header write it made is
+                // undone but the id stays burned, so no later transaction
+                // reuses it. The id joins `active` in the same mutex hold
+                // that allocates it, so no view has `high` past it without
+                // listing it (see the module docs); the guard takes it
+                // back out if anything below fails.
+                id = self.pool.alloc_txn_id(&mtr, self.owner)?;
+                fresh = Some(ActiveId {
+                    pool: Some(Arc::clone(&self.pool)),
+                    id,
+                });
+                #[cfg(test)]
+                first_write_hook(id);
+                let log = undo::create_log(&mtr, id)?;
+                undo::claim_slot(&mtr, sys, slot, id, log.first)?;
+                (slot, log)
+            }
+        };
         let rec = UndoRec {
             txn: id,
             tree,
             prev: RollPtr::NONE,
             op,
         };
-        undo::append(mtr, &mut log, &rec)?;
-        let log = log.expect("append creates the log");
-        let sys = self.pool.trx_sys();
-        let slot = match slot {
-            Some(s) => {
-                undo::update_slot(mtr, sys, s, log)?;
-                s
-            }
-            None => undo::claim_slot(mtr, sys, id, log)?,
-        };
+        let roll_ptr = undo::append(&mtr, &mut log, &rec)?;
         #[cfg(test)]
         if fresh.is_some() {
             first_write_hook(id);
         }
-        Ok(UndoStep {
-            id,
-            slot,
-            log,
-            fresh,
-        })
-    }
-
-    /// Stores what `log_undo` did, now that its mtr has committed.
-    pub(crate) fn logged(&self, mut step: UndoStep) {
-        if let Some(a) = step.fresh.take() {
+        mtr.commit()?;
+        if let Some(a) = fresh {
             a.keep(); // the id stays active until the end
         }
         let mut st = self.st();
-        st.slot = Some(step.slot);
-        st.log = Some(step.log);
-        self.undo.store(step.log.count, Ordering::Relaxed);
-        self.id.store(step.id, Ordering::Release);
+        st.slot = Some(slot);
+        st.log = Some(log);
+        self.undo.store(log.count, Ordering::Relaxed);
+        self.id.store(id, Ordering::Release);
+        Ok(UndoStep { id, roll_ptr })
     }
 
-    /// Commits: one mtr frees the slot and moves the undo log to the
-    /// history list, carrying `Commit`; the log is made durable through it
+    /// Commits: one mtr moves the undo log to the history list and frees
+    /// the slot, carrying `Commit` (undo pages latched before the
+    /// transaction-system page; see `undo::history_push`, which may ask
+    /// for a fresh try); the log is made durable through it
     /// (per the flush policy). Then the trees queued for dropping are
     /// destroyed: the transaction is over once `Commit` is logged, so a
     /// failure there leaks their pages but still reports the error. Finally
@@ -891,11 +906,15 @@ impl Txn {
         };
         let id = self.id.load(Ordering::Acquire);
         let sys = self.pool.trx_sys();
-        let mtr = self.pool.mtr();
-        undo::free_slot(&mtr, sys, slot)?;
-        undo::history_push(&mtr, sys, id, log)?;
-        mtr.set_txn_record(Record::Commit { txn: id });
-        let end = mtr.commit()?;
+        let end = loop {
+            let mtr = self.pool.mtr();
+            if !undo::history_push(&mtr, sys, id, log.first)? {
+                continue; // the history list changed meanwhile: try again
+            }
+            undo::free_slot(&mtr, sys, slot)?;
+            mtr.set_txn_record(Record::Commit { txn: id });
+            break mtr.commit()?;
+        };
         // Logged: from here on the transaction is committed or, if the log
         // never reaches the disk, lost whole. Never roll it back.
         self.st().done = true;
@@ -928,7 +947,7 @@ impl Txn {
         };
         let id = self.id.load(Ordering::Acquire);
         let mut created = Vec::new();
-        let r = undo_to(&self.pool, id, slot, &mut log, 0, &mut created);
+        let r = undo_to(&self.pool, id, &mut log, 0, &mut created);
         self.st().log = Some(log);
         r?;
         finish_rollback(&self.pool, slot, log)?;
@@ -948,16 +967,13 @@ impl Txn {
     /// are destroyed. A savepoint at or past the current position undoes
     /// nothing.
     pub fn rollback_to(&self, sp: Savepoint) -> Result<()> {
-        let (slot, log) = {
-            let st = self.st();
-            (st.slot, st.log)
-        };
+        let log = self.st().log;
         let mut created = Vec::new();
-        if let (Some(slot), Some(mut log)) = (slot, log)
+        if let Some(mut log) = log
             && log.count > sp.0
         {
             let id = self.id.load(Ordering::Acquire);
-            let r = undo_to(&self.pool, id, slot, &mut log, sp.0, &mut created);
+            let r = undo_to(&self.pool, id, &mut log, sp.0, &mut created);
             self.st().log = Some(log);
             self.undo.store(log.count, Ordering::Relaxed);
             r?;
@@ -990,48 +1006,40 @@ impl Drop for Txn {
     }
 }
 
-/// Pops and undoes the records of transaction `txn`'s `log` (in slot
-/// `slot`) until it holds `stop` records, one mtr per record (see the
-/// module docs), each under the exclusive latch of the record's tree.
-/// `log` is updated after each committed step, so on error it names what
-/// is left. The meta pages of trees whose creation was undone
-/// are added to `created` (once each).
+/// Undoes the records of transaction `txn`'s `log` until it holds `stop`
+/// records (see "Rollback" in the module docs). For each record, last
+/// first: read it, then under the exclusive latch of its tree apply its
+/// inverse in an index mtr and commit, then pop it in an undo mtr. `log`
+/// is updated after each pop, so on error it names what is left; a step
+/// whose inverse committed but whose pop did not is skipped when run
+/// again. The meta pages of trees whose creation was undone are added to
+/// `created` (once each).
 pub(crate) fn undo_to(
     pool: &Arc<BufferPool>,
     txn: u64,
-    slot: usize,
     log: &mut UndoLog,
     stop: u64,
     created: &mut Vec<PageId>,
 ) -> Result<()> {
-    let sys = pool.trx_sys();
     while log.count > stop {
-        // The latch comes before the mtr (and its checkpoint gate), so the
-        // record is read first to learn its tree. Only this thread changes
-        // the log, so the pop below takes the same record.
-        let tree = undo::read(pool, log.last)?.tree;
-        let latch = pool.tree_latch(tree);
-        let _x = Latched::new(Level::Tree, "tree latch", || {
-            latch.write().unwrap_or_else(PoisonError::into_inner)
-        });
-        let mut l = *log;
-        let mtr = pool.mtr();
-        let rec = undo::pop(&mtr, &mut l)?;
-        if rec.tree != tree {
-            return Err(Error::Corrupt(
-                "undo record changed under its rollback".to_string(),
-            ));
-        }
+        // Read with no latch held: the latch comes before the mtrs (and
+        // their checkpoint gate), and only this thread changes the log.
+        let ptr = log.last;
+        let rec = undo::read(pool, ptr)?;
         if rec.txn != txn {
             return Err(Error::Corrupt(format!(
                 "undo log of transaction {txn} holds a record of transaction {}",
                 rec.txn
             )));
         }
-        let undone = apply_inverse(pool, &mtr, rec.tree, rec.op)?;
-        undo::update_slot(&mtr, sys, slot, l)?;
+        let tree = rec.tree;
+        let latch = pool.tree_latch(tree);
+        let _x = Latched::new(Level::Tree, "tree latch", || {
+            latch.write().unwrap_or_else(PoisonError::into_inner)
+        });
+        let mtr = pool.mtr();
+        let undone = apply_inverse(pool, &mtr, txn, ptr, tree, rec.op)?;
         mtr.commit()?;
-        *log = l;
         match undone {
             Undone::Nothing => {}
             Undone::Created(meta) => {
@@ -1043,6 +1051,18 @@ pub(crate) fn undo_to(
             // move to the gap it leaves.
             Undone::Removed { key, next } => pool.locks.on_remove(tree, &key, &next),
         }
+        // The inverse is in the log: now the record can go. No tree page
+        // is latched any more.
+        let mut l = *log;
+        let mtr = pool.mtr();
+        let popped = undo::pop(&mtr, &mut l)?;
+        if popped.tree != tree || popped.txn != txn {
+            return Err(Error::Corrupt(
+                "undo record changed under its rollback".to_string(),
+            ));
+        }
+        mtr.commit()?;
+        *log = l;
     }
     Ok(())
 }
@@ -1062,10 +1082,15 @@ enum Undone {
     },
 }
 
-/// Applies the inverse of `op` on `tree` inside `mtr`, logging no undo.
+/// Applies the inverse of `op`, transaction `txn`'s undo record at `ptr`,
+/// on `tree` inside `mtr`, logging no undo. A change that is absent (the
+/// write's index mtr never committed, or this inverse already did) is
+/// skipped: see "Rollback" in the module docs.
 fn apply_inverse(
     pool: &Arc<BufferPool>,
     mtr: &Mtr<'_>,
+    txn: u64,
+    ptr: RollPtr,
     tree: PageId,
     op: UndoOp,
 ) -> Result<Undone> {
@@ -1073,22 +1098,35 @@ fn apply_inverse(
         UndoOp::CreateTree => return Ok(Undone::Created(tree)),
         // Bookkeeping for purge: nothing to undo.
         UndoOp::LeftEntry { .. } => {}
-        UndoOp::Put { key, old: None } | UndoOp::Version { key, old: None } => {
+        UndoOp::Version { key, old } => {
             let t = BTree::open(Arc::clone(pool), tree)?;
-            // Read before the delete latches the tree's pages in `mtr` (a
-            // pool read of them would then wait for itself). Removing the
-            // key, merges included, moves no other key, so the record
-            // after it is the same before and after.
-            let next = t.successor(Bound::Included(&key))?;
-            if t.delete_in(mtr, &key)?.is_some() {
-                return Ok(Undone::Removed { key, next });
+            // Read before the mtr latches the tree's pages (a pool read of
+            // them would then wait for itself). The write's record is this
+            // transaction's and names this undo record, or no older
+            // version if there was none.
+            let want = if old.is_some() { ptr } else { RollPtr::NONE };
+            let present = match t.lookup(&key)? {
+                Some(cur) => {
+                    let v = decode_version(&cur)?;
+                    v.trx == txn && v.roll_ptr == want
+                }
+                None => false,
+            };
+            if !present {
+                return Ok(Undone::Nothing);
+            }
+            match old {
+                Some(old) => {
+                    t.put_in(mtr, &key, &old)?;
+                }
+                None => return remove(&t, mtr, key),
             }
         }
-        UndoOp::Put {
-            key,
-            old: Some(old),
+        UndoOp::Put { key, old: None } => {
+            // Absent (never inserted, or already removed): nothing to do.
+            return remove(&BTree::open(Arc::clone(pool), tree)?, mtr, key);
         }
-        | UndoOp::Version {
+        UndoOp::Put {
             key,
             old: Some(old),
         }
@@ -1099,9 +1137,24 @@ fn apply_inverse(
     Ok(Undone::Nothing)
 }
 
+/// Removes `key` from `t` inside `mtr`, if it is there.
+fn remove(t: &BTree, mtr: &Mtr<'_>, key: Vec<u8>) -> Result<Undone> {
+    // Read before the delete latches the tree's pages in `mtr` (a pool
+    // read of them would then wait for itself). Removing the key, merges
+    // included, moves no other key, so the record after it is the same
+    // before and after.
+    let next = t.successor(Bound::Included(&key))?;
+    if t.delete_in(mtr, &key)?.is_some() {
+        return Ok(Undone::Removed { key, next });
+    }
+    Ok(Undone::Nothing)
+}
+
 /// Ends a full rollback whose `log` is now empty: one mtr frees slot `slot`
 /// and the log's first page (the only page an emptied log keeps), then the
-/// log is made durable through it.
+/// log is made durable through it. The first page is latched before the
+/// transaction-system page (`Level::Undo`, then `Level::TrxSys`), the
+/// header last.
 pub(crate) fn finish_rollback(pool: &BufferPool, slot: usize, log: UndoLog) -> Result<()> {
     if log.count != 0 || !log.last.is_none() {
         return Err(Error::Corrupt(format!(
@@ -1110,6 +1163,7 @@ pub(crate) fn finish_rollback(pool: &BufferPool, slot: usize, log: UndoLog) -> R
         )));
     }
     let mtr = pool.mtr();
+    drop(mtr.fetch_write_at(log.first, Level::Undo)?);
     undo::free_slot(&mtr, pool.trx_sys(), slot)?;
     mtr.free_page(log.first)?;
     let end = mtr.commit()?;
@@ -1179,32 +1233,34 @@ mod tests {
         out
     }
 
-    /// A versioned-style change: puts `key = value` in `tree` and logs a
-    /// `Version` record whose old record is `old`, in one mtr.
+    /// A versioned-style change: logs a `Version` record whose old record
+    /// is `old` (its own undo mtr), then puts at `key` a versioned record
+    /// of `value` by `txn`, pointing at that undo record when `old` is set
+    /// (as `BTree::put_version` would).
     fn versioned(txn: &Txn, tree: &BTree, key: &[u8], value: &[u8], old: Option<&[u8]>) {
-        let pool = &txn.pool;
-        let mtr = pool.mtr();
-        tree.put_in(&mtr, key, value).unwrap();
         let op = UndoOp::Version {
             key: key.to_vec(),
             old: old.map(<[u8]>::to_vec),
         };
-        let step = txn.log_undo(&mtr, tree.meta_page(), op).unwrap();
+        let step = txn.log_undo(tree.meta_page(), op).unwrap();
+        let roll_ptr = match old {
+            Some(_) => step.roll_ptr(),
+            None => crate::undo::RollPtr::NONE,
+        };
+        let rec = crate::mvcc::encode_version(step.txn_id(), roll_ptr, false, value);
+        let mtr = txn.pool.mtr();
+        tree.put_in(&mtr, key, &rec).unwrap();
         mtr.commit().unwrap();
-        txn.logged(step);
     }
 
     /// Logs a `LeftEntry` record (no tree change) in its own mtr.
     fn left_entry(txn: &Txn, tree: &BTree) {
-        let mtr = txn.pool.mtr();
         let op = UndoOp::LeftEntry {
             table: PageId(1),
             row_key: b"row".to_vec(),
             entry: b"entry".to_vec(),
         };
-        let step = txn.log_undo(&mtr, tree.meta_page(), op).unwrap();
-        mtr.commit().unwrap();
-        txn.logged(step);
+        txn.log_undo(tree.meta_page(), op).unwrap();
     }
 
     #[test]
@@ -1372,7 +1428,7 @@ mod tests {
         );
     }
 
-    /// A first write whose mtr fails takes no id back, and its margin
+    /// A first write whose undo mtr fails takes no id back, and its margin
     /// write is undone with it: the next writer still persists past its id.
     #[test]
     fn failed_first_write_keeps_margin_conservative() {
@@ -1382,18 +1438,15 @@ mod tests {
         let before = stored();
         let n = next_txn_id(&pool);
         let txn = pool.begin();
-        {
-            // The first write's mtr crosses the margin, then rolls back.
-            let mtr = pool.mtr();
-            t.put_in(&mtr, b"a", b"1").unwrap();
-            let op = UndoOp::Put {
-                key: b"a".to_vec(),
-                old: None,
-            };
-            let step = txn.log_undo(&mtr, t.meta_page(), op).unwrap();
-            assert_eq!(step.txn_id(), n);
-            drop(step);
-        }
+        // The first write's undo mtr crosses the margin, then fails (its
+        // record can't fit an undo page) and rolls back.
+        let huge = vec![0u8; PAGE_USABLE];
+        let r = txn.leave_entry(t.meta_page(), t.meta_page(), b"a", &huge);
+        assert!(
+            matches!(r, Err(crate::error::Error::EntryTooLarge { .. })),
+            "{r:?}"
+        );
+        assert_eq!(txn.id(), None);
         assert_eq!(stored(), before, "the margin write was rolled back");
         assert_eq!(next_txn_id(&pool), n + 1, "the id stays burned");
         let txn2 = pool.begin();
@@ -1403,6 +1456,39 @@ mod tests {
         assert!(stored() > n + 1, "the next writer persisted past its id");
         txn2.commit().unwrap();
         drop(txn);
+    }
+
+    /// A version write whose index change never happened (its index mtr
+    /// failed after its undo mtr) is skipped by rollback, so the record
+    /// another transaction wrote at that key meanwhile is left alone: for
+    /// an update (the record does not point at the undo record) and an
+    /// insert (the record is not this transaction's).
+    #[test]
+    fn rollback_skips_version_write_whose_change_is_absent() {
+        use crate::btree::FAIL_AFTER_UNDO;
+
+        let (_disk, pool) = setup(60);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let first = pool.begin();
+        t.put_version(&first, b"u", b"0").unwrap();
+        first.commit().unwrap();
+        let a = pool.begin();
+        FAIL_AFTER_UNDO.with(|f| f.set(true));
+        assert!(t.put_version(&a, b"u", b"a").is_err());
+        FAIL_AFTER_UNDO.with(|f| f.set(true));
+        assert!(t.try_insert_version(&a, b"i", b"a").is_err());
+        assert_eq!(a.savepoint().0, 2, "both undo records are logged");
+        // Another transaction writes both keys and commits (this test
+        // takes no row locks).
+        let b = pool.begin();
+        t.put_version(&b, b"u", b"b").unwrap();
+        t.put_version(&b, b"i", b"b").unwrap();
+        b.commit().unwrap();
+        let want = contents(&t);
+        a.rollback().unwrap();
+        assert_eq!(contents(&t), want, "the rollback skipped both records");
+        t.check_invariants().unwrap();
+        assert!(slots(&pool).is_empty());
     }
 
     #[test]

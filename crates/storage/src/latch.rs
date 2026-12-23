@@ -11,8 +11,10 @@
 //! S is shared with other S holders and excluded by an X holder; X is
 //! exclusive. A waiting X request holds back new S requests, so a steady
 //! stream of readers cannot starve a writer (as with std's `RwLock`). The
-//! latch is not reentrant: a thread holding S that asks for S again can
-//! wait forever behind a queued X request.
+//! latch is not reentrant. A thread asking again for a latch it holds X
+//! would wait for itself: debug builds panic instead. A thread holding S
+//! that asks for S again is not caught: it is granted at once, unless an X
+//! request is queued, and then it waits forever, silently.
 //!
 //! **Page bytes without `unsafe`.** The bytes live in a `RwLock<Box<PageBuf>>`
 //! that only ever sees `try_read`/`try_write`: `read` (for an S or X
@@ -35,17 +37,20 @@
 //! nothing. Acquisition is checked *before* blocking, so an order bug
 //! panics instead of deadlocking.
 //!
-//! **Fresh pages.** A page `Mtr::new_page` hands out is latched X while the
-//! mtr holds the header page (the allocator) X. Nothing links to it until
-//! the mtr commits, so no other thread can wait for it or hold it: it can't
-//! be part of a latch cycle, and the checker must not reject it. Today
-//! that holds only because every page, the header included, is at
-//! `Level::Page`. Once Task 7 puts the header at `Level::Alloc` (80), a
-//! fresh page (`Level::Page`, 50) latched under it would trip the checker:
-//! it then needs an unchecked (or "fresh") acquisition that still pushes its
-//! level on success, so that its release stays balanced. The same goes for
-//! any out-of-order `try_lock_x`: it stays checked, and an unchecked
-//! variant must likewise push on success.
+//! A page latch's level is its page's role, given by the caller at each
+//! lock and unlock: `Level::Page` for B+tree pages, `Level::Undo` for
+//! undo-log pages, `Level::TrxSys` for the transaction-system page and
+//! `Level::Alloc` for the header page (the allocator).
+//!
+//! **Unreachable pages.** A page `Mtr::new_page` hands out is latched X
+//! while the mtr holds the header page (the allocator, `Level::Alloc`) X.
+//! Nothing links to it until the mtr commits, so no other thread can wait
+//! for it or hold it: it can't be part of a latch cycle. The same holds for
+//! a page `Mtr::free_page` latches to free it: the caller has made it
+//! unreachable, and `free_page` checks that nobody else pins it (a waiter
+//! pins first). Both are latched with `lock_x_unchecked`, which skips the
+//! order check but still records the level, so that the release stays
+//! balanced. `try_lock_x` stays checked.
 
 use std::fmt;
 use std::sync::{
@@ -67,17 +72,15 @@ pub(crate) enum Level {
     TreeSecondary = 31,
     /// The checkpoint gate.
     Gate = 40,
-    /// A page latch.
+    /// A B+tree page's latch.
     Page = 50,
-    /// Undo-log pages (Task 6).
-    #[allow(dead_code)]
+    /// An undo-log page's latch.
     Undo = 60,
-    /// The transaction-system page latch (Task 7).
-    #[allow(dead_code)]
+    /// The transaction-system page's latch.
     TrxSys = 70,
-    /// The allocator latch (Task 7). A fresh page latched under it needs
-    /// an unchecked acquisition then (see "Fresh pages" in the module docs).
-    #[allow(dead_code)]
+    /// The allocator latch: the header page's. A page allocated or freed
+    /// under it is latched unchecked (see "Unreachable pages" in the
+    /// module docs).
     Alloc = 80,
     /// The buffer pool mutex.
     Pool = 90,
@@ -123,6 +126,17 @@ pub(crate) fn latch_acquired(level: Level, name: &'static str) {
             );
         }
     }
+    #[cfg(not(debug_assertions))]
+    let _ = (level, name);
+}
+
+/// Records that this thread acquired latch `name` at `level`, without the
+/// order check: only for a latch nobody else can hold or wait for (see
+/// "Unreachable pages" in the module docs).
+#[inline]
+pub(crate) fn latch_acquired_unchecked(level: Level, name: &'static str) {
+    #[cfg(debug_assertions)]
+    HELD.with(|h| h.borrow_mut().push((level, name)));
     #[cfg(not(debug_assertions))]
     let _ = (level, name);
 }
@@ -243,13 +257,16 @@ struct LatchState {
 
 impl LatchState {
     /// Debug builds: panics if this thread holds the latch X. Called with
-    /// the request's checker entry made, which it takes back first.
-    fn check_not_reentrant(&self) {
+    /// the request's checker entry (at `level`) made, which it takes back
+    /// first.
+    fn check_not_reentrant(&self, level: Level) {
         #[cfg(debug_assertions)]
         if self.x_owner == Some(std::thread::current().id()) {
-            latch_released(Level::Page);
+            latch_released(level);
             panic!("page latch is not reentrant: this thread already holds it X");
         }
+        #[cfg(not(debug_assertions))]
+        let _ = level;
     }
 
     /// Debug builds: records (`true`) or clears the X holder.
@@ -270,8 +287,15 @@ pub(crate) struct PageLatch {
     page: RwLock<Box<PageBuf>>,
 }
 
-/// The name page latches report to the checker.
-const PAGE: &str = "page latch";
+/// The name a page latch at `level` reports to the checker.
+fn name(level: Level) -> &'static str {
+    match level {
+        Level::Undo => "undo page latch",
+        Level::TrxSys => "transaction-system page latch",
+        Level::Alloc => "header page latch",
+        _ => "page latch",
+    }
+}
 
 impl PageLatch {
     /// A latch over an all-zero page.
@@ -291,22 +315,37 @@ impl PageLatch {
         self.cv.wait(g).unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the latch shared, waiting while it is held or wanted X.
-    pub(crate) fn lock_s(&self) {
-        latch_acquired(Level::Page, PAGE);
+    /// Takes the latch shared, at `level` in the latch order, waiting while
+    /// it is held or wanted X.
+    pub(crate) fn lock_s(&self, level: Level) {
+        latch_acquired(level, name(level));
         let mut s = self.lock_state();
-        s.check_not_reentrant();
+        s.check_not_reentrant(level);
         while s.writer || s.x_waiters > 0 {
             s = self.wait(s);
         }
         s.readers += 1;
     }
 
-    /// Takes the latch exclusively, waiting while anyone holds it.
-    pub(crate) fn lock_x(&self) {
-        latch_acquired(Level::Page, PAGE);
+    /// Takes the latch exclusively, at `level` in the latch order, waiting
+    /// while anyone holds it.
+    pub(crate) fn lock_x(&self, level: Level) {
+        latch_acquired(level, name(level));
+        self.lock_x_held(level);
+    }
+
+    /// `lock_x` without the order check, for a page nobody else can hold
+    /// or wait for (see "Unreachable pages" in the module docs). The level
+    /// is still recorded, so `unlock_x` balances it.
+    pub(crate) fn lock_x_unchecked(&self, level: Level) {
+        latch_acquired_unchecked(level, name(level));
+        self.lock_x_held(level);
+    }
+
+    /// `lock_x` once the checker entry is made.
+    fn lock_x_held(&self, level: Level) {
         let mut s = self.lock_state();
-        s.check_not_reentrant();
+        s.check_not_reentrant(level);
         s.x_waiters += 1;
         while s.writer || s.readers > 0 {
             s = self.wait(s);
@@ -318,14 +357,13 @@ impl PageLatch {
 
     /// Takes the latch exclusively if nobody holds it; never waits. The
     /// order check applies as for `lock_x`.
-    // First used outside tests by the mtr memo (Task 5).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn try_lock_x(&self) -> bool {
-        latch_acquired(Level::Page, PAGE);
+    #[cfg(test)]
+    pub(crate) fn try_lock_x(&self, level: Level) -> bool {
+        latch_acquired(level, name(level));
         let mut s = self.lock_state();
         if s.writer || s.readers > 0 {
             drop(s);
-            latch_released(Level::Page);
+            latch_released(level);
             return false;
         }
         s.writer = true;
@@ -333,8 +371,8 @@ impl PageLatch {
         true
     }
 
-    /// Releases an S hold taken by this thread.
-    pub(crate) fn unlock_s(&self) {
+    /// Releases an S hold taken by this thread at `level`.
+    pub(crate) fn unlock_s(&self, level: Level) {
         let mut s = self.lock_state();
         debug_assert!(s.readers > 0, "unlock_s without S held");
         s.readers -= 1;
@@ -343,18 +381,18 @@ impl PageLatch {
         if last {
             self.cv.notify_all();
         }
-        latch_released(Level::Page);
+        latch_released(level);
     }
 
-    /// Releases the X hold taken by this thread.
-    pub(crate) fn unlock_x(&self) {
+    /// Releases the X hold taken by this thread at `level`.
+    pub(crate) fn unlock_x(&self, level: Level) {
         let mut s = self.lock_state();
         debug_assert!(s.writer, "unlock_x without X held");
         s.writer = false;
         s.set_x_owner(false);
         drop(s);
         self.cv.notify_all();
-        latch_released(Level::Page);
+        latch_released(level);
     }
 
     /// The page bytes, for one access by a holder of S or X.
@@ -388,7 +426,7 @@ impl PageLatch {
 
     /// Takes S for the returned guard's life.
     pub(crate) fn shared(&self) -> PageS<'_> {
-        self.lock_s();
+        self.lock_s(Level::Page);
         let held = SHeld(self);
         PageS {
             bytes: self.read(),
@@ -398,7 +436,36 @@ impl PageLatch {
 
     /// Takes X for the returned guard's life.
     pub(crate) fn exclusive(&self) -> PageX<'_> {
-        self.lock_x();
+        self.lock_x(Level::Page);
+        let held = XHeld(self);
+        PageX {
+            bytes: self.write(),
+            _held: held,
+        }
+    }
+
+    /// `shared`, unchecked: for the buffer pool's I/O on a frame nobody
+    /// else can latch (being read in, or written out by eviction), which
+    /// the thread may do with any latch held.
+    pub(crate) fn shared_unchecked(&self) -> PageS<'_> {
+        latch_acquired_unchecked(Level::Page, name(Level::Page));
+        let mut s = self.lock_state();
+        s.check_not_reentrant(Level::Page);
+        while s.writer || s.x_waiters > 0 {
+            s = self.wait(s);
+        }
+        s.readers += 1;
+        drop(s);
+        let held = SHeld(self);
+        PageS {
+            bytes: self.read(),
+            _held: held,
+        }
+    }
+
+    /// `exclusive`, unchecked (see `shared_unchecked`).
+    pub(crate) fn exclusive_unchecked(&self) -> PageX<'_> {
+        self.lock_x_unchecked(Level::Page);
         let held = XHeld(self);
         PageX {
             bytes: self.write(),
@@ -412,7 +479,7 @@ struct SHeld<'a>(&'a PageLatch);
 
 impl Drop for SHeld<'_> {
     fn drop(&mut self) {
-        self.0.unlock_s();
+        self.0.unlock_s(Level::Page);
     }
 }
 
@@ -421,7 +488,7 @@ struct XHeld<'a>(&'a PageLatch);
 
 impl Drop for XHeld<'_> {
     fn drop(&mut self) {
-        self.0.unlock_x();
+        self.0.unlock_x(Level::Page);
     }
 }
 
@@ -474,39 +541,39 @@ mod tests {
     #[test]
     fn s_latches_share() {
         let latch = Arc::new(PageLatch::new());
-        latch.lock_s();
+        latch.lock_s(Level::Page);
         let other = {
             let latch = Arc::clone(&latch);
             thread::spawn(move || {
                 // Granted while the main thread holds S.
-                latch.lock_s();
+                latch.lock_s(Level::Page);
                 let b = latch.read()[0];
-                latch.unlock_s();
+                latch.unlock_s(Level::Page);
                 b
             })
         };
         assert_eq!(join_within(other), 0);
-        latch.unlock_s();
+        latch.unlock_s(Level::Page);
     }
 
     #[test]
     fn x_excludes_s_and_x() {
         let latch = Arc::new(PageLatch::new());
-        latch.lock_x();
+        latch.lock_x(Level::Page);
         let spawn = |exclusive: bool, got: Arc<AtomicBool>| {
             let latch = Arc::clone(&latch);
             thread::spawn(move || {
                 if exclusive {
-                    latch.lock_x();
+                    latch.lock_x(Level::Page);
                 } else {
-                    latch.lock_s();
+                    latch.lock_s(Level::Page);
                 }
                 got.store(true, Ordering::SeqCst);
                 let b = latch.read()[0];
                 if exclusive {
-                    latch.unlock_x();
+                    latch.unlock_x(Level::Page);
                 } else {
-                    latch.unlock_s();
+                    latch.unlock_s(Level::Page);
                 }
                 b
             })
@@ -522,7 +589,7 @@ mod tests {
         assert!(!s_got.load(Ordering::SeqCst), "S granted under X");
         assert!(!x_got.load(Ordering::SeqCst), "X granted under X");
         latch.write()[0] = 7;
-        latch.unlock_x();
+        latch.unlock_x(Level::Page);
         assert_eq!(join_within(s), 7, "S sees the X holder's change");
         assert_eq!(join_within(x), 7, "X sees the X holder's change");
     }
@@ -534,13 +601,13 @@ mod tests {
     fn queued_x_holds_back_new_s() {
         let latch = Arc::new(PageLatch::new());
         let log = Arc::new(Mutex::new(Vec::new()));
-        latch.lock_s();
+        latch.lock_s(Level::Page);
         let x = {
             let (latch, log) = (Arc::clone(&latch), Arc::clone(&log));
             thread::spawn(move || {
-                latch.lock_x();
+                latch.lock_x(Level::Page);
                 log.lock().unwrap().push("X");
-                latch.unlock_x();
+                latch.unlock_x(Level::Page);
             })
         };
         let deadline = std::time::Instant::now() + crate::test_util::GUARD;
@@ -551,15 +618,15 @@ mod tests {
         let s = {
             let (latch, log) = (Arc::clone(&latch), Arc::clone(&log));
             thread::spawn(move || {
-                latch.lock_s();
+                latch.lock_s(Level::Page);
                 log.lock().unwrap().push("S");
-                latch.unlock_s();
+                latch.unlock_s(Level::Page);
             })
         };
         // Give the new S request a chance to (wrongly) get in beside ours.
         thread::sleep(Duration::from_millis(50));
         assert!(log.lock().unwrap().is_empty(), "S granted past a queued X");
-        latch.unlock_s();
+        latch.unlock_s(Level::Page);
         join_within(x);
         join_within(s);
         assert_eq!(*log.lock().unwrap(), ["X", "S"], "X first, then the new S");
@@ -568,14 +635,14 @@ mod tests {
     #[test]
     fn try_lock_x_fails_when_held() {
         let latch = PageLatch::new();
-        latch.lock_s();
-        assert!(!latch.try_lock_x(), "S held");
-        latch.unlock_s();
-        latch.lock_x();
-        assert!(!latch.try_lock_x(), "X held");
-        latch.unlock_x();
-        assert!(latch.try_lock_x(), "free");
-        latch.unlock_x();
+        latch.lock_s(Level::Page);
+        assert!(!latch.try_lock_x(Level::Page), "S held");
+        latch.unlock_s(Level::Page);
+        latch.lock_x(Level::Page);
+        assert!(!latch.try_lock_x(Level::Page), "X held");
+        latch.unlock_x(Level::Page);
+        assert!(latch.try_lock_x(Level::Page), "free");
+        latch.unlock_x(Level::Page);
     }
 
     #[cfg(debug_assertions)]
@@ -584,6 +651,38 @@ mod tests {
     fn latch_order_violation_panics_in_debug() {
         latch_acquired(Level::Pool, "pool mutex");
         latch_acquired(Level::Page, "page latch");
+    }
+
+    /// A latch nobody else can reach is taken unchecked under a higher
+    /// level, still recorded: its release balances, and a checked latch at
+    /// its level still trips while the higher one is held.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn unchecked_x_is_recorded_at_its_level() {
+        let held = || HELD.with(|h| h.borrow().iter().map(|&(l, _)| l).collect::<Vec<_>>());
+        latch_acquired(Level::Alloc, "header page latch");
+        let latch = PageLatch::new();
+        latch.lock_x_unchecked(Level::Page);
+        assert_eq!(held(), [Level::Alloc, Level::Page]);
+        let other = PageLatch::new();
+        let tripped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| other.lock_x(Level::Page)))
+                .is_err();
+        assert!(tripped, "a checked Page latch under Alloc still trips");
+        latch.unlock_x(Level::Page);
+        latch_released(Level::Alloc);
+        assert!(held().is_empty());
+    }
+
+    /// The reentrancy panic takes back the request's checker entry at the
+    /// latch's own level (here `Undo`), not `Page`.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "page latch is not reentrant")]
+    fn reentrant_x_at_undo_level_panics() {
+        let latch = PageLatch::new();
+        latch.lock_x(Level::Undo);
+        latch.lock_x(Level::Undo);
     }
 
     #[test]

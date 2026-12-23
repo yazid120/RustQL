@@ -7,7 +7,7 @@ use crate::page::{PAGE_SIZE, PageBuf, PageId};
 /// Header page layout (page 0), all integers little-endian. The header is an
 /// ordinary page cached by the buffer pool; these offsets are shared with it.
 pub(crate) const MAGIC: [u8; 8] = *b"RUSTQL\0\x01";
-pub(crate) const FORMAT_VERSION: u32 = 3;
+pub(crate) const FORMAT_VERSION: u32 = 4;
 pub(crate) const HDR_VERSION: usize = 8;
 pub(crate) const HDR_PAGE_COUNT: usize = 12;
 pub(crate) const HDR_FREE_HEAD: usize = 20;
@@ -117,7 +117,7 @@ fn check_format(head: &[u8; HDR_LEN]) -> Result<()> {
     }
     match read_u32(head, HDR_VERSION) {
         FORMAT_VERSION => Ok(()),
-        v @ (1 | 2) => Err(Error::OldFormat(v)),
+        v @ 1..=3 => Err(Error::OldFormat(v)),
         v => Err(Error::Corrupt(format!("unsupported format version {v}"))),
     }
 }

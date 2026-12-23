@@ -13,18 +13,20 @@
 //!
 //! # Mini-transactions
 //!
-//! `create`, `insert` and `delete` each run inside exactly one mtr and
-//! commit at the end, so each is atomic in the log (and on recovery). On
-//! error the `?` drops the mtr, which restores every page it changed: a
-//! failed operation (an I/O error, a pool exhausted mid-split) leaves the
-//! tree exactly as it was. `destroy` frees pages in mtrs of at most
-//! `DESTROY_BATCH` frees each, the meta page last. Given a transaction
-//! (`crate::txn`), the `create`, `insert` and `delete` mtrs also append
-//! the change's undo record to the transaction's undo log, so the change
-//! and its undo are atomic; with `None` they are redo-only. Rollback
-//! applies inverses inside its own mtrs through `put_in`/`delete_in`.
-//! Reads use plain read guards; every write goes through the mtr passed to
-//! the private helpers.
+//! `create`, `insert` and `delete` each change the tree inside exactly one
+//! mtr and commit at the end, so each change is atomic in the log (and on
+//! recovery). On error the `?` drops the mtr, which restores every page it
+//! changed: a failed operation (an I/O error, a pool exhausted mid-split)
+//! leaves the tree exactly as it was. `destroy` frees pages in mtrs of at
+//! most `DESTROY_BATCH` frees each, the meta page last. Given a
+//! transaction (`crate::txn`), a write first logs the change's undo record
+//! in an undo mtr of its own (`Txn::log_undo`), then makes the change in
+//! its index mtr (`create` logs its `CreateTree` record after creating the
+//! tree, which nothing reaches yet); with `None` it is redo-only. A crash
+//! or error between the two leaves an undo record whose change is absent,
+//! which rollback skips. Rollback applies inverses inside its own mtrs
+//! through `put_in`/`delete_in`. Reads use plain read guards; every write
+//! goes through the mtr passed to the private helpers.
 //!
 //! # Versioned records
 //!
@@ -43,13 +45,26 @@
 //!
 //! A write (`put_in`, `delete_in`) X-latches every node on its root-to-leaf
 //! path through its mtr, whose memo keeps the latches (and pins) until it
-//! commits (`crate::mtr`), so the whole path is latched before any page is
-//! allocated (InnoDB's pessimistic descent). Splits and merges then
-//! re-fetch path nodes through the mtr without locking again. The meta
-//! page is read through the mtr and handed back at once unless the mtr
-//! already held it; it is X-latched only to change the root. Reading a
-//! page the mtr holds through the pool instead would wait for itself
-//! (debug builds panic).
+//! commits (`crate::mtr`): InnoDB's pessimistic descent. Splits and merges
+//! then re-fetch path nodes through the mtr without locking again. All
+//! tree pages are at `Level::Page`, so the checker does not see the order
+//! among them; under the tree's exclusive latch no other thread latches
+//! them, which is what keeps the paths below deadlock-free, not the global
+//! order. Two of them break "parent before child, left before right": a
+//! merge latches a left sibling after the right node, and `set_root`
+//! latches the meta page after the path.
+//!
+//! The header (the allocator, `Level::Alloc`) comes after every page in the
+//! latch order, so an mtr latches all its tree pages before it allocates or
+//! frees: `put_in` X-latches the meta page before the descent (a root split
+//! changes it after allocating; it is handed back if the root did not
+//! split), splits touch only path nodes and fresh pages after allocating,
+//! and `delete_in` frees the pages that merges and the root collapse
+//! emptied only at its end. Otherwise the meta page is read through the mtr
+//! and handed back at once unless the mtr already held it. Reading a page
+//! the mtr holds through the pool instead would wait for itself (debug
+//! builds panic if the mtr holds it X; an S re-read waits silently if an X
+//! request is queued behind it).
 //!
 //! A guard is one access to a page's bytes, and no guard is held across
 //! recursion into a child: a node is read, its child id computed and the
@@ -240,8 +255,11 @@ pub struct BTree {
 }
 
 impl BTree {
-    /// Allocates a meta page and an empty leaf root. With a transaction,
-    /// the same mtr appends its `CreateTree` undo record.
+    /// Allocates a meta page and an empty leaf root in one mtr. With a
+    /// transaction, its `CreateTree` undo record is logged next, in an
+    /// undo mtr of its own: the tree is unreachable until the caller links
+    /// it, so a crash between the two leaks its pages (unreachable, not
+    /// corrupt), and a failed undo mtr destroys it again.
     pub fn create(pool: Arc<BufferPool>, txn: Option<&Txn>) -> Result<BTree> {
         let meta_id = {
             let mtr = pool.mtr();
@@ -255,16 +273,15 @@ impl BTree {
             meta[8..16].copy_from_slice(&META_TAG);
             let meta_id = meta.page_id();
             drop(meta);
-            let step = match txn {
-                Some(t) => Some(t.log_undo(&mtr, meta_id, UndoOp::CreateTree)?),
-                None => None,
-            };
             mtr.commit()?;
-            if let (Some(t), Some(step)) = (txn, step) {
-                t.logged(step);
-            }
             meta_id
         };
+        if let Some(t) = txn
+            && let Err(e) = t.log_undo(meta_id, UndoOp::CreateTree)
+        {
+            let _ = BTree::open(Arc::clone(&pool), meta_id).and_then(BTree::destroy);
+            return Err(e);
+        }
         let latch = pool.tree_latch(meta_id);
         Ok(BTree {
             pool,
@@ -389,8 +406,9 @@ impl BTree {
     }
 
     /// Inserts or replaces `key`, returning the previous value if any. With
-    /// a transaction, the same mtr appends the `Put` undo record; with
-    /// `None` the change is redo-only.
+    /// a transaction, the `Put` undo record is logged first, in its own
+    /// undo mtr (`Txn::log_undo`), then the change is made in the index
+    /// mtr; with `None` the change is redo-only.
     pub fn insert(
         &mut self,
         txn: Option<&Txn>,
@@ -398,23 +416,25 @@ impl BTree {
         value: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         let _x = self.exclusive();
-        let mtr = self.pool.mtr();
-        let old = self.put_in(&mtr, key, value)?;
-        let step = match txn {
-            Some(t) => Some(t.log_undo(
-                &mtr,
-                self.meta,
-                UndoOp::Put {
-                    key: key.to_vec(),
-                    old: old.clone(),
-                },
-            )?),
-            None => None,
+        let Some(t) = txn else {
+            let mtr = self.pool.mtr();
+            let old = self.put_in(&mtr, key, value)?;
+            mtr.commit()?;
+            return Ok(old);
         };
+        check_entry(key, value.len())?;
+        let old = self.lookup(key)?;
+        t.log_undo(
+            self.meta,
+            UndoOp::Put {
+                key: key.to_vec(),
+                old: old.clone(),
+            },
+        )?;
+        after_undo()?;
+        let mtr = self.pool.mtr();
+        unchanged(self.put_in(&mtr, key, value)?, &old)?;
         mtr.commit()?;
-        if let (Some(t), Some(step)) = (txn, step) {
-            t.logged(step);
-        }
         Ok(old)
     }
 
@@ -429,51 +449,50 @@ impl BTree {
     ) -> Result<Option<Vec<u8>>> {
         // Validate before touching any page: inside the tree a failed node
         // insert means "split needed", never "too large".
-        if key.len() > MAX_KEY {
-            return Err(Error::EntryTooLarge {
-                size: key.len(),
-                max: MAX_KEY,
-            });
-        }
-        let size = key.len() + value.len();
-        if size > MAX_ENTRY {
-            return Err(Error::EntryTooLarge {
-                size,
-                max: MAX_ENTRY,
-            });
-        }
-        let root = self.root_in(mtr)?;
+        check_entry(key, value.len())?;
+        // The meta page is X-latched before the descent: a root split
+        // changes it after allocating (the header, `Level::Alloc`), when a
+        // page can no longer be latched. It is handed back unless the root
+        // split, or the mtr held it already.
+        let held = mtr.holds(self.meta);
+        let root = parse_root(&*mtr.fetch_write(self.meta)?, self.meta)?;
         let (old, split) = self.insert_into(mtr, root, key, value, 0)?;
-        if let Some((sep, right)) = split {
-            self.grow_root(mtr, root, &sep, right)?;
+        match split {
+            Some((sep, right)) => self.grow_root(mtr, root, &sep, right)?,
+            None if !held => mtr.release_early(self.meta),
+            None => {}
         }
         Ok(old)
     }
 
     /// Removes `key`, returning its value if it was present. Underfull nodes
     /// on the path are merged with a sibling when the result fits a page.
-    /// With a transaction, a delete that removed the key also appends the
-    /// `Del` undo record in the same mtr; deleting a missing key logs
-    /// nothing.
+    /// With a transaction, a key that is present gets its `Del` undo record
+    /// logged first, in its own undo mtr, then is removed in the index mtr;
+    /// deleting a missing key logs nothing.
     pub fn delete(&mut self, txn: Option<&Txn>, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let _x = self.exclusive();
-        let mtr = self.pool.mtr();
-        let old = self.delete_in(&mtr, key)?;
-        let step = match (txn, &old) {
-            (Some(t), Some(v)) => Some(t.log_undo(
-                &mtr,
+        if let Some(t) = txn {
+            let Some(old) = self.lookup(key)? else {
+                return Ok(None);
+            };
+            t.log_undo(
                 self.meta,
                 UndoOp::Del {
                     key: key.to_vec(),
-                    old: v.clone(),
+                    old: old.clone(),
                 },
-            )?),
-            _ => None,
-        };
-        mtr.commit()?;
-        if let (Some(t), Some(step)) = (txn, step) {
-            t.logged(step);
+            )?;
+            after_undo()?;
+            let mtr = self.pool.mtr();
+            let old = Some(old);
+            unchanged(self.delete_in(&mtr, key)?, &old)?;
+            mtr.commit()?;
+            return Ok(old);
         }
+        let mtr = self.pool.mtr();
+        let old = self.delete_in(&mtr, key)?;
+        mtr.commit()?;
         Ok(old)
     }
 
@@ -486,9 +505,17 @@ impl BTree {
             return Ok(None);
         }
         let root = self.root_in(mtr)?;
-        let old = self.delete_from(mtr, root, key, 0)?.0;
+        // Pages emptied by merges and the root collapse are freed last:
+        // freeing latches the header (`Level::Alloc`), after which no
+        // other page (a sibling at a level above, the meta page) could be
+        // latched any more.
+        let mut emptied = Vec::new();
+        let old = self.delete_from(mtr, root, key, 0, &mut emptied)?.0;
         if old.is_some() {
-            self.collapse_root(mtr, root)?;
+            self.collapse_root(mtr, root, &mut emptied)?;
+        }
+        for page in emptied {
+            mtr.free_page(page)?;
         }
         Ok(old)
     }
@@ -665,18 +692,18 @@ impl BTree {
                 Some(next)
             }
         };
-        let mtr = self.pool.mtr();
-        self.put_in(&mtr, key, value)?;
-        let step = txn.log_undo(
-            &mtr,
+        check_entry(key, value.len())?;
+        txn.log_undo(
             self.meta,
             UndoOp::Put {
                 key: key.to_vec(),
-                old,
+                old: old.clone(),
             },
         )?;
+        after_undo()?;
+        let mtr = self.pool.mtr();
+        unchanged(self.put_in(&mtr, key, value)?, &old)?;
         mtr.commit()?;
-        txn.logged(step);
         if let Some(next) = next {
             self.pool.locks.on_insert(self.meta, key, &next);
         }
@@ -757,8 +784,12 @@ impl BTree {
         Ok(true)
     }
 
-    /// The mtr behind `put_version` and `delete_mark`; the caller holds
-    /// the exclusive latch.
+    /// The writes behind `put_version` and `delete_mark`; the caller holds
+    /// the exclusive latch and read `old`, the key's latest record, under
+    /// it. The `Version` undo record is logged first, in its own undo mtr;
+    /// then the index mtr writes the record, whose roll pointer names that
+    /// undo record (`RollPtr::NONE` if there was no previous record), after
+    /// checking the key still holds `old`.
     fn write_version(
         &self,
         txn: &Txn,
@@ -767,25 +798,24 @@ impl BTree {
         row: &[u8],
         deleted: bool,
     ) -> Result<()> {
-        let mtr = self.pool.mtr();
-        let chained = old.is_some();
+        check_entry(key, mvcc::VERSION_HDR + row.len())?;
         let step = txn.log_undo(
-            &mtr,
             self.meta,
             UndoOp::Version {
                 key: key.to_vec(),
-                old,
+                old: old.clone(),
             },
         )?;
-        let roll_ptr = if chained {
+        after_undo()?;
+        let roll_ptr = if old.is_some() {
             step.roll_ptr()
         } else {
             RollPtr::NONE
         };
         let rec = mvcc::encode_version(step.txn_id(), roll_ptr, deleted, row);
-        self.put_in(&mtr, key, &rec)?;
+        let mtr = self.pool.mtr();
+        unchanged(self.put_in(&mtr, key, &rec)?, &old)?;
         mtr.commit()?;
-        txn.logged(step);
         Ok(())
     }
 
@@ -1197,6 +1227,7 @@ impl BTree {
         page: PageId,
         key: &[u8],
         depth: usize,
+        emptied: &mut Vec<PageId>,
     ) -> Result<(Option<Vec<u8>>, bool)> {
         if depth >= MAX_DEPTH {
             return Err(too_deep());
@@ -1227,8 +1258,9 @@ impl BTree {
                 }
             }
             Step::Child(pos, child) => {
-                let (old, child_underfull) = self.delete_from(mtr, child, key, depth + 1)?;
-                let underfull = child_underfull && self.merge_child(mtr, page, pos)?;
+                let (old, child_underfull) =
+                    self.delete_from(mtr, child, key, depth + 1, emptied)?;
+                let underfull = child_underfull && self.merge_child(mtr, page, pos, emptied)?;
                 Ok((old, underfull))
             }
         }
@@ -1238,14 +1270,20 @@ impl BTree {
     /// node `parent` with its right sibling, else (if that does not fit, or
     /// it is the rightmost child) with its left one. The right node of the
     /// pair is folded into the left one, its separator and pointer leave the
-    /// parent, and its page is freed. Returns whether a merge happened and
-    /// left the parent underfull.
+    /// parent, and its page is added to `emptied` (`delete_in` frees it
+    /// last). Returns whether a merge happened and left the parent
+    /// underfull.
     ///
     /// Holds at most three guards (parent, left, right): the two children are
-    /// dropped before the other pair is tried, and all guards are dropped
-    /// before the emptied page is freed. A transient error (`PoolExhausted`,
+    /// dropped before the other pair is tried. A transient error (`PoolExhausted`,
     /// I/O) before any page changes means "no merge", not failure.
-    fn merge_child(&self, mtr: &Mtr<'_>, parent: PageId, pos: usize) -> Result<bool> {
+    fn merge_child(
+        &self,
+        mtr: &Mtr<'_>,
+        parent: PageId,
+        pos: usize,
+        emptied: &mut Vec<PageId>,
+    ) -> Result<bool> {
         /// Unwraps a fallible step taken before anything is modified: a
         /// transient failure abandons the (optional) merge.
         macro_rules! or_skip {
@@ -1334,20 +1372,22 @@ impl BTree {
             *lg = merged;
             node::remove_at(&mut pg, l);
             let parent_underfull = node::used_bytes(&pg) < UNDERFULL;
-            drop(rg);
-            drop(lg);
-            drop(pg);
-            mtr.free_page(right_id)?;
+            emptied.push(right_id);
             return Ok(parent_underfull);
         }
         Ok(false)
     }
 
     /// While the root (`root`, as the delete found it) is an internal node
-    /// with zero keys, makes its only child the root and frees the old root
-    /// page. The roots it reads are on the delete's path, X-latched already:
+    /// with zero keys, makes its only child the root and adds the old root
+    /// page to `emptied` (`delete_in` frees it). The roots it reads are on the delete's path, X-latched already:
     /// the meta page is latched only to change the root.
-    fn collapse_root(&self, mtr: &Mtr<'_>, mut root: PageId) -> Result<()> {
+    fn collapse_root(
+        &self,
+        mtr: &Mtr<'_>,
+        mut root: PageId,
+        emptied: &mut Vec<PageId>,
+    ) -> Result<()> {
         for _ in 0..MAX_DEPTH {
             let child = {
                 let g = mtr.fetch_write(root)?;
@@ -1363,7 +1403,7 @@ impl BTree {
                 )));
             }
             self.set_root(mtr, child)?;
-            mtr.free_page(root)?;
+            emptied.push(root);
             root = child;
         }
         Err(too_deep())
@@ -1561,6 +1601,59 @@ impl Iterator for LatestIter {
 }
 
 impl std::iter::FusedIterator for LatestIter {}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: when set, the next write with a transaction fails (as if
+    /// the process died there) right after its undo mtr has committed,
+    /// before its index mtr. Cleared as it fires.
+    pub(crate) static FAIL_AFTER_UNDO: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Called between a write's undo mtr and its index mtr (see
+/// `FAIL_AFTER_UNDO`).
+fn after_undo() -> Result<()> {
+    #[cfg(test)]
+    if FAIL_AFTER_UNDO.with(|f| f.replace(false)) {
+        return Err(Error::Io(std::io::Error::other(
+            "injected crash after the undo mtr",
+        )));
+    }
+    Ok(())
+}
+
+/// Fails with `EntryTooLarge` if `key` with a value of `value_len` bytes
+/// can't be stored. Checked before a write logs its undo record, so a
+/// write refused for size changes nothing.
+fn check_entry(key: &[u8], value_len: usize) -> Result<()> {
+    if key.len() > MAX_KEY {
+        return Err(Error::EntryTooLarge {
+            size: key.len(),
+            max: MAX_KEY,
+        });
+    }
+    let size = key.len() + value_len;
+    if size > MAX_ENTRY {
+        return Err(Error::EntryTooLarge {
+            size,
+            max: MAX_ENTRY,
+        });
+    }
+    Ok(())
+}
+
+/// The index mtr's check that the record it changed, `found`, is still
+/// `logged`, the one its undo record was made from (read under the same
+/// exclusive tree latch, so it can't differ).
+fn unchanged(found: Option<Vec<u8>>, logged: &Option<Vec<u8>>) -> Result<()> {
+    if found != *logged {
+        return Err(Error::Corrupt(
+            "record changed between its undo record and its change".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// Reads the root id from meta page `meta`.
 fn read_root(pool: &BufferPool, meta: PageId) -> Result<PageId> {

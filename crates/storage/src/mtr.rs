@@ -50,18 +50,27 @@
 //!   is always released before its pin, as the pool requires). A page it
 //!   grew the file by is unmapped once unpinned.
 //!
-//! # Fresh pages and the latch order
+//! # Latch levels
+//!
+//! Each memo latch is taken at a level of the latch order
+//! (`crate::latch`), given at its first fetch: `fetch_write`/`fetch_read`
+//! use `Level::Alloc` for the header page and `Level::Page` otherwise;
+//! `fetch_write_at`/`fetch_read_at` name it (`Level::Undo` for undo-log
+//! pages, `Level::TrxSys` for the transaction-system page). The latch is
+//! released at the same level. Once an mtr holds a level, a page of a
+//! lower one can't be latched for the first time: an mtr that allocates
+//! or frees (header, 80) latches every other page it needs first.
+//!
+//! # Unreachable pages and the latch order
 //!
 //! A page `new_page` hands out (popped from the free list, or grown) is
-//! latched X like any other, while the mtr holds the header page X. Nothing
-//! links to the page until the mtr commits, so no other thread can be
-//! waiting for its latch or hold it: it can't be part of a latch cycle,
-//! and the order checker must not reject it. Today that holds because
-//! every page, the header included, is at `Level::Page`. Once Task 7 puts
-//! the allocator (the header page) at `Level::Alloc` (80), latching a fresh
-//! page (`Level::Page`, 50) under it would trip the checker: the fresh page
-//! then needs an unchecked (or "fresh") acquisition, which must still push
-//! its level on success so that releases stay balanced.
+//! latched X while the mtr holds the header page X (`Level::Alloc`).
+//! Nothing links to the page until the mtr commits, so no other thread can
+//! be waiting for its latch or hold it: it can't be part of a latch cycle.
+//! A page `free_page` latches to free it is unreachable as well (the
+//! caller unlinked it; nobody else pins it, and a waiter would). Both are
+//! latched unchecked (`PageLatch::lock_x_unchecked`, at `Level::Page`),
+//! which still records the level so that the release stays balanced.
 //!
 //! # Threads and lock order
 //!
@@ -117,6 +126,8 @@ struct Entry {
     changed: bool,
     /// The page was appended to the file by this mtr's `new_page`.
     grown: bool,
+    /// The latch's level in the latch order (released at the same).
+    level: Level,
     /// Guards on the page alive now.
     guards: usize,
 }
@@ -192,24 +203,32 @@ impl<'a> Mtr<'a> {
         }
     }
 
-    /// The pool this mtr changes.
-    pub(crate) fn pool(&self) -> &'a BufferPool {
-        self.pool
-    }
-
     /// Returns an exclusive, logged guard on page `id`'s bytes. The first
     /// fetch of the page in this mtr pins and X-latches it, and the memo
-    /// keeps both until commit.
+    /// keeps both until commit. The latch is at `Level::Alloc` for the
+    /// header page, else at `Level::Page` (see `fetch_write_at`).
     pub fn fetch_write(&self, id: PageId) -> Result<MtrGuard<'_>> {
-        self.fetch(id, false)
+        self.fetch_write_at(id, default_level(id))
+    }
+
+    /// `fetch_write`, latching the page at `level` in the latch order on
+    /// its first fetch in this mtr (an undo page at `Level::Undo`, the
+    /// transaction-system page at `Level::TrxSys`).
+    pub(crate) fn fetch_write_at(&self, id: PageId, level: Level) -> Result<MtrGuard<'_>> {
+        self.fetch(id, false, level, false)
     }
 
     /// Returns a shared guard on page `id`'s bytes. A page not yet in the
     /// memo is pinned and S-latched, and the memo keeps both until commit
     /// (or `release_early`); one already held, S or X, is read under the
-    /// latch held.
+    /// latch held. Levels as for `fetch_write`.
     pub fn fetch_read(&self, id: PageId) -> Result<MtrReadGuard<'_>> {
-        let frame = self.latch(id, Mode::Shared)?;
+        self.fetch_read_at(id, default_level(id))
+    }
+
+    /// `fetch_read`, latching the page at `level` (see `fetch_write_at`).
+    pub(crate) fn fetch_read_at(&self, id: PageId, level: Level) -> Result<MtrReadGuard<'_>> {
+        let frame = self.latch(id, Mode::Shared, level, false)?;
         let bytes = self.pool.frame(frame).read();
         self.add_guard(id);
         Ok(MtrReadGuard {
@@ -242,8 +261,8 @@ impl<'a> Mtr<'a> {
         drop(st);
         let latch = self.pool.frame(e.frame);
         match e.mode {
-            Mode::Shared => latch.unlock_s(),
-            Mode::Exclusive => latch.unlock_x(),
+            Mode::Shared => latch.unlock_s(e.level),
+            Mode::Exclusive => latch.unlock_x(e.level),
         }
         self.pool.unpin(e.frame);
     }
@@ -254,12 +273,15 @@ impl<'a> Mtr<'a> {
     }
 
     /// The frame of page `id` latched in `mode` through the memo: the
-    /// latch held, or (on the first fetch) a new pin and latch, recorded.
+    /// latch held, or (on the first fetch) a new pin and latch at `level`,
+    /// recorded. With `unchecked` (X only), the latch skips the order
+    /// check: a page nobody else can reach (see "Unreachable pages and the
+    /// latch order" in the module docs).
     /// The caller counts the guard (`add_guard`) once it holds the page's
     /// bytes: taking them can panic (a guard on the page is alive), and a
     /// count left raised would then trip `release`'s check while the
     /// thread unwinds, aborting the process.
-    fn latch(&self, id: PageId, mode: Mode) -> Result<usize> {
+    fn latch(&self, id: PageId, mode: Mode, level: Level, unchecked: bool) -> Result<usize> {
         if let Some(e) = self.state.borrow().pages.get(&id) {
             assert!(
                 !(mode == Mode::Exclusive && e.mode == Mode::Shared),
@@ -272,11 +294,15 @@ impl<'a> Mtr<'a> {
         let latch = self.pool.frame(frame);
         let before = match mode {
             Mode::Shared => {
-                latch.lock_s();
+                latch.lock_s(level);
                 None
             }
             Mode::Exclusive => {
-                latch.lock_x();
+                if unchecked {
+                    latch.lock_x_unchecked(level);
+                } else {
+                    latch.lock_x(level);
+                }
                 Some(Box::new(**latch.read()))
             }
         };
@@ -288,6 +314,7 @@ impl<'a> Mtr<'a> {
                 before,
                 changed: false,
                 grown: false,
+                level,
                 guards: 0,
             },
         );
@@ -301,8 +328,17 @@ impl<'a> Mtr<'a> {
         }
     }
 
-    fn fetch(&self, id: PageId, fresh: bool) -> Result<MtrGuard<'_>> {
-        let frame = self.latch(id, Mode::Exclusive)?;
+    /// An X guard on page `id` (latched at `level` on its first fetch in
+    /// this mtr; `unchecked`: see `latch`). `fresh`: a page `new_page` hands
+    /// out, logged as a `PageImage`.
+    fn fetch(
+        &self,
+        id: PageId,
+        fresh: bool,
+        level: Level,
+        unchecked: bool,
+    ) -> Result<MtrGuard<'_>> {
+        let frame = self.latch(id, Mode::Exclusive, level, unchecked)?;
         let bytes = self.pool.frame(frame).write();
         self.add_guard(id);
         let start = Box::new(**bytes);
@@ -320,11 +356,10 @@ impl<'a> Mtr<'a> {
     /// page starts as zeros (bytes `0..PAGE_USABLE`) and is logged as a
     /// `PageImage`. The header change is logged too.
     ///
-    /// The fresh page is X-latched while the header is held X. Nothing
-    /// links to it before this mtr commits, so it can't be in a latch
-    /// cycle; see "Fresh pages" in the module docs for why the order
-    /// checker accepts it today and what Task 7 (header at `Level::Alloc`)
-    /// must change.
+    /// The fresh page is X-latched, unchecked, while the header is held X
+    /// (`Level::Alloc`). Nothing links to it before this mtr commits, so it
+    /// can't be in a latch cycle; see "Unreachable pages and the latch
+    /// order" in the module docs.
     pub fn new_page(&self) -> Result<MtrGuard<'_>> {
         let mut h = self.fetch_write(PageId::HEADER)?;
         let count = read_u64(&h[..], HDR_PAGE_COUNT);
@@ -348,7 +383,7 @@ impl<'a> Mtr<'a> {
             if self.pool.pin_count(PageId(head)) > usize::from(ours) {
                 return Err(Error::Corrupt(format!("free page {head} is in use")));
             }
-            let mut g = self.fetch(PageId(head), true)?;
+            let mut g = self.fetch(PageId(head), true, Level::Page, true)?;
             let next = read_u64(&g[..], 0);
             if next >= count || next == head {
                 // Unchanged and no longer fresh: dropping `g` logs nothing.
@@ -367,7 +402,7 @@ impl<'a> Mtr<'a> {
         // new id passes the bounds check.
         drop(h);
         let id = PageId(count);
-        let mut g = self.fetch(id, true)?;
+        let mut g = self.fetch(id, true, Level::Page, true)?;
         if let Some(e) = self.state.borrow_mut().pages.get_mut(&id) {
             e.grown = true;
         }
@@ -379,6 +414,12 @@ impl<'a> Mtr<'a> {
     /// head, and the header's `free_list_head` becomes `id`. Fails with
     /// `PagePinned` if anyone else holds the page, or if a guard of this
     /// mtr on it is still alive.
+    ///
+    /// The caller has made the page unreachable. Not yet in the memo, it is
+    /// X-latched unchecked after the header (`Level::Alloc`): nobody else
+    /// pins it (checked), and a thread can only wait for a latch it has
+    /// pinned (see "Unreachable pages and the latch order" in the module
+    /// docs).
     pub fn free_page(&self, id: PageId) -> Result<()> {
         if id == PageId::HEADER {
             return Err(Error::PageOutOfBounds(id));
@@ -401,7 +442,7 @@ impl<'a> Mtr<'a> {
             return Err(Error::PagePinned(id));
         }
         let head = read_u64(&h[..], HDR_FREE_HEAD);
-        self.fetch_write(id)?[0..8].copy_from_slice(&head.to_le_bytes());
+        self.fetch(id, false, Level::Page, true)?[0..8].copy_from_slice(&head.to_le_bytes());
         h[HDR_FREE_HEAD..HDR_FREE_HEAD + 8].copy_from_slice(&id.0.to_le_bytes());
         Ok(())
     }
@@ -452,8 +493,18 @@ impl<'a> Mtr<'a> {
             // Nothing changed: the memo's latches are released as they are.
             self.committed.set(true);
             let st = self.state.take();
+            // Unreachable: a `next_txn_id` write always changes the header.
+            // The stored value is `persisted` whenever an mtr gets the
+            // header latch (raised at the writer's commit, under it;
+            // restored by a rollback; set equal by open and checkpoint),
+            // and `alloc_txn_id` writes `id + TXN_ID_MARGIN` with `id` at or
+            // past it. Defensive in release builds: the header holds `v`.
+            debug_assert!(
+                st.next_txn_persisted.is_none(),
+                "a next_txn_id write that changed nothing"
+            );
             if let Some(v) = st.next_txn_persisted {
-                self.pool.next_txn_persisted(v); // the header held it already
+                self.pool.next_txn_persisted(v);
             }
             self.release(st);
             return Ok((None, self.pool.wal().end_lsn()));
@@ -487,8 +538,8 @@ impl<'a> Mtr<'a> {
             debug_assert_eq!(e.guards, 0, "no guard outlives the mtr");
             let latch = self.pool.frame(e.frame);
             match e.mode {
-                Mode::Shared => latch.unlock_s(),
-                Mode::Exclusive => latch.unlock_x(),
+                Mode::Shared => latch.unlock_s(e.level),
+                Mode::Exclusive => latch.unlock_x(e.level),
             }
             pages.push(MtrPage {
                 frame: e.frame,
@@ -649,6 +700,16 @@ impl Drop for MtrReadGuard<'_> {
     }
 }
 
+/// The level `fetch_write`/`fetch_read` latch page `id` at: the header is
+/// the allocator latch.
+fn default_level(id: PageId) -> Level {
+    if id == PageId::HEADER {
+        Level::Alloc
+    } else {
+        Level::Page
+    }
+}
+
 /// The changed runs of `new` against `old` (same length, at most 64 KiB),
 /// as `(offset, new bytes)`. Runs separated by `MERGE_GAP` bytes or less
 /// are merged, carrying the unchanged bytes between them.
@@ -741,7 +802,7 @@ mod tests {
         assert_eq!(pool.root_pointer(), 0);
         let h = page(&pool, PageId::HEADER);
         assert_eq!(&h[0..8], b"RUSTQL\0\x01");
-        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 4);
         assert_eq!(u64::from_le_bytes(h[36..44].try_into().unwrap()), 1);
         assert_eq!(u64::from_le_bytes(h[44..52].try_into().unwrap()), 1);
         assert_eq!(pool.trx_sys(), PageId(1));
@@ -1020,10 +1081,18 @@ mod tests {
         let mut x: u64 = 12345;
         for round in 0..300u32 {
             let mtr = pool.mtr();
-            for _ in 0..3 {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
+            let mut ops: Vec<u64> = (0..3)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                })
+                .collect();
+            // Writes before allocations: once the mtr holds the header
+            // (`Level::Alloc`), no other page may be latched.
+            ops.sort_by_key(|x| x.is_multiple_of(4));
+            for x in ops {
                 if x.is_multiple_of(4) {
                     let mut g = mtr.new_page().unwrap();
                     g[0..4].copy_from_slice(&round.to_le_bytes());
@@ -1296,9 +1365,9 @@ mod tests {
         let x = {
             let pool = Arc::clone(&pool);
             std::thread::spawn(move || {
-                let got = pool.frame(frame).try_lock_x();
+                let got = pool.frame(frame).try_lock_x(Level::Page);
                 if got {
-                    pool.frame(frame).unlock_x();
+                    pool.frame(frame).unlock_x(Level::Page);
                 }
                 got
             })
@@ -1310,9 +1379,9 @@ mod tests {
         let x = {
             let pool = Arc::clone(&pool);
             std::thread::spawn(move || {
-                let got = pool.frame(frame).try_lock_x();
+                let got = pool.frame(frame).try_lock_x(Level::Page);
                 if got {
-                    pool.frame(frame).unlock_x();
+                    pool.frame(frame).unlock_x(Level::Page);
                 }
                 got
             })

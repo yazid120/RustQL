@@ -102,7 +102,9 @@
 //!
 //! Page latches are not reentrant: a thread holding a page's latch (through
 //! a guard, or in its open mtr's memo, where it stays until the mtr commits
-//! or rolls back) must not fetch that page again through the pool, and must
+//! or rolls back) must not fetch that page again through the pool (debug
+//! builds panic if it holds the page X; an S re-read waits forever,
+//! silently, if an X request is queued), and must
 //! not call `flush_all` (which takes every dirty frame's latch shared) while
 //! holding any guard or open mtr. Inside an mtr, fetch through the mtr
 //! (`Mtr::fetch_read`/`fetch_write`), which reuses the latch it holds.
@@ -520,6 +522,23 @@ impl BufferPool {
     /// and the log it would have emptied, whose committed ids open steps
     /// past anyway. An mtr that changes the header after the checkpoint
     /// logs it in full (the `imaged` set is cleared), this value included.
+    ///
+    /// A crash after the header is flushed but before `wal.reset` leaves
+    /// this value on disk together with the old log. If that log changed
+    /// the header, its first header record is a full image (the first
+    /// change after the previous checkpoint), which redo always replays,
+    /// and every later header change follows it: the header goes back to
+    /// the last logged `next_txn_id`. That is safe: an id the log can bring
+    /// back (in a version, slot or history entry) had its first write
+    /// logged after the header write covering it, so it is below that
+    /// value or committed in the log, and open starts past both; the ids
+    /// above it were handed out by no surviving write, so they are burned.
+    /// If the log never changed the header, the flushed value stays.
+    ///
+    /// The unlogged write relies on `HDR_NEXT_TXN` (bytes 36..44) lying in
+    /// the header's first 512-byte sector and on pages carrying no
+    /// checksum: a torn header write keeps either the old or the new
+    /// 8 bytes, both valid, and nothing rejects the page for the mix.
     fn store_next_txn(&self, next: u64) -> Result<()> {
         let frame = self.pin_page(PageId::HEADER, false)?;
         let mut pin = FramePin {
@@ -1000,8 +1019,9 @@ impl BufferPool {
             read: Some(id),
         };
         let read = {
-            // Uncontended: nobody latches a frame that is not `Ready`.
-            let mut buf = self.frames[f].exclusive();
+            // Uncontended: nobody latches a frame that is not `Ready`. So it
+            // is latched unchecked: the thread may hold any latch.
+            let mut buf = self.frames[f].exclusive_unchecked();
             self.io_hook(Io::Read, id)
                 .and_then(|()| self.lock_disk().read_page(id, &mut buf))
                 .map(|()| {
@@ -1094,11 +1114,12 @@ impl BufferPool {
                 inner.meta[f] = FrameMeta::default();
                 return (inner, Ok(f));
             }
-            // Nobody can pin it now, so nobody latches or changes it.
+            // Nobody can pin it now, so nobody latches or changes it: it is
+            // latched unchecked (the thread may hold any latch).
             inner.meta[f].state = FrameState::Writing;
             drop(inner);
             let (bytes, lsn) = {
-                let buf = self.frames[f].shared();
+                let buf = self.frames[f].shared_unchecked();
                 (Box::new(*buf), page_lsn(&buf))
             };
             let revert = IoRevert {
