@@ -3,9 +3,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use crate::buffer::{BufferPool, StorageOptions};
 use crate::io::SimDisk;
+use crate::page::PageId;
 use crate::wal::log_path;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -49,4 +53,47 @@ pub(crate) fn sim_pool(disk: &SimDisk, capacity: usize) -> Arc<BufferPool> {
         opts(capacity),
     )
     .unwrap()
+}
+
+/// Pages pinned (read guards held) by a helper thread until this drops.
+pub(crate) struct PinHolder {
+    release: Option<mpsc::Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+/// Pins `ids` from a helper thread, as another session would, and returns
+/// once they are all pinned. The test thread itself then holds no page
+/// latch, so it may still open mtrs and take tree latches (which come
+/// before page latches in the latch order).
+pub(crate) fn hold_pages(pool: &Arc<BufferPool>, ids: &[PageId]) -> PinHolder {
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let (pool, ids) = (Arc::clone(pool), ids.to_vec());
+    let handle = thread::spawn(move || {
+        let held: Vec<_> = ids.iter().map(|&id| pool.fetch_read(id).unwrap()).collect();
+        ready_tx.send(()).unwrap();
+        // Returns once the holder drops (the sender disconnects); the
+        // timeout is only a guard against a leaked holder.
+        let _ = release_rx.recv_timeout(Duration::from_secs(60));
+        drop(held);
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the helper pinned the pages");
+    PinHolder {
+        release: Some(release),
+        handle: Some(handle),
+    }
+}
+
+impl Drop for PinHolder {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(h) = self.handle.take() {
+            let r = h.join();
+            if !thread::panicking() {
+                r.expect("the pin holder panicked");
+            }
+        }
+    }
 }

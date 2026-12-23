@@ -20,12 +20,14 @@
 //!
 //! Locks: the `inner` mutex (the pool mutex: page table, frame metadata
 //! and I/O states, clock hand, header mirror; its condition variable is
-//! `io_done`), one `RwLock` per frame holding the page bytes, the WAL's own
+//! `io_done`), one page latch per frame holding the page bytes (a
+//! hand-written S/X latch, `crate::latch::PageLatch`), the WAL's own
 //! mutexes, the data-file mutex (`disk`, held only around one page read,
 //! write or sync), and the `imaged` set's and flush policy's mutexes
 //! (leaves: nothing is acquired while holding them). The order is frame
 //! lock, then pool mutex, then WAL mutexes; the WAL never takes a pool or
-//! frame lock. Every lock of the pool mutex goes through `PoolGuard`. Before all of them comes the checkpoint gate (an
+//! frame lock. Debug builds check this order (`crate::latch`, spec §2).
+//! Every lock of the pool mutex goes through `PoolGuard`. Before all of them comes the checkpoint gate (an
 //! `RwLock<()>`): every mtr holds it shared for its life, and `checkpoint`
 //! takes it exclusively, so a checkpoint never runs with an mtr in
 //! progress. Before the gate comes the mtr mutex (`mtr_lock`): every mtr
@@ -79,13 +81,17 @@
 //! - `flush_all` pins each page, copies it under its shared latch while it
 //!   marks it writing and clean, then writes it without the mutex. One write
 //!   of a page is in flight at a time.
+//! - A frame I/O that panics (`IoRevert`) leaves no frame stuck: a read
+//!   unmaps its page and frees the frame, a write-back leaves the frame
+//!   ready and dirty, and `io_done` waiters are woken either way.
 //!
 //! # Lock poisoning
 //!
-//! Poisoned locks are recovered with `PoisonError::into_inner`. A poisoned
-//! frame lock means a thread panicked while holding a write guard, so the page
-//! may be half-modified; that is the caller's bug and mirrors what an
-//! uncaught panic mid-update would do anyway. The mutex critical sections
+//! Poisoned locks are recovered with `PoisonError::into_inner`. A page
+//! latch is released by its guard on unwind, so a panic while holding an
+//! exclusive guard leaves the page possibly half-modified; that is the
+//! caller's bug and mirrors what an uncaught panic mid-update would do
+//! anyway. The mutex critical sections
 //! keep the metadata consistent at every point where they can fail with
 //! `Err`, so recovery is preferred to turning one panic into panics (and
 //! aborts in `Drop`) on every thread.
@@ -100,7 +106,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use crate::disk::{
     DiskManager, FORMAT_VERSION, HDR_FREE_HEAD, HDR_NEXT_TXN, HDR_PAGE_COUNT, HDR_ROOT,
@@ -108,6 +114,7 @@ use crate::disk::{
 };
 use crate::error::{Error, Result};
 use crate::io::{FileIo, OsFile};
+use crate::latch::{Level, LevelHeld, PageLatch, PageS, latch_acquired, latch_released};
 use crate::lock::LockSys;
 use crate::mtr::Mtr;
 use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
@@ -116,7 +123,8 @@ use crate::txn::{FlushPolicy, TxnSys};
 use crate::undo;
 use crate::wal::{Lsn, Record, Wal, log_path};
 
-pub(crate) type Frame = RwLock<Box<PageBuf>>;
+/// A frame: a page's bytes behind its page latch (see `crate::latch`).
+pub(crate) type Frame = PageLatch;
 
 /// Bookkeeping for one frame, protected by the `inner` mutex.
 #[derive(Default)]
@@ -240,16 +248,26 @@ struct PoolGuard<'a> {
 }
 
 impl<'a> PoolGuard<'a> {
-    fn new(guard: MutexGuard<'a, Inner>) -> PoolGuard<'a> {
+    /// Locks `m`, recorded in the latch-order checker as `Level::Pool`.
+    fn lock(m: &'a Mutex<Inner>) -> PoolGuard<'a> {
+        latch_acquired(Level::Pool, "buffer pool mutex");
+        PoolGuard::held(m.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Wraps a guard just acquired (its checker entry already made).
+    fn held(guard: MutexGuard<'a, Inner>) -> PoolGuard<'a> {
         POOL_MUTEX_HELD.set(true);
         PoolGuard { guard: Some(guard) }
     }
 
-    /// Waits on `cv`, releasing the mutex meanwhile.
+    /// Waits on `cv`, releasing the mutex meanwhile: for the checker too,
+    /// the pool level is released during the wait and taken again after.
     fn wait(mut self, cv: &Condvar) -> PoolGuard<'a> {
         let guard = self.guard.take().expect("held");
         drop(self);
-        PoolGuard::new(cv.wait(guard).unwrap_or_else(PoisonError::into_inner))
+        let guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        latch_acquired(Level::Pool, "buffer pool mutex");
+        PoolGuard::held(guard)
     }
 }
 
@@ -270,6 +288,8 @@ impl DerefMut for PoolGuard<'_> {
 impl Drop for PoolGuard<'_> {
     fn drop(&mut self) {
         POOL_MUTEX_HELD.set(false);
+        drop(self.guard.take());
+        latch_released(Level::Pool);
     }
 }
 
@@ -348,9 +368,7 @@ impl BufferPool {
     /// recovery or bootstrap.
     fn build(disk: DiskManager, wal: Arc<Wal>, opts: &StorageOptions) -> BufferPool {
         let capacity = opts.frames.max(MIN_CAPACITY);
-        let frames = (0..capacity)
-            .map(|_| RwLock::new(Box::new([0u8; PAGE_SIZE])))
-            .collect();
+        let frames = (0..capacity).map(|_| PageLatch::new()).collect();
         let meta = (0..capacity).map(|_| FrameMeta::default()).collect();
         let page_count = disk.initial_page_count();
         let root_pointer = disk.initial_root_pointer();
@@ -472,6 +490,7 @@ impl BufferPool {
     /// checkpoint writes like any other. The calling thread must hold no
     /// page guard or open mtr.
     pub fn checkpoint(&self) -> Result<()> {
+        let _level = LevelHeld::acquire(Level::Gate, "checkpoint gate");
         let _gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
         self.wal.flush_to(self.wal.end_lsn())?;
         self.flush_all()?;
@@ -535,9 +554,7 @@ impl BufferPool {
             id,
             mark_dirty: false,
         };
-        let guard = self.frames[frame]
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let guard = self.frames[frame].shared();
         Ok(PageReadGuard { guard, pin })
     }
 
@@ -586,9 +603,7 @@ impl BufferPool {
             };
             let (bytes, lsn) = {
                 // Blocks (without the mutex) until no writer holds the frame.
-                let buf = self.frames[frame]
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let buf = self.frames[frame].shared();
                 let mut inner = self.lock_inner();
                 let m = &mut inner.meta[frame];
                 if m.mtr_pins > 0 || !m.dirty || m.state != FrameState::Ready {
@@ -600,9 +615,15 @@ impl BufferPool {
                 // A writer that changes the page from now on re-marks it
                 // dirty (`mtr_keep`, under its exclusive latch).
                 m.dirty = false;
-                (Box::new(**buf), page_lsn(&buf))
+                (Box::new(*buf), page_lsn(&buf))
+            };
+            let revert = IoRevert {
+                pool: self,
+                frame,
+                read: None,
             };
             let r = self.write_page(id, &bytes, lsn);
+            std::mem::forget(revert);
             {
                 let mut inner = self.lock_inner();
                 let m = &mut inner.meta[frame];
@@ -703,9 +724,7 @@ impl BufferPool {
                 id,
                 mark_dirty: false,
             };
-            let mut g = self.frames[frame]
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut g = self.frames[frame].exclusive();
             let apply = match decided.iter().find(|(p, _)| *p == id) {
                 Some(&(_, a)) => a,
                 None => {
@@ -750,9 +769,7 @@ impl BufferPool {
                 id,
                 mark_dirty: true,
             };
-            let mut g = self.frames[frame]
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut g = self.frames[frame].exclusive();
             set_page_lsn(&mut g, end);
             drop(g);
             drop(pin);
@@ -761,7 +778,7 @@ impl BufferPool {
     }
 
     fn lock_inner(&self) -> PoolGuard<'_> {
-        PoolGuard::new(self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+        PoolGuard::lock(&self.inner)
     }
 
     fn lock_disk(&self) -> MutexGuard<'_, DiskManager> {
@@ -878,10 +895,8 @@ impl BufferPool {
             id,
             mark_dirty: true,
         };
-        let mut g = self.frames[frame]
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        **g = *buf;
+        let mut g = self.frames[frame].exclusive();
+        *g = *buf;
         if id == PageId::HEADER {
             self.refresh_header(&g);
         }
@@ -941,11 +956,14 @@ impl BufferPool {
             state: FrameState::Reading,
         };
         drop(inner);
+        let revert = IoRevert {
+            pool: self,
+            frame: f,
+            read: Some(id),
+        };
         let read = {
             // Uncontended: nobody latches a frame that is not `Ready`.
-            let mut buf = self.frames[f]
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut buf = self.frames[f].exclusive();
             self.io_hook(Io::Read, id)
                 .and_then(|()| self.lock_disk().read_page(id, &mut buf))
                 .map(|()| {
@@ -955,6 +973,7 @@ impl BufferPool {
                     )
                 })
         };
+        std::mem::forget(revert);
         let mut inner = self.lock_inner();
         let r = match read {
             Ok((count, root)) => {
@@ -1041,12 +1060,16 @@ impl BufferPool {
             inner.meta[f].state = FrameState::Writing;
             drop(inner);
             let (bytes, lsn) = {
-                let buf = self.frames[f]
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner);
-                (Box::new(**buf), page_lsn(&buf))
+                let buf = self.frames[f].shared();
+                (Box::new(*buf), page_lsn(&buf))
+            };
+            let revert = IoRevert {
+                pool: self,
+                frame: f,
+                read: None,
             };
             let r = self.write_page(old, &bytes, lsn);
+            std::mem::forget(revert);
             let mut inner = self.lock_inner();
             let r = match r {
                 Ok(()) => {
@@ -1067,8 +1090,46 @@ impl BufferPool {
 
 impl Drop for BufferPool {
     fn drop(&mut self) {
-        // Best effort: no guards can exist here, so this never blocks.
+        // Best effort. No guard or mtr can exist here (they borrow the
+        // pool), so no frame latch is held. A frame I/O of another thread
+        // can't be pending either, and one that panicked reverted its
+        // frame's state (`IoRevert`), so no wait for `io_done` is left
+        // hanging.
         let _ = self.flush_all();
+    }
+}
+
+/// Reverts a frame's I/O state if its read or write-back unwinds (a panic
+/// in the read, the test hook, the log flush or the write): a read unmaps
+/// the page and frees the frame, a write-back makes the frame `Ready` and
+/// dirty again. Then wakes the `io_done` waiters, so none waits forever.
+/// The I/O path `mem::forget`s it once the I/O returned.
+struct IoRevert<'a> {
+    pool: &'a BufferPool,
+    frame: usize,
+    /// `Some(page)` for a read, `None` for a write-back.
+    read: Option<PageId>,
+}
+
+impl Drop for IoRevert<'_> {
+    fn drop(&mut self) {
+        let mut lock = self.pool.lock_inner();
+        let inner = &mut *lock;
+        match self.read {
+            Some(id) => {
+                if inner.page_table.get(&id) == Some(&self.frame) {
+                    inner.page_table.remove(&id);
+                }
+                inner.meta[self.frame] = FrameMeta::default();
+            }
+            None => {
+                let m = &mut inner.meta[self.frame];
+                m.state = FrameState::Ready;
+                m.dirty = true;
+            }
+        }
+        drop(lock);
+        self.pool.io_done.notify_all();
     }
 }
 
@@ -1095,7 +1156,7 @@ impl Drop for FramePin<'_> {
 /// Shared access to a pinned page. Dropping it unpins the page.
 pub struct PageReadGuard<'a> {
     // Field order matters: `guard` drops (unlocks) before `pin` unpins.
-    guard: RwLockReadGuard<'a, Box<PageBuf>>,
+    guard: PageS<'a>,
     pin: FramePin<'a>,
 }
 
@@ -1118,8 +1179,8 @@ mod tests {
     use super::*;
     use crate::io::SimDisk;
     use crate::page::{PAGE_USABLE, page_lsn};
-    use crate::test_util::{os_pool, sim_pool, tmp};
-    use std::sync::{Arc, Barrier, mpsc};
+    use crate::test_util::{hold_pages, os_pool, sim_pool, tmp};
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1330,13 +1391,24 @@ mod tests {
         h.join().expect("thread panicked")
     }
 
+    /// What the I/O hook does to the I/Os it watches.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Then {
+        /// Lets every one succeed.
+        Succeed,
+        /// Fails every one with an `Error::Io`.
+        Fail,
+        /// Panics in the first one, once released; later ones succeed.
+        Panic,
+    }
+
     /// A hook that, on the first `io` of page `id`, reports `entered` and
-    /// then blocks until `release` (or a guard timeout); `fail` makes every
-    /// such I/O fail.
+    /// then blocks until `release` (or a guard timeout); `then` says how
+    /// such I/Os end.
     fn blocking_hook(
         io: Io,
         id: PageId,
-        fail: bool,
+        then: Then,
     ) -> (Arc<IoHook>, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (entered_tx, entered_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -1346,45 +1418,63 @@ mod tests {
             if op != io || page != id {
                 return Ok(());
             }
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let first = entered_tx.lock().unwrap().take();
+            if let Some(tx) = &first {
                 tx.send(()).unwrap();
                 let _ = release_rx
                     .lock()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(10));
             }
-            if fail {
-                Err(Error::Io(std::io::Error::other("injected read failure")))
-            } else {
-                Ok(())
+            match then {
+                Then::Fail => Err(Error::Io(std::io::Error::other("injected I/O failure"))),
+                Then::Panic if first.is_some() => panic!("injected I/O panic"),
+                _ => Ok(()),
             }
         };
         (Arc::new(hook), entered_rx, release_tx)
     }
 
-    /// Eight threads missing on the same cold page share one disk read.
+    /// Waits until `n` threads wait for a frame's I/O (a guard deadline,
+    /// never the assertion).
+    fn wait_for_io_waiters(pool: &BufferPool, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.io_waiters() < n {
+            assert!(Instant::now() < deadline, "the fetchers wait for the I/O");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Eight threads missing on the same cold page share one disk read:
+    /// the read is held until the seven others wait for it.
     #[test]
     fn concurrent_misses_read_once() {
         let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
         let ids = fill_pages(&pool, 2 * MIN_CAPACITY);
         let p = ids[1];
         assert!(!pool.is_cached(p));
+        let (hook, entered, release) = blocking_hook(Io::Read, p, Then::Succeed);
+        pool.set_io_hook(Some(hook));
         let before = pool.disk_reads();
-        let start = Arc::new(Barrier::new(8));
         let handles: Vec<_> = (0..8)
             .map(|_| {
-                let (pool, start) = (Arc::clone(&pool), Arc::clone(&start));
+                let pool = Arc::clone(&pool);
                 thread::spawn(move || {
-                    start.wait();
                     let g = pool.fetch_read(p).unwrap();
                     g[..PAGE_USABLE].iter().all(|&b| b == 1)
                 })
             })
             .collect();
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the read started");
+        wait_for_io_waiters(&pool, 7);
+        release.send(()).unwrap();
         for h in handles {
             assert!(join_within(h), "every fetcher sees the page's bytes");
         }
         assert_eq!(pool.disk_reads() - before, 1);
+        pool.set_io_hook(None);
     }
 
     /// A read that fails while others wait for it: every waiter gets an
@@ -1401,26 +1491,32 @@ mod tests {
             .map(|&id| pool.fetch_read(id).unwrap())
             .collect();
         assert!(!pool.is_cached(p));
-        let (hook, entered, release) = blocking_hook(Io::Read, p, true);
+        let (hook, entered, release) = blocking_hook(Io::Read, p, Then::Fail);
         pool.set_io_hook(Some(hook));
         let fetch = || {
             let pool = Arc::clone(&pool);
-            thread::spawn(move || pool.fetch_read(p).is_err())
+            thread::spawn(move || pool.fetch_read(p).err())
         };
         let issuer = fetch();
         entered
             .recv_timeout(Duration::from_secs(10))
             .expect("the read started");
         let waiters: Vec<_> = (0..4).map(|_| fetch()).collect();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while pool.io_waiters() < 4 {
-            assert!(Instant::now() < deadline, "the fetchers wait for the read");
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_for_io_waiters(&pool, 4);
         release.send(()).unwrap();
-        assert!(join_within(issuer), "the issuer gets the error");
+        let e = join_within(issuer);
+        assert!(
+            matches!(e, Some(Error::Io(_))),
+            "the issuer gets the error: {e:?}"
+        );
         for h in waiters {
-            assert!(join_within(h), "every waiter gets an error");
+            // Each waiter retries, re-reads the page and hits the hook's
+            // failure itself.
+            let e = join_within(h);
+            assert!(
+                matches!(e, Some(Error::Io(_))),
+                "a waiter gets an I/O error: {e:?}"
+            );
         }
         assert!(!pool.is_cached(p), "a failed read leaves no mapping");
         pool.set_io_hook(None);
@@ -1437,16 +1533,14 @@ mod tests {
         let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
         let ids = fill_pages(&pool, 40);
         let (a, b, c) = (ids[0], ids[1], ids[39]);
-        // 31 pinned frames: the one left over is A's, once A is dirty.
-        let held: Vec<_> = ids[1..MIN_CAPACITY]
-            .iter()
-            .map(|&id| pool.fetch_read(id).unwrap())
-            .collect();
+        // 31 frames pinned (by another thread: this one opens an mtr
+        // next): the one left over is A's, once A is dirty.
+        let held = hold_pages(&pool, &ids[1..MIN_CAPACITY]);
         let mtr = pool.mtr();
         mtr.fetch_write(a).unwrap()[0] = 0xEE;
         mtr.commit().unwrap();
         assert!(!pool.is_cached(c));
-        let (hook, entered, release) = blocking_hook(Io::Write, a, false);
+        let (hook, entered, release) = blocking_hook(Io::Write, a, Then::Succeed);
         pool.set_io_hook(Some(hook));
         let evictor = {
             let pool = Arc::clone(&pool);
@@ -1465,6 +1559,150 @@ mod tests {
         drop(held);
         pool.set_io_hook(None);
         assert_eq!(pool.fetch_read(a).unwrap()[0], 0xEE, "A's write survived");
+    }
+
+    /// A fetch of page A while A's eviction write is in flight waits for
+    /// the write, then reads A back from disk exactly once and sees its
+    /// newest bytes.
+    #[test]
+    fn fetch_waits_for_eviction_write_then_reads_back() {
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
+        let ids = fill_pages(&pool, 40);
+        let (a, c) = (ids[0], ids[39]);
+        // 31 frames pinned (by other threads: this one opens an mtr next):
+        // the one left over is A's, once A is dirty.
+        let held = hold_pages(&pool, &ids[2..MIN_CAPACITY]);
+        let one_more = hold_pages(&pool, &ids[1..2]);
+        let mtr = pool.mtr();
+        mtr.fetch_write(a).unwrap()[0] = 0xEE;
+        mtr.commit().unwrap();
+        assert!(!pool.is_cached(c));
+        let (block, entered, release) = blocking_hook(Io::Write, a, Then::Succeed);
+        let reads_of_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook = {
+            let reads_of_a = Arc::clone(&reads_of_a);
+            move |io: Io, page: PageId| {
+                if io == Io::Read && page == a {
+                    reads_of_a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                block(io, page)
+            }
+        };
+        pool.set_io_hook(Some(Arc::new(hook)));
+        let evictor = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || pool.fetch_read(c).map(|g| g[0]).ok())
+        };
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the eviction reached its write");
+        // A frame for reading A back once the eviction is done (the
+        // evictor then holds A's old frame with C).
+        drop(one_more);
+        let fetcher = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || pool.fetch_read(a).map(|g| g[0]).ok())
+        };
+        wait_for_io_waiters(&pool, 1);
+        release.send(()).unwrap();
+        assert_eq!(join_within(evictor), Some(39));
+        assert_eq!(join_within(fetcher), Some(0xEE), "A's newest bytes");
+        assert_eq!(
+            reads_of_a.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "A is read back from disk exactly once"
+        );
+        pool.set_io_hook(None);
+        drop(held);
+    }
+
+    /// A read that panics (here in the test hook) frees its frame and
+    /// wakes its waiters: a waiter retries and reads the page itself,
+    /// instead of waiting forever on a frame stuck `Reading`.
+    #[test]
+    fn panicking_read_frees_frame_and_wakes_waiters() {
+        let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
+        let ids = fill_pages(&pool, 2 * MIN_CAPACITY);
+        let p = ids[1];
+        assert!(!pool.is_cached(p));
+        let (hook, entered, release) = blocking_hook(Io::Read, p, Then::Panic);
+        pool.set_io_hook(Some(hook));
+        let fetch = || {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || {
+                let g = pool.fetch_read(p).unwrap();
+                g[..PAGE_USABLE].iter().all(|&b| b == 1)
+            })
+        };
+        let issuer = fetch();
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the read started");
+        let waiter = fetch();
+        wait_for_io_waiters(&pool, 1);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !issuer.is_finished() {
+            assert!(Instant::now() < deadline, "the issuer did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(issuer.join().is_err(), "the issuer's read panicked");
+        assert!(join_within(waiter), "the waiter reads the page itself");
+        pool.set_io_hook(None);
+        // Nothing is left pinned or stuck: a flush (and the pool's drop)
+        // completes.
+        pool.flush_all().unwrap();
+    }
+
+    /// A write-back that panics leaves its frame `Ready` and dirty: a
+    /// later flush writes it, instead of waiting forever on a frame stuck
+    /// `Writing`.
+    #[test]
+    fn panicking_write_back_keeps_page_dirty() {
+        let disk = SimDisk::new(1);
+        let pool = sim_pool(&disk, MIN_CAPACITY);
+        let a = fill_pages(&pool, 1)[0];
+        pool.flush_all().unwrap();
+        let mtr = pool.mtr();
+        mtr.fetch_write(a).unwrap()[0] = 0xAB;
+        mtr.commit().unwrap();
+        let (hook, entered, release) = blocking_hook(Io::Write, a, Then::Panic);
+        pool.set_io_hook(Some(hook));
+        let flusher = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || pool.flush_all())
+        };
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the write started");
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !flusher.is_finished() {
+            assert!(Instant::now() < deadline, "the flusher did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(flusher.join().is_err(), "the write panicked");
+        let meta = |pool: &BufferPool| {
+            let inner = pool.lock_inner();
+            let m = &inner.meta[inner.page_table[&a]];
+            (m.state, m.dirty, m.pin_count)
+        };
+        assert_eq!(
+            meta(&pool),
+            (FrameState::Ready, true, 0),
+            "reverted, still dirty"
+        );
+        pool.set_io_hook(None);
+        pool.flush_all().unwrap();
+        assert_eq!(
+            meta(&pool),
+            (FrameState::Ready, false, 0),
+            "written by the next flush"
+        );
+        let mut dm = DiskManager::new(Box::new(disk.file("data"))).unwrap();
+        let mut out = [0u8; PAGE_SIZE];
+        dm.read_page(a, &mut out).unwrap();
+        assert_eq!(out[0], 0xAB);
     }
 
     /// Four threads update their own counter pages (more pages than frames)

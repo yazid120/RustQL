@@ -6,11 +6,12 @@
 //! An LSN is `base_lsn + (file offset - 32)`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex};
 
 use crate::crc::crc32;
 use crate::error::{Error, Result};
 use crate::io::FileIo;
+use crate::latch::{Level, OrderedGuard};
 use crate::page::{PAGE_SIZE, PageId};
 
 /// Log sequence number: a byte position in the logical, ever-growing log.
@@ -308,7 +309,7 @@ struct FileClaim<'a> {
 impl FileClaim<'_> {
     /// Hands the file back: clears `flushing`, poisons the log if the I/O
     /// failed, and wakes every waiter.
-    fn release(self, mut g: MutexGuard<'_, State>, failed: bool) {
+    fn release(self, mut g: OrderedGuard<'_, State>, failed: bool) {
         g.flushing = false;
         if failed {
             g.poisoned = true;
@@ -375,12 +376,14 @@ impl Wal {
         })
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    /// The append mutex (`Level::WalAppend` in the latch order).
+    fn lock_state(&self) -> OrderedGuard<'_, State> {
+        OrderedGuard::lock(&self.state, Level::WalAppend, "WAL append mutex")
     }
 
-    fn lock_file(&self) -> MutexGuard<'_, Box<dyn FileIo>> {
-        self.file.lock().unwrap_or_else(|e| e.into_inner())
+    /// The file mutex (`Level::WalFile`); never held with the append mutex.
+    fn lock_file(&self) -> OrderedGuard<'_, Box<dyn FileIo>> {
+        OrderedGuard::lock(&self.file, Level::WalFile, "WAL file mutex")
     }
 
     /// Waits until either `done` holds (returns `None`) or the file is free,
@@ -390,7 +393,7 @@ impl Wal {
     fn claim_file(
         &self,
         done: impl Fn(&State) -> bool,
-    ) -> Result<Option<(FileClaim<'_>, MutexGuard<'_, State>)>> {
+    ) -> Result<Option<(FileClaim<'_>, OrderedGuard<'_, State>)>> {
         let mut g = self.lock_state();
         loop {
             g.check()?;
@@ -401,12 +404,12 @@ impl Wal {
                 g.flushing = true;
                 return Ok(Some((FileClaim { wal: self }, g)));
             }
-            g = self.durable_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = g.wait(&self.durable_cv);
         }
     }
 
     /// Claims the file unconditionally (for `truncate_to` and `reset`).
-    fn claim_file_now(&self) -> Result<(FileClaim<'_>, MutexGuard<'_, State>)> {
+    fn claim_file_now(&self) -> Result<(FileClaim<'_>, OrderedGuard<'_, State>)> {
         Ok(self.claim_file(|_| false)?.expect("never done"))
     }
 

@@ -3,6 +3,7 @@ pub mod crc;
 pub mod disk;
 pub mod error;
 pub mod io;
+mod latch;
 mod lock;
 pub mod mtr;
 mod mvcc;

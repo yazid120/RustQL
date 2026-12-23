@@ -46,11 +46,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::{MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{MutexGuard, PoisonError, RwLockReadGuard};
 
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_FREE_HEAD, HDR_PAGE_COUNT, HDR_ROOT, read_u64};
 use crate::error::{Error, Result};
+use crate::latch::{Level, PageX};
 use crate::lock::Latched;
 use crate::page::{PAGE_USABLE, PageBuf, PageId, set_page_lsn};
 use crate::wal::{Lsn, Record};
@@ -130,7 +131,9 @@ impl<'a> Mtr<'a> {
             pool,
             state: RefCell::new(State::default()),
             committed: Cell::new(false),
-            _gate: Latched::new(pool.gate.read().unwrap_or_else(PoisonError::into_inner)),
+            _gate: Latched::new(Level::Gate, "checkpoint gate", || {
+                pool.gate.read().unwrap_or_else(PoisonError::into_inner)
+            }),
             _serial: serial,
         }
     }
@@ -147,12 +150,8 @@ impl<'a> Mtr<'a> {
 
     fn fetch(&self, id: PageId, fresh: bool) -> Result<MtrGuard<'_>> {
         let frame = self.pool.pin_page(id, true)?;
-        let guard = self
-            .pool
-            .frame(frame)
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        let start = Box::new(**guard);
+        let guard = self.pool.frame(frame).exclusive();
+        let start = Box::new(*guard);
         let created = {
             let mut st = self.state.borrow_mut();
             let created = !st.pages.contains_key(&id);
@@ -308,11 +307,7 @@ impl<'a> Mtr<'a> {
         let mut release = Vec::with_capacity(st.pages.len());
         for (&id, e) in &st.pages {
             debug_assert!(e.pinned, "no guard outlives the mtr");
-            let mut g = self
-                .pool
-                .frame(e.frame)
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut g = self.pool.frame(e.frame).exclusive();
             set_page_lsn(&mut g, end);
             drop(g);
             release.push((e.frame, id, false));
@@ -331,12 +326,8 @@ impl Drop for Mtr<'_> {
         let st = self.state.take();
         let mut release = Vec::with_capacity(st.pages.len());
         for (&id, e) in &st.pages {
-            let mut g = self
-                .pool
-                .frame(e.frame)
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            **g = *e.before;
+            let mut g = self.pool.frame(e.frame).exclusive();
+            *g = *e.before;
             if id == PageId::HEADER {
                 self.pool.refresh_header(&g);
             }
@@ -369,7 +360,7 @@ pub struct MtrGuard<'m> {
     fresh: bool,
     /// This guard created the mtr's entry for the page.
     created: bool,
-    guard: Option<RwLockWriteGuard<'m, Box<PageBuf>>>,
+    guard: Option<PageX<'m>>,
 }
 
 impl MtrGuard<'_> {
@@ -867,7 +858,7 @@ mod tests {
         let d = SimDisk::new(1);
         let pool = sim_pool(&d, 32);
         let id = alloc(&pool, 1, 1)[0];
-        let held = pool.fetch_read(id).unwrap();
+        let held = crate::test_util::hold_pages(&pool, &[id]);
         let mtr = pool.mtr();
         assert!(matches!(mtr.free_page(id), Err(Error::PagePinned(x)) if x == id));
         assert!(matches!(

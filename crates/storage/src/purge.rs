@@ -310,7 +310,7 @@ fn purge_entry(
         }
         // Clustered before secondary (see `crate::btree`).
         let _s = table.shared();
-        let _x = index_tree.exclusive();
+        let _x = index_tree.exclusive_secondary();
         if table.lookup(row_key)? == latest {
             return remove(pool, &index_tree, entry);
         }

@@ -138,6 +138,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::buffer::BufferPool;
 use crate::error::{Error, Result};
+use crate::latch::Level;
 use crate::lock::{Latched, LockKey};
 use crate::mtr::Mtr;
 use crate::mvcc::{self, LatestVersion, ReadMode};
@@ -286,13 +287,33 @@ impl BTree {
 
     /// Takes the tree's latch shared (also for purge, around `lookup`).
     pub(crate) fn shared(&self) -> Latched<RwLockReadGuard<'_, ()>> {
-        Latched::new(self.latch.read().unwrap_or_else(PoisonError::into_inner))
+        Latched::new(Level::Tree, "tree latch", || {
+            self.latch.read().unwrap_or_else(PoisonError::into_inner)
+        })
     }
 
     /// Takes the tree's latch exclusively (also for purge, around
     /// `lookup` and `delete_in`).
     pub(crate) fn exclusive(&self) -> Latched<RwLockWriteGuard<'_, ()>> {
-        Latched::new(self.latch.write().unwrap_or_else(PoisonError::into_inner))
+        Latched::new(Level::Tree, "tree latch", || {
+            self.latch.write().unwrap_or_else(PoisonError::into_inner)
+        })
+    }
+
+    /// `shared`, for a secondary index whose table's clustered tree is
+    /// (or may be) latched by this thread: checked at
+    /// `Level::TreeSecondary`, after the clustered tree's.
+    pub(crate) fn shared_secondary(&self) -> Latched<RwLockReadGuard<'_, ()>> {
+        Latched::new(Level::TreeSecondary, "secondary-index latch", || {
+            self.latch.read().unwrap_or_else(PoisonError::into_inner)
+        })
+    }
+
+    /// `exclusive`, for a secondary index (see `shared_secondary`).
+    pub(crate) fn exclusive_secondary(&self) -> Latched<RwLockWriteGuard<'_, ()>> {
+        Latched::new(Level::TreeSecondary, "secondary-index latch", || {
+            self.latch.write().unwrap_or_else(PoisonError::into_inner)
+        })
     }
 
     /// Frees every page of the tree, the meta page included. All page ids
@@ -613,7 +634,7 @@ impl BTree {
             });
         }
         let _c = unique.map(|u| u.clustered.shared());
-        let _x = self.exclusive();
+        let _x = self.exclusive_secondary();
         if let Some(u) = unique
             && let Some(dup) = self.duplicate(txn, key, &u)?
         {
@@ -1362,7 +1383,9 @@ impl RangeIter {
         // Separate handles, so a guard can be held while `self` is mutated.
         let pool = Arc::clone(&self.pool);
         let latch = Arc::clone(&self.latch);
-        let _s = Latched::new(latch.read().unwrap_or_else(PoisonError::into_inner));
+        let _s = Latched::new(Level::Tree, "tree latch", || {
+            latch.read().unwrap_or_else(PoisonError::into_inner)
+        });
         let mut page = seek_leaf(&pool, self.meta, &self.lower)?;
         let max_hops = pool.page_count();
         let mut hops = 0;
@@ -2183,10 +2206,7 @@ mod tests {
             mtr.commit().unwrap();
             ids
         };
-        let held: Vec<_> = spare
-            .iter()
-            .map(|&id| pool.fetch_read(id).unwrap())
-            .collect();
+        let held = crate::test_util::hold_pages(&pool, &spare);
         for i in 9..14u32 {
             let key = format!("k{i:02}");
             assert_eq!(

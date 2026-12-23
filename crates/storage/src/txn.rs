@@ -133,6 +133,7 @@ use crate::btree::BTree;
 use crate::buffer::BufferPool;
 use crate::disk::{HDR_NEXT_TXN, read_u64};
 use crate::error::{Error, Result};
+use crate::latch::Level;
 use crate::lock::{Implicit, Latched, LockKey, LockKind, LockMode, LockWait, Locked};
 use crate::mtr::Mtr;
 use crate::mvcc::{LatestVersion, ReadView, Snapshot};
@@ -589,7 +590,7 @@ impl Txn {
             }
             Implicit::Clustered { tree: c, key: ck } => {
                 let cs = c.shared();
-                let s = tree.shared();
+                let s = tree.shared_secondary();
                 // The entry itself must still be there: it is removed
                 // (rollback, purge) under the index's exclusive latch,
                 // possibly before its clustered record is.
@@ -928,7 +929,9 @@ pub(crate) fn undo_to(
         // the log, so the pop below takes the same record.
         let tree = undo::read(pool, log.last)?.tree;
         let latch = pool.tree_latch(tree);
-        let _x = Latched::new(latch.write().unwrap_or_else(PoisonError::into_inner));
+        let _x = Latched::new(Level::Tree, "tree latch", || {
+            latch.write().unwrap_or_else(PoisonError::into_inner)
+        });
         let mut l = *log;
         let mtr = pool.mtr();
         let rec = undo::pop(&mtr, &mut l)?;

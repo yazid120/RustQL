@@ -145,6 +145,7 @@ use std::time::{Duration, Instant};
 
 use crate::btree::BTree;
 use crate::error::{Error, Result};
+use crate::latch::{Level, LevelHeld};
 use crate::page::PageId;
 
 /// A lock's mode.
@@ -205,16 +206,26 @@ pub(crate) fn latches_held() -> usize {
     LATCHES_HELD.with(Cell::get)
 }
 
-/// A tree-latch guard, counted in this thread's `LATCHES_HELD` for its
-/// life.
+/// A tree-latch (or checkpoint-gate) guard, counted in this thread's
+/// `LATCHES_HELD` for its life, and recorded in the latch-order checker
+/// (`crate::latch`) at its level.
 pub(crate) struct Latched<G> {
+    // Field order matters: the guard drops before the checker entry.
     _guard: G,
+    _level: LevelHeld,
 }
 
 impl<G> Latched<G> {
-    pub(crate) fn new(guard: G) -> Latched<G> {
+    /// Takes the latch with `acquire`, as latch `name` at `level`; the
+    /// order is checked before `acquire` can block.
+    pub(crate) fn new(level: Level, name: &'static str, acquire: impl FnOnce() -> G) -> Latched<G> {
+        let lvl = LevelHeld::acquire(level, name);
+        let guard = acquire();
         LATCHES_HELD.with(|n| n.set(n.get() + 1));
-        Latched { _guard: guard }
+        Latched {
+            _guard: guard,
+            _level: lvl,
+        }
     }
 }
 
@@ -1261,7 +1272,7 @@ mod tests {
         let (a, b) = (sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Exclusive, RecordOnly));
         let latch = RwLock::new(());
-        let _s = Latched::new(latch.read().unwrap());
+        let _s = Latched::new(Level::Tree, "tree latch", || latch.read().unwrap());
         assert_eq!(latches_held(), 1);
         let _ = sys.lock(
             b,
@@ -1712,8 +1723,8 @@ mod tests {
         let latch = RwLock::new(());
         assert_eq!(latches_held(), 0);
         {
-            let _a = Latched::new(latch.read().unwrap());
-            let _b = Latched::new(latch.read().unwrap());
+            let _a = Latched::new(Level::Tree, "tree latch", || latch.read().unwrap());
+            let _b = Latched::new(Level::Tree, "tree latch", || latch.read().unwrap());
             assert_eq!(latches_held(), 2);
         }
         assert_eq!(latches_held(), 0);
