@@ -49,6 +49,7 @@ struct Args {
     flush: FlushPolicy,
     frames: Option<usize>,
     checkpoint_bytes: u64,
+    repeat: usize,
     dir: Option<PathBuf>,
     workloads: Vec<Workload>,
 }
@@ -62,6 +63,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         flush: FlushPolicy::Sync,
         frames: None,
         checkpoint_bytes: 1 << 30,
+        repeat: 1,
         dir: None,
         workloads: ALL_WORKLOADS.to_vec(),
     };
@@ -85,6 +87,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--rows" => a.rows = num(v)?,
             "--frames" => a.frames = Some(num(v)? as usize),
             "--checkpoint-bytes" => a.checkpoint_bytes = num(v)?,
+            "--repeat" => a.repeat = num(v)? as usize,
             "--dir" => a.dir = Some(PathBuf::from(v)),
             "--workloads" => {
                 a.workloads = v
@@ -94,6 +97,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             _ => return Err(format!("unknown flag '{flag}'")),
         }
+    }
+    if a.repeat == 0 {
+        return Err("--repeat needs a positive count".into());
     }
     if a.threads.is_empty() || a.threads.contains(&0) {
         return Err("--threads needs positive counts".into());
@@ -126,6 +132,44 @@ struct Cell {
     lock_waits: u64,
     /// Transactions rolled back as deadlock victims (ERROR 1213).
     deadlocks: u64,
+}
+
+/// A commit or retry counts only when it happens inside the measured
+/// window: after the warm-up and no later than the deadline.
+fn in_window(t: Instant, measure_from: Instant, deadline: Instant) -> bool {
+    t >= measure_from && t <= deadline
+}
+
+/// Consecutive 1205/1213 retries of one transaction before the run aborts.
+const MAX_RETRIES: u32 = 1000;
+
+#[derive(Debug, PartialEq)]
+enum Retry {
+    Again,
+    /// The deadline passed: drop the transaction without counting it.
+    GiveUp,
+    /// Too many retries in a row: something is stuck.
+    Abort,
+}
+
+fn next_retry(attempts: u32, now: Instant, deadline: Instant) -> Retry {
+    if now >= deadline {
+        Retry::GiveUp
+    } else if attempts >= MAX_RETRIES {
+        Retry::Abort
+    } else {
+        Retry::Again
+    }
+}
+
+/// Median; the mean of the two middle values for an even count.
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    match v.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => v[n / 2],
+        n => (v[n / 2 - 1] + v[n / 2]) / 2.0,
+    }
 }
 
 fn render_table(threads: &[usize], rows: &[(Workload, Vec<Cell>)]) -> String {
@@ -203,8 +247,8 @@ fn setup(db: &Database, w: Workload, threads: usize, rows: u64) -> rustql_engine
     Ok(())
 }
 
-/// One thread: runs autocommit transactions until `stop`, counting the
-/// committed ones in `done` (only after `measure_from`).
+/// One thread: runs autocommit transactions until `deadline`, counting the
+/// ones that commit inside the measured window in `done`.
 fn worker(
     mut s: Session<'_>,
     w: Workload,
@@ -232,24 +276,36 @@ fn worker(
                 format!("SELECT v FROM t WHERE id = {}", rng.next() % rows.max(1))
             }
         };
-        loop {
+        let mut attempts = 0u32;
+        let committed = loop {
             match s.execute(&sql) {
-                Ok(_) => break,
+                Ok(_) => break true,
                 Err(e) if e.code() == 1213 || e.code() == 1205 => {
-                    if e.code() == 1213 {
-                        deadlocks.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        waits.fetch_add(1, Ordering::Relaxed);
+                    if in_window(Instant::now(), measure_from, deadline) {
+                        if e.code() == 1213 {
+                            deadlocks.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            waits.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     if s.in_transaction() {
                         let _ = s.execute("ROLLBACK");
                     }
+                    attempts += 1;
+                    match next_retry(attempts, Instant::now(), deadline) {
+                        Retry::Again => {}
+                        Retry::GiveUp => break false,
+                        Retry::Abort => panic!(
+                            "{} thread {thread}: {attempts} consecutive lock errors",
+                            w.name()
+                        ),
+                    }
                 }
-                Err(e) => panic!("{}: {e}", w.name()),
+                Err(e) => panic!("{} thread {thread}: {e}", w.name()),
             }
-        }
+        };
         n += 1;
-        if Instant::now() >= measure_from {
+        if committed && in_window(Instant::now(), measure_from, deadline) {
             done.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -308,13 +364,24 @@ fn main() {
         a.warmup,
         git_head()
     );
-    println!("command: rustql-bench {}\n", argv.join(" "));
+    println!("command: rustql-bench {}", argv.join(" "));
+    println!(
+        "each cell: median of {} run(s); counts are summed over the measured windows\n",
+        a.repeat
+    );
     let mut rows = Vec::new();
     let mut notes = Vec::new();
     for &w in &a.workloads {
         let mut cells = Vec::new();
         for &t in &a.threads {
-            let c = run_cell(&a, w, t, &root.join(w.name()), frames);
+            let runs: Vec<Cell> = (0..a.repeat)
+                .map(|_| run_cell(&a, w, t, &root.join(w.name()), frames))
+                .collect();
+            let c = Cell {
+                tps: median(runs.iter().map(|r| r.tps).collect()),
+                lock_waits: runs.iter().map(|r| r.lock_waits).sum(),
+                deadlocks: runs.iter().map(|r| r.deadlocks).sum(),
+            };
             eprintln!("{} x{t}: {:.0} tps", w.name(), c.tps);
             notes.push(format!(
                 "- {} @ {t} threads: lock waits (1205) {}, deadlock retries (1213) {}",
@@ -326,9 +393,9 @@ fn main() {
         }
         rows.push((w, cells));
     }
+    println!("{}\n", notes.join("\n"));
     println!("transactions per second\n");
     print!("{}", render_table(&a.threads, &rows));
-    println!("\n{}", notes.join("\n"));
     let _ = std::fs::remove_dir(&root);
 }
 
@@ -338,6 +405,29 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn deadline_cuts_off_retries_and_counting() {
+        let t0 = Instant::now();
+        let (from, end) = (t0 + Duration::from_secs(1), t0 + Duration::from_secs(6));
+        assert!(!in_window(t0, from, end));
+        assert!(in_window(from, from, end));
+        assert!(in_window(end, from, end));
+        assert!(!in_window(end + Duration::from_millis(1), from, end));
+        assert_eq!(next_retry(1, t0, end), Retry::Again);
+        assert_eq!(next_retry(1, end, end), Retry::GiveUp);
+        assert_eq!(next_retry(MAX_RETRIES, t0, end), Retry::Abort);
+        assert_eq!(next_retry(MAX_RETRIES, end, end), Retry::GiveUp);
+    }
+
+    #[test]
+    fn median_of_runs() {
+        assert_eq!(median(vec![3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(vec![4.0, 1.0, 2.0, 10.0]), 3.0);
+        assert_eq!(median(vec![7.0]), 7.0);
+        assert_eq!(parse_args(&args("--repeat 3")).unwrap().repeat, 3);
+        assert_eq!(parse_args(&[]).unwrap().repeat, 1);
     }
 
     #[test]
