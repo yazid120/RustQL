@@ -34,6 +34,18 @@
 //! is the tree code's to keep. Release builds compile the checker to
 //! nothing. Acquisition is checked *before* blocking, so an order bug
 //! panics instead of deadlocking.
+//!
+//! **Fresh pages.** A page `Mtr::new_page` hands out is latched X while the
+//! mtr holds the header page (the allocator) X. Nothing links to it until
+//! the mtr commits, so no other thread can wait for it or hold it: it can't
+//! be part of a latch cycle, and the checker must not reject it. Today
+//! that holds only because every page, the header included, is at
+//! `Level::Page`. Once Task 7 puts the header at `Level::Alloc` (80), a
+//! fresh page (`Level::Page`, 50) latched under it would trip the checker:
+//! it then needs an unchecked (or "fresh") acquisition that still pushes its
+//! level on success, so that its release stays balanced. The same goes for
+//! any out-of-order `try_lock_x`: it stays checked, and an unchecked
+//! variant must likewise push on success.
 
 use std::fmt;
 use std::sync::{
@@ -63,7 +75,8 @@ pub(crate) enum Level {
     /// The transaction-system page latch (Task 7).
     #[allow(dead_code)]
     TrxSys = 70,
-    /// The allocator latch (Task 7).
+    /// The allocator latch (Task 7). A fresh page latched under it needs
+    /// an unchecked acquisition then (see "Fresh pages" in the module docs).
     #[allow(dead_code)]
     Alloc = 80,
     /// The buffer pool mutex.
@@ -222,6 +235,32 @@ struct LatchState {
     writer: bool,
     /// Threads waiting for X: new S requests wait behind them.
     x_waiters: usize,
+    /// The X holder's thread (debug builds): a thread asking again for a
+    /// latch it holds X would wait for itself, so it panics instead.
+    #[cfg(debug_assertions)]
+    x_owner: Option<std::thread::ThreadId>,
+}
+
+impl LatchState {
+    /// Debug builds: panics if this thread holds the latch X. Called with
+    /// the request's checker entry made, which it takes back first.
+    fn check_not_reentrant(&self) {
+        #[cfg(debug_assertions)]
+        if self.x_owner == Some(std::thread::current().id()) {
+            latch_released(Level::Page);
+            panic!("page latch is not reentrant: this thread already holds it X");
+        }
+    }
+
+    /// Debug builds: records (`true`) or clears the X holder.
+    fn set_x_owner(&mut self, held: bool) {
+        #[cfg(debug_assertions)]
+        {
+            self.x_owner = held.then(|| std::thread::current().id());
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = held;
+    }
 }
 
 /// A page's bytes behind an S/X latch; see the module docs.
@@ -256,6 +295,7 @@ impl PageLatch {
     pub(crate) fn lock_s(&self) {
         latch_acquired(Level::Page, PAGE);
         let mut s = self.lock_state();
+        s.check_not_reentrant();
         while s.writer || s.x_waiters > 0 {
             s = self.wait(s);
         }
@@ -266,12 +306,14 @@ impl PageLatch {
     pub(crate) fn lock_x(&self) {
         latch_acquired(Level::Page, PAGE);
         let mut s = self.lock_state();
+        s.check_not_reentrant();
         s.x_waiters += 1;
         while s.writer || s.readers > 0 {
             s = self.wait(s);
         }
         s.x_waiters -= 1;
         s.writer = true;
+        s.set_x_owner(true);
     }
 
     /// Takes the latch exclusively if nobody holds it; never waits. The
@@ -287,6 +329,7 @@ impl PageLatch {
             return false;
         }
         s.writer = true;
+        s.set_x_owner(true);
         true
     }
 
@@ -308,6 +351,7 @@ impl PageLatch {
         let mut s = self.lock_state();
         debug_assert!(s.writer, "unlock_x without X held");
         s.writer = false;
+        s.set_x_owner(false);
         drop(s);
         self.cv.notify_all();
         latch_released(Level::Page);
@@ -423,17 +467,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    /// Joins `h` within a generous guard (never the assertion).
-    fn join_within<T>(h: thread::JoinHandle<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !h.is_finished() {
-            assert!(Instant::now() < deadline, "thread did not finish");
-            thread::sleep(Duration::from_millis(1));
-        }
-        h.join().expect("thread panicked")
-    }
+    use crate::test_util::join_within;
 
     #[test]
     fn s_latches_share() {
@@ -489,6 +525,44 @@ mod tests {
         latch.unlock_x();
         assert_eq!(join_within(s), 7, "S sees the X holder's change");
         assert_eq!(join_within(x), 7, "X sees the X holder's change");
+    }
+
+    /// While S is held and an X request waits, a new S request waits too:
+    /// it is granted only after the X holder has had the latch and given it
+    /// back, so a stream of readers can't starve a writer.
+    #[test]
+    fn queued_x_holds_back_new_s() {
+        let latch = Arc::new(PageLatch::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        latch.lock_s();
+        let x = {
+            let (latch, log) = (Arc::clone(&latch), Arc::clone(&log));
+            thread::spawn(move || {
+                latch.lock_x();
+                log.lock().unwrap().push("X");
+                latch.unlock_x();
+            })
+        };
+        let deadline = std::time::Instant::now() + crate::test_util::GUARD;
+        while latch.lock_state().x_waiters == 0 {
+            assert!(std::time::Instant::now() < deadline, "X never queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let s = {
+            let (latch, log) = (Arc::clone(&latch), Arc::clone(&log));
+            thread::spawn(move || {
+                latch.lock_s();
+                log.lock().unwrap().push("S");
+                latch.unlock_s();
+            })
+        };
+        // Give the new S request a chance to (wrongly) get in beside ours.
+        thread::sleep(Duration::from_millis(50));
+        assert!(log.lock().unwrap().is_empty(), "S granted past a queued X");
+        latch.unlock_s();
+        join_within(x);
+        join_within(s);
+        assert_eq!(*log.lock().unwrap(), ["X", "S"], "X first, then the new S");
     }
 
     #[test]

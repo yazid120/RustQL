@@ -993,8 +993,12 @@ fn apply_inverse(
         UndoOp::LeftEntry { .. } => {}
         UndoOp::Put { key, old: None } | UndoOp::Version { key, old: None } => {
             let t = BTree::open(Arc::clone(pool), tree)?;
+            // Read before the delete latches the tree's pages in `mtr` (a
+            // pool read of them would then wait for itself). Removing the
+            // key, merges included, moves no other key, so the record
+            // after it is the same before and after.
+            let next = t.successor(Bound::Included(&key))?;
             if t.delete_in(mtr, &key)?.is_some() {
-                let next = t.successor(Bound::Included(&key))?;
                 return Ok(Undone::Removed { key, next });
             }
         }

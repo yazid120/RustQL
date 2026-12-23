@@ -26,7 +26,7 @@ pub use disk::DiskManager;
 pub use error::{Error, Result};
 pub use io::{FileIo, OsFile, SimDisk, SimFile};
 pub use lock::{Implicit, LockKey, LockKind, LockMode, LockWait, Locked};
-pub use mtr::{Mtr, MtrGuard};
+pub use mtr::{Mtr, MtrGuard, MtrReadGuard};
 pub use mvcc::{LatestVersion, ReadMode, ReadView, Snapshot};
 pub use page::{PAGE_LSN_OFFSET, PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn, set_page_lsn};
 pub use purge::IndexKeys;

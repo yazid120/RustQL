@@ -660,6 +660,7 @@ pub fn log_path(data: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::io::SimDisk;
+    use crate::test_util::{join_result, join_within};
 
     fn samples() -> Vec<Record> {
         vec![
@@ -889,20 +890,6 @@ mod tests {
         }
     }
 
-    /// Joins `h`, failing the test if it has not finished within a generous
-    /// guard. The guard only prevents a hang; it is never the assertion.
-    fn join_within<T>(h: std::thread::JoinHandle<T>) -> T {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !h.is_finished() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "thread did not finish"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        h.join().expect("thread panicked")
-    }
-
     /// While the leader is blocked inside its fsync, another thread's append
     /// returns, with an LSN past the leader's target, and a record in the
     /// flight is still readable.
@@ -1059,12 +1046,7 @@ mod tests {
             std::thread::spawn(move || wal.flush_to(target))
         };
         release_tx.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !leader.is_finished() {
-            assert!(std::time::Instant::now() < deadline, "leader finished");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(leader.join().is_err(), "the leader panicked");
+        assert!(join_result(leader).is_err(), "the leader panicked");
         assert!(matches!(join_within(waiter), Err(Error::WalPoisoned)));
         assert!(matches!(
             wal.append(&[Record::MtrEnd]),

@@ -41,12 +41,22 @@
 //!
 //! # Guard discipline
 //!
-//! Frame locks are not reentrant, so no guard is ever held across recursion
-//! into a child: a node is read, its child id computed and the guard dropped
-//! before descending. At most three guards are held at once: a split holds
-//! the node plus its freshly allocated right sibling, a merge holds the parent
-//! plus the two children being merged. The mtr additionally pins every page
-//! it changed until it commits (`buffer::MIN_CAPACITY` is 32). A page is
+//! A write (`put_in`, `delete_in`) X-latches every node on its root-to-leaf
+//! path through its mtr, whose memo keeps the latches (and pins) until it
+//! commits (`crate::mtr`), so the whole path is latched before any page is
+//! allocated (InnoDB's pessimistic descent). Splits and merges then
+//! re-fetch path nodes through the mtr without locking again. The meta
+//! page is read through the mtr and handed back at once unless the mtr
+//! already held it; it is X-latched only to change the root. Reading a
+//! page the mtr holds through the pool instead would wait for itself
+//! (debug builds panic).
+//!
+//! A guard is one access to a page's bytes, and no guard is held across
+//! recursion into a child: a node is read, its child id computed and the
+//! guard dropped before descending. At most three guards are held at once: a
+//! split holds the node plus its freshly allocated right sibling, a merge
+//! holds the parent plus the two children being merged. The mtr pins every
+//! page it latched until it commits (`buffer::MIN_CAPACITY` is 32). A page is
 //! freed (`free_page`) only after every guard on it has been dropped, and
 //! `RangeIter` holds no guard between `next` calls.
 //!
@@ -432,7 +442,7 @@ impl BTree {
                 max: MAX_ENTRY,
             });
         }
-        let root = self.root()?;
+        let root = self.root_in(mtr)?;
         let (old, split) = self.insert_into(mtr, root, key, value, 0)?;
         if let Some((sep, right)) = split {
             self.grow_root(mtr, root, &sep, right)?;
@@ -475,10 +485,10 @@ impl BTree {
         if key.len() > MAX_KEY {
             return Ok(None);
         }
-        let root = self.root()?;
+        let root = self.root_in(mtr)?;
         let old = self.delete_from(mtr, root, key, 0)?.0;
         if old.is_some() {
-            self.collapse_root(mtr)?;
+            self.collapse_root(mtr, root)?;
         }
         Ok(old)
     }
@@ -988,8 +998,20 @@ impl BTree {
         read_root(&self.pool, self.meta)
     }
 
-    /// Recursive insert into the subtree rooted at `page`. Holds no guard
-    /// across the recursive call.
+    /// `root`, read through `mtr`: the meta page's latch is handed back at
+    /// once unless the mtr already held it (it may have changed the root).
+    fn root_in(&self, mtr: &Mtr<'_>) -> Result<PageId> {
+        let held = mtr.holds(self.meta);
+        let root = parse_root(&*mtr.fetch_read(self.meta)?, self.meta);
+        if !held {
+            mtr.release_early(self.meta);
+        }
+        root
+    }
+
+    /// Recursive insert into the subtree rooted at `page`. X-latches `page`
+    /// in `mtr` (kept until commit); holds no guard across the recursive
+    /// call.
     fn insert_into(
         &self,
         mtr: &Mtr<'_>,
@@ -1002,7 +1024,7 @@ impl BTree {
             return Err(too_deep());
         }
         let child = {
-            let g = self.pool.fetch_read(page)?;
+            let g = mtr.fetch_write(page)?;
             node::validate(&g)?;
             match node::kind(&g)? {
                 NodeKind::Leaf => None,
@@ -1167,7 +1189,8 @@ impl BTree {
 
     /// Recursive delete from the subtree rooted at `page`. Returns the old
     /// value and whether `page` lost an entry and is now underfull (so the
-    /// caller should try to merge it). Holds no guard across the recursion.
+    /// caller should try to merge it). X-latches `page` in `mtr` (kept until
+    /// commit); holds no guard across the recursion.
     fn delete_from(
         &self,
         mtr: &Mtr<'_>,
@@ -1179,7 +1202,7 @@ impl BTree {
             return Err(too_deep());
         }
         let step = {
-            let g = self.pool.fetch_read(page)?;
+            let g = mtr.fetch_write(page)?;
             node::validate(&g)?;
             match node::kind(&g)? {
                 NodeKind::Leaf if node::search(&g, key).is_ok() => Step::Leaf,
@@ -1249,7 +1272,7 @@ impl BTree {
             let left_id = child_at_pos(&pg, l)?;
             let right_id = child_at_pos(&pg, l + 1)?;
             if left_id == right_id || left_id == parent || right_id == parent {
-                // Fetching either would self-deadlock on a non-reentrant lock.
+                // Fetching either would clash with the parent's live guard.
                 return Err(Error::Corrupt(format!(
                     "internal node {parent:?} has a repeated or self child pointer"
                 )));
@@ -1320,13 +1343,14 @@ impl BTree {
         Ok(false)
     }
 
-    /// While the root is an internal node with zero keys, makes its only
-    /// child the root and frees the old root page.
-    fn collapse_root(&self, mtr: &Mtr<'_>) -> Result<()> {
+    /// While the root (`root`, as the delete found it) is an internal node
+    /// with zero keys, makes its only child the root and frees the old root
+    /// page. The roots it reads are on the delete's path, X-latched already:
+    /// the meta page is latched only to change the root.
+    fn collapse_root(&self, mtr: &Mtr<'_>, mut root: PageId) -> Result<()> {
         for _ in 0..MAX_DEPTH {
-            let root = self.root()?;
             let child = {
-                let g = self.pool.fetch_read(root)?;
+                let g = mtr.fetch_write(root)?;
                 node::validate(&g)?;
                 if node::kind(&g)? == NodeKind::Leaf || node::len(&g) > 0 {
                     return Ok(());
@@ -1340,6 +1364,7 @@ impl BTree {
             }
             self.set_root(mtr, child)?;
             mtr.free_page(root)?;
+            root = child;
         }
         Err(too_deep())
     }
@@ -1539,7 +1564,11 @@ impl std::iter::FusedIterator for LatestIter {}
 
 /// Reads the root id from meta page `meta`.
 fn read_root(pool: &BufferPool, meta: PageId) -> Result<PageId> {
-    let g = pool.fetch_read(meta)?;
+    parse_root(&*pool.fetch_read(meta)?, meta)
+}
+
+/// The root id held in the bytes `g` of meta page `meta`.
+fn parse_root(g: &PageBuf, meta: PageId) -> Result<PageId> {
     let mut b = [0u8; 8];
     b.copy_from_slice(&g[0..8]);
     let root = PageId(u64::from_le_bytes(b));

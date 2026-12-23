@@ -3,34 +3,73 @@
 //! Every page change happens inside an [`Mtr`]: `fetch_write`, `new_page`,
 //! `free_page` and `set_root_pointer` are the only write paths.
 //!
+//! # The memo: latches held until commit
+//!
+//! As InnoDB's mtr memo does, an mtr keeps every page latch it takes until
+//! it commits or rolls back, whatever happens to its guards:
+//!
+//! - `fetch_write` pins the page and X-latches it on the mtr's first fetch
+//!   of it, and records `(page, X)` in the memo with a copy of the page as
+//!   its *before* snapshot, for rollback. `fetch_read` pins the page and
+//!   S-latches it, and records `(page, S)`. A later fetch of a page already
+//!   in the memo reuses the latch held without locking again (a read of a
+//!   page held X included). Asking X for a page the mtr holds S would wait
+//!   for itself: it panics.
+//! - A guard ([`MtrGuard`], [`MtrReadGuard`]) is one access to the page's
+//!   bytes; dropping it releases nothing. Guards on one page must not
+//!   overlap if one of them writes (that panics).
+//! - `release_early` hands one page's latch and pin back before commit: an
+//!   S latch, or an X latch on a page the mtr has not changed. A changed
+//!   page can't be released: another thread would see a change whose
+//!   records are not in the log (debug builds panic).
+//!
 //! # How changes are recorded
 //!
-//! - `fetch_write` pins the page, takes its frame write lock and copies the
-//!   page as the guard's *start* bytes. The first copy taken of a page in
-//!   this mtr is also kept as its *before* snapshot, for rollback.
-//! - When an [`MtrGuard`] drops, its start bytes are diffed against the page
-//!   over `0..PAGE_USABLE` (never the LSN trailer). Changed runs separated by
-//!   16 bytes or less merge into one range. A change queues a `PageDiff`, or a
-//!   `PageImage` if the page is not in the pool's `imaged` set (which it then
-//!   joins). A fresh page from `new_page` always gets a `PageImage`: its bytes
-//!   on disk are not what it starts from. The guard's pin then passes to the
-//!   mtr (one pin per changed page), so the page cannot be evicted before its
-//!   records are in the log. An unchanged guard just unpins.
+//! - Each [`MtrGuard`] copies the page as its *start* bytes. When it drops,
+//!   they are diffed against the page over `0..PAGE_USABLE` (never the LSN
+//!   trailer). Changed runs separated by 16 bytes or less merge into one
+//!   range. A change queues a `PageDiff`, or a `PageImage` if the page is
+//!   not in the pool's `imaged` set (which it then joins). A fresh page from
+//!   `new_page` always gets a `PageImage`: its bytes on disk are not what it
+//!   starts from. The page's first change marks it dirty and as holding
+//!   changes not yet logged (`BufferPool::mtr_keep`), so it is neither
+//!   flushed nor evicted (the memo's pin) before its records are in the log.
+//!   An unchanged guard queues nothing.
 //! - `commit` appends the optional transaction record, the queued page
 //!   records and `MtrEnd` as one group, stamps the LSN of that `MtrEnd` (the
-//!   returned "end LSN") into every changed page's trailer, then unpins.
-//!   Recovery's redo applies a group's diffs to a page whose LSN is below the
-//!   group's `MtrEnd`, so a later group's records (all above it) are never
-//!   mistaken for applied.
-//! - Dropping an mtr without `commit` restores every changed page's before
-//!   snapshot (header and free-list pages included), un-marks the pages it
-//!   added to `imaged`, appends nothing and unpins. A page it grew the file
-//!   by is unmapped again.
+//!   returned "end LSN") into every changed page while still holding its X
+//!   latch, then releases every memo latch and unpin, and only then the
+//!   checkpoint gate. So another thread that gets a changed page sees it
+//!   with its end LSN. Recovery's redo applies a group's diffs to a page
+//!   whose LSN is below the group's `MtrEnd`, so a later group's records
+//!   (all above it) are never mistaken for applied.
+//! - Dropping an mtr without `commit` rolls it back: still holding the
+//!   latches, it restores every changed page's before snapshot (header and
+//!   free-list pages included) and un-marks the pages it added to `imaged`;
+//!   it appends nothing. Then it releases the latches and unpins (a latch
+//!   is always released before its pin, as the pool requires). A page it
+//!   grew the file by is unmapped once unpinned.
 //!
-//! An mtr belongs to one thread (single writer). Lock order is the pool's:
-//! a guard drop holds its frame lock, then takes the `imaged` and pool
-//! mutexes; `commit` takes the WAL mutex alone (inside `append`), then frame
-//! locks one at a time, then the pool mutex.
+//! # Fresh pages and the latch order
+//!
+//! A page `new_page` hands out (popped from the free list, or grown) is
+//! latched X like any other, while the mtr holds the header page X. Nothing
+//! links to the page until the mtr commits, so no other thread can be
+//! waiting for its latch or hold it: it can't be part of a latch cycle,
+//! and the order checker must not reject it. Today that holds because
+//! every page, the header included, is at `Level::Page`. Once Task 7 puts
+//! the allocator (the header page) at `Level::Alloc` (80), latching a fresh
+//! page (`Level::Page`, 50) under it would trip the checker: the fresh page
+//! then needs an unchecked (or "fresh") acquisition, which must still push
+//! its level on success so that releases stay balanced.
+//!
+//! # Threads and lock order
+//!
+//! An mtr belongs to one thread (single writer): its latches are recorded
+//! in that thread's latch-order checker, and released on it. Lock order is
+//! the pool's: page latches (held in the memo), then the `imaged` and pool
+//! mutexes; `commit` takes the WAL mutexes (inside `append`) with the page
+//! latches held, then the pool mutex.
 //!
 //! An mtr holds the pool's mtr mutex from creation until it commits or
 //! drops, so mtrs run one at a time, pool-wide: a thread never opens an
@@ -46,12 +85,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::{MutexGuard, PoisonError, RwLockReadGuard};
+use std::sync::{MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::buffer::BufferPool;
+use crate::buffer::{BufferPool, MtrPage};
 use crate::disk::{HDR_FREE_HEAD, HDR_PAGE_COUNT, HDR_ROOT, read_u64};
 use crate::error::{Error, Result};
-use crate::latch::{Level, PageX};
+use crate::latch::Level;
 use crate::lock::Latched;
 use crate::page::{PAGE_USABLE, PageBuf, PageId, set_page_lsn};
 use crate::wal::{Lsn, Record};
@@ -59,15 +98,27 @@ use crate::wal::{Lsn, Record};
 /// Changed runs closer than this many bytes merge into one diff range.
 const MERGE_GAP: usize = 16;
 
-/// A page this mtr has fetched for writing.
+/// How the mtr holds a page's latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Shared,
+    Exclusive,
+}
+
+/// A page latched by this mtr: its memo entry. The mtr holds one pin on
+/// the page while the entry exists.
 struct Entry {
     frame: usize,
-    /// The page as it was when this mtr first fetched it.
-    before: Box<PageBuf>,
-    /// The mtr holds one pin on the page: it changed it.
-    pinned: bool,
+    mode: Mode,
+    /// X only: the page as it was when this mtr first fetched it.
+    before: Option<Box<PageBuf>>,
+    /// Records of a change to the page are queued: it is marked in the
+    /// pool (`mtr_keep`), and can't be released early.
+    changed: bool,
     /// The page was appended to the file by this mtr's `new_page`.
     grown: bool,
+    /// Guards on the page alive now.
+    guards: usize,
 }
 
 #[derive(Default)]
@@ -143,45 +194,122 @@ impl<'a> Mtr<'a> {
         self.pool
     }
 
-    /// Pins page `id` and returns an exclusive, logged guard on its bytes.
+    /// Returns an exclusive, logged guard on page `id`'s bytes. The first
+    /// fetch of the page in this mtr pins and X-latches it, and the memo
+    /// keeps both until commit.
     pub fn fetch_write(&self, id: PageId) -> Result<MtrGuard<'_>> {
         self.fetch(id, false)
     }
 
-    fn fetch(&self, id: PageId, fresh: bool) -> Result<MtrGuard<'_>> {
-        let frame = self.pool.pin_page(id, true)?;
-        let guard = self.pool.frame(frame).exclusive();
-        let start = Box::new(*guard);
-        let created = {
-            let mut st = self.state.borrow_mut();
-            let created = !st.pages.contains_key(&id);
-            if created {
-                st.pages.insert(
-                    id,
-                    Entry {
-                        frame,
-                        before: start.clone(),
-                        pinned: false,
-                        grown: false,
-                    },
-                );
-            }
-            created
+    /// Returns a shared guard on page `id`'s bytes. A page not yet in the
+    /// memo is pinned and S-latched, and the memo keeps both until commit
+    /// (or `release_early`); one already held, S or X, is read under the
+    /// latch held.
+    pub fn fetch_read(&self, id: PageId) -> Result<MtrReadGuard<'_>> {
+        let frame = self.latch(id, Mode::Shared)?;
+        Ok(MtrReadGuard {
+            mtr: self,
+            id,
+            bytes: Some(self.pool.frame(frame).read()),
+        })
+    }
+
+    /// Hands back page `id`'s latch and pin before commit. Only an S latch,
+    /// or an X latch on a page this mtr has not changed, may be released:
+    /// releasing a changed page (or one with a guard alive) panics in debug
+    /// builds, and is ignored in release builds (the latch stays held until
+    /// commit).
+    pub fn release_early(&self, id: PageId) {
+        let mut st = self.state.borrow_mut();
+        let refused = match st.pages.get(&id) {
+            None => Some("release of a page this mtr does not hold"),
+            Some(e) if e.changed => Some("release of modified page"),
+            Some(e) if e.guards > 0 => Some("release of a page with a guard alive"),
+            Some(_) => None,
         };
+        if let Some(why) = refused {
+            if cfg!(debug_assertions) {
+                panic!("{why} {}", id.0);
+            }
+            return;
+        }
+        let e = st.pages.remove(&id).expect("checked above");
+        drop(st);
+        let latch = self.pool.frame(e.frame);
+        match e.mode {
+            Mode::Shared => latch.unlock_s(),
+            Mode::Exclusive => latch.unlock_x(),
+        }
+        self.pool.unpin(e.frame);
+    }
+
+    /// Whether page `id` is latched in this mtr's memo.
+    pub(crate) fn holds(&self, id: PageId) -> bool {
+        self.state.borrow().pages.contains_key(&id)
+    }
+
+    /// The frame of page `id` latched in `mode` through the memo: the
+    /// latch held, or (on the first fetch) a new pin and latch, recorded.
+    /// Counts one more guard on the page.
+    fn latch(&self, id: PageId, mode: Mode) -> Result<usize> {
+        if let Some(e) = self.state.borrow_mut().pages.get_mut(&id) {
+            assert!(
+                !(mode == Mode::Exclusive && e.mode == Mode::Shared),
+                "page {} is S-latched in this mtr: taking it X would wait for itself",
+                id.0
+            );
+            e.guards += 1;
+            return Ok(e.frame);
+        }
+        let frame = self.pool.pin_page(id, true)?;
+        let latch = self.pool.frame(frame);
+        let before = match mode {
+            Mode::Shared => {
+                latch.lock_s();
+                None
+            }
+            Mode::Exclusive => {
+                latch.lock_x();
+                Some(Box::new(**latch.read()))
+            }
+        };
+        self.state.borrow_mut().pages.insert(
+            id,
+            Entry {
+                frame,
+                mode,
+                before,
+                changed: false,
+                grown: false,
+                guards: 1,
+            },
+        );
+        Ok(frame)
+    }
+
+    fn fetch(&self, id: PageId, fresh: bool) -> Result<MtrGuard<'_>> {
+        let frame = self.latch(id, Mode::Exclusive)?;
+        let bytes = self.pool.frame(frame).write();
+        let start = Box::new(**bytes);
         Ok(MtrGuard {
             mtr: self,
             id,
             frame,
             start,
             fresh,
-            created,
-            guard: Some(guard),
+            bytes: Some(bytes),
         })
     }
 
     /// Allocates a page: pops the free list, else grows `page_count`. The
     /// page starts as zeros (bytes `0..PAGE_USABLE`) and is logged as a
     /// `PageImage`. The header change is logged too.
+    ///
+    /// The fresh page is X-latched while the header is held X. Nothing
+    /// links to it before this mtr commits, so it can't be in a latch
+    /// cycle; see "Fresh pages" in the module docs for why the order
+    /// checker accepts it today and what Task 7 (header at `Level::Alloc`)
+    /// must change.
     pub fn new_page(&self) -> Result<MtrGuard<'_>> {
         let mut h = self.fetch_write(PageId::HEADER)?;
         let count = read_u64(&h[..], HDR_PAGE_COUNT);
@@ -199,14 +327,9 @@ impl<'a> Mtr<'a> {
             }
             // A free page is used by nobody. Only this mtr's own pin (from
             // freeing it earlier in the same mtr) is allowed; anything more
-            // (a live guard of ours, another holder) means a corrupt free
-            // list, and fetching it could self-deadlock.
-            let ours = self
-                .state
-                .borrow()
-                .pages
-                .get(&PageId(head))
-                .is_some_and(|e| e.pinned);
+            // (another holder) means a corrupt free list, and fetching it
+            // could wait forever.
+            let ours = self.holds(PageId(head));
             if self.pool.pin_count(PageId(head)) > usize::from(ours) {
                 return Err(Error::Corrupt(format!("free page {head} is in use")));
             }
@@ -248,7 +371,7 @@ impl<'a> Mtr<'a> {
         if id.0 >= read_u64(&h[..], HDR_PAGE_COUNT) {
             return Err(Error::PageOutOfBounds(id));
         }
-        let ours = self.state.borrow().pages.get(&id).is_some_and(|e| e.pinned);
+        let ours = self.holds(id);
         if self.pool.pin_count(id) > usize::from(ours) {
             return Err(Error::PagePinned(id));
         }
@@ -273,12 +396,12 @@ impl<'a> Mtr<'a> {
     }
 
     /// Appends the group (transaction record, page records, `MtrEnd`) to the
-    /// log buffer, stamps the `MtrEnd`'s LSN into every changed page and
-    /// unpins them. Returns that LSN, the group's end LSN. An mtr that
-    /// changed nothing and has no transaction record appends nothing and
-    /// returns `wal.end_lsn()`: the LSN the *next* record will get, not an
-    /// `MtrEnd`'s LSN (no page was stamped with it). If the append fails the
-    /// mtr rolls back.
+    /// log buffer, stamps the `MtrEnd`'s LSN into every changed page, then
+    /// releases every latch and pin of the memo. Returns that LSN, the
+    /// group's end LSN. An mtr that changed nothing and has no transaction
+    /// record appends nothing and returns `wal.end_lsn()`: the LSN the
+    /// *next* record will get, not an `MtrEnd`'s LSN (no page was stamped
+    /// with it). If the append fails the mtr rolls back.
     pub fn commit(self) -> Result<Lsn> {
         Ok(self.commit_lsns()?.1)
     }
@@ -294,45 +417,66 @@ impl<'a> Mtr<'a> {
             recs
         };
         if recs.is_empty() {
-            // Nothing changed, so nothing is pinned.
+            // Nothing changed: the memo's latches are released as they are.
             self.committed.set(true);
+            self.release(self.state.take());
             return Ok((None, self.pool.wal().end_lsn()));
         }
         recs.push(Record::MtrEnd);
-        // On error `self` drops here and rolls back.
+        // The records were built under the memo's latches, as each guard
+        // dropped. On error `self` drops here and rolls back.
         let lsns = self.pool.wal().append(&recs)?;
         let end = *lsns.last().expect("one lsn per record");
         self.committed.set(true);
         let st = self.state.take();
-        let mut release = Vec::with_capacity(st.pages.len());
-        for (&id, e) in &st.pages {
-            debug_assert!(e.pinned, "no guard outlives the mtr");
-            let mut g = self.pool.frame(e.frame).exclusive();
-            set_page_lsn(&mut g, end);
-            drop(g);
-            release.push((e.frame, id, false));
+        for e in st.pages.values().filter(|e| e.changed) {
+            // Still X-latched: nobody sees the page before its stamp.
+            set_page_lsn(&mut self.pool.frame(e.frame).write(), end);
         }
-        self.pool.mtr_release(&release);
+        // Dirty since the change (`mtr_keep`); the header mirror was
+        // refreshed as the header's guard dropped.
+        self.release(st);
         Ok((has_txn.then_some(lsns[0]), end))
+    }
+
+    /// Releases every latch of the memo `st`, then its pins.
+    fn release(&self, st: State) {
+        let mut pages = Vec::with_capacity(st.pages.len());
+        for (&id, e) in &st.pages {
+            debug_assert_eq!(e.guards, 0, "no guard outlives the mtr");
+            let latch = self.pool.frame(e.frame);
+            match e.mode {
+                Mode::Shared => latch.unlock_s(),
+                Mode::Exclusive => latch.unlock_x(),
+            }
+            pages.push(MtrPage {
+                frame: e.frame,
+                id,
+                changed: e.changed,
+                grown: e.grown,
+            });
+        }
+        self.pool.mtr_release(&pages);
     }
 }
 
 impl Drop for Mtr<'_> {
-    /// Rollback: restores every changed page, appends nothing, unpins.
+    /// Rollback: restores every changed page under its latch, appends
+    /// nothing, then releases the latches and unpins.
     fn drop(&mut self) {
         if self.committed.get() {
             return;
         }
         let st = self.state.take();
-        let mut release = Vec::with_capacity(st.pages.len());
         for (&id, e) in &st.pages {
-            let mut g = self.pool.frame(e.frame).exclusive();
-            *g = *e.before;
+            let Some(before) = e.before.as_ref().filter(|_| e.changed) else {
+                continue;
+            };
+            let mut g = self.pool.frame(e.frame).write();
+            **g = **before;
             if id == PageId::HEADER {
                 self.pool.refresh_header(&g);
             }
-            drop(g);
-            release.push((e.frame, id, e.grown));
         }
         {
             let mut imaged = self
@@ -344,12 +488,12 @@ impl Drop for Mtr<'_> {
                 imaged.remove(id);
             }
         }
-        self.pool.mtr_release(&release);
+        self.release(st);
     }
 }
 
 /// Exclusive access to a page inside an mtr. Dropping it logs the change
-/// (see the module docs) and releases the frame lock.
+/// (see the module docs); the page stays X-latched in the mtr's memo.
 pub struct MtrGuard<'m> {
     mtr: &'m Mtr<'m>,
     id: PageId,
@@ -358,9 +502,8 @@ pub struct MtrGuard<'m> {
     start: Box<PageBuf>,
     /// A fresh page from `new_page`: always logged as a `PageImage`.
     fresh: bool,
-    /// This guard created the mtr's entry for the page.
-    created: bool,
-    guard: Option<PageX<'m>>,
+    /// The page bytes, for this guard's life.
+    bytes: Option<RwLockWriteGuard<'m, Box<PageBuf>>>,
 }
 
 impl MtrGuard<'_> {
@@ -373,30 +516,30 @@ impl Deref for MtrGuard<'_> {
     type Target = PageBuf;
 
     fn deref(&self) -> &PageBuf {
-        self.guard.as_ref().expect("guard held until drop")
+        self.bytes.as_ref().expect("guard held until drop")
     }
 }
 
 impl DerefMut for MtrGuard<'_> {
     fn deref_mut(&mut self) -> &mut PageBuf {
-        self.guard.as_mut().expect("guard held until drop")
+        self.bytes.as_mut().expect("guard held until drop")
     }
 }
 
 impl Drop for MtrGuard<'_> {
     fn drop(&mut self) {
-        let guard = self.guard.take().expect("guard held until drop");
+        let bytes = self.bytes.take().expect("guard held until drop");
         let pool = self.mtr.pool;
-        let ranges = diff_ranges(&self.start[..PAGE_USABLE], &guard[..PAGE_USABLE]);
-        let mut st = self.mtr.state.borrow_mut();
+        let ranges = diff_ranges(&self.start[..PAGE_USABLE], &bytes[..PAGE_USABLE]);
+        let mut state = self.mtr.state.borrow_mut();
+        let st = &mut *state;
+        let entry = st.pages.get_mut(&self.id).expect("entry made by fetch");
+        entry.guards -= 1;
         if !self.fresh && ranges.is_empty() {
-            drop(guard);
-            pool.unpin(self.frame);
-            if self.created && st.pages.get(&self.id).is_some_and(|e| !e.pinned) {
-                st.pages.remove(&self.id);
-            }
-            return;
+            return; // nothing to log; the latch stays in the memo
         }
+        let first_change = !entry.changed;
+        entry.changed = true;
         let first_image = pool
             .imaged
             .lock()
@@ -406,7 +549,7 @@ impl Drop for MtrGuard<'_> {
             st.newly_imaged.push(self.id);
         }
         let rec = if first_image || self.fresh {
-            let bytes: Box<[u8; PAGE_USABLE]> = guard[..PAGE_USABLE]
+            let bytes: Box<[u8; PAGE_USABLE]> = bytes[..PAGE_USABLE]
                 .to_vec()
                 .into_boxed_slice()
                 .try_into()
@@ -423,14 +566,45 @@ impl Drop for MtrGuard<'_> {
         };
         st.records.push(rec);
         if self.id == PageId::HEADER {
-            pool.refresh_header(&guard);
+            pool.refresh_header(&bytes);
         }
-        let entry = st.pages.get_mut(&self.id).expect("entry made by fetch");
-        // Still under the frame lock: the page is marked as held by an mtr
-        // before anyone else can see the change.
-        pool.mtr_keep(self.frame, entry.pinned);
-        entry.pinned = true;
-        drop(guard);
+        if first_change {
+            // Under the X latch: the page is marked as holding unlogged
+            // changes before anyone else can see it.
+            pool.mtr_keep(self.frame);
+        }
+    }
+}
+
+/// Shared access to a page inside an mtr. Dropping it releases nothing:
+/// the page stays latched in the mtr's memo.
+pub struct MtrReadGuard<'m> {
+    mtr: &'m Mtr<'m>,
+    id: PageId,
+    /// The page bytes, for this guard's life.
+    bytes: Option<RwLockReadGuard<'m, Box<PageBuf>>>,
+}
+
+impl MtrReadGuard<'_> {
+    pub fn page_id(&self) -> PageId {
+        self.id
+    }
+}
+
+impl Deref for MtrReadGuard<'_> {
+    type Target = PageBuf;
+
+    fn deref(&self) -> &PageBuf {
+        self.bytes.as_ref().expect("guard held until drop")
+    }
+}
+
+impl Drop for MtrReadGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.bytes.take());
+        if let Some(e) = self.mtr.state.borrow_mut().pages.get_mut(&self.id) {
+            e.guards -= 1;
+        }
     }
 }
 
@@ -467,8 +641,10 @@ mod tests {
     use crate::error::Error;
     use crate::io::{FileIo, SimDisk};
     use crate::page::{PAGE_SIZE, PAGE_USABLE, PageBuf, PageId, page_lsn};
-    use crate::test_util::sim_pool;
+    use crate::test_util::{GUARD, join_within, sim_pool};
     use crate::wal::{Lsn, Record, Wal};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     /// Every record in the log file from `from` on, after flushing it.
     fn log_from(pool: &BufferPool, from: Lsn) -> Vec<(Lsn, Record)> {
@@ -874,6 +1050,164 @@ mod tests {
         let mtr = pool.mtr();
         mtr.free_page(id).unwrap();
         mtr.commit().unwrap();
+    }
+
+    /// Spawns a thread that reads page `id` through the pool and, once it
+    /// has read it and dropped its guard, sends its first byte and page LSN.
+    fn spawn_reader(pool: &Arc<BufferPool>, id: PageId) -> mpsc::Receiver<(u8, Lsn)> {
+        let (tx, rx) = mpsc::channel();
+        let pool = Arc::clone(pool);
+        std::thread::spawn(move || {
+            let seen = {
+                let g = pool.fetch_read(id).unwrap();
+                (g[0], page_lsn(&g))
+            };
+            let _ = tx.send(seen);
+        });
+        rx
+    }
+
+    /// How long a test watches a reader that must stay blocked. Not a
+    /// guard: a too-short window can only let a bug pass, never fail a
+    /// correct run.
+    const BLOCKED_WINDOW: Duration = Duration::from_millis(100);
+
+    /// A dropped guard leaves the page X-latched in the mtr's memo: another
+    /// thread's read waits until the mtr commits, then sees the change.
+    #[test]
+    fn guard_drop_keeps_latch_until_commit() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let p = alloc(&pool, 1, 3)[0];
+        let mtr = pool.mtr();
+        mtr.fetch_write(p).unwrap()[0] = 0xAB; // the guard drops here
+        let read = spawn_reader(&pool, p);
+        assert!(
+            matches!(
+                read.recv_timeout(BLOCKED_WINDOW),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a reader got the page while the mtr holds it"
+        );
+        mtr.commit().unwrap();
+        let (b, _) = read
+            .recv_timeout(GUARD)
+            .expect("the reader ran after commit");
+        assert_eq!(b, 0xAB, "the reader sees the committed change");
+    }
+
+    /// By the time another thread can read a changed page, the commit has
+    /// stamped the group's end LSN into it.
+    #[test]
+    fn commit_stamps_lsn_before_release() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let p = alloc(&pool, 1, 3)[0];
+        let mtr = pool.mtr();
+        mtr.fetch_write(p).unwrap()[0] = 0xCD;
+        let read = spawn_reader(&pool, p);
+        assert!(
+            matches!(
+                read.recv_timeout(BLOCKED_WINDOW),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a reader got the page while the mtr holds it"
+        );
+        let end = mtr.commit().unwrap();
+        let (b, lsn) = read
+            .recv_timeout(GUARD)
+            .expect("the reader ran after commit");
+        assert_eq!((b, lsn), (0xCD, end), "the change and its end LSN");
+    }
+
+    /// An X latch on a page the mtr did not change can be released before
+    /// commit: a reader then gets the page while the mtr is still open.
+    #[test]
+    fn release_early_unmodified() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let ids = alloc(&pool, 2, 3);
+        let (p, q) = (ids[0], ids[1]);
+        let mtr = pool.mtr();
+        mtr.fetch_write(q).unwrap()[0] = 9; // the mtr does change something
+        assert_eq!(mtr.fetch_write(p).unwrap()[0], 3); // read, not changed
+        mtr.release_early(p);
+        let (b, _) = spawn_reader(&pool, p)
+            .recv_timeout(GUARD)
+            .expect("the reader runs before commit");
+        assert_eq!(b, 3);
+        mtr.commit().unwrap();
+        assert_eq!(page(&pool, q)[0], 9);
+        assert_eq!(pool.pin_count(p), 0, "the early release unpinned it");
+    }
+
+    /// Releasing a page the mtr changed would publish an unlogged change.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "release of modified page")]
+    fn release_early_modified_panics_in_debug() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let p = alloc(&pool, 1, 3)[0];
+        let mtr = pool.mtr();
+        mtr.fetch_write(p).unwrap()[0] = 4;
+        mtr.release_early(p);
+    }
+
+    /// A page S-latched through the mtr stays latched after its guard
+    /// drops (no writer gets it), but other readers share it.
+    #[test]
+    fn fetch_read_in_mtr_shares_with_readers() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let p = alloc(&pool, 1, 3)[0];
+        let mtr = pool.mtr();
+        assert_eq!(mtr.fetch_read(p).unwrap()[0], 3); // the guard drops here
+        let (b, _) = spawn_reader(&pool, p)
+            .recv_timeout(GUARD)
+            .expect("another reader shares the S latch");
+        assert_eq!(b, 3);
+        let frame = pool.pin_page(p, true).unwrap();
+        let x = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                let got = pool.frame(frame).try_lock_x();
+                if got {
+                    pool.frame(frame).unlock_x();
+                }
+                got
+            })
+        };
+        assert!(!join_within(x), "the memo still holds S");
+        // A second read in the mtr reuses the held latch.
+        assert_eq!(mtr.fetch_read(p).unwrap()[0], 3);
+        mtr.commit().unwrap();
+        let x = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                let got = pool.frame(frame).try_lock_x();
+                if got {
+                    pool.frame(frame).unlock_x();
+                }
+                got
+            })
+        };
+        assert!(join_within(x), "commit released S");
+        pool.unpin(frame);
+        assert_eq!(pool.pin_count(p), 0);
+    }
+
+    /// An mtr that holds a page S cannot take it X: it would wait for
+    /// itself. That is a caller bug, so it panics.
+    #[test]
+    #[should_panic(expected = "S-latched in this mtr")]
+    fn fetch_write_after_fetch_read_panics() {
+        let d = SimDisk::new(1);
+        let pool = sim_pool(&d, 32);
+        let p = alloc(&pool, 1, 3)[0];
+        let mtr = pool.mtr();
+        drop(mtr.fetch_read(p).unwrap());
+        let _ = mtr.fetch_write(p);
     }
 
     #[test]

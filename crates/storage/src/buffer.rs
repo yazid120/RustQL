@@ -7,7 +7,7 @@
 //! `next_txn_id`, `trx_sys`) is cached like any other page and changed only
 //! through mtrs. The pool mirrors `page_count`, `root_pointer` and `trx_sys`
 //! under its mutex, refreshed whenever the header's bytes change, so bounds
-//! checks never need the header's frame lock.
+//! checks never need the header's page latch.
 //!
 //! # WAL rule
 //!
@@ -24,10 +24,11 @@
 //! hand-written S/X latch, `crate::latch::PageLatch`), the WAL's own
 //! mutexes, the data-file mutex (`disk`, held only around one page read,
 //! write or sync), and the `imaged` set's and flush policy's mutexes
-//! (leaves: nothing is acquired while holding them). The order is frame
-//! lock, then pool mutex, then WAL mutexes; the WAL never takes a pool or
-//! frame lock. Debug builds check this order (`crate::latch`, spec §2).
-//! Every lock of the pool mutex goes through `PoolGuard`. Before all of them comes the checkpoint gate (an
+//! (leaves: nothing is acquired while holding them). The order is page
+//! latch, then pool mutex, then WAL mutexes; the WAL never takes a pool
+//! mutex or page latch. Debug builds check this order (`crate::latch`,
+//! spec §2). Every lock of the pool mutex goes through `PoolGuard`. Before
+//! all of them comes the checkpoint gate (an
 //! `RwLock<()>`): every mtr holds it shared for its life, and `checkpoint`
 //! takes it exclusively, so a checkpoint never runs with an mtr in
 //! progress. Before the gate comes the mtr mutex (`mtr_lock`): every mtr
@@ -55,9 +56,9 @@
 //! no wait other than its own condition-variable wait.
 //!
 //! - A frame is pinned (`pin_count += 1`) under the mutex, the mutex is
-//!   released, and only then is the frame lock acquired. The pool never
-//!   blocks on a frame lock while holding the mutex.
-//! - The allowed nesting is "frame lock, then mutex" (a guard holder fetching
+//!   released, and only then is the page latch acquired. The pool never
+//!   blocks on a page latch while holding the mutex.
+//! - The allowed nesting is "page latch, then mutex" (a latch holder fetching
 //!   another page, a guard dropping, `flush_all`). The reverse never
 //!   happens.
 //! - **No I/O under the pool mutex**: no data-file read, write or sync and
@@ -70,8 +71,8 @@
 //!   released. Two threads missing on the same page share the one read, and
 //!   no thread can observe a frame before its bytes are loaded. A failed
 //!   read unmaps the page and frees the frame; the waiters retry.
-//! - Guards release their frame lock before unpinning, so a frame with
-//!   `pin_count == 0` has no lock holder and nobody about to acquire it. Only
+//! - Guards (and mtrs, at commit or rollback) release their page latch
+//!   before unpinning, so a frame with `pin_count == 0` has no latch holder and nobody about to acquire it. Only
 //!   such frames (and not in I/O) are eviction victims. A dirty victim is
 //!   marked writing, so nobody can pin or reuse it; the evictor then copies
 //!   it under its shared latch, flushes the log past its LSN and writes it,
@@ -98,9 +99,12 @@
 //!
 //! # Caveats for callers
 //!
-//! The frame locks are not reentrant: a thread holding a write guard on a page
-//! must not fetch that page again, and must not call `flush_all` (which takes
-//! a read lock on every dirty frame) while holding any guard or open mtr.
+//! Page latches are not reentrant: a thread holding a page's latch (through
+//! a guard, or in its open mtr's memo, where it stays until the mtr commits
+//! or rolls back) must not fetch that page again through the pool, and must
+//! not call `flush_all` (which takes every dirty frame's latch shared) while
+//! holding any guard or open mtr. Inside an mtr, fetch through the mtr
+//! (`Mtr::fetch_read`/`fetch_write`), which reuses the latch it holds.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -828,7 +832,7 @@ impl BufferPool {
     }
 
     /// Updates the header mirror from header page bytes `buf`. Called with
-    /// the header's frame lock held (frame lock, then mutex).
+    /// the header's page latch held (page latch, then mutex).
     pub(crate) fn refresh_header(&self, buf: &PageBuf) {
         let mut inner = self.lock_inner();
         inner.page_count = read_u64(buf, HDR_PAGE_COUNT);
@@ -852,34 +856,35 @@ impl BufferPool {
         m.pin_count = m.pin_count.saturating_sub(1);
     }
 
-    /// An mtr guard on `frame` changed its page: marks it dirty, and hands
-    /// the guard's pin to the mtr, or drops it if the mtr already holds one.
-    /// Called with the frame lock held, so `flush_all` cannot slip in between
-    /// the change and this mark.
-    pub(crate) fn mtr_keep(&self, frame: usize, already_held: bool) {
+    /// An mtr changed the page in `frame` for the first time: marks it dirty
+    /// and as holding changes whose records are not yet in the log
+    /// (`mtr_pins`), so `flush_all` skips it. Called with the page's X latch
+    /// held (in the mtr's memo), so `flush_all` cannot slip in between the
+    /// change and this mark. The mtr's own pin, taken when it latched the
+    /// page, is unchanged.
+    pub(crate) fn mtr_keep(&self, frame: usize) {
         let mut inner = self.lock_inner();
         let m = &mut inner.meta[frame];
         m.dirty = true;
-        if already_held {
-            m.pin_count = m.pin_count.saturating_sub(1);
-        } else {
-            m.mtr_pins += 1;
-        }
+        m.mtr_pins += 1;
     }
 
-    /// Releases an mtr's pins: `(frame, page, grown)` each. A page the mtr
-    /// grew the file by that now lies past `page_count` (rolled back) is
-    /// unmapped once unpinned.
-    pub(crate) fn mtr_release(&self, pages: &[(usize, PageId, bool)]) {
+    /// Drops the pins of an mtr's memo pages once it has released their
+    /// latches (commit or rollback): one per page, and the `mtr_pins` mark
+    /// of each page it changed. A page the mtr grew the file by that now
+    /// lies past `page_count` (rolled back) is unmapped once unpinned.
+    pub(crate) fn mtr_release(&self, pages: &[MtrPage]) {
         let mut lock = self.lock_inner();
         let inner = &mut *lock;
-        for &(f, id, grown) in pages {
-            let m = &mut inner.meta[f];
+        for p in pages {
+            let m = &mut inner.meta[p.frame];
             m.pin_count = m.pin_count.saturating_sub(1);
-            m.mtr_pins = m.mtr_pins.saturating_sub(1);
-            if grown && m.pin_count == 0 && m.page == Some(id) && id.0 >= inner.page_count {
-                inner.page_table.remove(&id);
-                inner.meta[f] = FrameMeta::default();
+            if p.changed {
+                m.mtr_pins = m.mtr_pins.saturating_sub(1);
+            }
+            if p.grown && m.pin_count == 0 && m.page == Some(p.id) && p.id.0 >= inner.page_count {
+                inner.page_table.remove(&p.id);
+                inner.meta[p.frame] = FrameMeta::default();
             }
         }
     }
@@ -1133,8 +1138,18 @@ impl Drop for IoRevert<'_> {
     }
 }
 
+/// A page an mtr releases (`BufferPool::mtr_release`).
+pub(crate) struct MtrPage {
+    pub(crate) frame: usize,
+    pub(crate) id: PageId,
+    /// The mtr changed it (`mtr_keep` was called for it).
+    pub(crate) changed: bool,
+    /// The mtr grew the file by it.
+    pub(crate) grown: bool,
+}
+
 /// Holds one pin on a frame; unpins on drop. Declared as the last field of
-/// the guards so the frame lock is released before the pin.
+/// the guards so the page latch is released before the pin.
 struct FramePin<'a> {
     pool: &'a BufferPool,
     frame: usize,
@@ -1179,7 +1194,7 @@ mod tests {
     use super::*;
     use crate::io::SimDisk;
     use crate::page::{PAGE_USABLE, page_lsn};
-    use crate::test_util::{hold_pages, os_pool, sim_pool, tmp};
+    use crate::test_util::{hold_pages, join_result, join_within, os_pool, sim_pool, tmp};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1380,17 +1395,6 @@ mod tests {
         pool.flush_all().unwrap();
     }
 
-    /// Joins `h`, failing the test if it has not finished within a generous
-    /// guard. The guard only prevents a hang; it is never the assertion.
-    fn join_within<T>(h: thread::JoinHandle<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !h.is_finished() {
-            assert!(Instant::now() < deadline, "thread did not finish");
-            thread::sleep(Duration::from_millis(1));
-        }
-        h.join().expect("thread panicked")
-    }
-
     /// What the I/O hook does to the I/Os it watches.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Then {
@@ -1589,6 +1593,7 @@ mod tests {
             }
         };
         pool.set_io_hook(Some(Arc::new(hook)));
+        let before = pool.disk_reads();
         let evictor = {
             let pool = Arc::clone(&pool);
             thread::spawn(move || pool.fetch_read(c).map(|g| g[0]).ok())
@@ -1612,18 +1617,28 @@ mod tests {
             1,
             "A is read back from disk exactly once"
         );
+        assert_eq!(
+            pool.disk_reads() - before,
+            2,
+            "the only reads are C (the evictor's) and A (the fetcher's)"
+        );
         pool.set_io_hook(None);
         drop(held);
     }
 
     /// A read that panics (here in the test hook) frees its frame and
     /// wakes its waiters: a waiter retries and reads the page itself,
-    /// instead of waiting forever on a frame stuck `Reading`.
+    /// instead of waiting forever on a frame stuck `Reading`. Only one
+    /// frame is unpinned, so the waiter's read proves the frame was freed.
     #[test]
     fn panicking_read_frees_frame_and_wakes_waiters() {
         let pool = sim_pool(&SimDisk::new(1), MIN_CAPACITY);
         let ids = fill_pages(&pool, 2 * MIN_CAPACITY);
         let p = ids[1];
+        let held: Vec<_> = ids[MIN_CAPACITY..2 * MIN_CAPACITY - 1]
+            .iter()
+            .map(|&id| pool.fetch_read(id).unwrap())
+            .collect();
         assert!(!pool.is_cached(p));
         let (hook, entered, release) = blocking_hook(Io::Read, p, Then::Panic);
         pool.set_io_hook(Some(hook));
@@ -1641,14 +1656,10 @@ mod tests {
         let waiter = fetch();
         wait_for_io_waiters(&pool, 1);
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !issuer.is_finished() {
-            assert!(Instant::now() < deadline, "the issuer did not finish");
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(issuer.join().is_err(), "the issuer's read panicked");
+        assert!(join_result(issuer).is_err(), "the issuer's read panicked");
         assert!(join_within(waiter), "the waiter reads the page itself");
         pool.set_io_hook(None);
+        drop(held);
         // Nothing is left pinned or stuck: a flush (and the pool's drop)
         // completes.
         pool.flush_all().unwrap();
@@ -1676,12 +1687,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("the write started");
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !flusher.is_finished() {
-            assert!(Instant::now() < deadline, "the flusher did not finish");
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(flusher.join().is_err(), "the write panicked");
+        assert!(join_result(flusher).is_err(), "the write panicked");
         let meta = |pool: &BufferPool| {
             let inner = pool.lock_inner();
             let m = &inner.meta[inner.page_table[&a]];

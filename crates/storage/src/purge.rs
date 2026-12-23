@@ -321,14 +321,15 @@ fn purge_entry(
 /// key's row locks to the gap it leaves (`LockSys::on_remove`). The caller
 /// holds the tree's exclusive latch.
 fn remove(pool: &BufferPool, tree: &BTree, key: &[u8]) -> Result<()> {
+    // Read before the mtr latches the tree's pages (a pool read of them
+    // would then wait for itself). Removing the key, merges included,
+    // moves no other key, so the record after it is the same after.
+    let next = tree.successor(Bound::Included(key))?;
     before_mtr()?;
     let mtr = pool.mtr();
-    let next = match tree.delete_in(&mtr, key)? {
-        Some(_) => Some(tree.successor(Bound::Included(key))?),
-        None => None,
-    };
+    let removed = tree.delete_in(&mtr, key)?.is_some();
     mtr.commit()?;
-    if let Some(next) = next {
+    if removed {
         pool.locks.on_remove(tree.meta_page(), key, &next);
     }
     Ok(())

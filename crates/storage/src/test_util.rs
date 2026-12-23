@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::buffer::{BufferPool, StorageOptions};
 use crate::io::SimDisk;
@@ -13,6 +13,27 @@ use crate::page::PageId;
 use crate::wal::log_path;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// How long a concurrency test waits for a thread or a condition before
+/// failing. Only a guard against a hang, never the assertion: a healthy
+/// run is far below it.
+pub(crate) const GUARD: Duration = Duration::from_secs(10);
+
+/// Joins `h`, failing the test if it is still running after `GUARD`.
+/// `Err` carries the thread's panic, for a test that expects one.
+pub(crate) fn join_result<T>(h: thread::JoinHandle<T>) -> thread::Result<T> {
+    let deadline = Instant::now() + GUARD;
+    while !h.is_finished() {
+        assert!(Instant::now() < deadline, "thread did not finish");
+        thread::sleep(Duration::from_millis(1));
+    }
+    h.join()
+}
+
+/// `join_result` for a thread that must not panic: its value.
+pub(crate) fn join_within<T>(h: thread::JoinHandle<T>) -> T {
+    join_result(h).expect("thread panicked")
+}
 
 /// A unique temp file path that is removed (with its log) on drop.
 pub(crate) struct TempPath(PathBuf);
