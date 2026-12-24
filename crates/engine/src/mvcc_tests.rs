@@ -1195,22 +1195,17 @@ fn serializable_refused_1235() {
 }
 
 #[test]
-fn analyze_statements_refused_1235_until_executed() {
+fn explain_analyze_refused_1235_until_executed() {
     let (_g, db) = setup();
     let mut a = db.session();
-    // The plain form runs (see `stats`); its histogram forms do not yet.
+    // ANALYZE TABLE and its histogram forms run (see `stats`).
     run(&mut a, "ANALYZE TABLE t");
-    for (sql, what) in [
-        ("EXPLAIN ANALYZE SELECT 1", "EXPLAIN ANALYZE"),
-        ("ANALYZE TABLE t UPDATE HISTOGRAM ON v", "UPDATE HISTOGRAM"),
-        ("ANALYZE TABLE t DROP HISTOGRAM ON v", "DROP HISTOGRAM"),
-    ] {
-        assert_eq!(
-            err(&mut a, sql),
-            format!("ERROR 1235: This version of RustQL doesn't yet support '{what}'"),
-            "{sql}"
-        );
-    }
+    run(&mut a, "ANALYZE TABLE t UPDATE HISTOGRAM ON v");
+    run(&mut a, "ANALYZE TABLE t DROP HISTOGRAM ON v");
+    assert_eq!(
+        err(&mut a, "EXPLAIN ANALYZE SELECT 1"),
+        "ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN ANALYZE'"
+    );
 }
 
 #[test]

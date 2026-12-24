@@ -6,6 +6,7 @@
 //! They are advisory: missing or unreadable statistics mean "no
 //! statistics", never an error to a query.
 
+pub(crate) mod histogram;
 pub(crate) mod store;
 
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use crate::database::Shared;
 use crate::encoding::key_column_end;
 use crate::error::Result;
 use crate::index::open_tree;
+use histogram::Histogram;
 
 /// Leaf pages sampled per index (InnoDB's `innodb_stats_persistent_sample_pages`
 /// default); an index with this many leaves or fewer is read whole.
@@ -46,6 +48,9 @@ pub(crate) struct TableStats {
     pub rows: u64,
     /// `PRIMARY` first, then the secondary indexes in definition order.
     pub indexes: Vec<IndexStats>,
+    /// The column histograms (`ANALYZE TABLE ... UPDATE HISTOGRAM`), by
+    /// column name as the table declares it, in the order they were made.
+    pub histograms: Vec<(String, Histogram)>,
 }
 
 impl TableStats {
@@ -102,7 +107,11 @@ pub(crate) fn analyze(db: &Shared, def: &TableDef) -> Result<TableStats> {
             n_diff: estimate_n_diff(&sample, idx.columns.len(), rows)?,
         });
     }
-    Ok(TableStats { rows, indexes })
+    Ok(TableStats {
+        rows,
+        indexes,
+        histograms: Vec::new(),
+    })
 }
 
 /// The records of the clustered sample: exact when every leaf was read,
@@ -331,6 +340,135 @@ mod tests {
         );
         assert_eq!(table_stats(&db).unwrap().rows, 10);
         assert_eq!(db.shared.table_stats("missing"), None);
+        db.close().unwrap();
+    }
+
+    fn analyze_rows(r: &[QueryResult]) -> Vec<Vec<String>> {
+        let QueryResult::Rows { rows, .. } = &r[0] else {
+            panic!("{r:?}")
+        };
+        rows.iter()
+            .map(|row| row.iter().map(|v| v.to_string()).collect())
+            .collect()
+    }
+
+    fn histogram_row(name: &str, kind: &str, msg: &str) -> Vec<String> {
+        vec![
+            format!("{name}.t"),
+            "histogram".to_string(),
+            kind.to_string(),
+            msg.to_string(),
+        ]
+    }
+
+    #[test]
+    fn histogram_statements() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, u INT, w INT, UNIQUE (u), UNIQUE (b, w))")
+            .unwrap();
+        let values: Vec<String> = (0..300)
+            .map(|a| format!("({a}, {}, {}, {a}, {a})", a % 7, a % 5))
+            .collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+            .unwrap();
+        let name = db.name().to_string();
+        let row = |kind: &str, msg: &str| histogram_row(&name, kind, msg);
+        assert_eq!(table_stats(&db), None);
+
+        // Created; the table had no statistics, so it gets them too.
+        let r = db
+            .execute("ANALYZE TABLE t UPDATE HISTOGRAM ON b, c WITH 4 BUCKETS")
+            .unwrap();
+        assert_eq!(
+            analyze_rows(&r),
+            vec![
+                row("status", "Histogram statistics created for column 'b'."),
+                row("status", "Histogram statistics created for column 'c'."),
+            ]
+        );
+        let s = table_stats(&db).unwrap();
+        assert_eq!(s.rows, 300);
+        assert_eq!(s.indexes.len(), 3);
+        let names: Vec<_> = s.histograms.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["b", "c"]);
+        // 7 distinct values over 4 buckets: equi-height.
+        assert!(matches!(s.histograms[0].1, Histogram::EquiHeight { .. }));
+        // Re-made with the default 100 buckets: 5 distinct, singleton.
+        let r = db.execute("ANALYZE TABLE t UPDATE HISTOGRAM ON c").unwrap();
+        assert_eq!(analyze_rows(&r).len(), 1);
+        let s = table_stats(&db).unwrap();
+        assert_eq!(s.histograms.len(), 2);
+        assert!(matches!(s.histograms[1].1, Histogram::Singleton { .. }));
+        assert_eq!(s.histograms[1].1.eq_fraction(&Value::Int(0)), 0.2);
+
+        // The error rows, each column on its own.
+        let r = db
+            .execute("ANALYZE TABLE t UPDATE HISTOGRAM ON nope, a, u, w, b")
+            .unwrap();
+        assert_eq!(
+            analyze_rows(&r),
+            vec![
+                row("Error", "The column 'nope' does not exist."),
+                row(
+                    "Error",
+                    "The column 'a' is covered by a single-part unique index."
+                ),
+                row(
+                    "Error",
+                    "The column 'u' is covered by a single-part unique index."
+                ),
+                row("status", "Histogram statistics created for column 'w'."),
+                row("status", "Histogram statistics created for column 'b'."),
+            ]
+        );
+        for n in ["0", "1025", "99999999999"] {
+            let r = db
+                .execute(&format!(
+                    "ANALYZE TABLE t UPDATE HISTOGRAM ON b WITH {n} BUCKETS"
+                ))
+                .unwrap();
+            assert_eq!(
+                analyze_rows(&r),
+                vec![row(
+                    "Error",
+                    "The number of buckets must be between 1 and 1024."
+                )],
+                "{n}"
+            );
+        }
+        db.execute("ANALYZE TABLE t UPDATE HISTOGRAM ON b WITH 1024 BUCKETS")
+            .unwrap();
+        db.execute("ANALYZE TABLE t UPDATE HISTOGRAM ON b WITH 1 BUCKETS")
+            .unwrap();
+
+        // Survives a plain ANALYZE and a reopen.
+        let before = table_stats(&db).unwrap().histograms;
+        assert_eq!(before.len(), 3);
+        db.execute("ANALYZE TABLE t").unwrap();
+        assert_eq!(table_stats(&db).unwrap().histograms, before);
+        db.close().unwrap();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(table_stats(&db).unwrap().histograms, before);
+
+        // Dropped.
+        let r = db
+            .execute("ANALYZE TABLE t DROP HISTOGRAM ON c, nope")
+            .unwrap();
+        assert_eq!(
+            analyze_rows(&r),
+            vec![
+                row("status", "Histogram statistics removed for column 'c'."),
+                row("Error", "The column 'nope' does not exist."),
+            ]
+        );
+        let names: Vec<_> = table_stats(&db)
+            .unwrap()
+            .histograms
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, ["b", "w"]);
         db.close().unwrap();
     }
 

@@ -4,7 +4,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use rustql_sql::{HistogramOp, IsolationLevel, IsolationScope, Statement, parse, parse_first};
+use rustql_sql::{IsolationLevel, IsolationScope, Statement, parse, parse_first};
 use rustql_storage::{ReadMode, ReadView, Txn};
 
 use crate::coltype::{ColumnType, types_from_rows};
@@ -776,7 +776,7 @@ impl<'a> Exec<'a> {
     /// Runs `work` in a transaction of its own (none may be open): commits
     /// on success, rolls back on error. The caller holds and releases the
     /// locks.
-    fn in_own_txn(
+    pub(crate) fn in_own_txn(
         &mut self,
         work: impl FnOnce(&mut Self) -> Result<QueryResult>,
     ) -> Result<QueryResult> {
@@ -844,8 +844,7 @@ impl<'a> Exec<'a> {
             Statement::Explain { analyze: true, .. } => Err(unsupported("EXPLAIN ANALYZE")),
             Statement::Analyze(a) => match &a.histogram {
                 None => self.analyze_tables(&a.tables),
-                Some(HistogramOp::Update { .. }) => Err(unsupported("UPDATE HISTOGRAM")),
-                Some(HistogramOp::Drop { .. }) => Err(unsupported("DROP HISTOGRAM")),
+                Some(op) => self.analyze_histogram(&a.tables, op),
             },
             Statement::Update(upd) => self.update(upd),
             Statement::Delete(del) => self.delete(del),

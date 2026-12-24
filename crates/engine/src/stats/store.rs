@@ -21,11 +21,14 @@ use std::sync::Arc;
 
 use rustql_storage::{BTree, BufferPool, PageId};
 
+use super::histogram::Histogram;
 use super::{IndexStats, TableStats};
 use crate::error::{Error, Result};
+use crate::value::Value;
 
-/// The encoding's format version (the leading byte).
-const FORMAT: u8 = 1;
+/// The encoding's format version (the leading byte). Version 1 has no
+/// histograms; `decode` still reads it.
+const FORMAT: u8 = 2;
 /// Bytes of the encoding per chunk: well under the B+tree's entry limit
 /// (`MAX_ENTRY`, 4000 bytes plus a record header) with the longest key
 /// (a 64-character name, 4 bytes a character, plus 7).
@@ -204,7 +207,13 @@ impl StatsStore {
 
 /// Layout: format byte, rows (u64 LE), u16 index count, per index: name
 /// (u32 length-prefixed), leaf pages (u64), height (u32), u16 prefix count
-/// and the `n_diff` values (u64 each). All little-endian.
+/// and the `n_diff` values (u64 each); then (format 2) u16 histogram count,
+/// per histogram: column name (u32 length-prefixed), kind (0 singleton, 1
+/// equi-height), null fraction (f64), u32 entry count, the entries (a
+/// value, f64 cumulative fraction; equi-height: lower, upper, cumulative
+/// fraction, u64 distinct count). A value is a tag byte (0 NULL, 1 int, 2
+/// double, 3 text, 4 date, 5 datetime) and its payload (8 bytes, 4 for a
+/// date, a u32 length-prefixed string). All little-endian.
 pub(crate) fn encode(stats: &TableStats) -> Vec<u8> {
     let mut out = vec![FORMAT];
     out.extend_from_slice(&stats.rows.to_le_bytes());
@@ -219,7 +228,74 @@ pub(crate) fn encode(stats: &TableStats) -> Vec<u8> {
             out.extend_from_slice(&d.to_le_bytes());
         }
     }
+    out.extend_from_slice(&(stats.histograms.len() as u16).to_le_bytes());
+    for (column, h) in &stats.histograms {
+        put_str(&mut out, column);
+        encode_histogram(&mut out, h);
+    }
     out
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn put_value(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => out.push(0),
+        Value::Int(i) => {
+            out.push(1);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        Value::Double(d) => {
+            out.push(2);
+            out.extend_from_slice(&d.to_bits().to_le_bytes());
+        }
+        Value::Text(s) => {
+            out.push(3);
+            put_str(out, s);
+        }
+        Value::Date(d) => {
+            out.push(4);
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        Value::DateTime(t) => {
+            out.push(5);
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+    }
+}
+
+fn encode_histogram(out: &mut Vec<u8>, h: &Histogram) {
+    match h {
+        Histogram::Singleton {
+            values,
+            null_fraction,
+        } => {
+            out.push(0);
+            out.extend_from_slice(&null_fraction.to_bits().to_le_bytes());
+            out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            for (v, cum) in values {
+                put_value(out, v);
+                out.extend_from_slice(&cum.to_bits().to_le_bytes());
+            }
+        }
+        Histogram::EquiHeight {
+            buckets,
+            null_fraction,
+        } => {
+            out.push(1);
+            out.extend_from_slice(&null_fraction.to_bits().to_le_bytes());
+            out.extend_from_slice(&(buckets.len() as u32).to_le_bytes());
+            for (lo, hi, cum, distinct) in buckets {
+                put_value(out, lo);
+                put_value(out, hi);
+                out.extend_from_slice(&cum.to_bits().to_le_bytes());
+                out.extend_from_slice(&distinct.to_le_bytes());
+            }
+        }
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -249,11 +325,62 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.array()?))
     }
+
+    fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+
+    fn string(&mut self) -> Result<String> {
+        let len = self.u32()? as usize;
+        String::from_utf8(self.take(len)?.to_vec()).map_err(|_| corrupt("text is not UTF-8"))
+    }
+
+    fn value(&mut self) -> Result<Value> {
+        Ok(match self.array::<1>()?[0] {
+            0 => Value::Null,
+            1 => Value::Int(i64::from_le_bytes(self.array()?)),
+            2 => Value::Double(self.f64()?),
+            3 => Value::Text(self.string()?),
+            4 => Value::Date(i32::from_le_bytes(self.array()?)),
+            5 => Value::DateTime(i64::from_le_bytes(self.array()?)),
+            _ => return Err(corrupt("unknown value tag")),
+        })
+    }
+
+    fn histogram(&mut self) -> Result<Histogram> {
+        let kind = self.array::<1>()?[0];
+        let null_fraction = self.f64()?;
+        let n = self.u32()?;
+        match kind {
+            0 => {
+                let mut values = Vec::new();
+                for _ in 0..n {
+                    values.push((self.value()?, self.f64()?));
+                }
+                Ok(Histogram::Singleton {
+                    values,
+                    null_fraction,
+                })
+            }
+            1 => {
+                let mut buckets = Vec::new();
+                for _ in 0..n {
+                    buckets.push((self.value()?, self.value()?, self.f64()?, self.u64()?));
+                }
+                Ok(Histogram::EquiHeight {
+                    buckets,
+                    null_fraction,
+                })
+            }
+            _ => Err(corrupt("unknown histogram kind")),
+        }
+    }
 }
 
 pub(crate) fn decode(b: &[u8]) -> Result<TableStats> {
     let mut r = Reader(b);
-    if r.array::<1>()? != [FORMAT] {
+    let format = r.array::<1>()?[0];
+    if format != 1 && format != FORMAT {
         return Err(corrupt("unsupported format version"));
     }
     let rows = r.u64()?;
@@ -277,10 +404,20 @@ pub(crate) fn decode(b: &[u8]) -> Result<TableStats> {
             n_diff,
         });
     }
+    let mut histograms = Vec::new();
+    if format >= 2 {
+        for _ in 0..r.u16()? {
+            histograms.push((r.string()?, r.histogram()?));
+        }
+    }
     if !r.0.is_empty() {
         return Err(corrupt("trailing bytes"));
     }
-    Ok(TableStats { rows, indexes })
+    Ok(TableStats {
+        rows,
+        indexes,
+        histograms,
+    })
 }
 
 #[cfg(test)]
@@ -300,6 +437,26 @@ mod tests {
                     n_diff: (1..=columns as u64).collect(),
                 })
                 .collect(),
+            histograms: vec![
+                (
+                    "b".to_string(),
+                    Histogram::build(
+                        vec![
+                            Value::Int(1),
+                            Value::Text("é".into()),
+                            Value::Double(0.5),
+                            Value::Date(3),
+                            Value::DateTime(-4),
+                            Value::Null,
+                        ],
+                        10,
+                    ),
+                ),
+                (
+                    "c".to_string(),
+                    Histogram::build((0..50).map(Value::Int).collect(), 4),
+                ),
+            ],
         }
     }
 
@@ -317,6 +474,19 @@ mod tests {
         let mut extra = bytes;
         extra.push(0);
         assert!(decode(&extra).is_err());
+    }
+
+    #[test]
+    fn format_1_records_still_decode() {
+        // A format-1 record: everything but the histogram section.
+        let s = TableStats {
+            histograms: Vec::new(),
+            ..stats(2, 2)
+        };
+        let mut bytes = encode(&s);
+        bytes.truncate(bytes.len() - 2);
+        bytes[0] = 1;
+        assert_eq!(decode(&bytes).unwrap(), s);
     }
 
     #[test]
