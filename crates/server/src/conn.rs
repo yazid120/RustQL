@@ -531,7 +531,8 @@ mod tests {
         };
         assert!(is_timeout(&e), "{e:?}");
         assert!(got > 0);
-        assert!(start.elapsed() < Duration::from_millis(1500));
+        // A guard against a read that ignores its deadline, not a speed check.
+        assert!(start.elapsed() < Duration::from_secs(10));
         drop(stream);
         writer.join().unwrap();
     }

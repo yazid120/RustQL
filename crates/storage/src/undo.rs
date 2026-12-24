@@ -17,9 +17,15 @@
 //! | 0..8    | previous page of the log (0 on the first page)             |
 //! | 8..10   | `used`: end of the records in this page (u16)              |
 //! | 10..18  | first page only: next log in the history list (0 = none)   |
-//! | 18..26  | first page only: the transaction id, set by `history_push` |
-//! | 26..50  | first page only: the `UndoLog`, set by `history_push`      |
+//! | 18..26  | first page only: the transaction id                        |
+//! | 26..50  | first page only: the log's end, an `UndoLog`               |
 //! | 56..    | records                                                    |
+//!
+//! The log's end (`first | last | count`) lives in its first page (format
+//! v4) and is rewritten by every `append` and `pop`, in the same mtr as
+//! the record itself. A transaction's undo log is changed only by its own
+//! undo mtrs, separate from the index mtrs whose changes they describe
+//! (see `crate::txn`).
 //!
 //! A record: `len u32` (the whole record) | `txn u64` | `tree u64` |
 //! `prev u64` (a `RollPtr`) | the operation (see `encode_op`).
@@ -32,16 +38,34 @@
 //! |--------|-----------------------------------------------------------|
 //! | 0..8   | history list head: the first page of the oldest log       |
 //! | 8..16  | history list tail: the first page of the newest log       |
-//! | 32..   | `SLOTS` slots of 32 bytes: `txn u64` (0 = free), `UndoLog` |
+//! | 32..   | `SLOTS` slots of 32 bytes: `txn u64` (0 = free), `first u64` (the log's first page), 16 bytes unused (zero) |
+//!
+//! A slot is written only when it is claimed (at the transaction's first
+//! write) and freed (at commit or the end of a rollback): later writes
+//! leave the page alone. Recovery reads each taken slot's log end from the
+//! log's first page.
 //!
 //! An `UndoLog` is stored as `first u64 | last u64 | count u64`.
+//!
+//! # Latch order
+//!
+//! A transaction's own undo-log pages are latched at `Level::Undo`, the
+//! transaction-system page at `Level::TrxSys` (after them), the header at
+//! `Level::Alloc` (last). `append` and `pop` latch the log's first page,
+//! then the page they work on, before any allocation or free.
+//! `history_push` and `history_pop` latch the transaction-system page X,
+//! and only then the first page of the (committed) log at the list's end,
+//! out of order: under that latch the end is current and its log can't be
+//! freed. See "History logs and the latch order" in `crate::mtr`.
 
 use crate::buffer::BufferPool;
 use crate::disk::{read_u32, read_u64};
 use crate::error::{Error, Result};
+use crate::latch::Level;
 use crate::mtr::Mtr;
 use crate::page::{PAGE_USABLE, PageBuf, PageId};
 use crate::wal::{Reader, put_bytes, put_u64};
+use std::time::{Duration, Instant};
 
 /// Points at an undo record: `page_id << 16 | offset`. 0 means "no older
 /// version".
@@ -149,6 +173,8 @@ const SLOT_LEN: usize = 32;
 pub(crate) const SLOTS: usize = (PAGE_USABLE - SYS_SLOTS) / SLOT_LEN;
 /// `free_log` frees at most this many pages per mtr.
 const FREE_BATCH: usize = 16;
+/// How long `free_log` keeps trying a batch whose page is pinned.
+const FREE_RETRY: Duration = Duration::from_secs(2);
 
 const _: () = assert!(SLOTS >= 256);
 const _: () = assert!(
@@ -301,33 +327,39 @@ fn init_undo_page(g: &mut PageBuf, prev: PageId) {
     g[UNDO_USED..UNDO_USED + 2].copy_from_slice(&(UNDO_DATA as u16).to_le_bytes());
 }
 
-/// Appends `rec` to `log`, creating the log's first page when `log` is
-/// `None`, and returns the record's roll pointer. The stored `prev` is
-/// `log.last` (the caller's `rec.prev` is ignored). `log` is updated; if
-/// the mtr is later rolled back, so must the caller's copy of `log` be.
-pub(crate) fn append(mtr: &Mtr, log: &mut Option<UndoLog>, rec: &UndoRec) -> Result<RollPtr> {
-    let prev = log.map_or(RollPtr::NONE, |l| l.last);
-    let bytes = encode_rec(rec, prev);
+/// Starts the undo log of transaction `txn`: its first page, holding the
+/// end of an empty log. The page is fresh (see `Mtr::new_page`).
+pub(crate) fn create_log(mtr: &Mtr, txn: u64) -> Result<UndoLog> {
+    let mut g = mtr.new_page()?;
+    init_undo_page(&mut g, PageId::HEADER);
+    let log = UndoLog {
+        first: g.page_id(),
+        last: RollPtr::NONE,
+        count: 0,
+    };
+    write_u64(&mut g[..], UNDO_TXN, txn);
+    write_log(&mut g[..], UNDO_LOG, log);
+    Ok(log)
+}
+
+/// Appends `rec` to `log` and returns the record's roll pointer. The
+/// stored `prev` is `log.last` (the caller's `rec.prev` is ignored). The
+/// log's new end is written into its first page, and into `log`; if the
+/// mtr is later rolled back, so must the caller's copy of `log` be.
+///
+/// Latches the first page, then the tail page (`Level::Undo`), before a
+/// new page is allocated (the header comes after them).
+pub(crate) fn append(mtr: &Mtr, log: &mut UndoLog, rec: &UndoRec) -> Result<RollPtr> {
+    let bytes = encode_rec(rec, log.last);
     if bytes.len() > UNDO_CAP {
         return Err(Error::EntryTooLarge {
             size: bytes.len(),
             max: UNDO_CAP,
         });
     }
-    let mut l = match *log {
-        Some(l) => l,
-        None => {
-            let mut g = mtr.new_page()?;
-            init_undo_page(&mut g, PageId::HEADER);
-            UndoLog {
-                first: g.page_id(),
-                last: RollPtr::NONE,
-                count: 0,
-            }
-        }
-    };
-    let cur = l.tail_page();
-    let mut g = mtr.fetch_write(cur)?;
+    check_end(&*mtr.fetch_write_at(log.first, Level::Undo)?, *log)?;
+    let cur = log.tail_page();
+    let mut g = mtr.fetch_write_at(cur, Level::Undo)?;
     let mut used = usize::from(read_u16(&g[..], UNDO_USED));
     if !(UNDO_DATA..=PAGE_USABLE).contains(&used) {
         return Err(Error::Corrupt(format!(
@@ -345,10 +377,44 @@ pub(crate) fn append(mtr: &Mtr, log: &mut Option<UndoLog>, rec: &UndoRec) -> Res
     g[used..end].copy_from_slice(&bytes);
     g[UNDO_USED..UNDO_USED + 2].copy_from_slice(&(end as u16).to_le_bytes());
     let ptr = RollPtr::new(g.page_id(), used as u16);
-    l.last = ptr;
-    l.count += 1;
-    *log = Some(l);
+    drop(g);
+    let l = UndoLog {
+        first: log.first,
+        last: ptr,
+        count: log.count + 1,
+    };
+    write_log(
+        &mut mtr.fetch_write_at(l.first, Level::Undo)?[..],
+        UNDO_LOG,
+        l,
+    );
+    *log = l;
     Ok(ptr)
+}
+
+/// Checks that the end kept in a log's first page `g` is `log`, the
+/// caller's copy: they differ only if the page is not that log's.
+fn check_end(g: &PageBuf, log: UndoLog) -> Result<()> {
+    let stored = read_log(g, UNDO_LOG);
+    if stored != log {
+        return Err(Error::Corrupt(format!(
+            "undo log at page {} ends at {stored:?}, not {log:?}",
+            log.first.0
+        )));
+    }
+    Ok(())
+}
+
+/// The end of the log whose first page is `first`, read from that page.
+pub(crate) fn read_end(pool: &BufferPool, first: PageId) -> Result<UndoLog> {
+    let log = read_log(&pool.fetch_read(first)?[..], UNDO_LOG);
+    if log.first != first || (log.count == 0) != log.last.is_none() {
+        return Err(Error::Corrupt(format!(
+            "undo log at page {} has a bad end {log:?}",
+            first.0
+        )));
+    }
+    Ok(log)
 }
 
 /// Reads the undo record `ptr` points at.
@@ -360,29 +426,41 @@ pub(crate) fn read(pool: &BufferPool, ptr: RollPtr) -> Result<UndoRec> {
     decode_rec(&g, ptr)
 }
 
-/// Removes and returns the last record of `log`. A page other than the
-/// first that this empties is freed.
+/// Removes and returns the last record of `log`, writing the log's new end
+/// into its first page and into `log`. A page other than the first that
+/// this empties is freed. Latches the first page, then the record's page
+/// (`Level::Undo`), before the free (the header comes after them).
 pub(crate) fn pop(mtr: &Mtr, log: &mut UndoLog) -> Result<UndoRec> {
     if log.count == 0 || log.last.is_none() {
         return Err(Error::Corrupt("pop from an empty undo log".to_string()));
     }
+    check_end(&*mtr.fetch_write_at(log.first, Level::Undo)?, *log)?;
     let ptr = log.last;
     let page = ptr.page();
     let off = usize::from(ptr.offset());
     let free = off == UNDO_DATA && page != log.first;
     let rec = {
-        let mut g = mtr.fetch_write(page)?;
+        let mut g = mtr.fetch_write_at(page, Level::Undo)?;
         let rec = decode_rec(&g, ptr)?;
         if !free {
             g[UNDO_USED..UNDO_USED + 2].copy_from_slice(&(off as u16).to_le_bytes());
         }
         rec
     };
+    let l = UndoLog {
+        first: log.first,
+        last: rec.prev,
+        count: log.count - 1,
+    };
+    write_log(
+        &mut mtr.fetch_write_at(l.first, Level::Undo)?[..],
+        UNDO_LOG,
+        l,
+    );
     if free {
         mtr.free_page(page)?;
     }
-    log.last = rec.prev;
-    log.count -= 1;
+    *log = l;
     Ok(rec)
 }
 
@@ -395,15 +473,45 @@ pub(crate) fn pop(mtr: &Mtr, log: &mut UndoLog) -> Result<UndoRec> {
 /// list (a freed page keeps the next free page's id where `UNDO_PREV`
 /// was). A crash between unlinking the log and freeing its pages leaks
 /// them; they are unreachable, not corrupt.
+///
+/// A batch that finds one of its pages pinned (`PagePinned`) rolls back
+/// and is tried again, for up to `FREE_RETRY`: the pin is a thread that
+/// latched the page just before the unlink and is releasing it (an mtr
+/// unpins its pages only after unlatching them all), such as the commit
+/// that linked the next log after this one, or a reader of its records.
+/// Nothing is held between tries. Only a pin outliving the bound fails the
+/// call, and then the pages of the log not yet freed leak for good, as
+/// after a crash: the log is already unlinked, so no later purge sees it
+/// (and running `free_log` again on it would follow the free list).
 pub(crate) fn free_log(pool: &BufferPool, log: UndoLog) -> Result<()> {
     let pages = log_pages(pool, log)?;
     for batch in pages.chunks(FREE_BATCH) {
-        let mtr = pool.mtr();
-        for &p in batch {
-            mtr.free_page(p)?;
+        let deadline = Instant::now() + FREE_RETRY;
+        loop {
+            match free_batch(pool, batch) {
+                Err(Error::PagePinned(_)) if Instant::now() < deadline => {
+                    #[cfg(test)]
+                    pool.free_retries
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                r => {
+                    r?;
+                    break;
+                }
+            }
         }
-        mtr.commit()?;
     }
+    Ok(())
+}
+
+/// Frees the pages `batch` in one mtr.
+fn free_batch(pool: &BufferPool, batch: &[PageId]) -> Result<()> {
+    let mtr = pool.mtr();
+    for &p in batch {
+        mtr.free_page(p)?;
+    }
+    mtr.commit()?;
     Ok(())
 }
 
@@ -428,7 +536,12 @@ fn log_pages(pool: &BufferPool, log: UndoLog) -> Result<Vec<PageId>> {
 /// The pages held by the logs in the history list (committed, awaiting
 /// purge).
 pub(crate) fn history_pages(pool: &BufferPool, sys: PageId) -> Result<u64> {
-    let mut pages = 0;
+    Ok(history_page_list(pool, sys)?.len() as u64)
+}
+
+/// Every page of every log in the history list.
+pub(crate) fn history_page_list(pool: &BufferPool, sys: PageId) -> Result<Vec<PageId>> {
+    let mut pages = Vec::new();
     let mut logs = 0;
     let mut head = read_u64(&pool.fetch_read(sys)?[..], SYS_HIST_HEAD);
     while head != 0 {
@@ -439,7 +552,7 @@ pub(crate) fn history_pages(pool: &BufferPool, sys: PageId) -> Result<u64> {
             let g = pool.fetch_read(PageId(head))?;
             (read_log(&g[..], UNDO_LOG), read_u64(&g[..], UNDO_HIST_NEXT))
         };
-        pages += log_pages(pool, log)?.len() as u64;
+        pages.extend(log_pages(pool, log)?);
         logs += 1;
         head = next;
     }
@@ -474,75 +587,96 @@ fn slot_at(slot: usize) -> Result<usize> {
     Ok(SYS_SLOTS + slot * SLOT_LEN)
 }
 
-/// Takes a free slot for `txn` (non-zero) with `log`; returns its index.
-/// Fails with `TooManyTransactions` when every slot is taken.
-pub(crate) fn claim_slot(mtr: &Mtr, sys: PageId, txn: u64, log: UndoLog) -> Result<usize> {
-    debug_assert_ne!(txn, 0, "txn 0 marks a free slot");
-    let mut g = mtr.fetch_write(sys)?;
-    let slot = (0..SLOTS)
+/// Latches the transaction-system page X (`Level::TrxSys`) and returns a
+/// free slot, which stays free until `claim_slot` fills it in the same mtr
+/// (no other mtr can take it meanwhile: the page stays latched). Fails
+/// with `TooManyTransactions` when every slot is taken.
+pub(crate) fn find_free_slot(mtr: &Mtr, sys: PageId) -> Result<usize> {
+    let g = mtr.fetch_write_at(sys, Level::TrxSys)?;
+    (0..SLOTS)
         .find(|&s| read_u64(&g[..], SYS_SLOTS + s * SLOT_LEN) == 0)
-        .ok_or(Error::TooManyTransactions)?;
-    let at = slot_at(slot)?;
-    write_u64(&mut g[..], at, txn);
-    write_log(&mut g[..], at + 8, log);
-    Ok(slot)
+        .ok_or(Error::TooManyTransactions)
 }
 
-/// Stores `log` in the taken slot `slot`.
-pub(crate) fn update_slot(mtr: &Mtr, sys: PageId, slot: usize, log: UndoLog) -> Result<()> {
+/// Takes the free slot `slot` for `txn` (non-zero), naming its log's first
+/// page `first`. The slot's last 16 bytes stay zero (unused since v4).
+pub(crate) fn claim_slot(
+    mtr: &Mtr,
+    sys: PageId,
+    slot: usize,
+    txn: u64,
+    first: PageId,
+) -> Result<()> {
+    debug_assert_ne!(txn, 0, "txn 0 marks a free slot");
     let at = slot_at(slot)?;
-    let mut g = mtr.fetch_write(sys)?;
-    if read_u64(&g[..], at) == 0 {
-        return Err(Error::Corrupt(format!("transaction slot {slot} is free")));
+    let mut g = mtr.fetch_write_at(sys, Level::TrxSys)?;
+    if read_u64(&g[..], at) != 0 {
+        return Err(Error::Corrupt(format!("transaction slot {slot} is taken")));
     }
-    write_log(&mut g[..], at + 8, log);
+    g[at..at + SLOT_LEN].fill(0);
+    write_u64(&mut g[..], at, txn);
+    write_u64(&mut g[..], at + 8, first.0);
     Ok(())
 }
 
 /// Frees slot `slot`.
 pub(crate) fn free_slot(mtr: &Mtr, sys: PageId, slot: usize) -> Result<()> {
     let at = slot_at(slot)?;
-    mtr.fetch_write(sys)?[at..at + SLOT_LEN].fill(0);
+    mtr.fetch_write_at(sys, Level::TrxSys)?[at..at + SLOT_LEN].fill(0);
     Ok(())
 }
 
-/// Every taken slot, in slot order: `(slot, txn, log)`.
-pub(crate) fn active_slots(pool: &BufferPool, sys: PageId) -> Result<Vec<(usize, u64, UndoLog)>> {
+/// Every taken slot, in slot order: `(slot, txn, first page of its log)`.
+pub(crate) fn slot_entries(pool: &BufferPool, sys: PageId) -> Result<Vec<(usize, u64, PageId)>> {
     let g = pool.fetch_read(sys)?;
     Ok((0..SLOTS)
         .filter_map(|s| {
             let at = SYS_SLOTS + s * SLOT_LEN;
             let txn = read_u64(&g[..], at);
-            (txn != 0).then(|| (s, txn, read_log(&g[..], at + 8)))
+            (txn != 0).then(|| (s, txn, PageId(read_u64(&g[..], at + 8))))
         })
         .collect())
 }
 
-/// Appends `txn`'s committed `log` to the tail of the history list. The
-/// link and the log's position are kept in the log's first page.
-pub(crate) fn history_push(mtr: &Mtr, sys: PageId, txn: u64, log: UndoLog) -> Result<()> {
+/// Every taken slot, in slot order: `(slot, txn, log)`, each log's end
+/// read from its first page.
+pub(crate) fn active_slots(pool: &BufferPool, sys: PageId) -> Result<Vec<(usize, u64, UndoLog)>> {
+    slot_entries(pool, sys)?
+        .into_iter()
+        .map(|(s, txn, first)| Ok((s, txn, read_end(pool, first)?)))
+        .collect()
+}
+
+/// Appends `txn`'s committed log, whose first page is `first`, to the tail
+/// of the history list; the link is kept in the logs' first pages. Latches
+/// `first` (the transaction's own log, `Level::Undo`), then the
+/// transaction-system page X, then the tail log's first page
+/// (`Mtr::fetch_write_history`): under the transaction-system latch the
+/// tail is current, and can't be popped or freed meanwhile.
+pub(crate) fn history_push(mtr: &Mtr, sys: PageId, txn: u64, first: PageId) -> Result<()> {
     {
-        let mut g = mtr.fetch_write(log.first)?;
+        let mut g = mtr.fetch_write_at(first, Level::Undo)?;
         write_u64(&mut g[..], UNDO_HIST_NEXT, 0);
         write_u64(&mut g[..], UNDO_TXN, txn);
-        write_log(&mut g[..], UNDO_LOG, log);
     }
-    let tail = {
-        let mut s = mtr.fetch_write(sys)?;
-        let tail = read_u64(&s[..], SYS_HIST_TAIL);
-        if tail == 0 {
-            write_u64(&mut s[..], SYS_HIST_HEAD, log.first.0);
-        }
-        write_u64(&mut s[..], SYS_HIST_TAIL, log.first.0);
-        tail
-    };
-    if tail != 0 {
+    let mut s = mtr.fetch_write_at(sys, Level::TrxSys)?;
+    let tail = read_u64(&s[..], SYS_HIST_TAIL);
+    if tail == first.0 {
+        return Err(Error::Corrupt(format!(
+            "undo log at page {} is already in the history list",
+            first.0
+        )));
+    }
+    if tail == 0 {
+        write_u64(&mut s[..], SYS_HIST_HEAD, first.0);
+    } else {
         write_u64(
-            &mut mtr.fetch_write(PageId(tail))?[..],
+            &mut mtr.fetch_write_history(PageId(tail))?[..],
             UNDO_HIST_NEXT,
-            log.first.0,
+            first.0,
         );
     }
+    write_u64(&mut s[..], SYS_HIST_TAIL, first.0);
     Ok(())
 }
 
@@ -560,14 +694,16 @@ pub(crate) fn history_head(pool: &BufferPool, sys: PageId) -> Result<Option<(u64
 }
 
 /// Unlinks the oldest log from the history list (its pages stay; see
-/// `free_log`).
+/// `free_log`). Latches the transaction-system page X, then reads the head
+/// log's link under its S latch (`Mtr::fetch_read_history`), held until
+/// commit.
 pub(crate) fn history_pop(mtr: &Mtr, sys: PageId) -> Result<()> {
-    let head = read_u64(&mtr.fetch_write(sys)?[..], SYS_HIST_HEAD);
+    let mut s = mtr.fetch_write_at(sys, Level::TrxSys)?;
+    let head = read_u64(&s[..], SYS_HIST_HEAD);
     if head == 0 {
         return Err(Error::Corrupt("pop from an empty history list".to_string()));
     }
-    let next = read_u64(&mtr.fetch_write(PageId(head))?[..], UNDO_HIST_NEXT);
-    let mut s = mtr.fetch_write(sys)?;
+    let next = read_u64(&mtr.fetch_read_history(PageId(head))?[..], UNDO_HIST_NEXT);
     write_u64(&mut s[..], SYS_HIST_HEAD, next);
     if next == 0 {
         write_u64(&mut s[..], SYS_HIST_TAIL, 0);
@@ -583,7 +719,7 @@ mod tests {
     use super::*;
     use crate::btree::node::{MAX_ENTRY, MAX_KEY};
     use crate::buffer::{BufferPool, StorageOptions};
-    use crate::disk::{HDR_FREE_HEAD, HDR_VERSION, MAGIC, read_u64};
+    use crate::disk::{HDR_VERSION, MAGIC, read_u64};
     use crate::error::Error;
     use crate::io::{FileIo, SimDisk};
     use crate::page::{PAGE_SIZE, PageId};
@@ -602,22 +738,29 @@ mod tests {
         }
     }
 
-    /// Appends `r` to `log` in its own mtr.
+    /// Appends `r` to `log` in its own mtr, creating the log if it is
+    /// `None`.
     fn push(pool: &BufferPool, log: &mut Option<UndoLog>, r: &UndoRec) -> RollPtr {
         let mtr = pool.mtr();
-        let ptr = append(&mtr, log, r).unwrap();
+        let mut l = match *log {
+            Some(l) => l,
+            None => create_log(&mtr, r.txn).unwrap(),
+        };
+        let ptr = append(&mtr, &mut l, r).unwrap();
         mtr.commit().unwrap();
+        *log = Some(l);
         ptr
     }
 
+    /// Pushes `log` of `txn` onto the history list in its own mtr.
+    fn hist_push(pool: &BufferPool, txn: u64, log: UndoLog) {
+        let mtr = pool.mtr();
+        history_push(&mtr, pool.trx_sys(), txn, log.first).unwrap();
+        mtr.commit().unwrap();
+    }
+
     fn free_list(pool: &BufferPool) -> BTreeSet<PageId> {
-        let mut out = BTreeSet::new();
-        let mut id = read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_FREE_HEAD);
-        while id != 0 {
-            assert!(out.insert(PageId(id)), "free list loops");
-            id = read_u64(&pool.fetch_read(PageId(id)).unwrap()[..], 0);
-        }
-        out
+        pool.free_pages().unwrap().into_iter().collect()
     }
 
     #[test]
@@ -743,54 +886,51 @@ mod tests {
         assert_eq!(free_list(&pool), pages);
     }
 
-    fn dummy_log(n: u64) -> UndoLog {
-        UndoLog {
-            first: PageId(n),
-            last: RollPtr(n << 16 | 64),
-            count: n,
-        }
-    }
-
     #[test]
     fn slots_claim_free_and_exhaust() {
         let pool = pool();
         let sys = pool.trx_sys();
+        // v4: a slot holds the transaction and its log's first page only.
         let claim = |txn: u64| {
             let mtr = pool.mtr();
-            let r = claim_slot(&mtr, sys, txn, dummy_log(txn));
+            let r = find_free_slot(&mtr, sys).and_then(|slot| {
+                claim_slot(&mtr, sys, slot, txn, PageId(txn))?;
+                Ok(slot)
+            });
             mtr.commit().unwrap();
             r
         };
         let mut want = Vec::new();
         for txn in 1..=256 {
             let slot = claim(txn).unwrap();
-            want.push((slot, txn, dummy_log(txn)));
+            want.push((slot, txn, PageId(txn)));
         }
         let mut txn = 257;
         loop {
             assert!(txn < 100_000, "slots never run out");
             match claim(txn) {
-                Ok(slot) => want.push((slot, txn, dummy_log(txn))),
+                Ok(slot) => want.push((slot, txn, PageId(txn))),
                 Err(Error::TooManyTransactions) => break,
                 Err(e) => panic!("unexpected {e}"),
             }
             txn += 1;
         }
-        assert_eq!(active_slots(&pool, sys).unwrap(), want);
+        assert_eq!(slot_entries(&pool, sys).unwrap(), want);
 
         let (slot, _, _) = want.remove(3);
         let mtr = pool.mtr();
         free_slot(&mtr, sys, slot).unwrap();
         mtr.commit().unwrap();
-        assert_eq!(active_slots(&pool, sys).unwrap(), want);
+        assert_eq!(slot_entries(&pool, sys).unwrap(), want);
         assert_eq!(claim(txn).unwrap(), slot);
-        want.insert(3, (slot, txn, dummy_log(txn)));
-
+        want.insert(3, (slot, txn, PageId(txn)));
+        assert_eq!(slot_entries(&pool, sys).unwrap(), want);
+        // A taken slot can't be claimed again.
         let mtr = pool.mtr();
-        update_slot(&mtr, sys, slot, dummy_log(99)).unwrap();
-        mtr.commit().unwrap();
-        want[3].2 = dummy_log(99);
-        assert_eq!(active_slots(&pool, sys).unwrap(), want);
+        assert!(matches!(
+            claim_slot(&mtr, sys, slot, 5, PageId(5)),
+            Err(Error::Corrupt(_))
+        ));
     }
 
     #[test]
@@ -804,9 +944,7 @@ mod tests {
                 push(&pool, &mut log, &rec(UndoOp::CreateTree));
             }
             let log = log.unwrap();
-            let mtr = pool.mtr();
-            history_push(&mtr, sys, txn, log).unwrap();
-            mtr.commit().unwrap();
+            hist_push(&pool, txn, log);
             logs.push((txn, log));
         }
         for want in logs {
@@ -819,9 +957,7 @@ mod tests {
         // The emptied list takes pushes again.
         let mut log = None;
         push(&pool, &mut log, &rec(UndoOp::CreateTree));
-        let mtr = pool.mtr();
-        history_push(&mtr, sys, 11, log.unwrap()).unwrap();
-        mtr.commit().unwrap();
+        hist_push(&pool, 11, log.unwrap());
         assert_eq!(history_head(&pool, sys).unwrap(), Some((11, log.unwrap())));
     }
 
@@ -833,10 +969,8 @@ mod tests {
             let sys = pool.trx_sys();
             assert_ne!(sys, PageId::HEADER);
             let mut log = None;
-            let mtr = pool.mtr();
-            append(&mtr, &mut log, &rec(UndoOp::CreateTree)).unwrap();
-            history_push(&mtr, sys, 42, log.unwrap()).unwrap();
-            mtr.commit().unwrap();
+            push(&pool, &mut log, &rec(UndoOp::CreateTree));
+            hist_push(&pool, 42, log.unwrap());
             pool.close().unwrap();
             (sys, log.unwrap())
         };
@@ -846,9 +980,71 @@ mod tests {
         assert_eq!(history_head(&pool, sys).unwrap(), Some((42, log)));
     }
 
+    /// The taken slot of transaction `txn`: its raw bytes.
+    fn slot_bytes(pool: &BufferPool, txn: u64) -> [u8; SLOT_LEN] {
+        let g = pool.fetch_read(pool.trx_sys()).unwrap();
+        let at = (0..SLOTS)
+            .map(|s| SYS_SLOTS + s * SLOT_LEN)
+            .find(|&at| read_u64(&g[..], at) == txn)
+            .expect("the transaction has a slot");
+        g[at..at + SLOT_LEN].try_into().unwrap()
+    }
+
+    /// v4: the log's end (first | last | count) is kept in its first page,
+    /// updated by every append; the slot names only the first page.
+    #[test]
+    fn undo_end_lives_in_log_header() {
+        let pool = pool();
+        let mut t = crate::btree::BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        for k in [b"a", b"b", b"c"] {
+            t.insert(Some(&txn), k, b"v").unwrap();
+        }
+        let slot = slot_bytes(&pool, txn.id().unwrap());
+        let first = PageId(read_u64(&slot, 8));
+        assert_ne!(first, PageId::HEADER, "the slot names the log");
+        assert_eq!(
+            &slot[16..32],
+            &[0u8; 16],
+            "the slot's last/count are unused"
+        );
+        let end = read_log(&pool.fetch_read(first).unwrap()[..], UNDO_LOG);
+        assert_eq!(end.first, first);
+        assert_eq!(end.count, 3);
+        assert_eq!(
+            read(&pool, end.last).unwrap().op,
+            UndoOp::Put {
+                key: b"c".to_vec(),
+                old: None,
+            }
+        );
+        txn.rollback().unwrap();
+        assert!(t.iter().unwrap().next().is_none());
+    }
+
+    /// After a transaction's first write, its later writes leave the
+    /// transaction-system page alone: its LSN does not move.
+    #[test]
+    fn trx_sys_page_untouched_by_later_writes() {
+        let pool = pool();
+        let mut t = crate::btree::BTree::create(Arc::clone(&pool), None).unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"k0", b"v").unwrap();
+        let sys_lsn = || crate::page::page_lsn(&pool.fetch_read(pool.trx_sys()).unwrap());
+        let lsn = sys_lsn();
+        for i in 1..50u32 {
+            t.insert(Some(&txn), format!("k{i}").as_bytes(), &[7; 300])
+                .unwrap();
+        }
+        assert_eq!(sys_lsn(), lsn, "later writes did not touch trx_sys");
+        txn.commit().unwrap();
+        assert!(sys_lsn() > lsn, "the commit did");
+    }
+
+    /// Formats 1 to 3 are refused (3: the undo log's end was in its slot).
     #[test]
     fn old_formats_refused() {
-        for v in [1u32, 2] {
+        for v in [1u32, 2, 3] {
             let disk = SimDisk::new(1);
             let mut f = disk.file("data");
             let mut hdr = [0u8; PAGE_SIZE];

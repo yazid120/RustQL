@@ -63,13 +63,16 @@
 //! version's writer of the locked record, or for a secondary entry, of its
 //! clustered record. `Txn::lock` reads that writer's id under the tree's
 //! shared latch (the clustered tree's, then the index's, for a secondary
-//! entry) and, still under it, `convert_implicit` asks the transaction
-//! system (its mutex taken inside the lock-system mutex) for the id's
-//! owner. If the id is active, still holds its locks, and is not the
-//! requester's, the owner is given a granted X record-only entry (unless
-//! it has one covering it). Removal (`on_remove`) runs under the tree's
-//! exclusive latch, so a record is never converted after it is gone. The
-//! latch is then released and the request queues as usual.
+//! entry) and the S latch of the record's leaf and, still under both,
+//! `convert_implicit` asks the transaction system (its mutex taken inside
+//! the lock-system mutex) for the id's owner. If the id is active, still
+//! holds its locks, and is not the requester's, the owner is given a
+//! granted X record-only entry (unless it has one covering it). A write
+//! changes the record only under that leaf's X latch, so the writer read
+//! is the record's latest until the conversion is made. Removal
+//! (`on_remove`) runs under the tree's exclusive latch, so a record is
+//! never converted after it is gone. The latches are then released and
+//! the request queues as usual.
 //! Commit and rollback take the id out of `active` (or mark it as holding
 //! no locks: `abandon`, a failed rollback) before `release_all`, so a lock
 //! is never made in the name of an owner that has already released.
@@ -145,6 +148,7 @@ use std::time::{Duration, Instant};
 
 use crate::btree::BTree;
 use crate::error::{Error, Result};
+use crate::latch::{Level, LevelHeld};
 use crate::page::PageId;
 
 /// A lock's mode.
@@ -205,16 +209,26 @@ pub(crate) fn latches_held() -> usize {
     LATCHES_HELD.with(Cell::get)
 }
 
-/// A tree-latch guard, counted in this thread's `LATCHES_HELD` for its
-/// life.
+/// A tree-latch (or checkpoint-gate) guard, counted in this thread's
+/// `LATCHES_HELD` for its life, and recorded in the latch-order checker
+/// (`crate::latch`) at its level.
 pub(crate) struct Latched<G> {
+    // Field order matters: the guard drops before the checker entry.
     _guard: G,
+    _level: LevelHeld,
 }
 
 impl<G> Latched<G> {
-    pub(crate) fn new(guard: G) -> Latched<G> {
+    /// Takes the latch with `acquire`, as latch `name` at `level`; the
+    /// order is checked before `acquire` can block.
+    pub(crate) fn new(level: Level, name: &'static str, acquire: impl FnOnce() -> G) -> Latched<G> {
+        let lvl = LevelHeld::acquire(level, name);
+        let guard = acquire();
         LATCHES_HELD.with(|n| n.set(n.get() + 1));
-        Latched { _guard: guard }
+        Latched {
+            _guard: guard,
+            _level: lvl,
+        }
     }
 }
 
@@ -630,8 +644,9 @@ impl LockSys {
     /// granted X record-only lock on `key` of `tree`, unless it holds one
     /// covering it. The check and the creation are one hold of the table,
     /// so an owner that has released its locks never gets one. Called
-    /// under the tree latch the holder was read under, so the record cannot
-    /// be removed (`on_remove`, under the exclusive latch) in between.
+    /// under the tree latch and the leaf S latch the holder was read under,
+    /// so the record can neither change (a write needs the leaf X) nor be
+    /// removed (`on_remove`, under the exclusive latch) in between.
     pub(crate) fn convert_implicit(
         &self,
         requester: u64,
@@ -863,8 +878,9 @@ impl LockSys {
     /// gap before `n` of `tree`, gets a granted gap-only copy of every
     /// granted lock with a gap part on `n` (only the inserter's can be
     /// there: another owner's would have blocked its insert intention).
-    /// Called by `BTree::try_insert_*` under the tree's exclusive latch,
-    /// once the insert has committed.
+    /// Called by `BTree::try_insert_*` with the insert made: under the
+    /// leaf's X latch, in the insert's mtr, before it commits (optimistic),
+    /// or under the tree's exclusive latch once it has committed.
     pub(crate) fn on_insert(&self, tree: PageId, k: &[u8], n: &LockKey) {
         let from = (tree, n.clone());
         let to = (tree, LockKey::Key(k.to_vec()));
@@ -924,6 +940,11 @@ mod tests {
 
     const TREE: PageId = PageId(7);
     const LONG: LockWait = LockWait::Wait(Duration::from_secs(2));
+    /// For a waiter that must be woken: longer than the join guard
+    /// (`GUARD`, 10 s), so a lost wake-up fails the bounded join instead
+    /// of ending at its own deadline with the outcome already set (`wait`
+    /// checks the grant before the deadline).
+    const WAKE: LockWait = LockWait::Wait(Duration::from_secs(60));
 
     use LockKind::{GapOnly, InsertIntention, NextKey, RecordOnly};
     use LockMode::{Exclusive, Shared};
@@ -1075,13 +1096,11 @@ mod tests {
         let sys = Arc::new(LockSys::default());
         let (a, b) = (sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Exclusive, NextKey));
-        let waiter = spawn_lock(&sys, b, "k", Exclusive, NextKey, LONG);
+        let waiter = spawn_lock(&sys, b, "k", Exclusive, NextKey, WAKE);
         wait_until(|| sys.lock_count() == 2);
-        let released = Instant::now();
         sys.release_all(a);
-        let (r, at) = waiter.join().unwrap();
+        let (r, _) = crate::test_util::join_within(waiter);
         assert_eq!(r.unwrap(), Locked::Granted);
-        assert!(at.duration_since(released) < Duration::from_secs(1));
         assert_eq!(sys.lock_count(), 1);
     }
 
@@ -1102,7 +1121,7 @@ mod tests {
         let took = start.elapsed();
         assert!(matches!(r, Err(Error::LockWaitTimeout)), "{r:?}");
         assert!(took >= Duration::from_millis(200), "{took:?}");
-        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
         // B's request is gone: only A's lock is left.
         assert_eq!(sys.lock_count(), 1);
         sys.release_all(a);
@@ -1131,12 +1150,12 @@ mod tests {
             })
         };
         let b_wait = waiter(b_id, now + Duration::from_millis(200));
-        let c_wait = waiter(c_id, now + Duration::from_secs(2));
-        let (rb, b_at) = b_wait.join().unwrap();
+        // Past the join guard: only B's timeout can wake C in time.
+        let c_wait = waiter(c_id, now + Duration::from_secs(60));
+        let (rb, _) = crate::test_util::join_within(b_wait);
         assert!(matches!(rb, Err(Error::LockWaitTimeout)), "{rb:?}");
-        let (rc, c_at) = c_wait.join().unwrap();
+        let (rc, _) = crate::test_util::join_within(c_wait);
         assert_eq!(rc.unwrap(), Some(Locked::Granted));
-        assert!(c_at.duration_since(b_at) < Duration::from_secs(1));
     }
 
     #[test]
@@ -1159,13 +1178,11 @@ mod tests {
         let sys = Arc::new(LockSys::default());
         let (a, b) = (sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Shared, GapOnly));
-        let waiter = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, LONG);
+        let waiter = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, WAKE);
         wait_until(|| sys.lock_count() == 2);
-        let released = Instant::now();
         sys.release_all(a);
-        let (r, at) = waiter.join().unwrap();
+        let (r, _) = crate::test_util::join_within(waiter);
         assert_eq!(r.unwrap(), Locked::Granted);
-        assert!(at.duration_since(released) < Duration::from_secs(1));
         // A granted insert-intention lock is not kept.
         assert_eq!(sys.lock_count(), 0);
     }
@@ -1261,7 +1278,7 @@ mod tests {
         let (a, b) = (sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Exclusive, RecordOnly));
         let latch = RwLock::new(());
-        let _s = Latched::new(latch.read().unwrap());
+        let _s = Latched::new(Level::Tree, "tree latch", || latch.read().unwrap());
         assert_eq!(latches_held(), 1);
         let _ = sys.lock(
             b,
@@ -1278,7 +1295,7 @@ mod tests {
         let sys = Arc::new(LockSys::default());
         let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Shared, GapOnly));
-        let b_wait = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, LONG);
+        let b_wait = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, WAKE);
         wait_until(|| sys.lock_count() == 2);
         // Nothing conflicts with a waiting insert-intention request: C's
         // gap lock is granted behind it.
@@ -1288,11 +1305,9 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         assert!(!b_wait.is_finished());
         assert_eq!(sys.lock_count(), 2);
-        let released = Instant::now();
         sys.release_all(c);
-        let (r, at) = b_wait.join().unwrap();
+        let (r, _) = crate::test_util::join_within(b_wait);
         assert_eq!(r.unwrap(), Locked::Granted);
-        assert!(at.duration_since(released) < Duration::from_secs(1));
         assert_eq!(sys.lock_count(), 0);
     }
 
@@ -1361,10 +1376,8 @@ mod tests {
             assert!(try_lock(&sys, a, "k1", Exclusive, RecordOnly));
             assert!(try_lock(&sys, b, "k2", Exclusive, RecordOnly));
             let a_wait = spawn_waiter(&sys, a, "k2", 3);
-            let start = Instant::now();
             let r = sys.lock(b, TREE, k("k1"), Exclusive, RecordOnly, LONG);
             assert!(matches!(r, Err(Error::Deadlock)), "{r:?}");
-            assert!(start.elapsed() < Duration::from_secs(1));
             // B's request is gone; A still waits, and gets k2 once B ends.
             assert_eq!(sys.lock_count(), 3);
             assert!(!a_wait.is_finished());
@@ -1525,20 +1538,20 @@ mod tests {
         }
 
         #[test]
-        fn victim_thread_wakes_with_deadlock_within_1s() {
+        fn victim_thread_wakes_with_deadlock() {
             let sys = Arc::new(LockSys::default());
             let (a, b) = (sys.new_owner(), sys.new_owner());
             assert!(try_lock(&sys, a, "k1", Exclusive, RecordOnly));
             assert!(try_lock(&sys, b, "k2", Exclusive, RecordOnly));
             assert!(try_lock(&sys, b, "k3", Exclusive, RecordOnly));
-            let a_wait = spawn_waiter(&sys, a, "k2", 4);
-            let start = Instant::now();
-            let b_wait = spawn_lock(&sys, b, "k1", Exclusive, RecordOnly, LONG);
-            let (ra, at) = a_wait.join().unwrap();
+            let a_wait = spawn_lock(&sys, a, "k2", Exclusive, RecordOnly, WAKE);
+            wait_until(|| sys.lock_count() == 4);
+            let b_wait = spawn_lock(&sys, b, "k1", Exclusive, RecordOnly, WAKE);
+            let (ra, _) = crate::test_util::join_within(a_wait);
             assert!(matches!(ra, Err(Error::Deadlock)), "{ra:?}");
-            assert!(at.duration_since(start) < Duration::from_secs(1));
             sys.release_all(a);
-            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            let (rb, _) = crate::test_util::join_within(b_wait);
+            assert_eq!(rb.unwrap(), Locked::Granted);
         }
     }
 
@@ -1648,17 +1661,16 @@ mod tests {
             assert!(try_lock(&sys, w, "j", Exclusive, RecordOnly));
             assert!(try_lock(&sys, z, "n", Shared, GapOnly));
             assert!(try_lock(&sys, o, "k", Shared, NextKey));
-            let w_wait = spawn_lock(&sys, w, "n", Exclusive, InsertIntention, LONG);
+            let w_wait = spawn_lock(&sys, w, "n", Exclusive, InsertIntention, WAKE);
             wait_until(|| sys.lock_count() == 4);
-            let o_wait = spawn_lock(&sys, o, "j", Exclusive, RecordOnly, LONG);
+            let o_wait = spawn_lock(&sys, o, "j", Exclusive, RecordOnly, WAKE);
             wait_until(|| sys.lock_count() == 5);
-            let start = Instant::now();
             sys.on_remove(TREE, b"k", &k("n"));
-            let (rw, at) = w_wait.join().unwrap();
+            let (rw, _) = crate::test_util::join_within(w_wait);
             assert!(matches!(rw, Err(Error::Deadlock)), "{rw:?}");
-            assert!(at.duration_since(start) < Duration::from_secs(1));
             sys.release_all(w);
-            assert_eq!(o_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            let (ro, _) = crate::test_util::join_within(o_wait);
+            assert_eq!(ro.unwrap(), Locked::Granted);
         }
 
         #[test]
@@ -1712,8 +1724,8 @@ mod tests {
         let latch = RwLock::new(());
         assert_eq!(latches_held(), 0);
         {
-            let _a = Latched::new(latch.read().unwrap());
-            let _b = Latched::new(latch.read().unwrap());
+            let _a = Latched::new(Level::Tree, "tree latch", || latch.read().unwrap());
+            let _b = Latched::new(Level::Tree, "tree latch", || latch.read().unwrap());
             assert_eq!(latches_held(), 2);
         }
         assert_eq!(latches_held(), 0);

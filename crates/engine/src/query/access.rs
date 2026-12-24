@@ -6,6 +6,7 @@
 //! changes results. Every conjunct the scan does not fully enforce stays a filter.
 
 use std::ops::Bound;
+use std::sync::Arc;
 
 use rustql_sql::{BinaryOp, Expr, Literal, UnaryOp};
 
@@ -348,9 +349,9 @@ pub(crate) enum Access {
 /// columns, by the rules of `choose_access`. The caller still evaluates
 /// the whole clause on each row the path yields. A clause that does not
 /// resolve (the caller reports that) gives `Full`.
-pub(crate) fn choose_table_access(def: &TableDef, selection: Option<&Expr>) -> Access {
+pub(crate) fn choose_table_access(def: &Arc<TableDef>, selection: Option<&Expr>) -> Access {
     let t = BoundTable {
-        def: def.clone(),
+        def: Arc::clone(def),
         label: def.name.to_ascii_lowercase(),
     };
     let conds = match selection.map(|e| qualify(e, &table_scope(def, &t.label), WHERE_CLAUSE)) {

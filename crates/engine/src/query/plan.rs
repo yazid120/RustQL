@@ -1,6 +1,8 @@
 //! The planner: turns a bound `SELECT` into a tree of plan nodes, pushing filters down
 //! to the tables they use, choosing a join method per join, and placing aggregation.
 
+use std::sync::Arc;
+
 use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Literal, Select, SelectItem};
 
 use crate::catalog::TableDef;
@@ -61,14 +63,14 @@ pub(crate) enum Plan {
     /// One empty row, for `SELECT` without `FROM`.
     SingleRow,
     TableScan {
-        table: TableDef,
+        table: Arc<TableDef>,
         label: String,
     },
     /// Rows of one table found through an index: the leading index columns equal
     /// `eq` (values already converted to the column types), the next column within
     /// the optional bounds. `single_row` marks a lookup that finds at most one row.
     IndexScan {
-        table: TableDef,
+        table: Arc<TableDef>,
         label: String,
         index: IndexChoice,
         single_row: bool,
@@ -101,7 +103,7 @@ pub(crate) enum Plan {
     /// joined row).
     IndexNestedLoopJoin {
         left: Box<Plan>,
-        table: TableDef,
+        table: Arc<TableDef>,
         label: String,
         index: IndexChoice,
         keys: Vec<Expr>,

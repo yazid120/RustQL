@@ -11,9 +11,14 @@
 //! ERROR 1205. Lock order (the plan's Global Constraints): the schema
 //! lock, then the purge mutex (`BufferPool::purge_lock`), then the catalog
 //! mutex; row-lock waits happen with none of the three held, and tree
-//! latches, the mtr mutex and the storage locks below them come after.
+//! latches, the checkpoint gate and the storage latches below them come
+//! after (page latches, undo-log pages, the transaction-system page, the
+//! allocator, the pool mutex, the WAL mutexes: the full list is in
+//! `rustql_storage`'s buffer module docs, "Lock order").
 //! The schema lock is never taken while holding the catalog mutex or a
 //! tree latch.
+//! The table-definition cache's lock (`Shared::table_def`) comes right
+//! after the catalog mutex, and nothing is taken while it is held.
 //!
 //! The purge mutex is waited for only with no tree latch, mtr or catalog
 //! guard held, and its holder never waits for a row lock (purge's row-lock

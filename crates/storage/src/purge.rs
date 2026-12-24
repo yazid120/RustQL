@@ -78,7 +78,12 @@
 //!   table's shared latch and the index's exclusive one, after checking
 //!   that the row's latest record is still the one checked; if not, the
 //!   check is made again. (The engine writes a row's clustered record
-//!   before its entries, so a re-inserted row is seen there first.)
+//!   before its entries, so a re-inserted row is seen there first.) The
+//!   table's shared latch does not keep out an optimistic insert of the
+//!   clustered record (`crate::btree`), which may land just after the
+//!   check; but the row's entry is written after it, and needs the
+//!   index's latch, which purge holds exclusively from the check until
+//!   the removal: the entry is written again after it is removed.
 //! - A `Version` record's check and removal happen under one hold of the
 //!   tree's exclusive latch.
 //! - A head log whose transaction is still in `active` (its commit mtr
@@ -310,7 +315,7 @@ fn purge_entry(
         }
         // Clustered before secondary (see `crate::btree`).
         let _s = table.shared();
-        let _x = index_tree.exclusive();
+        let _x = index_tree.exclusive_secondary();
         if table.lookup(row_key)? == latest {
             return remove(pool, &index_tree, entry);
         }
@@ -321,14 +326,15 @@ fn purge_entry(
 /// key's row locks to the gap it leaves (`LockSys::on_remove`). The caller
 /// holds the tree's exclusive latch.
 fn remove(pool: &BufferPool, tree: &BTree, key: &[u8]) -> Result<()> {
+    // Read before the mtr latches the tree's pages (a pool read of them
+    // would then wait for itself). Removing the key, merges included,
+    // moves no other key, so the record after it is the same after.
+    let next = tree.successor(Bound::Included(key))?;
     before_mtr()?;
     let mtr = pool.mtr();
-    let next = match tree.delete_in(&mtr, key)? {
-        Some(_) => Some(tree.successor(Bound::Included(key))?),
-        None => None,
-    };
+    let removed = tree.delete_in(&mtr, key)?.is_some();
     mtr.commit()?;
-    if let Some(next) = next {
+    if removed {
         pool.locks.on_remove(tree.meta_page(), key, &next);
     }
     Ok(())
@@ -813,6 +819,100 @@ mod tests {
         assert_eq!(purged.load(Ordering::SeqCst), 50);
         assert_eq!(state(&pool, t, ix), want);
         assert_eq!(pool.lock_count(), 0);
+    }
+
+    /// Commits on four threads link their logs after the history tail
+    /// while purge pops and frees the logs at the head, on one pool, so the
+    /// tail log a commit links after is often the very log purge is
+    /// popping. Every log is purged once, nothing leaks, and the trees are
+    /// intact.
+    #[test]
+    fn commits_race_purge_on_the_history_tail() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const THREADS: usize = 4;
+        const PER_THREAD: u32 = 150;
+        let disk = SimDisk::new(95);
+        let pool = sim_pool(&disk, 256);
+        pool.set_flush_policy(crate::FlushPolicy::NoSync);
+        let metas: Vec<PageId> = (0..THREADS)
+            .map(|_| BTree::create(Arc::clone(&pool), None).unwrap().meta_page())
+            .collect();
+        let done = Arc::new(AtomicBool::new(false));
+        let purged = {
+            let writers: Vec<_> = metas
+                .iter()
+                .map(|&meta| {
+                    let pool = Arc::clone(&pool);
+                    std::thread::spawn(move || {
+                        let mut t = BTree::open(Arc::clone(&pool), meta).unwrap();
+                        for i in 0..PER_THREAD {
+                            let txn = pool.begin();
+                            let k = format!("k{:04}", i % 40).into_bytes();
+                            if i % 3 == 2 {
+                                t.delete_mark(&txn, &k).unwrap();
+                            } else {
+                                t.put_version(&txn, &k, &[i as u8; 50]).unwrap();
+                            }
+                            txn.commit().unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let purger = {
+                let (pool, done) = (Arc::clone(&pool), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut n = 0;
+                    while !done.load(Ordering::Acquire) {
+                        n += pool.purge(2, &mut FirstByte).unwrap();
+                    }
+                    n
+                })
+            };
+            // Bounded joins: a deadlock fails the test instead of hanging.
+            for w in writers {
+                crate::test_util::join_within(w);
+            }
+            done.store(true, Ordering::Release);
+            crate::test_util::join_within(purger)
+        };
+        assert!(purged > 0, "purge ran alongside the commits");
+        pool.purge_all(&mut FirstByte).unwrap();
+        assert_eq!(pool.history_len().unwrap(), 0);
+        let trees: Vec<BTree> = metas
+            .iter()
+            .map(|&m| BTree::open(Arc::clone(&pool), m).unwrap())
+            .collect();
+        for t in &trees {
+            t.check_invariants().unwrap();
+        }
+        let refs: Vec<&BTree> = trees.iter().collect();
+        crate::test_util::assert_page_accounting(&pool, &refs);
+    }
+
+    /// A page of a log being freed that someone still pins (here a reader;
+    /// in practice a thread releasing it just after the unlink) makes the
+    /// free batch roll back and try again, rather than fail and leak the
+    /// log: once the pin goes, the log is freed.
+    #[test]
+    fn free_log_retries_a_pinned_page() {
+        use std::sync::atomic::Ordering;
+        let disk = SimDisk::new(96);
+        let mut db = setup(&disk);
+        commit_write(&mut db, b"k", Some(b"row"));
+        let (_, log) = undo::history_head(&db.pool, db.pool.trx_sys())
+            .unwrap()
+            .unwrap();
+        let held = crate::test_util::hold_pages(&db.pool, &[log.first]);
+        let purger = {
+            let pool = Arc::clone(&db.pool);
+            std::thread::spawn(move || pool.purge_all(&mut FirstByte))
+        };
+        crate::test_util::wait_for(|| db.pool.free_retries.load(Ordering::SeqCst) > 0);
+        drop(held);
+        crate::test_util::join_within(purger).unwrap();
+        assert_eq!(db.pool.history_len().unwrap(), 0);
+        assert!(crate::test_util::free_list(&db.pool).contains(&log.first));
+        crate::test_util::assert_page_accounting(&db.pool, &[&db.t, &db.ix]);
     }
 
     /// A row purged away and then inserted again, with the same index

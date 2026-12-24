@@ -10,10 +10,10 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 - [x] Milestone 2: Basic SQL (lexer, parser, catalog, `CREATE/DROP TABLE`, `INSERT`, `SELECT ... WHERE`, `UPDATE`, `DELETE`, REPL).
 - [x] Milestone 3: Query power (secondary indexes, joins, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXPLAIN`).
 - [x] Milestone 4: Durability (WAL, checkpoints, crash recovery, transactions).
-- [ ] Milestone 5: Concurrency (MVCC, read views, row locks, deadlock detection).
+- [x] Milestone 5: Concurrency (MVCC, read views, row locks, deadlock detection).
   - [x] 5a: sessions, MVCC reads, purge.
   - [x] 5b: row locks, locking reads, deadlock detection, concurrent writers.
-  - [ ] 5c: B+tree latch crabbing, concurrent mtrs, disk I/O outside the buffer pool mutex (throughput only, no SQL-visible change).
+  - [x] 5c: B+tree latch coupling, concurrent mtrs, disk I/O outside the buffer pool mutex, WAL group commit (throughput only, no SQL-visible change). See [Concurrency inside the storage engine](#concurrency-inside-the-storage-engine) and [Benchmark](#benchmark).
 - [x] Milestone 6: MySQL wire protocol.
 - [ ] Milestone 7: Advanced (cost-based optimizer, vectorized execution, benchmarks).
 
@@ -28,7 +28,7 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 ```
 
 - **DiskManager**: one file made of 16 KiB pages (`PAGE_SIZE`), page 0 is a header; allocates and reads/writes pages by `PageId`.
-- **BufferPool**: caches pages in a fixed set of frames (at least `MIN_CAPACITY` = 4) with read/write guards, evicts unpinned frames with the clock algorithm, writes dirty pages back. `close()` flushes and reports errors; dropping the pool flushes on a best-effort basis.
+- **BufferPool**: caches pages in a fixed set of frames (at least `MIN_CAPACITY` = 32) with read/write guards, evicts unpinned frames with the clock algorithm, writes dirty pages back. `close()` flushes and reports errors; dropping the pool flushes on a best-effort basis.
 - **BTree**: nodes use a slotted-page layout; leaves are linked; inserts split full nodes and deletes merge underfull nodes. `BTree::open` checks the meta page's tag. Range scans re-seek from the root whenever they move to the next leaf, so the tree may be modified during a scan. Limits: key up to 1024 bytes, key plus value up to 4017 bytes (`MAX_ENTRY`: 4000 plus the 17-byte version header a versioned record carries; the engine still limits a row's key plus encoded row to 4000 bytes, ERROR 1118).
 
 ## Concurrency
@@ -40,7 +40,25 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 - **Lock waits and deadlocks.** A lock wait longer than `innodb_lock_wait_timeout` seconds (default 50; `SET [SESSION] innodb_lock_wait_timeout = N`, or `Database::set_lock_wait_timeout`) fails with `ERROR 1205 (HY000): Lock wait timeout exceeded; try restarting transaction`: only the statement is undone, and the transaction stays open with its earlier work and locks. A wait that would close a cycle of waiting transactions is a deadlock: it fails at once, for the cycle member that has done the least work (undo records plus locks held; the requester only on a tie), with `ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction`, and the victim's whole transaction is rolled back. With `NOWAIT`, a locking read fails with ERROR 3572 instead of waiting. See [Watching locks and deadlocks](#watching-locks-and-deadlocks).
 - **AUTO_INCREMENT.** AUTO_INCREMENT values and hidden row ids are handed out outside transactions, as in MySQL: concurrent inserts get distinct values, and a value is not reused after its transaction rolls back. Values taken only by statements that failed before writing any row can be handed out again after a clean restart or a rolled-back `DROP TABLE`; no row ever holds such a value.
 - **Purge.** Old row versions, delete-marked records and stale index entries are reclaimed by purge once no read view can need them: in small steps after commits, fully at open and before DDL, and on demand with `Database::purge`. Purge runs alongside writers and leaves a row another transaction holds locked for a later round.
-- **File format v3.** MVCC changes the record and undo-log formats; files from earlier versions are refused at open and must be recreated.
+- **File format v4.** MVCC changed the record and undo-log formats (v3), and 5c moved each undo log's end into the log's own first page (v4). Files from earlier versions are refused at open (`database file format 3 is from an older RustQL; recreate it`) and must be recreated: there is no upgrade path. A `demo.db` made before 5c is one of them.
+
+## Concurrency inside the storage engine
+
+Row locks (5b) decide *which* transactions may touch a row; they say nothing about two threads changing the same 16 KiB page at the same moment. Until 5c that was solved bluntly: every mini-transaction (mtr, the unit of atomic, logged page change) ran under one pool-wide mutex, so storage work was serial no matter how many sessions were connected. Milestone 5c removed that mutex and replaced it with InnoDB's finer-grained scheme. Nothing is visible from SQL; only throughput changes.
+
+**Mtrs hold their latches until commit.** Every page has a hand-written S/X latch (`crates/storage/src/latch.rs`), because a std `RwLock` guard cannot be held past a lexical scope. An mtr records each latch it takes in its *memo* and keeps it until it commits, as InnoDB's `mtr_t` does. At commit it appends its redo records and an end marker to the log, stamps that LSN into every page it changed while still holding the X latches, and only then releases them. So no other thread ever sees a page change whose redo is not in the log, and dropping an mtr without committing restores every page from a before-image. Mtrs on different threads now run at once and are kept apart only by these page latches.
+
+**A global latch order, checked in debug builds.** Deadlock freedom rests on one order, outermost first: schema lock, purge mutex, catalog mutex (engine); row-lock waits (only with nothing below held); tree latches, clustered tree before secondary index; the checkpoint gate; B+tree pages (parent before child, left before right); the transaction's undo pages; the transaction-system page; the allocator (header page); the buffer-pool mutex; the WAL mutexes. Each storage latch has a numeric level, and debug builds keep a per-thread stack of levels held and panic *before blocking* on an out-of-order acquisition, naming both latches, so an order bug fails a test instead of hanging it. The few deliberate exceptions (a page just allocated, which nothing can reach yet; the first page of the log at the end of the history list, only latched under the transaction-system page) are documented and latched through explicitly unchecked calls. The full list is in the docs of `crates/storage/src/buffer.rs`.
+
+**Optimistic and pessimistic B+tree operations.** Each tree has a tree latch (an `RwLock`). Readers hold it shared and descend with **latch coupling**: the child is S-latched before the parent is released, so a reader holds at most two page latches. Writers first try **optimistically**, also under the shared tree latch: descend the same way, X-latch only the leaf, and make the change there if it needs no structural change (an insert that fits, a delete that leaves the leaf above the merge threshold). A per-tree height hint tells the descent which level is the leaf, so it can X-latch the leaf directly instead of upgrading a latch. If the change would split or merge, the attempt drops its mtr unchanged and restarts **pessimistically** under the exclusive tree latch, X-latching the whole root-to-leaf path. Every shape change (split, merge, root growth or collapse, page freed) happens under tree X, which is what lets readers and range scans walk the tree safely. Row-lock checks for an insert (duplicate key, insert intention) happen under the leaf's X latch, so two inserters can never both find a key free. Page latches cross trees in one direction only: a secondary index's unique check may read the clustered tree while holding the index leaf, never the reverse.
+
+**Undo in its own mtr.** A write first logs its undo record in an mtr of its own, then makes the index change in a second mtr, as InnoDB does. The undo log's end (first page, last page, record count) now lives in the log's own first page instead of a shared slot in the transaction-system page, so writers of different transactions no longer contend on that page for every record; that layout change is data format v4. A crash between the two mtrs leaves an undo record whose change never happened, and rollback skips it. Transaction ids are handed out from memory: the header page stores an upper bound written 256 ids ahead, so only one transaction in 256 touches the header to get its id, and no id is reused after a crash.
+
+**Disk I/O outside the buffer-pool mutex.** Each frame has an I/O state: free, reading, ready or writing. A miss maps the page as *reading* under the pool mutex, releases it, reads from disk, then marks it *ready* and wakes waiters; a second thread missing on the same page waits for that one read instead of issuing its own. A dirty eviction victim is marked *writing* (nobody can pin or reuse it), flushed with the mutex released, then unmapped. Debug builds assert that no read, write, sync or log flush happens while the pool mutex is held. A failed read wakes every waiter and frees the frame; the next fetch retries.
+
+**WAL group commit.** Appending to the log buffer and writing it to disk use separate mutexes, and an append never waits for an fsync. A committing thread whose records are not yet durable either becomes the *leader* (takes everything buffered so far, writes and fsyncs it without the append mutex, then wakes everyone) or, if a flush is already in flight, waits for it and re-checks. While the leader is in its fsync other sessions keep appending, and the next leader makes all of their commits durable with one fsync. A failed fsync poisons the log and fails every waiter.
+
+**Engine.** Statements used to read table definitions from the catalog under the global catalog mutex; they now come from an in-memory cache, invalidated by DDL (which already runs under the exclusive schema lock).
 
 ## Build, test, bench
 
@@ -63,6 +81,68 @@ cargo run --release -p rustql-storage --example bench
 The integration tests in `crates/storage/tests/btree_props.rs` are seeded randomized tests comparing the B+tree against `std::collections::BTreeMap` (no external crates) with a structural invariant check, plus reopen-persistence and free-list tests.
 
 Note for Windows: with Smart App Control enabled, Windows blocks cargo-built executables, so tests and the bench example compile but will not run. Use Linux or WSL (install `build-essential`) to run them.
+
+## Benchmark
+
+`rustql-bench` (`crates/bench`, std only) measures transactions per second of autocommit SQL statements through the same `Database`/`Session` API the shell uses, one session per thread, at 1, 2, 4 and 8 threads:
+
+- **insert-one**: `INSERT`s into one table, each thread in its own key range;
+- **update-one**: `UPDATE t SET v = v + 1 WHERE id = ?` on random ids of a 100,000-row table;
+- **insert-many**: like insert-one, but each thread has its own table;
+- **point-select**: `SELECT v FROM t WHERE id = ?` on random ids of the same table.
+
+```sh
+# in WSL or Linux; prints a Markdown table plus lock-wait and deadlock counts
+cargo run --release -p rustql-bench -- --repeat 3 --threads 1,2,4,8 --secs 5 --dir /tmp/rustql-bench-data
+cargo run --release -p rustql-bench -- --repeat 3 --threads 1,2,4,8 --secs 5 --nosync --dir /tmp/rustql-bench-data
+```
+
+Other flags: `--workloads insert-one,point-select`, `--rows`, `--frames`, `--warmup`, `--checkpoint-bytes`. The default `Sync` policy fsyncs the log at every commit; `--nosync` writes it without fsync, which shows what the engine does when the disk is not the limit.
+
+Results on an 8-core machine (WSL2 on Windows 11, data on ext4), before 5c (commit `abddac0`, the same benchmark source copied in) and after (`587294a`). Each cell is the median of 3 runs of 5 s, in transactions per second. Lock waits and deadlocks were 0 throughout. Full notes: [`docs/benchmarks/5c-baseline.md`](docs/benchmarks/5c-baseline.md), [`docs/benchmarks/5c-after.md`](docs/benchmarks/5c-after.md).
+
+**Sync** (fsync at every commit), before → after:
+
+| workload | 1 thread | 2 threads | 4 threads | 8 threads |
+|---|---:|---:|---:|---:|
+| insert-one | 138 → 181 | 144 → 190 | 166 → **380** | 147 → 385* |
+| update-one | 137 → 165 | 103 → 179 | 157 → **328** | 141 → **563** |
+| insert-many | 132 → 163 | 135 → 166 | 144 → **321** | 143 → **563** |
+| point-select | 5680 → 6002 | 8922 → 8353 | 8512 → 7759 | 6742 → 6496 |
+
+\* Noise: re-run with 7 repetitions on both commits, this cell is 183 → **698**.
+
+**NoSync**, before → after:
+
+| workload | 1 thread | 2 threads | 4 threads | 8 threads |
+|---|---:|---:|---:|---:|
+| insert-one | 1627 → 3172 | 2227 → 3436 | 1849 → **3732** | 1853 → 1952 |
+| update-one | 1915 → 2748 | 2243 → 3181 | 1389 → **3427** | 1266 → 2292 |
+| insert-many | 1842 → 3187 | 2109 → 3482 | 1971 → **3506** | 1945 → 2606 |
+| point-select | 6270 → 5950 | 8086 → 8217 | 8083 → 8085 | 6706 → 6478 |
+
+What the numbers say:
+
+- **Sync writes now scale with threads**: 2.1-2.3x the old throughput at 4 threads and about 4x at 8. Before 5c every commit paid its own fsync behind the global mtr mutex; with group commit, one fsync covers every commit appended while the previous one ran. A single thread still pays one fsync per commit.
+- **NoSync writes peak at 4 threads** at 1.8-2.5x the old throughput, and are up 43-95% even on one thread (transaction ids from memory, the table-definition cache, cheaper page diffing, and page latches that make no wake-up syscall when nobody waits). update-one gains most: an update rarely changes a tree's shape, so it rarely needs the tree X latch.
+- **At 8 threads NoSync gains less** (+5% to +81%, below the 4-thread numbers): the remaining shared points below dominate.
+- **Point-select is slightly slower** than before 5c in most cells. Re-run with 7 repetitions on both commits back to back, it is -1% to -12% in Sync and -9% to +3% in NoSync (it was up to -20% before the page latch stopped making a wake-up syscall on every uncontended release). Readers held the tree latch shared before 5c too; what is new is the descent below it, which latch-couples through the hand-written page latch, whose S lock goes through an internal mutex, and every reader passes the same meta and root pages. Before 5c a page read was a std `RwLock` read lock. A lock-free reader fast path would be the fix; it is not part of 5c.
+- Medians of 3 vary by some tens of percent on this machine, so only large differences mean anything; the near-baseline cells were re-run (see `5c-after.md`).
+
+**Where the gains stop.** What still serialises, roughly in order of how often a write meets it:
+
+- **The transaction-system page**: every write transaction X-latches it twice (claiming an undo slot at its first write, pushing its undo log onto the history list at commit), whatever table it writes.
+- **Purge after each commit**: it pops the history list under the same latch and frees undo pages under the allocator latch.
+- **Tree X during pessimistic operations**: a split, merge or root change takes the whole tree's exclusive latch, which also blocks that tree's readers. There is no SX mode (InnoDB's "shared-exclusive", which lets readers continue while one writer restructures), so a split stops the tree.
+- **The allocator latch** (the header page) during splits and page frees, one per database.
+- **Secondary-index removals stay pessimistic** (rollback and purge remove index entries under the index's tree X), to keep implicit-lock conversion sound.
+- **Sharp checkpoints**: a checkpoint takes the checkpoint gate exclusively and so waits for, and then stops, every mtr until it has flushed all dirty pages. The benchmark checkpoints at 1 GiB of log, so it rarely sees one.
+- **The data-file mutex**: one page read or write on the data file at a time. The benchmark's data fits in the pool, so it mostly hides this; a working set larger than the pool would not.
+- **A full pool**: when every frame is pinned, a fetch waits at most `FRAME_WAIT` (200 ms) for one to free up, then fails with `PoolExhausted`. Many concurrent mtrs on a small pool can hit this. `COMMIT` itself can fail this way: pushing the transaction's undo log onto the history list may have to fetch the list's last log page, and it waits `FRAME_WAIT` for a frame while holding the transaction-system page X (stalling every other commit meanwhile) before it gives up.
+- **AUTO_INCREMENT persistence**: an `INSERT` that advances an AUTO_INCREMENT counter or the hidden row id writes the catalog under the global catalog mutex. The benchmark tables use explicit primary keys, so it does not measure this.
+- **The WAL append mutex and the lock-system mutex**, both global and short, and the page latches, which sleep on a condition variable instead of spinning, so a contended hand-off costs a context switch.
+
+The data file format is now **v4**: files written before 5c are refused at open and must be recreated.
 
 ## Using the SQL shell
 

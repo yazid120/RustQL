@@ -635,6 +635,9 @@ impl<'a> Exec<'a> {
             self.st.holds_schema = false;
         }
         if self.st.holds_schema_exclusive {
+            // The DDL has committed or rolled back: drop whatever was
+            // cached meanwhile (see `Shared::table_def`).
+            self.shared.clear_defs();
             self.shared.schema.unlock_exclusive(self.st.id);
             self.st.holds_schema_exclusive = false;
         }
@@ -704,10 +707,14 @@ impl<'a> Exec<'a> {
     /// `rustql_storage`'s purge module). An error doesn't fail the
     /// statement, whose commit has succeeded; one reporting the log
     /// poisoned breaks the database, as any such error does. Any other
-    /// error is dropped silently, and the next purge retries the same log:
-    /// a persistent one (a corrupt undo page, say) stalls purge for good,
-    /// the history then grows without bound, and DDL and `Database::open`,
-    /// which run `purge_all`, fail with it.
+    /// error is dropped silently. One that strikes before the log is
+    /// unlinked from the history list leaves it at the head, and the next
+    /// purge retries the same log: a persistent one (a corrupt undo page,
+    /// say) stalls purge for good, the history then grows without bound,
+    /// and DDL and `Database::open`, which run `purge_all`, fail with it.
+    /// One that strikes while the unlinked log's pages are freed
+    /// (`free_log` giving up on a page still pinned, an I/O error) leaks the
+    /// pages not yet freed: nothing retries them.
     fn purge_step(&mut self) {
         if self.is_broken() {
             return;
