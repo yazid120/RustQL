@@ -15,6 +15,7 @@ use rustql_storage::ReadMode;
 use crate::coltype::fill_from_rows;
 use crate::database::QueryResult;
 use crate::error::Result;
+use crate::query::cost::Estimator;
 use crate::query::exec::build;
 use crate::query::plan::{Planned, plan_select};
 use crate::rowlock::lock_mode;
@@ -36,7 +37,7 @@ impl Exec<'_> {
             headers,
             visible,
             mut types,
-        } = plan_select(self, &sel)?;
+        } = plan_select(&Estimator::new(self.shared), &sel)?;
         let mode = match sel.lock {
             Some(_) => ReadMode::Latest,
             None => self.read_mode(),

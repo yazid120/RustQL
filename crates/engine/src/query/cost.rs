@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -53,6 +54,20 @@ pub(crate) struct Estimate {
     pub cost: f64,
 }
 
+/// The estimates of the nodes of one plan tree (`Estimator::estimate_tree`).
+pub(crate) struct PlanEstimates<'p> {
+    /// By node address; the borrow of the plan keeps the addresses valid.
+    nodes: HashMap<*const Plan, Estimate>,
+    _plan: PhantomData<&'p Plan>,
+}
+
+impl PlanEstimates<'_> {
+    /// The estimate of `node`, a node of the tree; `None` for another plan.
+    pub fn get(&self, node: &Plan) -> Option<Estimate> {
+        self.nodes.get(&std::ptr::from_ref(node)).copied()
+    }
+}
+
 /// `(table, index, lower, upper)` of one index dive.
 type DiveKey = (String, String, Bound<Vec<u8>>, Bound<Vec<u8>>);
 
@@ -83,20 +98,34 @@ struct IndexInfo {
 }
 
 impl IndexInfo {
-    /// The distinct values of the first `k` columns, at least 1 (1 for none).
+    /// The distinct non-NULL values of the first `k` columns, at least 1 (1
+    /// for none): every row's on a full unique key (whatever a sampled
+    /// `n_diff` says), else the statistics' `n_diff`, else a guess.
     fn n_diff(&self, k: usize) -> f64 {
+        if k > 0 && self.unique && k >= self.columns {
+            return self.rows.max(1.0);
+        }
+        self.sampled_n_diff(k)
+    }
+
+    /// The distinct values of the first `k` columns as the statistics count
+    /// them (NULLs included, uniqueness not assumed); without usable
+    /// statistics the default guess.
+    fn sampled_n_diff(&self, k: usize) -> f64 {
         if k == 0 {
             return 1.0;
         }
         let n = match &self.n_diff {
             Some(n) => n.get(k - 1).or(n.last()).map_or(self.rows, |&d| d as f64),
+            // The default guess keeps a unique key's rows distinct, NULLs
+            // too, so default estimates (and EXPLAIN text) stay as they were.
             None if self.unique && k >= self.columns => self.rows,
             None => self.rows / 10f64.powi(i32::try_from(k).unwrap_or(i32::MAX)),
         };
         n.max(1.0)
     }
 
-    /// The rows sharing one value of the first `k` columns.
+    /// The rows sharing one non-NULL value of the first `k` columns.
     fn rows_per_key(&self, k: usize) -> f64 {
         self.rows / self.n_diff(k)
     }
@@ -189,6 +218,11 @@ impl<'a> Estimator<'a> {
             stats: RefCell::new(HashMap::new()),
             dives: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// The database the estimates are of.
+    pub fn db(&self) -> &'a Shared {
+        self.db
     }
 
     /// `table`'s statistics snapshot (read once per estimator).
@@ -299,14 +333,33 @@ impl<'a> Estimator<'a> {
 
     /// The estimated rows and cost of `plan`.
     pub fn estimate(&self, plan: &Plan) -> Estimate {
-        let e = self.node(plan);
-        Estimate {
-            rows: clean(e.rows),
-            cost: clean(e.cost),
+        self.estimate_into(plan, &mut HashMap::new())
+    }
+
+    /// The estimates of `plan` and of every node below it, each node
+    /// estimated once.
+    pub fn estimate_tree<'p>(&self, plan: &'p Plan) -> PlanEstimates<'p> {
+        let mut nodes = HashMap::new();
+        self.estimate_into(plan, &mut nodes);
+        PlanEstimates {
+            nodes,
+            _plan: PhantomData,
         }
     }
 
-    fn node(&self, plan: &Plan) -> Estimate {
+    /// The estimate of `plan`, recorded in `nodes` with those of the nodes
+    /// below it.
+    fn estimate_into(&self, plan: &Plan, nodes: &mut HashMap<*const Plan, Estimate>) -> Estimate {
+        let e = self.node(plan, nodes);
+        let e = Estimate {
+            rows: clean(e.rows),
+            cost: clean(e.cost),
+        };
+        nodes.insert(std::ptr::from_ref(plan), e);
+        e
+    }
+
+    fn node(&self, plan: &Plan, nodes: &mut HashMap<*const Plan, Estimate>) -> Estimate {
         match plan {
             Plan::SingleRow => Estimate {
                 rows: 1.0,
@@ -337,7 +390,7 @@ impl<'a> Estimator<'a> {
                 upper.as_ref(),
             ),
             Plan::Filter { input, cond } => {
-                let i = self.estimate(input);
+                let i = self.estimate_into(input, nodes);
                 Estimate {
                     rows: i.rows * self.selectivity(cond, &scope_tables(input)),
                     cost: i.cost,
@@ -346,7 +399,10 @@ impl<'a> Estimator<'a> {
             Plan::NestedLoopJoin {
                 left, right, cond, ..
             } => {
-                let (l, r) = (self.estimate(left), self.estimate(right));
+                let (l, r) = (
+                    self.estimate_into(left, nodes),
+                    self.estimate_into(right, nodes),
+                );
                 Estimate {
                     rows: l.rows * r.rows * self.opt_selectivity(cond.as_ref(), plan),
                     cost: l.cost + l.rows * r.cost,
@@ -362,7 +418,7 @@ impl<'a> Estimator<'a> {
                 cond,
                 ..
             } => {
-                let l = self.estimate(left);
+                let l = self.estimate_into(left, nodes);
                 let lookup = self.index_lookup(table, *index, keys.len());
                 let filter = right_filter
                     .as_ref()
@@ -379,7 +435,10 @@ impl<'a> Estimator<'a> {
                 residual,
                 ..
             } => {
-                let (l, r) = (self.estimate(left), self.estimate(right));
+                let (l, r) = (
+                    self.estimate_into(left, nodes),
+                    self.estimate_into(right, nodes),
+                );
                 let (lt, rt) = (scope_tables(left), scope_tables(right));
                 let keys: f64 = keys
                     .iter()
@@ -394,7 +453,7 @@ impl<'a> Estimator<'a> {
                 }
             }
             Plan::Aggregate { input, group, .. } => {
-                let i = self.estimate(input);
+                let i = self.estimate_into(input, nodes);
                 let rows = if group.is_empty() {
                     1.0
                 } else {
@@ -414,27 +473,27 @@ impl<'a> Estimator<'a> {
                 }
             }
             Plan::Distinct { input } => {
-                let i = self.estimate(input);
+                let i = self.estimate_into(input, nodes);
                 Estimate {
                     rows: i.rows * DISTINCT_FRACTION,
                     cost: i.cost + i.rows * ROW_EVALUATE_COST,
                 }
             }
             Plan::Sort { input, .. } => {
-                let i = self.estimate(input);
+                let i = self.estimate_into(input, nodes);
                 Estimate {
                     rows: i.rows,
                     cost: i.cost + i.rows * i.rows.max(2.0).log2() * KEY_COMPARE_COST,
                 }
             }
             Plan::Limit { input, count, .. } => {
-                let i = self.estimate(input);
+                let i = self.estimate_into(input, nodes);
                 Estimate {
                     rows: (*count as f64).min(i.rows),
                     cost: i.cost,
                 }
             }
-            Plan::Project { input, .. } => self.estimate(input),
+            Plan::Project { input, .. } => self.estimate_into(input, nodes),
         }
     }
 
@@ -448,7 +507,14 @@ impl<'a> Estimator<'a> {
         upper: Option<&Bound1>,
     ) -> Estimate {
         let info = self.index_info(table, index);
-        if single_row {
+        // Equal non-NULL values on a whole unique key find at most one row.
+        let unique_key = info.unique
+            && info.columns > 0
+            && eq.len() >= info.columns
+            && lower.is_none()
+            && upper.is_none()
+            && eq.iter().all(|(_, v)| *v != Value::Null);
+        if single_row || unique_key {
             let lookup = if info.secondary {
                 IO_BLOCK_READ_COST
             } else {
@@ -465,7 +531,13 @@ impl<'a> Estimator<'a> {
             } else {
                 1.0
             };
-            info.rows_per_key(eq.len()) * range
+            // NULLs repeat on a unique key: `IS NULL` is no unique lookup.
+            let per_key = if eq.iter().any(|(_, v)| *v == Value::Null) {
+                info.rows / info.sampled_n_diff(eq.len())
+            } else {
+                info.rows_per_key(eq.len())
+            };
+            per_key * range
         };
         let r = if self.has_stats(table) {
             self.dive(table, index, eq, lower, upper)
@@ -503,12 +575,24 @@ impl<'a> Estimator<'a> {
         if let Some(n) = self.with_histogram(def, col, Histogram::distinct) {
             return (n as f64).max(1.0);
         }
-        if let Some(index) =
-            indexes(def).find(|i| i.columns(def).and_then(|c| c.first()) == Some(&col))
-        {
-            return self.index_info(def, index).n_diff(1);
+        if let Some(info) = self.leading_index(def, col) {
+            return info.n_diff(1);
         }
         (self.table_rows(def) * DISTINCT_FRACTION).max(1.0)
+    }
+
+    /// What is known of the index that column `col` of `def` leads: the
+    /// first such index with usable statistics, else the first such index.
+    fn leading_index(&self, def: &TableDef, col: usize) -> Option<IndexInfo> {
+        let mut first = None;
+        for index in indexes(def).filter(|i| i.columns(def).and_then(|c| c.first()) == Some(&col)) {
+            let info = self.index_info(def, index);
+            if info.n_diff.is_some() {
+                return Some(info);
+            }
+            first.get_or_insert(info);
+        }
+        first
     }
 
     /// `f` of the histogram on column `col` of `def`, if it has one.
@@ -527,12 +611,11 @@ impl<'a> Estimator<'a> {
             .map(|(_, h)| f(h))
     }
 
-    /// `1 / n_diff_1` of an index with statistics that column `col` leads.
+    /// `1 / n_diff_1` of the index `column_ndv` uses for column `col`, when
+    /// that index has statistics.
     fn index_eq_fraction(&self, def: &TableDef, col: usize) -> Option<f64> {
-        indexes(def)
-            .filter(|i| i.columns(def).and_then(|c| c.first()) == Some(&col))
-            .map(|i| self.index_info(def, i))
-            .find(|info| info.n_diff.is_some())
+        self.leading_index(def, col)
+            .filter(|info| info.n_diff.is_some())
             .map(|info| 1.0 / info.n_diff(1))
     }
 
@@ -683,7 +766,7 @@ mod tests {
         let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
             panic!("expected select");
         };
-        plan_select(&db.shared, &sel).unwrap().plan
+        plan_select(&Estimator::new(&db.shared), &sel).unwrap().plan
     }
 
     /// The WHERE clause of `SELECT 1 FROM t WHERE <cond>`.
@@ -951,5 +1034,127 @@ mod tests {
              \x20   -> Filter: (u.id < 0.5)  (cost=110.00 rows=333)\n\
              \x20       -> Table scan on u  (cost=110.00 rows=1000)"
         );
+    }
+
+    #[test]
+    fn unique_key_one_row_despite_sampled_n_diff() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, UNIQUE INDEX ub (b))")
+            .unwrap();
+        let t = def(&db, "t");
+        let nulls: Vec<String> = (1..=40).map(|k| format!("({k}, NULL, 0)")).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", nulls.join(", ")))
+            .unwrap();
+        let index = |name: &str, n_diff: u64| IndexStats {
+            name: name.to_string(),
+            leaf_pages: 10,
+            height: 2,
+            n_diff: vec![n_diff],
+        };
+        // Sampling undercounted both keys.
+        db.shared
+            .save_stats(
+                "t",
+                TableStats {
+                    rows: 1000,
+                    indexes: vec![index("PRIMARY", 400), index("ub", 250)],
+                    histograms: Vec::new(),
+                },
+            )
+            .unwrap();
+        let est = Estimator::new(&db.shared);
+        for index in [IndexChoice::Primary, IndexChoice::Secondary(0)] {
+            assert_eq!(est.index_lookup(&t, index, 1).rows, 1.0, "{index:?}");
+        }
+        assert_eq!(est.column_ndv(&t, 1), 1000.0);
+        assert_eq!(est.selectivity(&cond("b = 7"), &[("t", &*t)]), 0.001);
+        // NULLs repeat: `b IS NULL` is no unique lookup, the dive counts them.
+        let is_null = Plan::IndexScan {
+            table: Arc::clone(&t),
+            label: "t".to_string(),
+            index: IndexChoice::Secondary(0),
+            single_row: false,
+            eq: vec![("b".to_string(), Value::Null)],
+            lower: None,
+            upper: None,
+        };
+        assert_eq!(est.estimate(&is_null).rows, 40.0);
+    }
+
+    #[test]
+    fn column_ndv_and_eq_fraction_use_one_index() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, INDEX ib (b), INDEX ibc (b, c))",
+        )
+        .unwrap();
+        let index = |name: &str, n_diff: Vec<u64>| IndexStats {
+            name: name.to_string(),
+            leaf_pages: 10,
+            height: 2,
+            n_diff,
+        };
+        // `ib`'s statistics do not fit it (stale); `ibc`'s do.
+        db.shared
+            .save_stats(
+                "t",
+                TableStats {
+                    rows: 1000,
+                    indexes: vec![
+                        index("PRIMARY", vec![1000]),
+                        index("ib", vec![7, 9]),
+                        index("ibc", vec![50, 500]),
+                    ],
+                    histograms: Vec::new(),
+                },
+            )
+            .unwrap();
+        let t = def(&db, "t");
+        let est = Estimator::new(&db.shared);
+        assert_eq!(est.column_ndv(&t, 1), 50.0);
+        assert_eq!(est.selectivity(&cond("b = 7"), &[("t", &*t)]), 1.0 / 50.0);
+    }
+
+    #[test]
+    fn estimate_tree_matches_estimate() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        table(&mut db);
+        fill(&mut db, 100, 10);
+        db.execute("ANALYZE TABLE t").unwrap();
+        let plan = plan_of(
+            &db,
+            "SELECT t.b, COUNT(*) FROM t JOIN t u ON u.b = t.c WHERE t.a > 3 \
+             GROUP BY t.b ORDER BY t.b LIMIT 3",
+        );
+        let est = Estimator::new(&db.shared);
+        let tree = est.estimate_tree(&plan);
+        fn each<'p>(p: &'p Plan, out: &mut Vec<&'p Plan>) {
+            out.push(p);
+            match p {
+                Plan::Filter { input, .. }
+                | Plan::Distinct { input }
+                | Plan::Sort { input, .. }
+                | Plan::Limit { input, .. }
+                | Plan::Project { input, .. }
+                | Plan::Aggregate { input, .. } => each(input, out),
+                Plan::NestedLoopJoin { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+                    each(left, out);
+                    each(right, out);
+                }
+                Plan::IndexNestedLoopJoin { left, .. } => each(left, out),
+                Plan::SingleRow | Plan::TableScan { .. } | Plan::IndexScan { .. } => {}
+            }
+        }
+        let mut nodes = Vec::new();
+        each(&plan, &mut nodes);
+        assert!(nodes.len() >= 6, "{}", nodes.len());
+        for node in nodes {
+            assert_eq!(tree.get(node), Some(est.estimate(node)), "{node:?}");
+        }
+        let other = plan_of(&db, "SELECT 1 FROM t");
+        assert_eq!(tree.get(&other), None);
     }
 }

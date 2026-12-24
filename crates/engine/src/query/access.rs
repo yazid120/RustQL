@@ -1,5 +1,6 @@
 //! Access-path choice: turns one table's pushed-down conjuncts into a primary-key
-//! or secondary-index scan when the rules allow, else a full table scan.
+//! or secondary-index scan, else a full table scan: by cost when the table has
+//! statistics, by fixed rules when it has none.
 //!
 //! Only literals (optionally under unary minus) whose value converts exactly to the
 //! column type drive an index, so byte order equals SQL order and an index never
@@ -14,7 +15,8 @@ use crate::catalog::TableDef;
 use crate::eval::{Scope, WHERE_CLAUSE, eval};
 use crate::index::{exact, key_range};
 use crate::query::bind::{BoundTable, qualify};
-use crate::query::plan::{Bound1, IndexChoice, Plan, split_and, table_scope};
+use crate::query::cost::Estimator;
+use crate::query::plan::{Bound1, IndexChoice, Plan, filtered, split_and, table_scope};
 use crate::value::Value;
 
 /// What one usable conjunct says about one column.
@@ -257,12 +259,19 @@ impl Conjuncts {
 
 /// Picks the access path for table `t` given the conjuncts pushed onto it. Returns
 /// the scan and the conjuncts it does not enforce, in their original order.
-pub(crate) fn choose_access(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr>) {
+///
+/// A single-row lookup on a whole primary key or unique index always wins. Else a
+/// table with statistics takes the cheapest of its candidates by `est`
+/// (`cheapest_access`); a table without keeps the rules (`rule_access`).
+pub(crate) fn choose_access(
+    est: &Estimator,
+    t: &BoundTable,
+    conds: Vec<Expr>,
+) -> (Plan, Vec<Expr>) {
     let cj = Conjuncts {
         preds: conds.iter().map(|c| usable(c, t)).collect(),
     };
-    let def = &t.def;
-    let cands = candidates(def);
+    let cands = candidates(&t.def);
     let full = |c: &Candidate| !c.columns.is_empty() && cj.prefix(c.columns) == c.columns.len();
 
     // Rule 1: equality on every primary-key column.
@@ -278,13 +287,26 @@ pub(crate) fn choose_access(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr
     if let Some(c) = single {
         return build(t, conds, &cj, c, c.columns.len(), true);
     }
+    if est.has_stats(&t.def) {
+        cheapest_access(est, t, conds, &cj, &cands)
+    } else {
+        rule_access(t, conds, &cj, &cands)
+    }
+}
 
+/// The access path by rules 3 to 5, for a table without statistics.
+fn rule_access(
+    t: &BoundTable,
+    conds: Vec<Expr>,
+    cj: &Conjuncts,
+    cands: &[Candidate],
+) -> (Plan, Vec<Expr>) {
     // Rule 3: longest equality prefix; ties: a usable range on the next column,
     // then primary key, unique, creation order.
     let ranged =
         |c: &Candidate, n: usize| c.columns.get(n).is_some_and(|&col| cj.has_range_on(col));
     let mut best: Option<(&Candidate, usize)> = None;
-    for c in &cands {
+    for c in cands {
         let n = cj.prefix(c.columns);
         let better = match best {
             None => n > 0,
@@ -300,7 +322,7 @@ pub(crate) fn choose_access(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr
         }
     }
     if let Some((c, n)) = best {
-        return build(t, conds, &cj, c, n, false);
+        return build(t, conds, cj, c, n, false);
     }
 
     // Rule 4: a range on the first column of the primary key, then of each index.
@@ -308,17 +330,55 @@ pub(crate) fn choose_access(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr
         .iter()
         .find(|c| c.columns.first().is_some_and(|&col| cj.has_range_on(col)))
     {
-        return build(t, conds, &cj, c, 0, false);
+        return build(t, conds, cj, c, 0, false);
     }
 
     // Rule 5.
+    table_scan(t, conds)
+}
+
+fn table_scan(t: &BoundTable, conds: Vec<Expr>) -> (Plan, Vec<Expr>) {
     (
         Plan::TableScan {
-            table: def.clone(),
+            table: t.def.clone(),
             label: t.label.clone(),
         },
         conds,
     )
+}
+
+/// The cheapest access path by `est`, for a table with statistics: the scan of
+/// each index through its longest equality prefix (and a range on the next column)
+/// when it uses at least one conjunct, and the table scan, each costed with its
+/// remaining conjuncts as a filter. Ties within a relative 1e-9 go to the rules'
+/// order: primary key, unique indexes, other indexes (creation order within
+/// each), the table scan last.
+fn cheapest_access(
+    est: &Estimator,
+    t: &BoundTable,
+    conds: Vec<Expr>,
+    cj: &Conjuncts,
+    cands: &[Candidate],
+) -> (Plan, Vec<Expr>) {
+    let mut ordered: Vec<&Candidate> = cands.iter().collect();
+    ordered.sort_by_key(|c| rank(c));
+    let mut best: Option<((Plan, Vec<Expr>), f64)> = None;
+    let mut consider = |(scan, rest): (Plan, Vec<Expr>)| {
+        let cost = est.estimate(&filtered(scan.clone(), rest.clone())).cost;
+        if best.as_ref().is_none_or(|(_, b)| cost < b - b.abs() * 1e-9) {
+            best = Some(((scan, rest), cost));
+        }
+    };
+    for c in ordered {
+        let n = cj.prefix(c.columns);
+        let ranged = c.columns.get(n).is_some_and(|&col| cj.has_range_on(col));
+        if n > 0 || ranged {
+            consider(build(t, conds.clone(), cj, c, n, false));
+        }
+    }
+    consider(table_scan(t, conds.clone()));
+    // The table scan was a candidate: `best` is set.
+    best.map_or_else(|| table_scan(t, conds), |(choice, _)| choice)
 }
 
 /// How UPDATE, DELETE and locking reads find one table's rows: the key
@@ -346,10 +406,14 @@ pub(crate) enum Access {
 }
 
 /// The access path for `def`'s rows given a WHERE clause over `def`'s
-/// columns, by the rules of `choose_access`. The caller still evaluates
+/// columns, chosen like a SELECT's (`choose_access`). The caller still evaluates
 /// the whole clause on each row the path yields. A clause that does not
 /// resolve (the caller reports that) gives `Full`.
-pub(crate) fn choose_table_access(def: &Arc<TableDef>, selection: Option<&Expr>) -> Access {
+pub(crate) fn choose_table_access(
+    est: &Estimator,
+    def: &Arc<TableDef>,
+    selection: Option<&Expr>,
+) -> Access {
     let t = BoundTable {
         def: Arc::clone(def),
         label: def.name.to_ascii_lowercase(),
@@ -369,7 +433,7 @@ pub(crate) fn choose_table_access(def: &Arc<TableDef>, selection: Option<&Expr>)
             ..
         },
         _,
-    ) = choose_access(&t, conds)
+    ) = choose_access(est, &t, conds)
     else {
         return Access::Full;
     };
@@ -516,7 +580,7 @@ mod tests {
             .map(|e| split_and(qualify(&e, &from.scope, "where clause").unwrap()))
             .unwrap_or_default();
         let t = from.tables.remove(0);
-        let (plan, rest) = choose_access(&t, conds);
+        let (plan, rest) = choose_access(&Estimator::new(&db.shared), &t, conds);
         (plan, rest.iter().map(|e| e.to_string()).collect())
     }
 
@@ -762,7 +826,7 @@ mod tests {
             let Some(Statement::Update(u)) = parse(&sql).unwrap().pop() else {
                 panic!("expected update");
             };
-            choose_table_access(&t, u.selection.as_ref())
+            choose_table_access(&Estimator::new(&db.shared), &t, u.selection.as_ref())
         };
         let five = crate::encoding::encode_key(&[int(5)]);
         let Access::Primary {
@@ -798,7 +862,10 @@ mod tests {
             }
         ));
         assert_eq!(where_("a <> 1 OR id = 2"), Access::Full);
-        assert_eq!(choose_table_access(&t, None), Access::Full);
+        assert_eq!(
+            choose_table_access(&Estimator::new(&db.shared), &t, None),
+            Access::Full
+        );
         // A clause that does not resolve: the caller reports it.
         assert_eq!(where_("nope = 1"), Access::Full);
     }
@@ -818,5 +885,186 @@ mod tests {
             scan(&p),
             (IndexChoice::Secondary(0), false, vec![int(1)], None, None)
         );
+    }
+
+    /// `t(id PK, s INT, INDEX is_ (s))` with ids `1..=20000`: `s = 1` for 1% of
+    /// the rows, `s = 3` for 90%, the other 9% spread over `11..=19`.
+    fn skewed(analyze: bool) -> (TempPath, Database) {
+        let (g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, s INT, INDEX is_ (s))")
+            .unwrap();
+        for start in (1..=20_000i64).step_by(500) {
+            let values: Vec<String> = (start..start + 500)
+                .map(|k| {
+                    let s = match k % 100 {
+                        0 => 1,
+                        m @ 1..=9 => 10 + m,
+                        _ => 3,
+                    };
+                    format!("({k}, {s})")
+                })
+                .collect();
+            db.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+                .unwrap();
+        }
+        if analyze {
+            db.execute("ANALYZE TABLE t").unwrap();
+        }
+        (g, db)
+    }
+
+    /// The scan under the plan of `sql` (one table, no joins).
+    fn base_scan(db: &Database, sql: &str) -> Plan {
+        let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
+            panic!("expected select");
+        };
+        let mut plan = crate::query::plan::plan_select(&Estimator::new(&db.shared), &sel)
+            .unwrap()
+            .plan;
+        loop {
+            plan = match plan {
+                Plan::Project { input, .. }
+                | Plan::Filter { input, .. }
+                | Plan::Aggregate { input, .. }
+                | Plan::Sort { input, .. }
+                | Plan::Limit { input, .. }
+                | Plan::Distinct { input } => *input,
+                other => return other,
+            };
+        }
+    }
+
+    fn count(db: &mut Database, sql: &str) -> i64 {
+        match db.execute(sql).unwrap().pop().unwrap() {
+            crate::database::QueryResult::Rows { rows, .. } => {
+                match rows.first().and_then(|r| r.first()) {
+                    Some(Value::Int(n)) => *n,
+                    other => panic!("{sql}: {other:?}"),
+                }
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn low_selectivity_index_loses() {
+        let (_g, db) = skewed(true);
+        let p = base_scan(&db, "SELECT * FROM t WHERE s = 3");
+        assert!(matches!(p, Plan::TableScan { .. }), "{p:?}");
+        let p = base_scan(&db, "SELECT * FROM t WHERE s = 1");
+        assert_eq!(
+            scan(&p),
+            (IndexChoice::Secondary(0), false, vec![int(1)], None, None)
+        );
+        // Without statistics, the rules: the index for both.
+        let (_g, db) = skewed(false);
+        for v in [3, 1] {
+            let p = base_scan(&db, &format!("SELECT * FROM t WHERE s = {v}"));
+            assert_eq!(
+                scan(&p),
+                (IndexChoice::Secondary(0), false, vec![int(v)], None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn wide_range_scans() {
+        let (_g, mut db) = skewed(true);
+        let p = base_scan(&db, "SELECT * FROM t WHERE id > 1000");
+        assert!(matches!(p, Plan::TableScan { .. }), "{p:?}");
+        let p = base_scan(&db, "SELECT * FROM t WHERE id <= 200");
+        assert_eq!(
+            scan(&p),
+            (
+                IndexChoice::Primary,
+                false,
+                vec![],
+                None,
+                Some((int(200), true))
+            )
+        );
+        // Same rows whichever path.
+        assert_eq!(
+            count(&mut db, "SELECT COUNT(*) FROM t WHERE id > 1000"),
+            19_000
+        );
+        assert_eq!(
+            count(&mut db, "SELECT COUNT(*) FROM t WHERE id <= 200"),
+            200
+        );
+    }
+
+    #[test]
+    fn stale_empty_stats_still_correct() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, s INT, u INT, INDEX is_ (s), UNIQUE INDEX uu (u))",
+        )
+        .unwrap();
+        let values: Vec<String> = (1..=1000)
+            .map(|k| format!("({k}, {}, {k})", k % 7))
+            .collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+            .unwrap();
+        db.execute("ANALYZE TABLE t UPDATE HISTOGRAM ON s").unwrap();
+        db.execute("ANALYZE TABLE t").unwrap();
+        db.execute("DELETE FROM t").unwrap();
+        db.execute(
+            "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, NULL), (4, 1, 4), (5, 2, 5), \
+             (6, 3, NULL), (7, 1, 7), (8, 2, 8), (9, 3, 9), (10, 1, 10)",
+        )
+        .unwrap();
+        assert!(db.shared.table_stats("t").is_some_and(|s| s.rows == 1000));
+        for (sql, want) in [
+            ("SELECT COUNT(*) FROM t", 10),
+            ("SELECT COUNT(*) FROM t WHERE s = 1", 4),
+            ("SELECT COUNT(*) FROM t WHERE s = 3 AND id > 3", 2),
+            ("SELECT COUNT(*) FROM t WHERE s > 1", 6),
+            ("SELECT COUNT(*) FROM t WHERE id BETWEEN 2 AND 9", 8),
+            ("SELECT COUNT(*) FROM t WHERE id = 5", 1),
+            ("SELECT COUNT(*) FROM t WHERE u = 9", 1),
+            ("SELECT COUNT(*) FROM t WHERE u IS NULL", 2),
+            ("SELECT COUNT(*) FROM t WHERE u > 4 AND s = 2", 2),
+            ("SELECT COUNT(*) FROM t WHERE id > 100", 0),
+            (
+                "SELECT COUNT(*) FROM t a JOIN t b ON a.s = b.s WHERE a.id < 3",
+                7,
+            ),
+        ] {
+            assert_eq!(count(&mut db, sql), want, "{sql}");
+        }
+        db.execute("UPDATE t SET s = 9 WHERE s = 1").unwrap();
+        assert_eq!(count(&mut db, "SELECT COUNT(*) FROM t WHERE s = 9"), 4);
+        db.execute("DELETE FROM t WHERE id >= 9").unwrap();
+        assert_eq!(count(&mut db, "SELECT COUNT(*) FROM t"), 8);
+    }
+
+    #[test]
+    fn update_uses_cost_choice() {
+        let (_g, mut db) = skewed(true);
+        let t = db.shared.lookup("t").unwrap();
+        let where_ = |db: &Database, w: &str| {
+            let sql = format!("UPDATE t SET s = 4 WHERE {w}");
+            let Some(Statement::Update(u)) = parse(&sql).unwrap().pop() else {
+                panic!("expected update");
+            };
+            choose_table_access(&Estimator::new(&db.shared), &t, u.selection.as_ref())
+        };
+        assert_eq!(where_(&db, "s = 3"), Access::Full);
+        assert!(matches!(
+            where_(&db, "s = 1"),
+            Access::Secondary {
+                index: 0,
+                eq_unique: false,
+                ..
+            }
+        ));
+        db.execute("UPDATE t SET s = 4 WHERE s = 3").unwrap();
+        assert_eq!(count(&mut db, "SELECT COUNT(*) FROM t WHERE s = 4"), 18_000);
+        assert_eq!(count(&mut db, "SELECT COUNT(*) FROM t WHERE s = 3"), 0);
+        db.execute("DELETE FROM t WHERE s = 1").unwrap();
+        assert_eq!(count(&mut db, "SELECT COUNT(*) FROM t"), 19_800);
     }
 }

@@ -33,6 +33,7 @@ use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
 use crate::index::{add_entries, has_null, index_values, leave_entries, unique_violation};
 use crate::locking_scan::{ScanStep, locking_scan};
 use crate::query::access::choose_table_access;
+use crate::query::cost::Estimator;
 use crate::session::Exec;
 use crate::types::coerce;
 use crate::value::Value;
@@ -175,7 +176,7 @@ impl Exec<'_> {
         scope: &Scope,
         selection: Option<&Expr>,
     ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
-        let access = choose_table_access(def, selection);
+        let access = choose_table_access(&Estimator::new(self.shared), def, selection);
         let mut out = Vec::new();
         locking_scan(
             self,

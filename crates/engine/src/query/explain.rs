@@ -6,7 +6,7 @@ use crate::catalog::TableDef;
 use crate::database::QueryResult;
 use crate::error::Result;
 use crate::query::aggregate::map_expr;
-use crate::query::cost::{Estimate, Estimator};
+use crate::query::cost::{Estimate, Estimator, PlanEstimates};
 use crate::query::plan::{Bound1, IndexChoice, Plan, plan_select};
 use crate::session::Exec;
 use crate::value::Value;
@@ -18,10 +18,13 @@ impl Exec<'_> {
     /// and EXPLAIN locks nothing.
     pub(crate) fn explain(&self, sel: &Select) -> Result<QueryResult> {
         let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
-        let planned = plan_select(self, &sel)?;
+        // One estimator: the plan and its printed estimates read the same
+        // statistics.
+        let est = Estimator::new(self.shared);
+        let planned = plan_select(&est, &sel)?;
         Ok(QueryResult::Rows {
             columns: vec!["EXPLAIN".to_string()],
-            rows: explain_lines(&planned.plan, &Estimator::new(self.shared))
+            rows: explain_lines(&planned.plan, &est)
                 .into_iter()
                 .map(|l| vec![Value::Text(l)])
                 .collect(),
@@ -33,8 +36,19 @@ impl Exec<'_> {
 /// line ending in its estimate (`estimate_text`).
 pub(crate) fn explain_lines(plan: &Plan, est: &Estimator) -> Vec<String> {
     let mut out = Vec::new();
-    walk(plan, est, 0, &mut out);
+    let w = Walk {
+        est,
+        nodes: est.estimate_tree(plan),
+    };
+    w.walk(plan, 0, &mut out);
     out
+}
+
+/// What the walk over one plan tree prints estimates from: each node's
+/// estimate, computed once for the whole tree.
+struct Walk<'e, 'p> {
+    est: &'e Estimator<'e>,
+    nodes: PlanEstimates<'p>,
 }
 
 /// The expressions of the `Project` that produces `plan`'s rows, if any.
@@ -238,139 +252,144 @@ fn estimate_text(e: Estimate) -> String {
     format!("  (cost={:.2} rows={rows})", e.cost)
 }
 
-fn walk(plan: &Plan, est: &Estimator, depth: usize, out: &mut Vec<String>) {
-    let pad = "    ".repeat(depth);
-    // The line of the node `plan`, with its estimate.
-    let line = |text: String| format!("{pad}-> {text}{}", estimate_text(est.estimate(plan)));
-    match plan {
-        Plan::Project { input, .. } => walk(input, est, depth, out),
-        Plan::SingleRow => out.push(format!("{pad}-> Rows fetched before execution")),
-        Plan::TableScan { label, .. } => out.push(line(format!("Table scan on {label}"))),
-        Plan::IndexScan {
-            table,
-            label,
-            index,
-            single_row,
-            eq,
-            lower,
-            upper,
-        } => out.push(line(index_scan_text(
-            table,
-            label,
-            *index,
-            *single_row,
-            eq,
-            lower.as_ref(),
-            upper.as_ref(),
-        ))),
-        Plan::Filter { input, cond } => {
-            out.push(line(format!("Filter: {}", show(cond, input))));
-            walk(input, est, depth + 1, out);
-        }
-        Plan::NestedLoopJoin {
-            left,
-            right,
-            kind,
-            cond,
-        } => {
-            out.push(line(nested_loop_text(*kind, cond.as_ref(), plan)));
-            walk(left, est, depth + 1, out);
-            walk(right, est, depth + 1, out);
-        }
-        Plan::IndexNestedLoopJoin {
-            left,
-            table,
-            label,
-            index,
-            keys,
-            right_filter,
-            kind,
-            cond,
-        } => {
-            out.push(line(nested_loop_text(*kind, cond.as_ref(), plan)));
-            walk(left, est, depth + 1, out);
-            // The inner lines carry the estimate of one lookup.
-            let lookup = est.index_lookup(table, *index, keys.len());
-            let mut inner = format!("{pad}    ");
-            if let Some(f) = right_filter {
-                let filtered = Estimate {
-                    rows: lookup.rows * est.selectivity(f, &[(label, table)]),
-                    cost: lookup.cost,
+impl Walk<'_, '_> {
+    fn walk(&self, plan: &Plan, depth: usize, out: &mut Vec<String>) {
+        let est = self.est;
+        let pad = "    ".repeat(depth);
+        let estimate = self.nodes.get(plan).unwrap_or_else(|| est.estimate(plan));
+        // The line of the node `plan`, with its estimate.
+        let line = |text: String| format!("{pad}-> {text}{}", estimate_text(estimate));
+        match plan {
+            Plan::Project { input, .. } => self.walk(input, depth, out),
+            Plan::SingleRow => out.push(format!("{pad}-> Rows fetched before execution")),
+            Plan::TableScan { label, .. } => out.push(line(format!("Table scan on {label}"))),
+            Plan::IndexScan {
+                table,
+                label,
+                index,
+                single_row,
+                eq,
+                lower,
+                upper,
+            } => out.push(line(index_scan_text(
+                table,
+                label,
+                *index,
+                *single_row,
+                eq,
+                lower.as_ref(),
+                upper.as_ref(),
+            ))),
+            Plan::Filter { input, cond } => {
+                out.push(line(format!("Filter: {}", show(cond, input))));
+                self.walk(input, depth + 1, out);
+            }
+            Plan::NestedLoopJoin {
+                left,
+                right,
+                kind,
+                cond,
+            } => {
+                out.push(line(nested_loop_text(*kind, cond.as_ref(), plan)));
+                self.walk(left, depth + 1, out);
+                self.walk(right, depth + 1, out);
+            }
+            Plan::IndexNestedLoopJoin {
+                left,
+                table,
+                label,
+                index,
+                keys,
+                right_filter,
+                kind,
+                cond,
+            } => {
+                out.push(line(nested_loop_text(*kind, cond.as_ref(), plan)));
+                self.walk(left, depth + 1, out);
+                // The inner lines carry the estimate of one lookup.
+                let lookup = est.index_lookup(table, *index, keys.len());
+                let mut inner = format!("{pad}    ");
+                if let Some(f) = right_filter {
+                    let filtered = Estimate {
+                        rows: lookup.rows * est.selectivity(f, &[(label, table)]),
+                        cost: lookup.cost,
+                    };
+                    out.push(format!("{inner}-> Filter: {f}{}", estimate_text(filtered)));
+                    inner.push_str("    ");
+                }
+                out.push(format!(
+                    "{inner}-> {}{}",
+                    index_join_text(table, label, *index, keys),
+                    estimate_text(lookup)
+                ));
+            }
+            Plan::HashJoin {
+                left,
+                right,
+                kind,
+                keys,
+                residual,
+            } => {
+                let mut conds: Vec<String> =
+                    keys.iter().map(|(l, r)| format!("({l} = {r})")).collect();
+                if let Some(r) = residual {
+                    conds.push(format!("extra conditions: {r}"));
+                }
+                let kind = match kind {
+                    JoinKind::Left => "Left",
+                    JoinKind::Inner | JoinKind::Cross => "Inner",
                 };
-                out.push(format!("{inner}-> Filter: {f}{}", estimate_text(filtered)));
-                inner.push_str("    ");
+                out.push(line(format!("{kind} hash join {}", conds.join(", "))));
+                self.walk(left, depth + 1, out);
+                out.push(format!("{pad}    -> Hash"));
+                self.walk(right, depth + 2, out);
             }
-            out.push(format!(
-                "{inner}-> {}{}",
-                index_join_text(table, label, *index, keys),
-                estimate_text(lookup)
-            ));
-        }
-        Plan::HashJoin {
-            left,
-            right,
-            kind,
-            keys,
-            residual,
-        } => {
-            let mut conds: Vec<String> = keys.iter().map(|(l, r)| format!("({l} = {r})")).collect();
-            if let Some(r) = residual {
-                conds.push(format!("extra conditions: {r}"));
+            Plan::Aggregate { input, group, aggs } => {
+                let list = aggs
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let name = if group.is_empty() {
+                    "Aggregate"
+                } else {
+                    "Group aggregate"
+                };
+                if list.is_empty() {
+                    out.push(line("Group (no aggregates)".to_string()));
+                } else {
+                    out.push(line(format!("{name}: {list}")));
+                }
+                self.walk(input, depth + 1, out);
             }
-            let kind = match kind {
-                JoinKind::Left => "Left",
-                JoinKind::Inner | JoinKind::Cross => "Inner",
-            };
-            out.push(line(format!("{kind} hash join {}", conds.join(", "))));
-            walk(left, est, depth + 1, out);
-            out.push(format!("{pad}    -> Hash"));
-            walk(right, est, depth + 2, out);
-        }
-        Plan::Aggregate { input, group, aggs } => {
-            let list = aggs
-                .iter()
-                .map(|a| a.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let name = if group.is_empty() {
-                "Aggregate"
-            } else {
-                "Group aggregate"
-            };
-            if list.is_empty() {
-                out.push(line("Group (no aggregates)".to_string()));
-            } else {
-                out.push(line(format!("{name}: {list}")));
+            Plan::Distinct { input } => {
+                out.push(line("Remove duplicates".to_string()));
+                self.walk(input, depth + 1, out);
             }
-            walk(input, est, depth + 1, out);
-        }
-        Plan::Distinct { input } => {
-            out.push(line("Remove duplicates".to_string()));
-            walk(input, est, depth + 1, out);
-        }
-        Plan::Sort { input, keys } => {
-            let list = keys
-                .iter()
-                .map(|(e, desc)| {
-                    let text = show(e, input);
-                    if *desc { format!("{text} DESC") } else { text }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push(line(format!("Sort: {list}")));
-            walk(input, est, depth + 1, out);
-        }
-        Plan::Limit {
-            input,
-            count,
-            offset,
-        } => {
-            if *offset == 0 {
-                out.push(line(format!("Limit: {count} row(s)")));
-            } else {
-                out.push(line(format!("Limit/Offset: {count}/{offset} row(s)")));
+            Plan::Sort { input, keys } => {
+                let list = keys
+                    .iter()
+                    .map(|(e, desc)| {
+                        let text = show(e, input);
+                        if *desc { format!("{text} DESC") } else { text }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push(line(format!("Sort: {list}")));
+                self.walk(input, depth + 1, out);
             }
-            walk(input, est, depth + 1, out);
+            Plan::Limit {
+                input,
+                count,
+                offset,
+            } => {
+                if *offset == 0 {
+                    out.push(line(format!("Limit: {count} row(s)")));
+                } else {
+                    out.push(line(format!("Limit/Offset: {count}/{offset} row(s)")));
+                }
+                self.walk(input, depth + 1, out);
+            }
         }
     }
 }
@@ -386,10 +405,8 @@ mod tests {
         let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
             panic!("expected select");
         };
-        explain_lines(
-            &plan_select(&db.shared, &sel).unwrap().plan,
-            &Estimator::new(&db.shared),
-        )
+        let est = Estimator::new(&db.shared);
+        explain_lines(&plan_select(&est, &sel).unwrap().plan, &est)
     }
 
     #[test]

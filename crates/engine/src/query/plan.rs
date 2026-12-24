@@ -13,6 +13,7 @@ use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
 use crate::query::access::{choose_access, join_lookup};
 use crate::query::aggregate::{contains_aggregate, map_expr};
 use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
+use crate::query::cost::Estimator;
 use crate::value::Value;
 
 /// The index an `IndexScan` reads.
@@ -393,7 +394,7 @@ fn and_all(conjuncts: Vec<Expr>) -> Option<Expr> {
 }
 
 /// Wraps `input` in one `Filter` holding all `conds`, or returns it unchanged.
-fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
+pub(crate) fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
     match and_all(conds) {
         Some(cond) => Plan::Filter {
             input: Box::new(input),
@@ -405,8 +406,8 @@ fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
 
 /// The scan of table `t` with its pushed conjuncts: the chosen access path under a
 /// `Filter` of the conjuncts it does not enforce.
-fn access(t: &BoundTable, conds: Vec<Expr>) -> Plan {
-    let (scan, rest) = choose_access(t, conds);
+fn access(est: &Estimator, t: &BoundTable, conds: Vec<Expr>) -> Plan {
+    let (scan, rest) = choose_access(est, t, conds);
     filtered(scan, rest)
 }
 
@@ -417,6 +418,7 @@ fn access(t: &BoundTable, conds: Vec<Expr>) -> Plan {
 /// hash join when there are hash keys, else a nested-loop join. Only keys whose two
 /// columns share a type family (`lookup_key`) can drive the lookup.
 fn join_plan(
+    est: &Estimator,
     left: Plan,
     t: &BoundTable,
     tables: &[BoundTable],
@@ -424,7 +426,7 @@ fn join_plan(
     kind: JoinKind,
     classified: Vec<(Expr, Option<(Expr, Expr)>)>,
 ) -> Plan {
-    let (scan, rest) = choose_access(t, pushed.clone());
+    let (scan, rest) = choose_access(est, t, pushed.clone());
     let single = matches!(
         scan,
         Plan::IndexScan {
@@ -499,7 +501,9 @@ fn join_plan(
 /// a left join), constant ones on top, the rest to the lowest join that sees all their
 /// tables (above it, as a `Filter`, when that join is a left join). A left join keeps
 /// its own `ON` conjuncts, except right-table-only ones, which go onto the right input.
-pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan> {
+///
+/// Each table's access path is chosen by `choose_access` through `est`.
+pub(crate) fn plan_from(est: &Estimator, from: BoundFrom, selection: Option<Expr>) -> Result<Plan> {
     let BoundFrom { tables, joins, .. } = from;
     if tables.len() != joins.len() + 1 && !(tables.is_empty() && joins.is_empty()) {
         return Err(invariant("join count does not match table count"));
@@ -578,7 +582,7 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan
 
     let mut inputs = tables.iter().zip(on_scan);
     let mut plan = match inputs.next() {
-        Some((t, conds)) => access(t, conds),
+        Some((t, conds)) => access(est, t, conds),
         None => Plan::SingleRow,
     };
     for (j, ((kind, conds), above)) in join_kinds
@@ -598,7 +602,7 @@ pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan
                 (c, k)
             })
             .collect();
-        let join = join_plan(plan, t, &tables, pushed, kind, classified);
+        let join = join_plan(est, plan, t, &tables, pushed, kind, classified);
         plan = filtered(join, above);
     }
     Ok(filtered(plan, top))
@@ -952,8 +956,10 @@ fn group_outputs(
 /// the join tree, then `Aggregate`? → `Filter` (HAVING)? → `Project` → `Distinct`? →
 /// `Sort`? → `Limit`?. Sort keys refer to project outputs; `ORDER BY` expressions not in
 /// the select list are hidden outputs after it. Without grouping or aggregates, `HAVING`
-/// is a `Filter` directly below `Project`.
-pub(crate) fn plan_select(db: &Shared, sel: &Select) -> Result<Planned> {
+/// is a `Filter` directly below `Project`. Statistics are read through `est`
+/// (one per statement), so the plan agrees with `EXPLAIN`'s estimates.
+pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
+    let db = est.db();
     let from = db.bind_from(&sel.from)?;
     let outputs = select_outputs(&sel.items, &from)?;
     let selection = sel
@@ -1019,13 +1025,13 @@ pub(crate) fn plan_select(db: &Shared, sel: &Select) -> Result<Planned> {
             having.as_ref(),
         )?;
         let input = Plan::Aggregate {
-            input: Box::new(plan_from(from, selection)?),
+            input: Box::new(plan_from(est, from, selection)?),
             group,
             aggs: g.aggs,
         };
         (input, g.having, g.exprs)
     } else {
-        (plan_from(from, selection)?, having, exprs)
+        (plan_from(est, from, selection)?, having, exprs)
     };
     let input = match having {
         Some(cond) => Plan::Filter {
@@ -1099,7 +1105,7 @@ mod tests {
         let cond = sel
             .selection
             .map(|e| qualify(&e, &from.scope, "where clause").unwrap());
-        plan_from(from, cond).unwrap()
+        plan_from(&Estimator::new(db), from, cond).unwrap()
     }
 
     fn opt(e: &Option<Expr>) -> String {
@@ -1448,7 +1454,9 @@ mod tests {
             .bind_from(&select("SELECT 1 FROM u, o").from)
             .unwrap();
         from.joins.clear();
-        let err = plan_from(from, None).unwrap_err().to_string();
+        let err = plan_from(&Estimator::new(&db.shared), from, None)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.starts_with("ERROR 1105: Unknown error: planner invariant"),
             "{err}"
@@ -1461,7 +1469,7 @@ mod tests {
             table: Some("zz".to_string()),
             name: "x".to_string(),
         };
-        assert!(plan_from(from, Some(stray)).is_err());
+        assert!(plan_from(&Estimator::new(&db.shared), from, Some(stray)).is_err());
     }
 
     #[test]
@@ -1509,14 +1517,18 @@ mod tests {
     fn no_from_is_single_row() {
         let (_g, db) = setup();
         let none = db.shared.bind_from(&[]).unwrap();
-        assert_eq!(plan_from(none, None).unwrap(), Plan::SingleRow);
+        let est = Estimator::new(&db.shared);
+        assert_eq!(plan_from(&est, none, None).unwrap(), Plan::SingleRow);
         let none = db.shared.bind_from(&[]).unwrap();
         let cond = select("SELECT 1 FROM u WHERE 1 = 1").selection;
-        assert_eq!(render(&plan_from(none, cond).unwrap()), "F[(1 = 1)](R)");
+        assert_eq!(
+            render(&plan_from(&est, none, cond).unwrap()),
+            "F[(1 = 1)](R)"
+        );
     }
 
     fn planned(db: &Shared, sql: &str) -> Result<Planned> {
-        plan_select(db, &select(sql))
+        plan_select(&Estimator::new(db), &select(sql))
     }
 
     /// The sort keys of a planned select (as `output DESC?` text) and its project exprs.
