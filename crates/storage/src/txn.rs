@@ -1404,27 +1404,40 @@ mod tests {
 
     /// With `FlushPolicy::NoSync` a power loss drops an unsynced tail of the
     /// log, commits included. The reopened transaction system must still
-    /// hand out ids past every id visible in the tree (on 8 seeds, so the
-    /// tail is torn at different points).
+    /// hand out ids past every id visible in the tree. Each of 8 seeds
+    /// syncs the log once at a different point (some before the first
+    /// margin write, some after), so the tail is torn at different points.
+    /// The pool is large enough that nothing is evicted (an eviction
+    /// flushes the log), and the test checks that commits really were lost.
     #[test]
     fn no_sync_crash_keeps_next_id_past_visible_ids() {
+        let mut lost = 0;
         for seed in 0..8 {
             let disk = SimDisk::new(100 + seed);
-            let pool = sim_pool(&disk, 64);
+            let pool = sim_pool(&disk, 1024);
             let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
             let meta = t.meta_page();
             pool.checkpoint().unwrap(); // the tree itself survives
             pool.set_flush_policy(FlushPolicy::NoSync);
             let mut last = 0;
+            // The log is synced once, part way (before or after the first
+            // margin write, depending on the seed); the commits after it
+            // are written but not synced, and the power loss tears them.
+            let sync_at = 40 + seed as u32 * 45;
+            let mut synced = 0;
             for i in 0..(TXN_ID_MARGIN as u32 + 150) {
                 let txn = pool.begin();
                 t.put_version(&txn, &key(i % 40), &value(i, 30)).unwrap();
                 last = txn.id().unwrap();
                 txn.commit().unwrap();
+                if i == sync_at {
+                    pool.wal().flush_to(pool.wal().end_lsn()).unwrap();
+                    synced = last;
+                }
             }
             power_loss(&disk, pool, t);
 
-            let pool = sim_pool(&disk, 64);
+            let pool = sim_pool(&disk, 1024);
             let t = BTree::open(Arc::clone(&pool), meta).unwrap();
             t.check_invariants().unwrap();
             let visible = t
@@ -1433,19 +1446,26 @@ mod tests {
                 .map(|r| crate::mvcc::decode_version(&r.unwrap().1).unwrap().trx)
                 .max()
                 .unwrap_or(0);
-            assert!(visible <= last);
+            assert!(synced <= visible && visible <= last, "seed {seed}");
             assert!(
                 next_txn_id(&pool) > visible,
                 "seed {seed}: next {} but id {visible} is in the tree",
                 next_txn_id(&pool)
             );
+            if visible < last {
+                lost += 1; // the last commit did not survive
+            }
         }
+        assert!(
+            lost > 0,
+            "no seed lost a committed transaction: nothing was tested"
+        );
     }
 
     /// A rollback step dies after its inverse's index mtr committed and
     /// before its undo record was popped (`FAIL_BEFORE_POP`). Recovery
-    /// runs that record again (its change is absent now: skipped) and the
-    /// rest, then frees the slot.
+    /// runs that record again (an unversioned `Del`: its put-back is
+    /// re-applied, idempotently) and the rest, then frees the slot.
     #[test]
     fn crash_between_rollback_step_and_pop_recovers() {
         use super::FAIL_BEFORE_POP;
@@ -1475,6 +1495,46 @@ mod tests {
         let t = BTree::open(Arc::clone(&pool), meta).unwrap();
         t.check_invariants().unwrap();
         assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "2")]);
+        assert!(slots(&pool).is_empty(), "no transaction slot remains");
+    }
+
+    /// The same crash on the version path: the step that died before its
+    /// pop restored `a`'s older version, so when recovery runs its
+    /// `Version` record again, `a`'s record is no longer this
+    /// transaction's (the `present` check) and the step is skipped; the
+    /// insert of `c` before it is then undone.
+    #[test]
+    fn crash_between_version_rollback_step_and_pop_recovers() {
+        use super::FAIL_BEFORE_POP;
+        use crate::mvcc::ReadMode;
+
+        let (disk, pool) = setup(71);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let meta = t.meta_page();
+        let setup_txn = pool.begin();
+        t.put_version(&setup_txn, b"a", b"1").unwrap();
+        let setup_id = setup_txn.id().unwrap();
+        setup_txn.commit().unwrap();
+        pool.checkpoint().unwrap();
+        let txn = pool.begin();
+        t.put_version(&txn, b"c", b"3").unwrap();
+        t.put_version(&txn, b"a", b"9").unwrap();
+        FAIL_BEFORE_POP.with(|f| f.set(true));
+        assert!(txn.rollback().is_err());
+        let latest = |t: &BTree, k: &[u8]| t.get_row(k, &ReadMode::Latest).unwrap();
+        assert_eq!(latest(&t, b"a"), Some(b"1".to_vec()), "a's step is in");
+        assert_eq!(latest(&t, b"c"), Some(b"3".to_vec()));
+        assert_eq!(slots(&pool)[0].2.count, 2, "both records still logged");
+        pool.wal().flush_to(pool.wal().end_lsn()).unwrap();
+        power_loss(&disk, pool, t);
+
+        let pool = sim_pool(&disk, 32);
+        let t = BTree::open(Arc::clone(&pool), meta).unwrap();
+        t.check_invariants().unwrap();
+        assert_eq!(latest(&t, b"a"), Some(b"1".to_vec()));
+        let rec = t.get(b"a").unwrap().unwrap();
+        assert_eq!(crate::mvcc::decode_version(&rec).unwrap().trx, setup_id);
+        assert_eq!(t.get(b"c").unwrap(), None, "the insert of c is undone");
         assert!(slots(&pool).is_empty(), "no transaction slot remains");
     }
 

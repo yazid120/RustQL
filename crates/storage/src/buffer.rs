@@ -200,7 +200,9 @@ impl Inner {
 /// that a commit is about to drop. The wait is bounded: a waiter holds its
 /// own pins and latches, so waiters could otherwise wait for each other
 /// forever; once the bound passes, the waiter fails and its mtr rolls back,
-/// releasing what it holds.
+/// releasing what it holds. A wait reached inside `undo::history_push`
+/// (the tail log's page not cached) holds the transaction-system page X
+/// for up to this long, stalling every commit and first write meanwhile.
 pub(crate) const FRAME_WAIT: Duration = Duration::from_millis(200);
 
 /// The smallest number of frames a pool is given. An mtr pins every page it

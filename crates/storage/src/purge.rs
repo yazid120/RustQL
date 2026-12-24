@@ -832,13 +832,13 @@ mod tests {
         let metas: Vec<PageId> = (0..THREADS)
             .map(|_| BTree::create(Arc::clone(&pool), None).unwrap().meta_page())
             .collect();
-        let done = AtomicBool::new(false);
-        let purged = std::thread::scope(|s| {
+        let done = Arc::new(AtomicBool::new(false));
+        let purged = {
             let writers: Vec<_> = metas
                 .iter()
                 .map(|&meta| {
                     let pool = Arc::clone(&pool);
-                    s.spawn(move || {
+                    std::thread::spawn(move || {
                         let mut t = BTree::open(Arc::clone(&pool), meta).unwrap();
                         for i in 0..PER_THREAD {
                             let txn = pool.begin();
@@ -853,19 +853,23 @@ mod tests {
                     })
                 })
                 .collect();
-            let purger = s.spawn(|| {
-                let mut n = 0;
-                while !done.load(Ordering::Acquire) {
-                    n += pool.purge(2, &mut FirstByte).unwrap();
-                }
-                n
-            });
+            let purger = {
+                let (pool, done) = (Arc::clone(&pool), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut n = 0;
+                    while !done.load(Ordering::Acquire) {
+                        n += pool.purge(2, &mut FirstByte).unwrap();
+                    }
+                    n
+                })
+            };
+            // Bounded joins: a deadlock fails the test instead of hanging.
             for w in writers {
-                w.join().unwrap();
+                crate::test_util::join_within(w);
             }
             done.store(true, Ordering::Release);
-            purger.join().unwrap()
-        });
+            crate::test_util::join_within(purger)
+        };
         assert!(purged > 0, "purge ran alongside the commits");
         pool.purge_all(&mut FirstByte).unwrap();
         assert_eq!(pool.history_len().unwrap(), 0);

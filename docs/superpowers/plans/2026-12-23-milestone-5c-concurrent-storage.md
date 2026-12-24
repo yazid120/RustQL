@@ -33,7 +33,7 @@
   4. checkpoint gate (S);
   5. B+tree page latches: parent before child, left before right; a newly allocated split page counts as a right sibling;
   6. the transaction's own undo-log pages;
-  7. transaction-system latch (trx_sys page, history list);
+  7. transaction-system latch (trx_sys page, history list), then a history-list end log's first page (unchecked; only under trx_sys X);
   8. allocator latch (header page: free list, page count);
   9. pool mutex;
   10. WAL append mutex → WAL file mutex.

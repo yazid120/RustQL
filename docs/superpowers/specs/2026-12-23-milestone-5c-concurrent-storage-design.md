@@ -106,7 +106,7 @@ From outermost to innermost:
 
    Across trees, the tree-latch order applies: an mtr that latches pages of two trees holds both tree latches in tree order first.
 6. **Undo-log pages** of the mtr's own transaction.
-7. **Transaction-system latch:** next transaction id, the trx_sys slots, and the history list head and tail pages.
+7. **Transaction-system latch:** next transaction id, the trx_sys slots, and the history list head and tail pages; then a history-list end log's first page (unchecked; only under trx_sys X). History push and pop latch the first page of the log at the list's end *after* the trx_sys page, so the end they read can't change or be freed meanwhile (Task 8). Every other holder of such a page is a reader that waits for nothing while holding it.
 8. **Allocator latch:** the free list head and page count in the header page, and the link inside a free page being popped or pushed.
 9. **Buffer pool mutex.**
 10. **WAL mutexes:** the append mutex, then the flush/file state (see §5).

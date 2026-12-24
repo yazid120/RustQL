@@ -480,7 +480,9 @@ pub(crate) fn pop(mtr: &Mtr, log: &mut UndoLog) -> Result<UndoRec> {
 /// unpins its pages only after unlatching them all), such as the commit
 /// that linked the next log after this one, or a reader of its records.
 /// Nothing is held between tries. Only a pin outliving the bound fails the
-/// call (and leaks the rest of the log, as a crash would).
+/// call, and then the pages of the log not yet freed leak for good, as
+/// after a crash: the log is already unlinked, so no later purge sees it
+/// (and running `free_log` again on it would follow the free list).
 pub(crate) fn free_log(pool: &BufferPool, log: UndoLog) -> Result<()> {
     let pages = log_pages(pool, log)?;
     for batch in pages.chunks(FREE_BATCH) {
@@ -534,7 +536,12 @@ fn log_pages(pool: &BufferPool, log: UndoLog) -> Result<Vec<PageId>> {
 /// The pages held by the logs in the history list (committed, awaiting
 /// purge).
 pub(crate) fn history_pages(pool: &BufferPool, sys: PageId) -> Result<u64> {
-    let mut pages = 0;
+    Ok(history_page_list(pool, sys)?.len() as u64)
+}
+
+/// Every page of every log in the history list.
+pub(crate) fn history_page_list(pool: &BufferPool, sys: PageId) -> Result<Vec<PageId>> {
+    let mut pages = Vec::new();
     let mut logs = 0;
     let mut head = read_u64(&pool.fetch_read(sys)?[..], SYS_HIST_HEAD);
     while head != 0 {
@@ -545,7 +552,7 @@ pub(crate) fn history_pages(pool: &BufferPool, sys: PageId) -> Result<u64> {
             let g = pool.fetch_read(PageId(head))?;
             (read_log(&g[..], UNDO_LOG), read_u64(&g[..], UNDO_HIST_NEXT))
         };
-        pages += log_pages(pool, log)?.len() as u64;
+        pages.extend(log_pages(pool, log)?);
         logs += 1;
         head = next;
     }

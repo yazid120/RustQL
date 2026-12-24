@@ -133,7 +133,7 @@ pub(crate) fn free_list(pool: &BufferPool) -> std::collections::BTreeSet<PageId>
 
 /// Asserts exact page accounting: every page of the file is exactly one
 /// of the header, the transaction-system page, a page of one of `trees`,
-/// a free page, or (counted) a page of a log in the history list.
+/// a free page, or a page of a log in the history list.
 pub(crate) fn assert_page_accounting(pool: &Arc<BufferPool>, trees: &[&crate::BTree]) {
     let mut used = std::collections::HashSet::from([PageId::HEADER, pool.trx_sys()]);
     for t in trees {
@@ -141,14 +141,16 @@ pub(crate) fn assert_page_accounting(pool: &Arc<BufferPool>, trees: &[&crate::BT
             assert!(used.insert(p), "page {} is used twice", p.0);
         }
     }
+    for p in crate::undo::history_page_list(pool, pool.trx_sys()).unwrap() {
+        assert!(used.insert(p), "history page {} is used twice", p.0);
+    }
     for p in free_list(pool) {
         assert!(used.insert(p), "free page {} is also in use", p.0);
     }
-    let history = pool.history_pages().unwrap();
     assert_eq!(
-        used.len() as u64 + history,
+        used.len() as u64,
         pool.page_count(),
-        "page accounting: {} used or free + {history} history pages",
+        "page accounting: {} pages used, in history or free",
         used.len()
     );
 }

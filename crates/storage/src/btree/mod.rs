@@ -2788,13 +2788,13 @@ mod tests {
             }
         }
         setup.commit().unwrap();
-        let done = AtomicBool::new(false);
+        let done = Arc::new(AtomicBool::new(false));
         let (a_meta, b_meta) = (a.meta_page(), b.meta_page());
-        let live: Vec<std::collections::BTreeSet<Vec<u8>>> = std::thread::scope(|s| {
+        let live: Vec<std::collections::BTreeSet<Vec<u8>>> = {
             let writers: Vec<_> = (0..WRITERS)
                 .map(|w| {
                     let pool = Arc::clone(&pool);
-                    s.spawn(move || {
+                    std::thread::spawn(move || {
                         let mut t = BTree::open(Arc::clone(&pool), a_meta).unwrap();
                         let mut live: std::collections::BTreeSet<Vec<u8>> =
                             (0..PRELOAD).map(|i| key(w, i)).collect();
@@ -2821,7 +2821,7 @@ mod tests {
                 .collect();
             let splitter = {
                 let pool = Arc::clone(&pool);
-                s.spawn(move || {
+                std::thread::spawn(move || {
                     let mut t = BTree::open(pool, b_meta).unwrap();
                     for i in 0..1500u32 {
                         t.insert(None, format!("b{i:05}").as_bytes(), &[7u8; 400])
@@ -2829,20 +2829,30 @@ mod tests {
                     }
                 })
             };
-            let purger = s.spawn(|| {
-                let mut purged = 0;
-                while !done.load(Ordering::Acquire) {
-                    purged += pool.purge(4, &mut NoIndexes).unwrap();
-                    std::thread::yield_now();
-                }
-                purged
-            });
-            let live: Vec<_> = writers.into_iter().map(|h| h.join().unwrap()).collect();
-            splitter.join().unwrap();
+            let purger = {
+                let (pool, done) = (Arc::clone(&pool), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut purged = 0;
+                    while !done.load(Ordering::Acquire) {
+                        purged += pool.purge(4, &mut NoIndexes).unwrap();
+                        std::thread::yield_now();
+                    }
+                    purged
+                })
+            };
+            // Bounded joins: a deadlock fails the test instead of hanging.
+            let live: Vec<_> = writers
+                .into_iter()
+                .map(crate::test_util::join_within)
+                .collect();
+            crate::test_util::join_within(splitter);
             done.store(true, Ordering::Release);
-            assert!(purger.join().unwrap() > 0, "purge ran alongside");
+            assert!(
+                crate::test_util::join_within(purger) > 0,
+                "purge ran alongside"
+            );
             live
-        });
+        };
         pool.purge_all(&mut NoIndexes).unwrap();
         assert_eq!(pool.history_len().unwrap(), 0);
         a.check_invariants().unwrap();

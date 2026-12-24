@@ -500,6 +500,10 @@ fn random_crashes_during_eviction_match_model() {
     }
 }
 
+/// How long the concurrent test waits for one of its threads before failing:
+/// only a guard against a hang (a seed's threads finish in well under a
+/// second), never the assertion.
+const GUARD: std::time::Duration = std::time::Duration::from_secs(10);
 /// Seeds of `concurrent_mtrs_crash_matches_model`.
 const CONCURRENT_SEEDS: u64 = 12;
 /// Threads (and tables) of `concurrent_mtrs_crash_matches_model`.
@@ -523,6 +527,9 @@ struct ThreadEnd {
     in_flight: Option<Model>,
     /// A transaction an operation failed in, still open.
     open_txn: Option<Txn>,
+    /// The injected failure stopped the thread (it did not run out of
+    /// transactions first).
+    failed: bool,
     log: Vec<String>,
 }
 
@@ -546,6 +553,7 @@ fn run_thread(seed: u64, n: usize, mut tree: BTree, pool: Arc<BufferPool>) -> Th
                 model,
                 in_flight: None,
                 open_txn: Some(txn),
+                failed: true,
                 log,
             };
         }
@@ -558,6 +566,7 @@ fn run_thread(seed: u64, n: usize, mut tree: BTree, pool: Arc<BufferPool>) -> Th
                     model,
                     in_flight: Some(view),
                     open_txn: None,
+                    failed: true,
                     log,
                 };
             }
@@ -566,7 +575,14 @@ fn run_thread(seed: u64, n: usize, mut tree: BTree, pool: Arc<BufferPool>) -> Th
             log.push("rollback".to_string());
             if let Err(e) = txn.rollback() {
                 injected(seed, &e, &log);
-                break;
+                return ThreadEnd {
+                    tree,
+                    model,
+                    in_flight: None,
+                    open_txn: None,
+                    failed: true,
+                    log,
+                };
             }
         }
     }
@@ -575,6 +591,7 @@ fn run_thread(seed: u64, n: usize, mut tree: BTree, pool: Arc<BufferPool>) -> Th
         model,
         in_flight: None,
         open_txn: None,
+        failed: false,
         log,
     }
 }
@@ -613,7 +630,14 @@ fn verify_table(
 #[test]
 fn concurrent_mtrs_crash_matches_model() {
     let p = &CONCURRENT;
-    for seed in 0..p.seeds {
+    let seeds: Vec<u64> = match std::env::var("RUSTQL_CRASH_SEED") {
+        Ok(s) => vec![s.parse().expect("RUSTQL_CRASH_SEED is a number")],
+        Err(_) => (0..p.seeds).collect(),
+    };
+    // Seeds whose failure stopped two or more threads mid-run: their mtrs
+    // were interleaving when it struck.
+    let mut overlapping_failures = 0;
+    for &seed in &seeds {
         let disk = SimDisk::new(seed);
         let opts = StorageOptions {
             frames: 128,
@@ -653,7 +677,7 @@ fn concurrent_mtrs_crash_matches_model() {
         let ends: Vec<ThreadEnd> = handles
             .into_iter()
             .map(|h| {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let deadline = std::time::Instant::now() + GUARD;
                 while !h.is_finished() {
                     assert!(
                         std::time::Instant::now() < deadline,
@@ -672,6 +696,9 @@ fn concurrent_mtrs_crash_matches_model() {
             )
         };
         let ctxs: Vec<String> = (0..ends.len()).map(ctx).collect();
+        if ends.iter().filter(|e| e.failed).count() >= 2 {
+            overlapping_failures += 1;
+        }
         let mut models = Vec::new();
         disk.set_fail_after(Some(0));
         for end in ends {
@@ -691,5 +718,17 @@ fn concurrent_mtrs_crash_matches_model() {
             .expect("insert after recovery");
         txn.commit().expect("commit after recovery");
         t.check_invariants().expect("invariants after recovery");
+    }
+    eprintln!(
+        "concurrent: {} seeds, {overlapping_failures} with the failure striking two or more \
+         running threads",
+        seeds.len()
+    );
+    // Guards the coverage this test exists for (one seed may miss it).
+    if seeds.len() > 1 {
+        assert!(
+            overlapping_failures > 0,
+            "no seed's failure struck while two threads were running"
+        );
     }
 }
