@@ -249,7 +249,6 @@ impl Shared {
     /// Table `name`'s statistics (cached), or `None` if it has none or they
     /// cannot be read: statistics are advisory, so a read error only means
     /// "no statistics".
-    #[allow(dead_code)] // The optimizer (a later task) reads it.
     pub(crate) fn table_stats(&self, name: &str) -> Option<Arc<TableStats>> {
         let key = name.to_ascii_lowercase();
         let mut st = self.stats_state();

@@ -1248,10 +1248,10 @@ mod tests {
         assert_eq!(
             plan,
             [
-                "-> Nested loop left join (o.id <> ((u.id * 3) - 1))",
-                "    -> Table scan on u",
-                "    -> Filter: (o.total > 3)",
-                "        -> Index lookup on o using iu (o.uid = u.k)",
+                "-> Nested loop left join (o.id <> ((u.id * 3) - 1))  (cost=14110.00 rows=3000)",
+                "    -> Table scan on u  (cost=110.00 rows=1000)",
+                "    -> Filter: (o.total > 3)  (cost=14.00 rows=3)",
+                "        -> Index lookup on o using iu (o.uid = u.k)  (cost=14.00 rows=10)",
             ]
         );
         let n = Value::Null;

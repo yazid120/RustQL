@@ -56,7 +56,6 @@ pub(crate) struct TableStats {
 
 impl TableStats {
     /// The statistics of the index called `name` (ASCII case-insensitively).
-    #[allow(dead_code)] // The optimizer (a later task) reads it.
     pub fn index(&self, name: &str) -> Option<&IndexStats> {
         self.indexes
             .iter()

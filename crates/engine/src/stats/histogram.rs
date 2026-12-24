@@ -50,7 +50,6 @@ fn as_number(v: &Value) -> Option<f64> {
     n.is_finite().then_some(n)
 }
 
-#[allow(dead_code)] // The optimizer (a later task) reads it.
 impl Histogram {
     /// Builds the histogram of a column's values (NULLs included) with at
     /// most `buckets` buckets (at least 1).
@@ -177,6 +176,14 @@ impl Histogram {
         match self {
             Histogram::Singleton { null_fraction, .. }
             | Histogram::EquiHeight { null_fraction, .. } => *null_fraction,
+        }
+    }
+
+    /// The distinct non-NULL values the histogram saw.
+    pub fn distinct(&self) -> u64 {
+        match self {
+            Histogram::Singleton { values, .. } => values.len() as u64,
+            Histogram::EquiHeight { buckets, .. } => buckets.iter().map(|b| b.3).sum(),
         }
     }
 

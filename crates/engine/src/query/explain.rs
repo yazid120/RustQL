@@ -6,6 +6,7 @@ use crate::catalog::TableDef;
 use crate::database::QueryResult;
 use crate::error::Result;
 use crate::query::aggregate::map_expr;
+use crate::query::cost::{Estimate, Estimator};
 use crate::query::plan::{Bound1, IndexChoice, Plan, plan_select};
 use crate::session::Exec;
 use crate::value::Value;
@@ -20,7 +21,7 @@ impl Exec<'_> {
         let planned = plan_select(self, &sel)?;
         Ok(QueryResult::Rows {
             columns: vec!["EXPLAIN".to_string()],
-            rows: explain_lines(&planned.plan)
+            rows: explain_lines(&planned.plan, &Estimator::new(self.shared))
                 .into_iter()
                 .map(|l| vec![Value::Text(l)])
                 .collect(),
@@ -28,10 +29,11 @@ impl Exec<'_> {
     }
 }
 
-/// The lines of the plan tree, four spaces of indent per depth.
-pub(crate) fn explain_lines(plan: &Plan) -> Vec<String> {
+/// The lines of the plan tree, four spaces of indent per depth, each node's
+/// line ending in its estimate (`estimate_text`).
+pub(crate) fn explain_lines(plan: &Plan, est: &Estimator) -> Vec<String> {
     let mut out = Vec::new();
-    walk(plan, 0, &mut out);
+    walk(plan, est, 0, &mut out);
     out
 }
 
@@ -225,12 +227,25 @@ fn nested_loop_text(kind: JoinKind, cond: Option<&Expr>, node: &Plan) -> String 
     format!("Nested loop {} join{cond}", kind_text(kind))
 }
 
-fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
+/// `  (cost=<cost> rows=<rows>)`, as MySQL prints estimates: rows whole
+/// from 1 up, else with two decimals.
+fn estimate_text(e: Estimate) -> String {
+    let rows = if e.rows >= 1.0 {
+        format!("{:.0}", e.rows)
+    } else {
+        format!("{:.2}", e.rows)
+    };
+    format!("  (cost={:.2} rows={rows})", e.cost)
+}
+
+fn walk(plan: &Plan, est: &Estimator, depth: usize, out: &mut Vec<String>) {
     let pad = "    ".repeat(depth);
+    // The line of the node `plan`, with its estimate.
+    let line = |text: String| format!("{pad}-> {text}{}", estimate_text(est.estimate(plan)));
     match plan {
-        Plan::Project { input, .. } => walk(input, depth, out),
+        Plan::Project { input, .. } => walk(input, est, depth, out),
         Plan::SingleRow => out.push(format!("{pad}-> Rows fetched before execution")),
-        Plan::TableScan { label, .. } => out.push(format!("{pad}-> Table scan on {label}")),
+        Plan::TableScan { label, .. } => out.push(line(format!("Table scan on {label}"))),
         Plan::IndexScan {
             table,
             label,
@@ -239,21 +254,18 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
             eq,
             lower,
             upper,
-        } => out.push(format!(
-            "{pad}-> {}",
-            index_scan_text(
-                table,
-                label,
-                *index,
-                *single_row,
-                eq,
-                lower.as_ref(),
-                upper.as_ref()
-            )
-        )),
+        } => out.push(line(index_scan_text(
+            table,
+            label,
+            *index,
+            *single_row,
+            eq,
+            lower.as_ref(),
+            upper.as_ref(),
+        ))),
         Plan::Filter { input, cond } => {
-            out.push(format!("{pad}-> Filter: {}", show(cond, input)));
-            walk(input, depth + 1, out);
+            out.push(line(format!("Filter: {}", show(cond, input))));
+            walk(input, est, depth + 1, out);
         }
         Plan::NestedLoopJoin {
             left,
@@ -261,12 +273,9 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
             kind,
             cond,
         } => {
-            out.push(format!(
-                "{pad}-> {}",
-                nested_loop_text(*kind, cond.as_ref(), plan)
-            ));
-            walk(left, depth + 1, out);
-            walk(right, depth + 1, out);
+            out.push(line(nested_loop_text(*kind, cond.as_ref(), plan)));
+            walk(left, est, depth + 1, out);
+            walk(right, est, depth + 1, out);
         }
         Plan::IndexNestedLoopJoin {
             left,
@@ -278,19 +287,23 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
             kind,
             cond,
         } => {
-            out.push(format!(
-                "{pad}-> {}",
-                nested_loop_text(*kind, cond.as_ref(), plan)
-            ));
-            walk(left, depth + 1, out);
+            out.push(line(nested_loop_text(*kind, cond.as_ref(), plan)));
+            walk(left, est, depth + 1, out);
+            // The inner lines carry the estimate of one lookup.
+            let lookup = est.index_lookup(table, *index, keys.len());
             let mut inner = format!("{pad}    ");
             if let Some(f) = right_filter {
-                out.push(format!("{inner}-> Filter: {f}"));
+                let filtered = Estimate {
+                    rows: lookup.rows * est.selectivity(f, &[(label, table)]),
+                    cost: lookup.cost,
+                };
+                out.push(format!("{inner}-> Filter: {f}{}", estimate_text(filtered)));
                 inner.push_str("    ");
             }
             out.push(format!(
-                "{inner}-> {}",
-                index_join_text(table, label, *index, keys)
+                "{inner}-> {}{}",
+                index_join_text(table, label, *index, keys),
+                estimate_text(lookup)
             ));
         }
         Plan::HashJoin {
@@ -308,10 +321,10 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
                 JoinKind::Left => "Left",
                 JoinKind::Inner | JoinKind::Cross => "Inner",
             };
-            out.push(format!("{pad}-> {kind} hash join {}", conds.join(", ")));
-            walk(left, depth + 1, out);
+            out.push(line(format!("{kind} hash join {}", conds.join(", "))));
+            walk(left, est, depth + 1, out);
             out.push(format!("{pad}    -> Hash"));
-            walk(right, depth + 2, out);
+            walk(right, est, depth + 2, out);
         }
         Plan::Aggregate { input, group, aggs } => {
             let list = aggs
@@ -325,15 +338,15 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
                 "Group aggregate"
             };
             if list.is_empty() {
-                out.push(format!("{pad}-> Group (no aggregates)"));
+                out.push(line("Group (no aggregates)".to_string()));
             } else {
-                out.push(format!("{pad}-> {name}: {list}"));
+                out.push(line(format!("{name}: {list}")));
             }
-            walk(input, depth + 1, out);
+            walk(input, est, depth + 1, out);
         }
         Plan::Distinct { input } => {
-            out.push(format!("{pad}-> Remove duplicates"));
-            walk(input, depth + 1, out);
+            out.push(line("Remove duplicates".to_string()));
+            walk(input, est, depth + 1, out);
         }
         Plan::Sort { input, keys } => {
             let list = keys
@@ -344,8 +357,8 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push(format!("{pad}-> Sort: {list}"));
-            walk(input, depth + 1, out);
+            out.push(line(format!("Sort: {list}")));
+            walk(input, est, depth + 1, out);
         }
         Plan::Limit {
             input,
@@ -353,11 +366,11 @@ fn walk(plan: &Plan, depth: usize, out: &mut Vec<String>) {
             offset,
         } => {
             if *offset == 0 {
-                out.push(format!("{pad}-> Limit: {count} row(s)"));
+                out.push(line(format!("Limit: {count} row(s)")));
             } else {
-                out.push(format!("{pad}-> Limit/Offset: {count}/{offset} row(s)"));
+                out.push(line(format!("Limit/Offset: {count}/{offset} row(s)")));
             }
-            walk(input, depth + 1, out);
+            walk(input, est, depth + 1, out);
         }
     }
 }
@@ -373,7 +386,10 @@ mod tests {
         let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
             panic!("expected select");
         };
-        explain_lines(&plan_select(&db.shared, &sel).unwrap().plan)
+        explain_lines(
+            &plan_select(&db.shared, &sel).unwrap().plan,
+            &Estimator::new(&db.shared),
+        )
     }
 
     #[test]
@@ -408,12 +424,12 @@ mod tests {
         // `u.id` is the primary key: an index nested-loop join (MySQL's eq_ref).
         assert_eq!(
             got.join("\n"),
-            "-> Limit: 10 row(s)\n\
-             \x20   -> Sort: u.name, o.total DESC\n\
-             \x20       -> Nested loop inner join\n\
-             \x20           -> Filter: (o.total > 100)\n\
-             \x20               -> Table scan on o\n\
-             \x20           -> Single-row index lookup on u using PRIMARY (u.id = o.uid)"
+            "-> Limit: 10 row(s)  (cost=1283.01 rows=10)\n\
+             \x20   -> Sort: u.name, o.total DESC  (cost=1283.01 rows=333)\n\
+             \x20       -> Nested loop inner join  (cost=1143.33 rows=333)\n\
+             \x20           -> Filter: (o.total > 100)  (cost=110.00 rows=333)\n\
+             \x20               -> Table scan on o  (cost=110.00 rows=1000)\n\
+             \x20           -> Single-row index lookup on u using PRIMARY (u.id = o.uid)  (cost=3.10 rows=1)"
         );
         // Joined on `o.uid`, which has no index: a hash join.
         let got = lines(
@@ -423,13 +439,13 @@ mod tests {
         );
         assert_eq!(
             got.join("\n"),
-            "-> Limit: 10 row(s)\n\
-             \x20   -> Sort: u.name, o.total DESC\n\
-             \x20       -> Inner hash join (u.id = o.uid)\n\
-             \x20           -> Table scan on u\n\
+            "-> Limit: 10 row(s)  (cost=543.01 rows=10)\n\
+             \x20   -> Sort: u.name, o.total DESC  (cost=543.01 rows=333)\n\
+             \x20       -> Inner hash join (u.id = o.uid)  (cost=403.33 rows=333)\n\
+             \x20           -> Table scan on u  (cost=110.00 rows=1000)\n\
              \x20           -> Hash\n\
-             \x20               -> Filter: (o.total > 100)\n\
-             \x20                   -> Table scan on o"
+             \x20               -> Filter: (o.total > 100)  (cost=110.00 rows=333)\n\
+             \x20                   -> Table scan on o  (cost=110.00 rows=1000)"
         );
     }
 
@@ -444,20 +460,20 @@ mod tests {
         let one = |sql: &str| lines(&db, sql).join("\n");
         assert_eq!(
             one("SELECT 1 FROM u LEFT JOIN o ON o.uid = u.id AND o.total > 5 AND u.id < o.total"),
-            "-> Nested loop left join (u.id < o.total)\n\
-             \x20   -> Table scan on u\n\
-             \x20   -> Filter: (o.total > 5)\n\
-             \x20       -> Index lookup on o using iu (o.uid = u.id)"
+            "-> Nested loop left join (u.id < o.total)  (cost=14110.00 rows=1111)\n\
+             \x20   -> Table scan on u  (cost=110.00 rows=1000)\n\
+             \x20   -> Filter: (o.total > 5)  (cost=14.00 rows=3)\n\
+             \x20       -> Index lookup on o using iu (o.uid = u.id)  (cost=14.00 rows=10)"
         );
         // A key that is not a plain column is no lookup key; the outer join's
         // key is, with the left input's column.
         assert_eq!(
             one("SELECT 1 FROM u JOIN o ON o.uid = u.id + 0 JOIN u v ON v.id = o.uid"),
-            "-> Nested loop inner join\n\
-             \x20   -> Nested loop inner join (o.uid = (u.id + 0))\n\
-             \x20       -> Table scan on u\n\
-             \x20       -> Table scan on o\n\
-             \x20   -> Single-row index lookup on v using PRIMARY (v.id = o.uid)"
+            "-> Nested loop inner join  (cost=420110.00 rows=100000)\n\
+             \x20   -> Nested loop inner join (o.uid = (u.id + 0))  (cost=110110.00 rows=100000)\n\
+             \x20       -> Table scan on u  (cost=110.00 rows=1000)\n\
+             \x20       -> Table scan on o  (cost=110.00 rows=1000)\n\
+             \x20   -> Single-row index lookup on v using PRIMARY (v.id = o.uid)  (cost=3.10 rows=1)"
         );
     }
 
@@ -477,35 +493,35 @@ mod tests {
         };
         assert_eq!(
             one("SELECT id FROM t WHERE id = 5"),
-            "-> Single-row index lookup on t using PRIMARY (t.id = 5)"
+            "-> Single-row index lookup on t using PRIMARY (t.id = 5)  (cost=2.10 rows=1)"
         );
         assert_eq!(
             one("SELECT id FROM t WHERE b = 'it''s'"),
-            "-> Single-row index lookup on t using ub (t.b = 'it''s')"
+            "-> Single-row index lookup on t using ub (t.b = 'it''s')  (cost=3.10 rows=1)"
         );
         assert_eq!(
             one("SELECT id FROM t WHERE b IS NULL"),
-            "-> Index lookup on t using ub (t.b = NULL)"
+            "-> Index lookup on t using ub (t.b = NULL)  (cost=4.10 rows=1)"
         );
         assert_eq!(
             one("SELECT id FROM t q WHERE q.d = '2024-01-01' AND q.a = -1"),
-            "-> Index lookup on q using iad (q.a = -1, q.d = '2024-01-01')"
+            "-> Index lookup on q using iad (q.a = -1, q.d = '2024-01-01')  (cost=43.00 rows=100)"
         );
         assert_eq!(
             one("SELECT id FROM t WHERE id > 3"),
-            "-> Index range scan on t using PRIMARY over (3 < t.id)"
+            "-> Index range scan on t using PRIMARY over (3 < t.id)  (cost=39.33 rows=333)"
         );
         assert_eq!(
             one("SELECT id FROM t WHERE x <= 2.5"),
-            "-> Index range scan on t using ix over (t.x <= 2.5)"
+            "-> Index range scan on t using ix over (t.x <= 2.5)  (cost=69.33 rows=333)"
         );
         assert_eq!(
             one("SELECT id FROM t WHERE a BETWEEN 1 AND 4 AND b > 'k'"),
-            "-> Filter: (t.b > 'k')\n    -> Index range scan on t using ia over (1 <= t.a <= 4)"
+            "-> Filter: (t.b > 'k')  (cost=69.33 rows=111)\n    -> Index range scan on t using ia over (1 <= t.a <= 4)  (cost=69.33 rows=333)"
         );
         assert_eq!(
             one("SELECT id FROM t WHERE id >= 2 AND id < 9"),
-            "-> Index range scan on t using PRIMARY over (2 <= t.id < 9)"
+            "-> Index range scan on t using PRIMARY over (2 <= t.id < 9)  (cost=39.33 rows=333)"
         );
     }
 }

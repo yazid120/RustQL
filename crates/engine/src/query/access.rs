@@ -36,7 +36,7 @@ struct Usable {
 
 /// The value of a literal or of a numeric literal under unary minus. A NULL
 /// literal is not usable (`col = NULL` is never true).
-fn literal_value(e: &Expr) -> Option<Value> {
+pub(crate) fn literal_value(e: &Expr) -> Option<Value> {
     let ok = match e {
         Expr::Literal(Literal::Null) => false,
         Expr::Literal(_) => true,
