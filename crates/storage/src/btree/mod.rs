@@ -279,6 +279,8 @@ impl BTree {
         if let Some(t) = txn
             && let Err(e) = t.log_undo(meta_id, UndoOp::CreateTree)
         {
+            // Best effort: the undo error is what the caller gets, and a
+            // failed cleanup only leaks the unreachable tree's pages.
             let _ = BTree::open(Arc::clone(&pool), meta_id).and_then(BTree::destroy);
             return Err(e);
         }
@@ -409,6 +411,12 @@ impl BTree {
     /// a transaction, the `Put` undo record is logged first, in its own
     /// undo mtr (`Txn::log_undo`), then the change is made in the index
     /// mtr; with `None` the change is redo-only.
+    ///
+    /// With a transaction, the caller must hold, until the transaction
+    /// ends, a lock that excludes every other transaction's write of `key`
+    /// (the schema lock X, or the row lock of the clustered row `key`
+    /// embeds): rollback's `Put` inverse relies on it (see "Rollback" in
+    /// `crate::txn`).
     pub fn insert(
         &mut self,
         txn: Option<&Txn>,
@@ -470,6 +478,12 @@ impl BTree {
     /// With a transaction, a key that is present gets its `Del` undo record
     /// logged first, in its own undo mtr, then is removed in the index mtr;
     /// deleting a missing key logs nothing.
+    ///
+    /// With a transaction, the caller must hold, until the transaction
+    /// ends, a lock that excludes every other transaction's write of `key`
+    /// (the schema lock X, or the row lock of the clustered row `key`
+    /// embeds): rollback's `Del` inverse relies on it (see "Rollback" in
+    /// `crate::txn`).
     pub fn delete(&mut self, txn: Option<&Txn>, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let _x = self.exclusive();
         if let Some(t) = txn {
@@ -657,6 +671,11 @@ impl BTree {
     /// inheriting nothing), the insert-intention check as in
     /// `try_insert_version` (`GapLocked(N)`), and after the insert the gap
     /// locks `txn` holds on N are copied to it.
+    ///
+    /// The caller must hold, until `txn` ends, a lock that excludes every
+    /// other transaction's write of `key`: the row lock of the clustered
+    /// row whose key `key` embeds. Rollback's `Put` inverse relies on it
+    /// (see "Rollback" in `crate::txn`).
     pub fn try_insert_entry(
         &mut self,
         txn: &Txn,
@@ -1380,8 +1399,9 @@ impl BTree {
 
     /// While the root (`root`, as the delete found it) is an internal node
     /// with zero keys, makes its only child the root and adds the old root
-    /// page to `emptied` (`delete_in` frees it). The roots it reads are on the delete's path, X-latched already:
-    /// the meta page is latched only to change the root.
+    /// page to `emptied` (`delete_in` frees it). The roots it reads are on
+    /// the delete's path, X-latched already: the meta page is latched only
+    /// to change the root.
     fn collapse_root(
         &self,
         mtr: &Mtr<'_>,

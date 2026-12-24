@@ -319,6 +319,19 @@ impl PageLatch {
     /// it is held or wanted X.
     pub(crate) fn lock_s(&self, level: Level) {
         latch_acquired(level, name(level));
+        self.lock_s_held(level);
+    }
+
+    /// `lock_s` without the order check, for a page nobody else can latch
+    /// (see "Unreachable pages" in the module docs). The level is still
+    /// recorded, so `unlock_s` balances it.
+    pub(crate) fn lock_s_unchecked(&self, level: Level) {
+        latch_acquired_unchecked(level, name(level));
+        self.lock_s_held(level);
+    }
+
+    /// `lock_s` once the checker entry is made.
+    fn lock_s_held(&self, level: Level) {
         let mut s = self.lock_state();
         s.check_not_reentrant(level);
         while s.writer || s.x_waiters > 0 {
@@ -424,7 +437,9 @@ impl PageLatch {
         }
     }
 
-    /// Takes S for the returned guard's life.
+    /// Takes S for the returned guard's life. A pool-direct guard is always
+    /// checked at `Level::Page`, whatever role its page plays (header,
+    /// undo, transaction system): levels by role are the mtr memo's.
     pub(crate) fn shared(&self) -> PageS<'_> {
         self.lock_s(Level::Page);
         let held = SHeld(self);
@@ -434,7 +449,8 @@ impl PageLatch {
         }
     }
 
-    /// Takes X for the returned guard's life.
+    /// Takes X for the returned guard's life, checked at `Level::Page` (see
+    /// `shared`).
     pub(crate) fn exclusive(&self) -> PageX<'_> {
         self.lock_x(Level::Page);
         let held = XHeld(self);
@@ -448,14 +464,7 @@ impl PageLatch {
     /// else can latch (being read in, or written out by eviction), which
     /// the thread may do with any latch held.
     pub(crate) fn shared_unchecked(&self) -> PageS<'_> {
-        latch_acquired_unchecked(Level::Page, name(Level::Page));
-        let mut s = self.lock_state();
-        s.check_not_reentrant(Level::Page);
-        while s.writer || s.x_waiters > 0 {
-            s = self.wait(s);
-        }
-        s.readers += 1;
-        drop(s);
+        self.lock_s_unchecked(Level::Page);
         let held = SHeld(self);
         PageS {
             bytes: self.read(),

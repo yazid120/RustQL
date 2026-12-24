@@ -68,12 +68,29 @@
 //!
 //! **A record whose change is absent is skipped**, and that counts as
 //! success: the key is absent for an insert, the record does not point at
-//! the undo record for a version write (a `Put { old: Some }` or `Del`
-//! whose change is absent finds `v` there already: putting it back
-//! changes nothing). This covers a write whose index mtr failed or never
-//! ran (a crash between the two mtrs), and a rollback step that crashed
-//! between its index mtr and its pop: run again, it skips the inverse and
-//! pops.
+//! the undo record for a version write (see the lock contract below for
+//! the unversioned `Put` and `Del`). This covers a write whose index mtr
+//! failed or never ran (a crash between the two mtrs), and a rollback step
+//! that crashed between its index mtr and its pop: run again, it skips the
+//! inverse and pops.
+//!
+//! **Unversioned trees: the caller's lock contract.** An unversioned
+//! record carries no transaction id, so the `Put` and `Del` rules rest on
+//! the key alone: `Put { old: None }` deletes the key if it is there, and
+//! `Put { old: Some(v) }` and `Del { old: v }` put `v` back. That is right
+//! only if no other transaction can write the key between the write and
+//! its rollback. A failed index mtr (an I/O error, `PoolExhausted`) is an
+//! ordinary state that leaves the transaction open with an undo record
+//! whose change is absent, and the tree latch is released meanwhile; if
+//! another transaction then wrote and committed the key, the rollback would
+//! delete its key, overwrite its value, or bring back a key it deleted.
+//! So a caller of the transactional `BTree::insert`, `BTree::delete` and
+//! `BTree::try_insert_entry` must hold, until its transaction ends, a lock
+//! that excludes every other transaction's write of the key: the schema
+//! lock X (the catalog), or the row lock of the clustered row the key
+//! embeds (a secondary-index entry). With it, a `Put { old: Some }` or
+//! `Del` whose change is absent finds `v` there already, and putting it
+//! back changes nothing.
 //!
 //! A rollback interrupted at any point (an I/O error, a crash) leaves a
 //! shorter but consistent log, so it can simply be run again: this
@@ -1124,6 +1141,8 @@ fn apply_inverse(
         }
         UndoOp::Put { key, old: None } => {
             // Absent (never inserted, or already removed): nothing to do.
+            // Unversioned: the key alone decides, which is right only under
+            // the caller's lock contract (see "Rollback" in the module docs).
             return remove(&BTree::open(Arc::clone(pool), tree)?, mtr, key);
         }
         UndoOp::Put {
@@ -1131,6 +1150,7 @@ fn apply_inverse(
             old: Some(old),
         }
         | UndoOp::Del { key, old } => {
+            // Idempotent only under the caller's lock contract (module docs).
             BTree::open(Arc::clone(pool), tree)?.put_in(mtr, &key, &old)?;
         }
     }

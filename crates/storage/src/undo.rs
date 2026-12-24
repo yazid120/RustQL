@@ -1036,32 +1036,10 @@ mod tests {
         assert!(sys_lsn() > lsn, "the commit did");
     }
 
-    /// A version 3 file (the undo log's end in its slot) is refused.
-    #[test]
-    fn v3_file_refused() {
-        let disk = SimDisk::new(1);
-        let mut f = disk.file("data");
-        let mut hdr = [0u8; PAGE_SIZE];
-        hdr[0..8].copy_from_slice(&MAGIC);
-        hdr[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&3u32.to_le_bytes());
-        f.write_at(0, &hdr).unwrap();
-        let err = BufferPool::open_with(
-            Box::new(f),
-            Box::new(disk.file("wal")),
-            StorageOptions::default(),
-        )
-        .err()
-        .expect("format 3 refused");
-        assert!(matches!(err, Error::OldFormat(3)), "{err:?}");
-        assert_eq!(
-            err.to_string(),
-            "database file format 3 is from an older RustQL; recreate it"
-        );
-    }
-
+    /// Formats 1 to 3 are refused (3: the undo log's end was in its slot).
     #[test]
     fn old_formats_refused() {
-        for v in [1u32, 2] {
+        for v in [1u32, 2, 3] {
             let disk = SimDisk::new(1);
             let mut f = disk.file("data");
             let mut hdr = [0u8; PAGE_SIZE];
