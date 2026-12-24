@@ -16,6 +16,42 @@
 //! records are not yet appended is pinned by its mtr, so eviction never sees
 //! it, and `flush_all` skips it.
 //!
+//! # Lock order
+//!
+//! The whole engine's lock and latch order (spec §2), outermost first. A
+//! thread holding one of these acquires only ones further down. The
+//! `crate::latch::Level` named with a number is what the debug checker
+//! enforces; the locks named without one are not tracked.
+//!
+//! 1. Engine locks: the schema lock, then the purge mutex
+//!    (`purge_lock`), then the catalog mutex (and the engine's
+//!    table-definition cache lock right after it).
+//! 2. Row-lock waits (`crate::lock`): only with nothing below held.
+//! 3. Tree latches (`tree_latch`): a table's clustered tree
+//!    (`Level::Tree`, 30) before its secondary indexes
+//!    (`Level::TreeSecondary`, 31).
+//! 4. The checkpoint gate, shared (`Level::Gate`, 40).
+//! 5. B+tree page latches (`Level::Page`, 50): parent before child, left
+//!    before right; a newly allocated split page counts as a right
+//!    sibling. Across trees only from a secondary index's leaf to its
+//!    clustered tree's pages (the optimistic unique check), never a
+//!    secondary page under a clustered one.
+//! 6. The transaction's own undo-log pages (`Level::Undo`, 60).
+//! 7. The transaction-system page (`Level::TrxSys`, 70), then the first
+//!    page of the log at the history list's end (latched unchecked, at
+//!    `Level::Undo`, and only under the transaction-system page X: see
+//!    "History logs and the latch order" in `crate::mtr`).
+//! 8. The allocator latch: the header page (`Level::Alloc`, 80), with the
+//!    free list and page count.
+//! 9. The pool mutex (`Level::Pool`, 90).
+//! 10. The WAL append mutex (`Level::WalAppend`, 100), then the WAL file
+//!     mutex (`Level::WalFile`, 101).
+//!
+//! The lock system's mutex may be taken under tree or page latches, and
+//! nests only the in-memory active-transaction mutex (`crate::txn::TxnSys`).
+//! The data-file mutex, the latch registry's, the `imaged` set's and the
+//! flush policy's are leaves: nothing is acquired while one is held.
+//!
 //! # Locking protocol
 //!
 //! Locks: the `inner` mutex (the pool mutex: page table, frame metadata
@@ -23,28 +59,21 @@
 //! `io_done`), one page latch per frame holding the page bytes (a
 //! hand-written S/X latch, `crate::latch::PageLatch`), the WAL's own
 //! mutexes, the data-file mutex (`disk`, held only around one page read,
-//! write or sync), and the `imaged` set's and flush policy's mutexes
-//! (leaves: nothing is acquired while holding them). The order is page
-//! latch, then pool mutex, then WAL mutexes; the WAL never takes a pool
-//! mutex or page latch. Debug builds check this order (`crate::latch`,
-//! spec §2). Every lock of the pool mutex goes through `PoolGuard`. Before
-//! all of them comes the checkpoint gate (an `RwLock<()>`): every mtr
-//! holds it shared for its life, and `checkpoint` takes it exclusively, so
-//! a checkpoint never runs with an mtr in progress. Mtrs of different
-//! threads run at once, kept apart only by their page latches (see
-//! `crate::mtr`); a thread never opens an mtr while it has one open
-//! (debug builds panic). Page latches taken through an mtr nest in the
-//! latch order's levels: B+tree pages, then the transaction's undo-log
-//! pages, then the transaction-system page, then the header (the
-//! allocator latch). Before the gate come the tree latches (`tree_latch`,
-//! one `RwLock<()>` per tree: B+tree reads hold it shared, writes and
-//! rollback steps exclusively). The latch registry's mutex and the
-//! transaction system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
-//! (`crate::lock`) come before everything: they happen with no tree latch
-//! and no mtr (checkpoint gate) held. The purge mutex (`purge_lock`) comes
-//! before the tree latches and the gate: it is waited for only by a
-//! thread holding no tree latch, mtr or (engine) catalog guard, and its
-//! holder makes only row-lock requests that never wait
+//! write or sync), and the `imaged` set's and flush policy's mutexes. Their
+//! order is the "Lock order" above: page latch, then pool mutex, then WAL
+//! mutexes; the WAL never takes a pool mutex or page latch. Every lock of
+//! the pool mutex goes through `PoolGuard`. The checkpoint gate is an
+//! `RwLock<()>`: every mtr holds it shared for its life, and `checkpoint`
+//! takes it exclusively, so a checkpoint never runs with an mtr in
+//! progress. Mtrs of different threads run at once, kept apart only by
+//! their page latches (see `crate::mtr`); a thread never opens an mtr
+//! while it has one open (debug builds panic). The tree latches are one
+//! `RwLock<()>` per tree: B+tree reads and optimistic writes hold it
+//! shared, pessimistic writes and rollback steps exclusively. Row-lock
+//! waits happen with no tree latch and no mtr (checkpoint gate) held. The
+//! purge mutex comes before the tree latches and the gate: it is waited
+//! for only by a thread holding no tree latch, mtr or (engine) catalog
+//! guard, and its holder makes only row-lock requests that never wait
 //! (`LockWait::NoWait`), so a wait for it always ends. Its waiters are
 //! `purge_all` (the engine's DDL purge, `Database::open` and
 //! `Database::purge`) and the history readers `has_history`,

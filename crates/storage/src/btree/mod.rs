@@ -195,9 +195,13 @@
 //!
 //! # Two trees
 //!
-//! An operation that latches two trees takes a table's clustered tree's
-//! latch before its secondary index's, and the lock-system mutex only
-//! under them. The paths that touch two trees:
+//! The full lock order is in `crate::buffer` ("Lock order"); for trees it
+//! is: tree latches (clustered before secondary), the checkpoint gate,
+//! then page latches (parent before child, left before right, a fresh
+//! split page as a right sibling), all before undo, transaction-system
+//! and allocator pages. An operation that latches two trees takes a
+//! table's clustered tree's latch before its secondary index's, and the
+//! lock-system mutex only under them. The paths that touch two trees:
 //!
 //! - `try_insert_entry` with a `UniqueCheck`: the clustered tree shared,
 //!   then the index shared (optimistic) or exclusive (the restart), held

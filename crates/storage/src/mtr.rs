@@ -94,11 +94,14 @@
 //!
 //! # Threads and lock order
 //!
-//! An mtr belongs to one thread (single writer): its latches are recorded
+//! An mtr belongs to the thread that opened it: its latches are recorded
 //! in that thread's latch-order checker, and released on it. Lock order is
-//! the pool's: page latches (held in the memo), then the `imaged` and pool
-//! mutexes; `commit` takes the WAL mutexes (inside `append`) with the page
-//! latches held, then the pool mutex.
+//! the pool's ("Lock order" in `crate::buffer`): tree latches and the
+//! checkpoint gate before the mtr's page latches (held in the memo: B+tree
+//! pages, then undo-log pages, then the transaction-system page, then the
+//! header), then the `imaged` and pool mutexes; `commit` takes the WAL
+//! mutexes (inside `append`) with the page latches held, then the pool
+//! mutex.
 //!
 //! Mtrs of different threads run at once; their page latches keep them
 //! apart, as InnoDB's do. Two mtrs that need the same page take turns on
@@ -1040,9 +1043,9 @@ mod tests {
 
     /// Mtrs on different trees run at once: both threads reach the barrier
     /// with their mtr open (each holding its tree's meta page X), then
-    /// commit. A pool-wide mtr mutex would leave the second thread waiting
-    /// at `mtr()` and the first at the barrier: the bounded join fails then
-    /// rather than the test hanging.
+    /// commit. A pool-wide mtr mutex (as before 5c) would leave the second
+    /// thread waiting at `mtr()` and the first at the barrier: the bounded
+    /// join fails then rather than the test hanging.
     #[test]
     fn mtrs_on_different_trees_overlap() {
         let d = SimDisk::new(2);

@@ -12,7 +12,9 @@
 //! lock, then the purge mutex (`BufferPool::purge_lock`), then the catalog
 //! mutex; row-lock waits happen with none of the three held, and tree
 //! latches, the checkpoint gate and the storage latches below them come
-//! after.
+//! after (page latches, undo-log pages, the transaction-system page, the
+//! allocator, the pool mutex, the WAL mutexes: the full list is in
+//! `rustql_storage`'s buffer module docs, "Lock order").
 //! The schema lock is never taken while holding the catalog mutex or a
 //! tree latch.
 //! The table-definition cache's lock (`Shared::table_def`) comes right
