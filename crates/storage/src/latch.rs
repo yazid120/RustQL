@@ -237,8 +237,8 @@ pub(crate) fn latch_released(level: Level) {
 }
 
 /// Whether this thread holds a latch at `level`, by its record of held
-/// latches: for debug assertions only (always true in release builds,
-/// which keep no record).
+/// latches. Only for `debug_assert!`: release builds keep no record and
+/// always answer true, so a release-build caller learns nothing.
 pub(crate) fn holds(level: Level) -> bool {
     #[cfg(debug_assertions)]
     {

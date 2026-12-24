@@ -719,7 +719,7 @@ mod tests {
     use super::*;
     use crate::btree::node::{MAX_ENTRY, MAX_KEY};
     use crate::buffer::{BufferPool, StorageOptions};
-    use crate::disk::{HDR_FREE_HEAD, HDR_VERSION, MAGIC, read_u64};
+    use crate::disk::{HDR_VERSION, MAGIC, read_u64};
     use crate::error::Error;
     use crate::io::{FileIo, SimDisk};
     use crate::page::{PAGE_SIZE, PageId};
@@ -760,13 +760,7 @@ mod tests {
     }
 
     fn free_list(pool: &BufferPool) -> BTreeSet<PageId> {
-        let mut out = BTreeSet::new();
-        let mut id = read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_FREE_HEAD);
-        while id != 0 {
-            assert!(out.insert(PageId(id)), "free list loops");
-            id = read_u64(&pool.fetch_read(PageId(id)).unwrap()[..], 0);
-        }
-        out
+        pool.free_pages().unwrap().into_iter().collect()
     }
 
     #[test]

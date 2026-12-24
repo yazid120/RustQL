@@ -77,6 +77,11 @@ pub(crate) struct Shared {
     /// Test only: how many times the catalog mutex was taken.
     #[cfg(test)]
     pub(crate) catalog_locks: AtomicU64,
+    /// Test only: makes the next CREATE INDEX look its table up again (so
+    /// the cache holds its uncommitted definition) and then fail, after
+    /// its catalog write.
+    #[cfg(test)]
+    pub(crate) fail_after_index_put: AtomicBool,
 }
 
 /// A table's next AUTO_INCREMENT value and next hidden row id, as MySQL
@@ -116,8 +121,12 @@ impl Shared {
     /// The definition of table `name`, or `None` if there is no such
     /// table. A hit takes only the cache's read lock. A miss reads the
     /// catalog and caches what it found while still holding the catalog
-    /// mutex, so the entry is never older than the catalog's last write
-    /// before the miss.
+    /// mutex.
+    ///
+    /// The caller must hold the schema lock, shared or exclusive: the
+    /// cache is correct only because of it. (A rollback undoes catalog
+    /// writes under the catalog tree's latch, not the catalog mutex, so
+    /// the mutex alone does not order a miss against a DDL's rollback.)
     ///
     /// Why no stale definition stays cached:
     /// - Statements call this holding the schema lock shared, until their
@@ -289,6 +298,8 @@ impl Database {
             counters: Mutex::new(HashMap::new()),
             #[cfg(test)]
             catalog_locks: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_after_index_put: AtomicBool::new(false),
         };
         // After recovery: nothing is open, so every log goes.
         shared.purge_all()?;
@@ -1349,12 +1360,32 @@ mod tests {
     fn rolled_back_ddl_leaves_no_stale_def() {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT); INSERT INTO t VALUES (1, 1)")
+            .unwrap();
+        db.execute("SELECT * FROM t").unwrap();
+        // Fails after its catalog write, with its own definition cached:
+        // the rollback undoes the write, and the cache must not keep it.
+        db.shared.fail_after_index_put.store(true, Ordering::SeqCst);
+        assert!(err(&mut db, "CREATE INDEX ia ON t (a)").starts_with("ERROR 1105"));
+        assert!(index_names(&db, "t").is_empty());
+        // An insert that saw the rolled-back index would write to its freed tree.
+        db.execute("INSERT INTO t VALUES (2, 2)").unwrap();
+        crate::index::check_indexes(&db, "t").unwrap();
+        let cached = db.shared.table_def("t").unwrap().unwrap();
+        let stored = db.shared.catalog().get("t").unwrap().unwrap();
+        assert_eq!(*cached, stored);
+    }
+
+    #[test]
+    fn failed_create_index_leaves_def_unchanged() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
         db.execute(
             "CREATE TABLE t (id INT PRIMARY KEY, a INT); INSERT INTO t VALUES (1, 1), (2, 1)",
         )
         .unwrap();
         db.execute("SELECT * FROM t").unwrap();
-        // Fails after its catalog-free work: rolled back.
+        // Fails before its catalog write (1062 while filling the index).
         assert!(err(&mut db, "CREATE UNIQUE INDEX ua ON t (a)").starts_with("ERROR 1062"));
         assert!(index_names(&db, "t").is_empty());
         db.execute("INSERT INTO t VALUES (3, 1)").unwrap();

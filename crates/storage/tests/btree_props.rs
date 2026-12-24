@@ -516,12 +516,15 @@ fn matches_btreemap_multithreaded() {
         let want: Entries = want.into_iter().collect();
         assert_eq!(got.len(), want.len(), "entry count: {ctx}");
         assert!(got == want, "contents: {ctx}");
-        // Page accounting: every page is the header, the transaction-system
-        // page, the tree's, or free (no transaction ran: no undo pages).
-        let tree_pages = tree.reachable_pages().expect("reachable pages");
-        let free = pool.free_page_count().expect("free pages");
+        // Page accounting: every page is exactly one of the header, the
+        // transaction-system page, the tree's, or free (no transaction ran:
+        // no undo pages). No free page is also the tree's.
+        let mut used = tree.page_set().expect("tree pages");
+        for p in pool.free_pages().expect("free pages") {
+            assert!(used.insert(p), "free page {} is in use: {ctx}", p.0);
+        }
         assert_eq!(
-            2 + tree_pages + free,
+            2 + used.len() as u64,
             pool.page_count(),
             "page accounting: {ctx}"
         );

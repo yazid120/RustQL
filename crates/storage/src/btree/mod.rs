@@ -1473,10 +1473,11 @@ impl BTree {
         Ok(seek_leaf(&self.pool, self.meta, Bound::Included(key))?.page_id())
     }
 
-    /// The pages `reachable_pages` counts, for tests that check page
-    /// accounting across trees.
-    #[cfg(test)]
-    pub(crate) fn page_set(&self) -> Result<HashSet<PageId>> {
+    /// Testing aid, not part of the stable API: the pages
+    /// `reachable_pages` counts, for tests that check page accounting
+    /// (with `BufferPool::free_pages`).
+    #[doc(hidden)]
+    pub fn page_set(&self) -> Result<HashSet<PageId>> {
         self.walk()
     }
 
@@ -1764,6 +1765,13 @@ impl BTree {
     /// Records the tree's height (`TreeLatch::height`), as a pessimistic
     /// write found it under the exclusive latch.
     fn set_height(&self, height: usize) {
+        // This thread holds a tree latch (its own record), and this tree's
+        // is held exclusively (a failed `try_read`; readers alone allow it).
+        debug_assert!(
+            (crate::latch::holds(Level::Tree) || crate::latch::holds(Level::TreeSecondary))
+                && self.latch.try_read().is_err(),
+            "the height is stored under the exclusive tree latch"
+        );
         self.latch.height.store(height, Ordering::Relaxed);
     }
 

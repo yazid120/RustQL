@@ -99,6 +99,7 @@ fn check_def_size(def: &TableDef) -> Result<()> {
 
 impl Shared {
     /// Table `name`'s definition (cached: see `table_def`), or ERROR 1146.
+    /// The caller must hold the schema lock, shared or exclusive.
     pub(crate) fn lookup(&self, name: &str) -> Result<Arc<TableDef>> {
         self.table_def(name)?.ok_or_else(|| no_such_table(name))
     }
@@ -306,6 +307,17 @@ impl Exec<'_> {
         def.indexes.push(idx);
         self.catalog().put(self.st.txn.as_ref(), &def)?;
         self.forget_def(&def.name);
+        #[cfg(test)]
+        if self
+            .fail_after_index_put
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.lookup(&def.name)?;
+            return Err(Error::sql(
+                1105,
+                "Unknown error: test failure after the catalog write",
+            ));
+        }
         Ok(QueryResult::Affected { rows: 0 })
     }
 

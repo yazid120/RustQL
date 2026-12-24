@@ -92,7 +92,9 @@ fn second_writer_on_same_row_waits_then_proceeds() {
     let pool = &db.shared.pool;
     let mut a = db.session();
     let mut b = db.session();
-    b.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+    // Longer than `join_in_time`'s 10 s guard: a lost wake-up fails the
+    // guard instead of ending at the timeout with the grant already made.
+    b.execute("SET innodb_lock_wait_timeout = 60").unwrap();
     run(&mut a, "BEGIN; UPDATE t SET v = 1 WHERE id = 1");
     let locks = pool.lock_count();
     let done = AtomicBool::new(false);
@@ -109,7 +111,7 @@ fn second_writer_on_same_row_waits_then_proceeds() {
             "B's UPDATE did not wait for A's row lock"
         );
         run(&mut a, "COMMIT");
-        // Granted, not timed out: A's commit woke it.
+        // A's commit must wake it within the guard.
         join_in_time(h).unwrap();
     });
     assert_eq!(v_of(&mut a, 1), 2);

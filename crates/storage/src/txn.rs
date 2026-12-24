@@ -1234,7 +1234,7 @@ mod tests {
     use super::{TXN_ID_MARGIN, Txn};
     use crate::btree::BTree;
     use crate::buffer::BufferPool;
-    use crate::disk::{HDR_FREE_HEAD, HDR_NEXT_TXN, read_u64};
+    use crate::disk::{HDR_NEXT_TXN, read_u64};
     use crate::io::SimDisk;
     use crate::page::{PAGE_USABLE, PageBuf, PageId};
     use crate::test_util::{join_within, sim_pool};
@@ -1280,13 +1280,7 @@ mod tests {
 
     /// The pages on the free list.
     fn free_pages(pool: &BufferPool) -> BTreeSet<PageId> {
-        let mut out = BTreeSet::new();
-        let mut id = read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_FREE_HEAD);
-        while id != 0 {
-            assert!(out.insert(PageId(id)), "free list loops");
-            id = read_u64(&pool.fetch_read(PageId(id)).unwrap()[..], 0);
-        }
-        out
+        pool.free_pages().unwrap().into_iter().collect()
     }
 
     /// A versioned-style change: logs a `Version` record whose old record
@@ -1304,6 +1298,8 @@ mod tests {
             None => crate::undo::RollPtr::NONE,
         };
         let rec = crate::mvcc::encode_version(step.txn_id(), roll_ptr, false, value);
+        // `put_in`'s contract: the tree's exclusive latch, before the mtr.
+        let _x = tree.exclusive();
         let mtr = txn.pool.mtr();
         tree.put_in(&mtr, key, &rec).unwrap();
         mtr.commit().unwrap();
@@ -2295,15 +2291,25 @@ mod tests {
                 x_record(&t2, &t, "k", LockWait::NoWait).unwrap(),
                 Locked::Granted
             );
-            // A waiter is granted as soon as the writer commits.
+            // The writer's commit wakes a waiter. Its wait outlasts the
+            // join guard, so a lost wake-up fails the guard instead of
+            // ending at the waiter's deadline with the grant already made.
             let t3 = pool.begin();
             t.put_version(&t3, b"j", b"row").unwrap();
+            let wake = LockWait::Wait(Duration::from_secs(60));
             thread::scope(|s| {
-                let w = s.spawn(|| (x_record(&t2, &t, "j", LONG), Instant::now()));
+                let w = s.spawn(|| x_record(&t2, &t, "j", wake));
                 wait_until(|| pool.lock_count() == 3);
                 t3.commit().unwrap();
-                let (r, _) = w.join().unwrap();
-                assert_eq!(r.unwrap(), Locked::Granted);
+                let deadline = Instant::now() + crate::test_util::GUARD;
+                while !w.is_finished() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the commit did not wake the waiter"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(w.join().unwrap().unwrap(), Locked::Granted);
             });
             t2.commit().unwrap();
             assert_eq!(pool.lock_count(), 0);

@@ -121,14 +121,7 @@ impl Drop for PinHolder {
 
 /// The pages on the free list, in list order checked for loops.
 pub(crate) fn free_list(pool: &BufferPool) -> std::collections::BTreeSet<PageId> {
-    use crate::disk::{HDR_FREE_HEAD, read_u64};
-    let mut out = std::collections::BTreeSet::new();
-    let mut id = read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_FREE_HEAD);
-    while id != 0 {
-        assert!(out.insert(PageId(id)), "free list loops at page {id}");
-        id = read_u64(&pool.fetch_read(PageId(id)).unwrap()[..], 0);
-    }
-    out
+    pool.free_pages().unwrap().into_iter().collect()
 }
 
 /// Asserts exact page accounting: every page of the file is exactly one

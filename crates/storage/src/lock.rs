@@ -940,6 +940,11 @@ mod tests {
 
     const TREE: PageId = PageId(7);
     const LONG: LockWait = LockWait::Wait(Duration::from_secs(2));
+    /// For a waiter that must be woken: longer than the join guard
+    /// (`GUARD`, 10 s), so a lost wake-up fails the bounded join instead
+    /// of ending at its own deadline with the outcome already set (`wait`
+    /// checks the grant before the deadline).
+    const WAKE: LockWait = LockWait::Wait(Duration::from_secs(60));
 
     use LockKind::{GapOnly, InsertIntention, NextKey, RecordOnly};
     use LockMode::{Exclusive, Shared};
@@ -1091,10 +1096,10 @@ mod tests {
         let sys = Arc::new(LockSys::default());
         let (a, b) = (sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Exclusive, NextKey));
-        let waiter = spawn_lock(&sys, b, "k", Exclusive, NextKey, LONG);
+        let waiter = spawn_lock(&sys, b, "k", Exclusive, NextKey, WAKE);
         wait_until(|| sys.lock_count() == 2);
         sys.release_all(a);
-        let (r, _) = waiter.join().unwrap();
+        let (r, _) = crate::test_util::join_within(waiter);
         assert_eq!(r.unwrap(), Locked::Granted);
         assert_eq!(sys.lock_count(), 1);
     }
@@ -1145,10 +1150,11 @@ mod tests {
             })
         };
         let b_wait = waiter(b_id, now + Duration::from_millis(200));
-        let c_wait = waiter(c_id, now + Duration::from_secs(2));
-        let (rb, _) = b_wait.join().unwrap();
+        // Past the join guard: only B's timeout can wake C in time.
+        let c_wait = waiter(c_id, now + Duration::from_secs(60));
+        let (rb, _) = crate::test_util::join_within(b_wait);
         assert!(matches!(rb, Err(Error::LockWaitTimeout)), "{rb:?}");
-        let (rc, _) = c_wait.join().unwrap();
+        let (rc, _) = crate::test_util::join_within(c_wait);
         assert_eq!(rc.unwrap(), Some(Locked::Granted));
     }
 
@@ -1172,10 +1178,10 @@ mod tests {
         let sys = Arc::new(LockSys::default());
         let (a, b) = (sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Shared, GapOnly));
-        let waiter = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, LONG);
+        let waiter = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, WAKE);
         wait_until(|| sys.lock_count() == 2);
         sys.release_all(a);
-        let (r, _) = waiter.join().unwrap();
+        let (r, _) = crate::test_util::join_within(waiter);
         assert_eq!(r.unwrap(), Locked::Granted);
         // A granted insert-intention lock is not kept.
         assert_eq!(sys.lock_count(), 0);
@@ -1289,7 +1295,7 @@ mod tests {
         let sys = Arc::new(LockSys::default());
         let (a, b, c) = (sys.new_owner(), sys.new_owner(), sys.new_owner());
         assert!(try_lock(&sys, a, "k", Shared, GapOnly));
-        let b_wait = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, LONG);
+        let b_wait = spawn_lock(&sys, b, "k", Exclusive, InsertIntention, WAKE);
         wait_until(|| sys.lock_count() == 2);
         // Nothing conflicts with a waiting insert-intention request: C's
         // gap lock is granted behind it.
@@ -1300,7 +1306,7 @@ mod tests {
         assert!(!b_wait.is_finished());
         assert_eq!(sys.lock_count(), 2);
         sys.release_all(c);
-        let (r, _) = b_wait.join().unwrap();
+        let (r, _) = crate::test_util::join_within(b_wait);
         assert_eq!(r.unwrap(), Locked::Granted);
         assert_eq!(sys.lock_count(), 0);
     }
@@ -1538,12 +1544,14 @@ mod tests {
             assert!(try_lock(&sys, a, "k1", Exclusive, RecordOnly));
             assert!(try_lock(&sys, b, "k2", Exclusive, RecordOnly));
             assert!(try_lock(&sys, b, "k3", Exclusive, RecordOnly));
-            let a_wait = spawn_waiter(&sys, a, "k2", 4);
-            let b_wait = spawn_lock(&sys, b, "k1", Exclusive, RecordOnly, LONG);
-            let (ra, _) = a_wait.join().unwrap();
+            let a_wait = spawn_lock(&sys, a, "k2", Exclusive, RecordOnly, WAKE);
+            wait_until(|| sys.lock_count() == 4);
+            let b_wait = spawn_lock(&sys, b, "k1", Exclusive, RecordOnly, WAKE);
+            let (ra, _) = crate::test_util::join_within(a_wait);
             assert!(matches!(ra, Err(Error::Deadlock)), "{ra:?}");
             sys.release_all(a);
-            assert_eq!(b_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            let (rb, _) = crate::test_util::join_within(b_wait);
+            assert_eq!(rb.unwrap(), Locked::Granted);
         }
     }
 
@@ -1653,15 +1661,16 @@ mod tests {
             assert!(try_lock(&sys, w, "j", Exclusive, RecordOnly));
             assert!(try_lock(&sys, z, "n", Shared, GapOnly));
             assert!(try_lock(&sys, o, "k", Shared, NextKey));
-            let w_wait = spawn_lock(&sys, w, "n", Exclusive, InsertIntention, LONG);
+            let w_wait = spawn_lock(&sys, w, "n", Exclusive, InsertIntention, WAKE);
             wait_until(|| sys.lock_count() == 4);
-            let o_wait = spawn_lock(&sys, o, "j", Exclusive, RecordOnly, LONG);
+            let o_wait = spawn_lock(&sys, o, "j", Exclusive, RecordOnly, WAKE);
             wait_until(|| sys.lock_count() == 5);
             sys.on_remove(TREE, b"k", &k("n"));
-            let (rw, _) = w_wait.join().unwrap();
+            let (rw, _) = crate::test_util::join_within(w_wait);
             assert!(matches!(rw, Err(Error::Deadlock)), "{rw:?}");
             sys.release_all(w);
-            assert_eq!(o_wait.join().unwrap().0.unwrap(), Locked::Granted);
+            let (ro, _) = crate::test_util::join_within(o_wait);
+            assert_eq!(ro.unwrap(), Locked::Granted);
         }
 
         #[test]

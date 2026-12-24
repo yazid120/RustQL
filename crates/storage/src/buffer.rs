@@ -213,7 +213,11 @@ pub struct TreeLatch {
     /// (`BTree::try_insert_entry`), so `BTree::delete`, which a secondary
     /// index must never get, can assert it is not one. The tree's kind is
     /// not stored anywhere (no format change for a check), so a tree that
-    /// has taken no entry yet is not caught.
+    /// has taken no entry yet is not caught. The flag lives as long as this
+    /// `TreeLatch`: it resets once the last `Arc` handle drops (the map
+    /// holds only a `Weak`), and a tree whose meta page reuses a freed
+    /// secondary index's inherits it if an `Arc` of the old one is still
+    /// alive then (as the height hint does).
     #[cfg(debug_assertions)]
     pub(crate) secondary: std::sync::atomic::AtomicBool,
 }
@@ -799,20 +803,23 @@ impl BufferPool {
         self.lock_inner().page_count
     }
 
-    /// The number of pages on the free list, for page accounting in tests
-    /// and tools: the list is read page by page, not atomically, so call it
-    /// while no write runs. Fails with `Corrupt` if the list loops.
-    pub fn free_page_count(&self) -> Result<u64> {
+    /// The pages on the free list, in list order, for page accounting in
+    /// tests and tools: the list is read page by page, not atomically, so
+    /// call it while no write runs. Fails with `Corrupt` if the list loops.
+    pub fn free_pages(&self) -> Result<Vec<PageId>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut next = read_u64(&self.fetch_read(PageId::HEADER)?[..], HDR_FREE_HEAD);
-        let mut n = 0;
         while next != 0 {
-            n += 1;
-            if n > self.page_count() {
-                return Err(Error::Corrupt("the free list loops".to_string()));
+            if !seen.insert(next) {
+                return Err(Error::Corrupt(format!(
+                    "the free list loops at page {next}"
+                )));
             }
+            out.push(PageId(next));
             next = read_u64(&self.fetch_read(PageId(next))?[..], 0);
         }
-        Ok(n)
+        Ok(out)
     }
 
     /// The opaque root pointer stored in the file header (0 if never set).
