@@ -816,6 +816,96 @@ mod tests {
         assert_eq!(pool.lock_count(), 0);
     }
 
+    /// Commits on four threads link their logs after the history tail
+    /// while purge pops and frees the logs at the head, on one pool, so the
+    /// tail log a commit links after is often the very log purge is
+    /// popping. Every log is purged once, nothing leaks, and the trees are
+    /// intact.
+    #[test]
+    fn commits_race_purge_on_the_history_tail() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const THREADS: usize = 4;
+        const PER_THREAD: u32 = 150;
+        let disk = SimDisk::new(95);
+        let pool = sim_pool(&disk, 256);
+        pool.set_flush_policy(crate::FlushPolicy::NoSync);
+        let metas: Vec<PageId> = (0..THREADS)
+            .map(|_| BTree::create(Arc::clone(&pool), None).unwrap().meta_page())
+            .collect();
+        let done = AtomicBool::new(false);
+        let purged = std::thread::scope(|s| {
+            let writers: Vec<_> = metas
+                .iter()
+                .map(|&meta| {
+                    let pool = Arc::clone(&pool);
+                    s.spawn(move || {
+                        let mut t = BTree::open(Arc::clone(&pool), meta).unwrap();
+                        for i in 0..PER_THREAD {
+                            let txn = pool.begin();
+                            let k = format!("k{:04}", i % 40).into_bytes();
+                            if i % 3 == 2 {
+                                t.delete_mark(&txn, &k).unwrap();
+                            } else {
+                                t.put_version(&txn, &k, &[i as u8; 50]).unwrap();
+                            }
+                            txn.commit().unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let purger = s.spawn(|| {
+                let mut n = 0;
+                while !done.load(Ordering::Acquire) {
+                    n += pool.purge(2, &mut FirstByte).unwrap();
+                }
+                n
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            purger.join().unwrap()
+        });
+        assert!(purged > 0, "purge ran alongside the commits");
+        pool.purge_all(&mut FirstByte).unwrap();
+        assert_eq!(pool.history_len().unwrap(), 0);
+        let trees: Vec<BTree> = metas
+            .iter()
+            .map(|&m| BTree::open(Arc::clone(&pool), m).unwrap())
+            .collect();
+        for t in &trees {
+            t.check_invariants().unwrap();
+        }
+        let refs: Vec<&BTree> = trees.iter().collect();
+        crate::test_util::assert_page_accounting(&pool, &refs);
+    }
+
+    /// A page of a log being freed that someone still pins (here a reader;
+    /// in practice a thread releasing it just after the unlink) makes the
+    /// free batch roll back and try again, rather than fail and leak the
+    /// log: once the pin goes, the log is freed.
+    #[test]
+    fn free_log_retries_a_pinned_page() {
+        use std::sync::atomic::Ordering;
+        let disk = SimDisk::new(96);
+        let mut db = setup(&disk);
+        commit_write(&mut db, b"k", Some(b"row"));
+        let (_, log) = undo::history_head(&db.pool, db.pool.trx_sys())
+            .unwrap()
+            .unwrap();
+        let held = crate::test_util::hold_pages(&db.pool, &[log.first]);
+        let purger = {
+            let pool = Arc::clone(&db.pool);
+            std::thread::spawn(move || pool.purge_all(&mut FirstByte))
+        };
+        crate::test_util::wait_for(|| db.pool.free_retries.load(Ordering::SeqCst) > 0);
+        drop(held);
+        crate::test_util::join_within(purger).unwrap();
+        assert_eq!(db.pool.history_len().unwrap(), 0);
+        assert!(crate::test_util::free_list(&db.pool).contains(&log.first));
+        crate::test_util::assert_page_accounting(&db.pool, &[&db.t, &db.ix]);
+    }
+
     /// A row purged away and then inserted again, with the same index
     /// entry, between purge's check of a `LeftEntry` (the row is gone, so
     /// the entry is not needed) and its removal: the check is made again

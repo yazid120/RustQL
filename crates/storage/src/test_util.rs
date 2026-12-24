@@ -118,3 +118,46 @@ impl Drop for PinHolder {
         }
     }
 }
+
+/// The pages on the free list, in list order checked for loops.
+pub(crate) fn free_list(pool: &BufferPool) -> std::collections::BTreeSet<PageId> {
+    use crate::disk::{HDR_FREE_HEAD, read_u64};
+    let mut out = std::collections::BTreeSet::new();
+    let mut id = read_u64(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_FREE_HEAD);
+    while id != 0 {
+        assert!(out.insert(PageId(id)), "free list loops at page {id}");
+        id = read_u64(&pool.fetch_read(PageId(id)).unwrap()[..], 0);
+    }
+    out
+}
+
+/// Asserts exact page accounting: every page of the file is exactly one
+/// of the header, the transaction-system page, a page of one of `trees`,
+/// a free page, or (counted) a page of a log in the history list.
+pub(crate) fn assert_page_accounting(pool: &Arc<BufferPool>, trees: &[&crate::BTree]) {
+    let mut used = std::collections::HashSet::from([PageId::HEADER, pool.trx_sys()]);
+    for t in trees {
+        for p in t.page_set().unwrap() {
+            assert!(used.insert(p), "page {} is used twice", p.0);
+        }
+    }
+    for p in free_list(pool) {
+        assert!(used.insert(p), "free page {} is also in use", p.0);
+    }
+    let history = pool.history_pages().unwrap();
+    assert_eq!(
+        used.len() as u64 + history,
+        pool.page_count(),
+        "page accounting: {} used or free + {history} history pages",
+        used.len()
+    );
+}
+
+/// Waits until `f` holds, failing the test after `GUARD`.
+pub(crate) fn wait_for(f: impl Fn() -> bool) {
+    let deadline = Instant::now() + GUARD;
+    while !f() {
+        assert!(Instant::now() < deadline, "condition never held");
+        thread::sleep(Duration::from_millis(1));
+    }
+}

@@ -28,20 +28,21 @@
 //! latch, then pool mutex, then WAL mutexes; the WAL never takes a pool
 //! mutex or page latch. Debug builds check this order (`crate::latch`,
 //! spec §2). Every lock of the pool mutex goes through `PoolGuard`. Before
-//! all of them comes the checkpoint gate (an
-//! `RwLock<()>`): every mtr holds it shared for its life, and `checkpoint`
-//! takes it exclusively, so a checkpoint never runs with an mtr in
-//! progress. Before the gate comes the mtr mutex (`mtr_lock`): every mtr
-//! holds it for its life, so mtrs run one at a time, pool-wide, and a
-//! thread never opens an mtr while it has one open (it would wait for
-//! itself; debug builds panic instead). Before the mtr mutex come the tree
-//! latches (`tree_latch`, one
-//! `RwLock<()>` per tree: B+tree reads hold it shared, writes and rollback
-//! steps exclusively). The latch registry's mutex and the transaction
-//! system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
+//! all of them comes the checkpoint gate (an `RwLock<()>`): every mtr
+//! holds it shared for its life, and `checkpoint` takes it exclusively, so
+//! a checkpoint never runs with an mtr in progress. Mtrs of different
+//! threads run at once, kept apart only by their page latches (see
+//! `crate::mtr`); a thread never opens an mtr while it has one open
+//! (debug builds panic). Page latches taken through an mtr nest in the
+//! latch order's levels: B+tree pages, then the transaction's undo-log
+//! pages, then the transaction-system page, then the header (the
+//! allocator latch). Before the gate come the tree latches (`tree_latch`,
+//! one `RwLock<()>` per tree: B+tree reads hold it shared, writes and
+//! rollback steps exclusively). The latch registry's mutex and the
+//! transaction system's (`crate::txn::TxnSys`) are leaves. Row-lock waits
 //! (`crate::lock`) come before everything: they happen with no tree latch
 //! and no mtr (checkpoint gate) held. The purge mutex (`purge_lock`) comes
-//! before the tree latches and the mtr mutex: it is waited for only by a
+//! before the tree latches and the gate: it is waited for only by a
 //! thread holding no tree latch, mtr or (engine) catalog guard, and its
 //! holder makes only row-lock requests that never wait
 //! (`LockWait::NoWait`), so a wait for it always ends. Its waiters are
@@ -49,8 +50,8 @@
 //! `Database::purge`) and the history readers `has_history`,
 //! `history_len` and `history_pages`; `purge` only tries it. A waiter may
 //! hold row locks: the holder never waits for one. So: purge mutex, then
-//! row-lock requests, then tree latches, then the mtr mutex and the rest
-//! as above. The lock system's mutex may be taken
+//! row-lock requests, then tree latches, then the checkpoint gate and the
+//! rest as above. The lock system's mutex may be taken
 //! under a tree latch; while it is held nothing is acquired except the
 //! transaction system's mutex (never the reverse), and it is held across
 //! no wait other than its own condition-variable wait.
@@ -83,6 +84,10 @@
 //! - `flush_all` pins each page, copies it under its shared latch while it
 //!   marks it writing and clean, then writes it without the mutex. One write
 //!   of a page is in flight at a time.
+//! - When every frame is pinned, a fetch waits (on `io_done`, woken when a
+//!   pin drop leaves a frame unpinned) for at most `FRAME_WAIT`, then fails
+//!   with `PoolExhausted`: concurrent mtrs pin every page they latch until
+//!   they commit, so a full pool usually empties a little soon.
 //! - A frame I/O that panics (`IoRevert`) leaves no frame stuck: a read
 //!   unmaps its page and frees the frame, a write-back leaves the frame
 //!   ready and dirty, and `io_done` waiters are woken either way.
@@ -114,6 +119,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use crate::disk::{
     DiskManager, FORMAT_VERSION, HDR_FREE_HEAD, HDR_NEXT_TXN, HDR_PAGE_COUNT, HDR_ROOT,
@@ -173,7 +179,29 @@ struct Inner {
     root_pointer: u64,
     /// Mirror of the header page's `trx_sys`.
     trx_sys: PageId,
+    /// Threads in `claim_victim` waiting for a frame to become unpinned.
+    frame_waiters: usize,
 }
+
+impl Inner {
+    /// Drops one pin on `frame`. Returns whether that left the frame
+    /// unpinned while a thread waits for a frame: the caller then wakes the
+    /// waiters (`BufferPool::frame_freed`) once it has released the mutex.
+    fn drop_pin(&mut self, frame: usize) -> bool {
+        let m = &mut self.meta[frame];
+        m.pin_count = m.pin_count.saturating_sub(1);
+        m.pin_count == 0 && self.frame_waiters > 0
+    }
+}
+
+/// How long `pin_page` waits for a frame when every frame is pinned before
+/// it fails with `PoolExhausted`. Concurrent mtrs each pin every page they
+/// latch until they commit, so a small pool can be briefly full of pins
+/// that a commit is about to drop. The wait is bounded: a waiter holds its
+/// own pins and latches, so waiters could otherwise wait for each other
+/// forever; once the bound passes, the waiter fails and its mtr rolls back,
+/// releasing what it holds.
+pub(crate) const FRAME_WAIT: Duration = Duration::from_millis(200);
 
 /// The smallest number of frames a pool is given. An mtr pins every page it
 /// changes until it commits: a worst-case B+tree insert pins about three
@@ -197,9 +225,6 @@ pub struct BufferPool {
     /// How a commit makes its record durable (see `crate::txn`). A leaf
     /// lock.
     pub(crate) flush: Mutex<FlushPolicy>,
-    /// Serializes mtrs: each holds it from creation until it commits or
-    /// drops, before the checkpoint gate (see the module docs).
-    pub(crate) mtr_lock: Mutex<()>,
     /// The checkpoint gate: mtrs hold it shared, `checkpoint` exclusively.
     pub(crate) gate: RwLock<()>,
     /// The latch of each open tree, by meta page (a leaf lock).
@@ -220,6 +245,12 @@ pub struct BufferPool {
     /// Threads waiting for a frame's I/O to finish.
     #[cfg(test)]
     io_waiters: std::sync::atomic::AtomicUsize,
+    /// Batches `undo::free_log` tried again because a page was pinned.
+    #[cfg(test)]
+    pub(crate) free_retries: std::sync::atomic::AtomicU64,
+    /// Overrides `FRAME_WAIT`, in milliseconds, if not zero.
+    #[cfg(test)]
+    frame_wait_ms: std::sync::atomic::AtomicU64,
     /// Runs before each page read or write of the data file; an `Err`
     /// fails the I/O.
     #[cfg(test)]
@@ -273,6 +304,17 @@ impl<'a> PoolGuard<'a> {
         let guard = self.guard.take().expect("held");
         drop(self);
         let guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        latch_acquired(Level::Pool, "buffer pool mutex");
+        PoolGuard::held(guard)
+    }
+
+    /// `wait` for at most `dur`.
+    fn wait_timeout(mut self, cv: &Condvar, dur: Duration) -> PoolGuard<'a> {
+        let guard = self.guard.take().expect("held");
+        drop(self);
+        let (guard, _) = cv
+            .wait_timeout(guard, dur)
+            .unwrap_or_else(PoisonError::into_inner);
         latch_acquired(Level::Pool, "buffer pool mutex");
         PoolGuard::held(guard)
     }
@@ -390,6 +432,7 @@ impl BufferPool {
                 page_count,
                 root_pointer,
                 trx_sys,
+                frame_waiters: 0,
             }),
             io_done: Condvar::new(),
             disk: Mutex::new(disk),
@@ -397,7 +440,6 @@ impl BufferPool {
             wal,
             imaged: Mutex::new(HashSet::new()),
             flush: Mutex::new(opts.flush),
-            mtr_lock: Mutex::new(()),
             gate: RwLock::new(()),
             latches: Mutex::new(HashMap::new()),
             txns: Mutex::new(TxnSys::default()),
@@ -408,6 +450,10 @@ impl BufferPool {
             disk_reads: Default::default(),
             #[cfg(test)]
             io_waiters: Default::default(),
+            #[cfg(test)]
+            free_retries: Default::default(),
+            #[cfg(test)]
+            frame_wait_ms: Default::default(),
             #[cfg(test)]
             io_hook: Mutex::new(None),
         }
@@ -898,8 +944,18 @@ impl BufferPool {
     /// Drops one plain pin on `frame`.
     pub(crate) fn unpin(&self, frame: usize) {
         let mut inner = self.lock_inner();
-        let m = &mut inner.meta[frame];
-        m.pin_count = m.pin_count.saturating_sub(1);
+        let freed = inner.drop_pin(frame);
+        drop(inner);
+        self.frame_freed(freed);
+    }
+
+    /// Wakes the threads waiting for a frame (`claim_victim`) if a pin
+    /// drop `freed` one (see `Inner::drop_pin`). Called once the pool
+    /// mutex is released.
+    fn frame_freed(&self, freed: bool) {
+        if freed {
+            self.io_done.notify_all();
+        }
     }
 
     /// An mtr changed the page in `frame` for the first time: marks it dirty
@@ -922,9 +978,10 @@ impl BufferPool {
     pub(crate) fn mtr_release(&self, pages: &[MtrPage]) {
         let mut lock = self.lock_inner();
         let inner = &mut *lock;
+        let mut freed = false;
         for p in pages {
+            freed |= inner.drop_pin(p.frame);
             let m = &mut inner.meta[p.frame];
-            m.pin_count = m.pin_count.saturating_sub(1);
             if p.changed {
                 m.mtr_pins = m.mtr_pins.saturating_sub(1);
             }
@@ -933,6 +990,8 @@ impl BufferPool {
                 inner.meta[p.frame] = FrameMeta::default();
             }
         }
+        drop(lock);
+        self.frame_freed(freed);
     }
 
     /// Testing aid: overwrites page `id`'s frame (trailer included) without
@@ -1055,6 +1114,40 @@ impl BufferPool {
         r
     }
 
+    /// How long `claim_victim` waits for a frame (`FRAME_WAIT`, unless a
+    /// test changed it).
+    fn frame_wait(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let ms = self
+                .frame_wait_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if ms != 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+        FRAME_WAIT
+    }
+
+    /// Sets how long a fetch waits for a frame when all are pinned.
+    #[cfg(test)]
+    pub(crate) fn set_frame_wait(&self, d: Duration) {
+        self.frame_wait_ms
+            .store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Threads now waiting for a frame to become unpinned.
+    #[cfg(test)]
+    pub(crate) fn frame_waiters(&self) -> usize {
+        self.lock_inner().frame_waiters
+    }
+
+    /// The frame holding page `id`, if it is cached.
+    #[cfg(test)]
+    pub(crate) fn frame_of(&self, id: PageId) -> Option<usize> {
+        self.lock_inner().page_table.get(&id).copied()
+    }
+
     /// Waits on `io_done` (the pool mutex released) until some frame's I/O
     /// finishes.
     fn wait_io<'s>(&'s self, inner: PoolGuard<'s>) -> PoolGuard<'s> {
@@ -1072,9 +1165,12 @@ impl BufferPool {
     /// `Free`, unpinned). A victim is unpinned and not in I/O; a dirty one
     /// is marked `Writing` and written back with the mutex released (log
     /// first), then unmapped. If every candidate is being written, waits for
-    /// one. Takes and returns the pool mutex's guard, also on error.
+    /// one. If every frame is pinned, waits for a pin to go, `FRAME_WAIT` at
+    /// most, then fails with `PoolExhausted`. Takes and returns the pool
+    /// mutex's guard, also on error.
     fn claim_victim<'s>(&'s self, mut inner: PoolGuard<'s>) -> (PoolGuard<'s>, Result<usize>) {
         let n = self.frames.len();
+        let mut deadline = None;
         loop {
             let mut busy = false;
             let mut victim = None;
@@ -1104,7 +1200,15 @@ impl BufferPool {
                     inner = self.wait_io(inner);
                     continue;
                 }
-                return (inner, Err(Error::PoolExhausted));
+                let deadline = *deadline.get_or_insert_with(|| Instant::now() + self.frame_wait());
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return (inner, Err(Error::PoolExhausted));
+                }
+                inner.frame_waiters += 1;
+                inner = inner.wait_timeout(&self.io_done, left);
+                inner.frame_waiters -= 1;
+                continue;
             };
             let Some(old) = inner.meta[f].page else {
                 return (inner, Ok(f)); // already free
@@ -1214,11 +1318,12 @@ struct FramePin<'a> {
 impl Drop for FramePin<'_> {
     fn drop(&mut self) {
         let mut inner = self.pool.lock_inner();
-        let m = &mut inner.meta[self.frame];
-        m.pin_count = m.pin_count.saturating_sub(1);
+        let freed = inner.drop_pin(self.frame);
         if self.mark_dirty {
-            m.dirty = true;
+            inner.meta[self.frame].dirty = true;
         }
+        drop(inner);
+        self.pool.frame_freed(freed);
     }
 }
 

@@ -940,12 +940,20 @@ impl BTree {
     /// `check_invariants`. Useful to detect leaked or double-used pages.
     #[doc(hidden)]
     pub fn reachable_pages(&self) -> Result<u64> {
+        Ok(self.walk()?.len() as u64)
+    }
+
+    /// The pages `reachable_pages` counts, for tests that check page
+    /// accounting across trees.
+    #[cfg(test)]
+    pub(crate) fn page_set(&self) -> Result<HashSet<PageId>> {
         self.walk()
     }
 
     /// Depth-first, left-to-right walk behind `check_invariants`, under
-    /// the shared latch.
-    fn walk(&self) -> Result<u64> {
+    /// the shared latch. Returns every page reached, the meta page
+    /// included.
+    fn walk(&self) -> Result<HashSet<PageId>> {
         let _s = self.shared();
         /// A node to visit and the key range `[lo, hi)` its parent allows
         /// (`None` = unbounded on that side).
@@ -1040,7 +1048,7 @@ impl BTree {
                 )));
             }
         }
-        Ok(seen.len() as u64)
+        Ok(seen)
     }
 
     fn root(&self) -> Result<PageId> {
@@ -2693,6 +2701,162 @@ mod tests {
             "the failed insert split"
         );
         t.check_invariants().unwrap();
+    }
+
+    /// A tree whose `IndexKeys` are never asked for: the tests below log
+    /// no `LeftEntry` records.
+    struct NoIndexes;
+
+    impl crate::IndexKeys for NoIndexes {
+        fn entry_key(&mut self, _index: PageId, _row: &[u8], _key: &[u8]) -> Result<Vec<u8>> {
+            unreachable!("no secondary index in this test")
+        }
+    }
+
+    /// Four threads split their own trees at once, so their allocating
+    /// mtrs run concurrently (serialized only on the header latch): every
+    /// page ends up in exactly one tree or on the free list.
+    #[test]
+    fn concurrent_splits_in_different_trees_allocate_distinct_pages() {
+        const THREADS: usize = 4;
+        const ROWS: u32 = 2000;
+        let d = SimDisk::new(80);
+        let pool = sim_pool(&d, 256);
+        let metas: Vec<PageId> = (0..THREADS)
+            .map(|_| BTree::create(Arc::clone(&pool), None).unwrap().meta_page())
+            .collect();
+        let handles: Vec<_> = metas
+            .iter()
+            .enumerate()
+            .map(|(n, &meta)| {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    let mut t = BTree::open(pool, meta).unwrap();
+                    let mut rng = Lcg(n as u64 + 1);
+                    for i in 0..ROWS {
+                        let k = format!("k{:06}", rng.next() % 100_000);
+                        let v = vec![n as u8; 100 + (i as usize % 200)];
+                        t.insert(None, k.as_bytes(), &v).unwrap();
+                        if i % 7 == 0 {
+                            let k = format!("k{:06}", rng.next() % 100_000);
+                            t.delete(None, k.as_bytes()).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            crate::test_util::join_within(h);
+        }
+        let trees: Vec<BTree> = metas
+            .iter()
+            .map(|&m| BTree::open(Arc::clone(&pool), m).unwrap())
+            .collect();
+        for (n, t) in trees.iter().enumerate() {
+            t.check_invariants().unwrap();
+            assert!(t.reachable_pages().unwrap() > 10, "tree {n} split");
+            for r in t.iter().unwrap() {
+                assert!(r.unwrap().1.iter().all(|&b| b == n as u8), "tree {n}");
+            }
+        }
+        let refs: Vec<&BTree> = trees.iter().collect();
+        crate::test_util::assert_page_accounting(&pool, &refs);
+    }
+
+    /// Writers insert and delete-mark rows of tree A in transactions while
+    /// purge removes the delete-marked rows (merging and freeing A's pages)
+    /// and frees the committed logs, and another thread splits tree B. At
+    /// the end, after a full purge, A holds exactly the live rows and every
+    /// page is accounted for.
+    #[test]
+    fn concurrent_purge_frees_and_splits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const WRITERS: usize = 2;
+        const PRELOAD: u32 = 600;
+        const ROUNDS: u32 = 60;
+        let d = SimDisk::new(81);
+        let pool = sim_pool(&d, 256);
+        pool.set_flush_policy(crate::FlushPolicy::NoSync);
+        let mut a = BTree::create(Arc::clone(&pool), None).unwrap();
+        let b = BTree::create(Arc::clone(&pool), None).unwrap();
+        let key = |w: usize, i: u32| format!("w{w}-{i:05}").into_bytes();
+        let row = |i: u32| vec![(i % 251) as u8; 300];
+        let setup = pool.begin();
+        for w in 0..WRITERS {
+            for i in 0..PRELOAD {
+                a.put_version(&setup, &key(w, i), &row(i)).unwrap();
+            }
+        }
+        setup.commit().unwrap();
+        let done = AtomicBool::new(false);
+        let (a_meta, b_meta) = (a.meta_page(), b.meta_page());
+        let live: Vec<std::collections::BTreeSet<Vec<u8>>> = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let pool = Arc::clone(&pool);
+                    s.spawn(move || {
+                        let mut t = BTree::open(Arc::clone(&pool), a_meta).unwrap();
+                        let mut live: std::collections::BTreeSet<Vec<u8>> =
+                            (0..PRELOAD).map(|i| key(w, i)).collect();
+                        let mut next = PRELOAD;
+                        for r in 0..ROUNDS {
+                            let txn = pool.begin();
+                            // Delete-mark a run of rows (purge removes
+                            // them, merging A's leaves), insert new ones.
+                            for i in (r * 10)..(r * 10 + 8) {
+                                if t.delete_mark(&txn, &key(w, i)).unwrap() {
+                                    live.remove(&key(w, i));
+                                }
+                            }
+                            for _ in 0..4 {
+                                t.put_version(&txn, &key(w, next), &row(next)).unwrap();
+                                live.insert(key(w, next));
+                                next += 1;
+                            }
+                            txn.commit().unwrap();
+                        }
+                        live
+                    })
+                })
+                .collect();
+            let splitter = {
+                let pool = Arc::clone(&pool);
+                s.spawn(move || {
+                    let mut t = BTree::open(pool, b_meta).unwrap();
+                    for i in 0..1500u32 {
+                        t.insert(None, format!("b{i:05}").as_bytes(), &[7u8; 400])
+                            .unwrap();
+                    }
+                })
+            };
+            let purger = s.spawn(|| {
+                let mut purged = 0;
+                while !done.load(Ordering::Acquire) {
+                    purged += pool.purge(4, &mut NoIndexes).unwrap();
+                    std::thread::yield_now();
+                }
+                purged
+            });
+            let live: Vec<_> = writers.into_iter().map(|h| h.join().unwrap()).collect();
+            splitter.join().unwrap();
+            done.store(true, Ordering::Release);
+            assert!(purger.join().unwrap() > 0, "purge ran alongside");
+            live
+        });
+        pool.purge_all(&mut NoIndexes).unwrap();
+        assert_eq!(pool.history_len().unwrap(), 0);
+        a.check_invariants().unwrap();
+        b.check_invariants().unwrap();
+        let want: Vec<Vec<u8>> = live.into_iter().flatten().collect();
+        let got: Vec<Vec<u8>> = a.iter().unwrap().map(|r| r.unwrap().0).collect();
+        assert!(
+            got == want,
+            "A holds exactly the live rows, delete-marked ones purged"
+        );
+        assert_eq!(b.iter().unwrap().count(), 1500);
+        crate::test_util::assert_page_accounting(&pool, &[&a, &b]);
+        // A still works.
+        a.insert(None, b"zz", b"1").unwrap();
     }
 
     mod checked_insert {

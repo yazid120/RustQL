@@ -49,13 +49,14 @@
 //!
 //! # Latch order
 //!
-//! Undo-log pages are latched at `Level::Undo`, the transaction-system
-//! page at `Level::TrxSys` (after them), the header at `Level::Alloc`
-//! (last). `append` and `pop` latch the log's first page, then the page
-//! they work on, before any allocation or free. `history_push` and
-//! `history_pop` peek at the list's end in the transaction-system page,
-//! release it, latch the undo pages they need, then latch it X and check
-//! the end is still the one they peeked.
+//! A transaction's own undo-log pages are latched at `Level::Undo`, the
+//! transaction-system page at `Level::TrxSys` (after them), the header at
+//! `Level::Alloc` (last). `append` and `pop` latch the log's first page,
+//! then the page they work on, before any allocation or free.
+//! `history_push` and `history_pop` latch the transaction-system page X,
+//! and only then the first page of the (committed) log at the list's end,
+//! out of order: under that latch the end is current and its log can't be
+//! freed. See "History logs and the latch order" in `crate::mtr`.
 
 use crate::buffer::BufferPool;
 use crate::disk::{read_u32, read_u64};
@@ -64,6 +65,7 @@ use crate::latch::Level;
 use crate::mtr::Mtr;
 use crate::page::{PAGE_USABLE, PageBuf, PageId};
 use crate::wal::{Reader, put_bytes, put_u64};
+use std::time::{Duration, Instant};
 
 /// Points at an undo record: `page_id << 16 | offset`. 0 means "no older
 /// version".
@@ -171,6 +173,8 @@ const SLOT_LEN: usize = 32;
 pub(crate) const SLOTS: usize = (PAGE_USABLE - SYS_SLOTS) / SLOT_LEN;
 /// `free_log` frees at most this many pages per mtr.
 const FREE_BATCH: usize = 16;
+/// How long `free_log` keeps trying a batch whose page is pinned.
+const FREE_RETRY: Duration = Duration::from_secs(2);
 
 const _: () = assert!(SLOTS >= 256);
 const _: () = assert!(
@@ -469,15 +473,43 @@ pub(crate) fn pop(mtr: &Mtr, log: &mut UndoLog) -> Result<UndoRec> {
 /// list (a freed page keeps the next free page's id where `UNDO_PREV`
 /// was). A crash between unlinking the log and freeing its pages leaks
 /// them; they are unreachable, not corrupt.
+///
+/// A batch that finds one of its pages pinned (`PagePinned`) rolls back
+/// and is tried again, for up to `FREE_RETRY`: the pin is a thread that
+/// latched the page just before the unlink and is releasing it (an mtr
+/// unpins its pages only after unlatching them all), such as the commit
+/// that linked the next log after this one, or a reader of its records.
+/// Nothing is held between tries. Only a pin outliving the bound fails the
+/// call (and leaks the rest of the log, as a crash would).
 pub(crate) fn free_log(pool: &BufferPool, log: UndoLog) -> Result<()> {
     let pages = log_pages(pool, log)?;
     for batch in pages.chunks(FREE_BATCH) {
-        let mtr = pool.mtr();
-        for &p in batch {
-            mtr.free_page(p)?;
+        let deadline = Instant::now() + FREE_RETRY;
+        loop {
+            match free_batch(pool, batch) {
+                Err(Error::PagePinned(_)) if Instant::now() < deadline => {
+                    #[cfg(test)]
+                    pool.free_retries
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                r => {
+                    r?;
+                    break;
+                }
+            }
         }
-        mtr.commit()?;
     }
+    Ok(())
+}
+
+/// Frees the pages `batch` in one mtr.
+fn free_batch(pool: &BufferPool, batch: &[PageId]) -> Result<()> {
+    let mtr = pool.mtr();
+    for &p in batch {
+        mtr.free_page(p)?;
+    }
+    mtr.commit()?;
     Ok(())
 }
 
@@ -608,54 +640,37 @@ pub(crate) fn active_slots(pool: &BufferPool, sys: PageId) -> Result<Vec<(usize,
         .collect()
 }
 
-/// Reads one field of the transaction-system page through `mtr` and hands
-/// the page back: a peek, so that the undo pages the field names can be
-/// latched before the page itself (they come first in the latch order).
-fn peek_sys(mtr: &Mtr, sys: PageId, field: usize) -> Result<u64> {
-    let v = read_u64(&mtr.fetch_read_at(sys, Level::TrxSys)?[..], field);
-    mtr.release_early(sys);
-    Ok(v)
-}
-
 /// Appends `txn`'s committed log, whose first page is `first`, to the tail
-/// of the history list; the link is kept in the logs' first pages. Call it
-/// before the mtr latches the transaction-system page: it peeks at the
-/// tail, latches `first` and the tail log's first page (`Level::Undo`),
-/// then the transaction-system page X, and checks the tail is unchanged.
-/// Returns false, having changed nothing, if another commit or a purge
-/// changed it meanwhile: the caller drops the mtr and tries again.
-pub(crate) fn history_push(mtr: &Mtr, sys: PageId, txn: u64, first: PageId) -> Result<bool> {
-    let tail = peek_sys(mtr, sys, SYS_HIST_TAIL)?;
+/// of the history list; the link is kept in the logs' first pages. Latches
+/// `first` (the transaction's own log, `Level::Undo`), then the
+/// transaction-system page X, then the tail log's first page
+/// (`Mtr::fetch_write_history`): under the transaction-system latch the
+/// tail is current, and can't be popped or freed meanwhile.
+pub(crate) fn history_push(mtr: &Mtr, sys: PageId, txn: u64, first: PageId) -> Result<()> {
+    {
+        let mut g = mtr.fetch_write_at(first, Level::Undo)?;
+        write_u64(&mut g[..], UNDO_HIST_NEXT, 0);
+        write_u64(&mut g[..], UNDO_TXN, txn);
+    }
+    let mut s = mtr.fetch_write_at(sys, Level::TrxSys)?;
+    let tail = read_u64(&s[..], SYS_HIST_TAIL);
     if tail == first.0 {
         return Err(Error::Corrupt(format!(
             "undo log at page {} is already in the history list",
             first.0
         )));
     }
-    drop(mtr.fetch_write_at(first, Level::Undo)?);
-    if tail != 0 {
-        drop(mtr.fetch_write_at(PageId(tail), Level::Undo)?);
-    }
-    let mut s = mtr.fetch_write_at(sys, Level::TrxSys)?;
-    if read_u64(&s[..], SYS_HIST_TAIL) != tail {
-        return Ok(false);
-    }
-    {
-        let mut g = mtr.fetch_write_at(first, Level::Undo)?;
-        write_u64(&mut g[..], UNDO_HIST_NEXT, 0);
-        write_u64(&mut g[..], UNDO_TXN, txn);
-    }
     if tail == 0 {
         write_u64(&mut s[..], SYS_HIST_HEAD, first.0);
     } else {
         write_u64(
-            &mut mtr.fetch_write_at(PageId(tail), Level::Undo)?[..],
+            &mut mtr.fetch_write_history(PageId(tail))?[..],
             UNDO_HIST_NEXT,
             first.0,
         );
     }
     write_u64(&mut s[..], SYS_HIST_TAIL, first.0);
-    Ok(true)
+    Ok(())
 }
 
 /// The oldest log in the history list, with its transaction id.
@@ -672,27 +687,16 @@ pub(crate) fn history_head(pool: &BufferPool, sys: PageId) -> Result<Option<(u64
 }
 
 /// Unlinks the oldest log from the history list (its pages stay; see
-/// `free_log`). Call it before the mtr latches the transaction-system
-/// page: it peeks at the head, reads the head log's link under its latch
-/// (`Level::Undo`), then latches the transaction-system page X. Only purge
-/// pops, one at a time, and a push changes the head only of an empty list,
-/// so the head can't change in between: if it did, the list is corrupt.
+/// `free_log`). Latches the transaction-system page X, then reads the head
+/// log's link under its S latch (`Mtr::fetch_read_history`), held until
+/// commit.
 pub(crate) fn history_pop(mtr: &Mtr, sys: PageId) -> Result<()> {
-    let head = peek_sys(mtr, sys, SYS_HIST_HEAD)?;
+    let mut s = mtr.fetch_write_at(sys, Level::TrxSys)?;
+    let head = read_u64(&s[..], SYS_HIST_HEAD);
     if head == 0 {
         return Err(Error::Corrupt("pop from an empty history list".to_string()));
     }
-    // Held S until commit: a push linking a log after this one waits.
-    let next = read_u64(
-        &mtr.fetch_read_at(PageId(head), Level::Undo)?[..],
-        UNDO_HIST_NEXT,
-    );
-    let mut s = mtr.fetch_write_at(sys, Level::TrxSys)?;
-    if read_u64(&s[..], SYS_HIST_HEAD) != head {
-        return Err(Error::Corrupt(
-            "the history list head changed under its pop".to_string(),
-        ));
-    }
+    let next = read_u64(&mtr.fetch_read_history(PageId(head))?[..], UNDO_HIST_NEXT);
     write_u64(&mut s[..], SYS_HIST_HEAD, next);
     if next == 0 {
         write_u64(&mut s[..], SYS_HIST_TAIL, 0);
@@ -744,7 +748,7 @@ mod tests {
     /// Pushes `log` of `txn` onto the history list in its own mtr.
     fn hist_push(pool: &BufferPool, txn: u64, log: UndoLog) {
         let mtr = pool.mtr();
-        assert!(history_push(&mtr, pool.trx_sys(), txn, log.first).unwrap());
+        history_push(&mtr, pool.trx_sys(), txn, log.first).unwrap();
         mtr.commit().unwrap();
     }
 

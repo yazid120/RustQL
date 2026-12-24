@@ -48,9 +48,16 @@
 //! for it or hold it: it can't be part of a latch cycle. The same holds for
 //! a page `Mtr::free_page` latches to free it: the caller has made it
 //! unreachable, and `free_page` checks that nobody else pins it (a waiter
-//! pins first). Both are latched with `lock_x_unchecked`, which skips the
-//! order check but still records the level, so that the release stays
-//! balanced. `try_lock_x` stays checked.
+//! pins first). Both are latched with `try_lock_x_unchecked`, which skips
+//! the order check but still records the level, so that the release stays
+//! balanced, and never waits (the mtr holds the allocator latch). The
+//! test-only `try_lock_x` stays checked.
+//!
+//! **History logs.** Pushing onto and popping the history list latch the
+//! first page of the log at the list's end after the transaction-system
+//! page (`Level::Undo` after `Level::TrxSys`), with `lock_x_unchecked` or
+//! `lock_s_unchecked`; see "History logs and the latch order" in
+//! `crate::mtr` for why that can't deadlock.
 
 use std::fmt;
 use std::sync::{
@@ -269,6 +276,15 @@ impl LatchState {
         let _ = level;
     }
 
+    /// Debug builds: panics if this thread holds the latch X (no checker
+    /// entry made for the request).
+    fn check_not_reentrant_unrecorded(&self) {
+        #[cfg(debug_assertions)]
+        if self.x_owner == Some(std::thread::current().id()) {
+            panic!("page latch is not reentrant: this thread already holds it X");
+        }
+    }
+
     /// Debug builds: records (`true`) or clears the X holder.
     fn set_x_owner(&mut self, held: bool) {
         #[cfg(debug_assertions)]
@@ -285,6 +301,10 @@ pub(crate) struct PageLatch {
     state: Mutex<LatchState>,
     cv: Condvar,
     page: RwLock<Box<PageBuf>>,
+    /// Threads now blocked waiting for this latch (S or X), for tests that
+    /// must know a thread is waiting before they release.
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 /// The name a page latch at `level` reports to the checker.
@@ -304,7 +324,15 @@ impl PageLatch {
             state: Mutex::new(LatchState::default()),
             cv: Condvar::new(),
             page: RwLock::new(Box::new([0u8; PAGE_SIZE])),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Threads now blocked waiting for this latch.
+    #[cfg(test)]
+    pub(crate) fn waiters(&self) -> usize {
+        self.waiters.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, LatchState> {
@@ -312,7 +340,14 @@ impl PageLatch {
     }
 
     fn wait<'s>(&self, g: MutexGuard<'s, LatchState>) -> MutexGuard<'s, LatchState> {
-        self.cv.wait(g).unwrap_or_else(PoisonError::into_inner)
+        #[cfg(test)]
+        self.waiters
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        g
     }
 
     /// Takes the latch shared, at `level` in the latch order, waiting while
@@ -381,6 +416,23 @@ impl PageLatch {
         }
         s.writer = true;
         s.set_x_owner(true);
+        true
+    }
+
+    /// `try_lock_x` without the order check, for a page nobody else should
+    /// hold (see "Unreachable pages" in the module docs): the caller holds
+    /// the allocator latch and must not wait. The level is recorded on
+    /// success, so `unlock_x` balances it.
+    pub(crate) fn try_lock_x_unchecked(&self, level: Level) -> bool {
+        let mut s = self.lock_state();
+        s.check_not_reentrant_unrecorded();
+        if s.writer || s.readers > 0 {
+            return false;
+        }
+        s.writer = true;
+        s.set_x_owner(true);
+        drop(s);
+        latch_acquired_unchecked(level, name(level));
         true
     }
 

@@ -499,3 +499,197 @@ fn random_crashes_during_eviction_match_model() {
         );
     }
 }
+
+/// Seeds of `concurrent_mtrs_crash_matches_model`.
+const CONCURRENT_SEEDS: u64 = 12;
+/// Threads (and tables) of `concurrent_mtrs_crash_matches_model`.
+const CONCURRENT_THREADS: usize = 4;
+/// Workload of each of its threads.
+const CONCURRENT: Params = Params {
+    seeds: CONCURRENT_SEEDS,
+    keys: 300,
+    max_value: 600,
+    checkpoint_bytes: 256 * 1024,
+    preload: 0,
+    ops_per_txn: 4,
+};
+
+/// What one thread of the concurrent test ended with.
+struct ThreadEnd {
+    tree: BTree,
+    model: Model,
+    /// The model plus the transaction in flight when a failure struck
+    /// inside its `commit()`.
+    in_flight: Option<Model>,
+    /// A transaction an operation failed in, still open.
+    open_txn: Option<Txn>,
+    log: Vec<String>,
+}
+
+/// One thread of the concurrent test: random transactions on its own
+/// table until the injected failure strikes (or `txns` are done).
+fn run_thread(seed: u64, n: usize, mut tree: BTree, pool: Arc<BufferPool>) -> ThreadEnd {
+    let p = &CONCURRENT;
+    let mut rng = Rng::new(seed.wrapping_mul(31).wrapping_add(n as u64 + 1));
+    let mut model = Model::new();
+    let mut log = Vec::new();
+    let txns = 1 + rng.below(MAX_TXNS);
+    for t in 0..txns {
+        log.clear();
+        log.push(format!("thread {n} txn {t}"));
+        let mut view = model.clone();
+        let txn = pool.begin();
+        if let Err(e) = run_ops(p, &mut rng, &mut tree, &txn, &mut view, &mut log) {
+            injected(seed, &e, &log);
+            return ThreadEnd {
+                tree,
+                model,
+                in_flight: None,
+                open_txn: Some(txn),
+                log,
+            };
+        }
+        if rng.below(100) < COMMIT_PERCENT {
+            log.push("commit".to_string());
+            if let Err(e) = txn.commit() {
+                injected(seed, &e, &log);
+                return ThreadEnd {
+                    tree,
+                    model,
+                    in_flight: Some(view),
+                    open_txn: None,
+                    log,
+                };
+            }
+            model = view;
+        } else {
+            log.push("rollback".to_string());
+            if let Err(e) = txn.rollback() {
+                injected(seed, &e, &log);
+                break;
+            }
+        }
+    }
+    ThreadEnd {
+        tree,
+        model,
+        in_flight: None,
+        open_txn: None,
+        log,
+    }
+}
+
+/// Opens the table `meta`, checks its invariants and compares it with
+/// `model` or, if given, `alt`.
+fn verify_table(
+    pool: &Arc<BufferPool>,
+    meta: PageId,
+    model: &Model,
+    alt: Option<&Model>,
+    ctx: &str,
+) {
+    let tree = BTree::open(Arc::clone(pool), meta).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
+    if let Err(e) = tree.check_invariants() {
+        panic!("{ctx}: invariants: {e}");
+    }
+    let got = contents(&tree).unwrap_or_else(|e| panic!("{ctx}: iter: {e}"));
+    if got != *model && alt != Some(&got) {
+        panic!(
+            "{ctx}: recovered table ({} keys) matches neither its model ({} keys) nor the \
+             model plus its in-flight transaction: {}",
+            got.len(),
+            model.len(),
+            describe_diff(&got, model)
+        );
+    }
+}
+
+/// Four threads run random transactions, each on its own table, on one
+/// `SimDisk` pool, so their mtrs (index changes, undo writes, commits,
+/// rollbacks, checkpoints) interleave. The I/O starts failing after a
+/// seeded number of operations; power is lost, and each recovered table
+/// must equal its thread's committed model (or the model plus the
+/// transaction whose `commit()` the failure struck).
+#[test]
+fn concurrent_mtrs_crash_matches_model() {
+    let p = &CONCURRENT;
+    for seed in 0..p.seeds {
+        let disk = SimDisk::new(seed);
+        let opts = StorageOptions {
+            frames: 128,
+            flush: FlushPolicy::Sync,
+            checkpoint_bytes: p.checkpoint_bytes,
+        };
+        let open = || {
+            BufferPool::open_with(
+                Box::new(disk.file("data")),
+                Box::new(disk.file("wal")),
+                opts,
+            )
+        };
+        let pool = open().unwrap_or_else(|e| panic!("seed {seed}: open: {e}"));
+        // The tables are created in a committed transaction before the
+        // failure point is armed: they exist after every recovery.
+        let trees: Vec<BTree> = {
+            let txn = pool.begin();
+            let trees = (0..CONCURRENT_THREADS)
+                .map(|_| BTree::create(Arc::clone(&pool), Some(&txn)).expect("create"))
+                .collect();
+            txn.commit().expect("commit creation");
+            trees
+        };
+        let metas: Vec<PageId> = trees.iter().map(BTree::meta_page).collect();
+        let mut rng = Rng::new(seed);
+        let fail_after = rng.below(CONCURRENT_THREADS * p.ops_per_txn * MAX_TXNS) as u64;
+        disk.set_fail_after(Some(fail_after));
+        let handles: Vec<_> = trees
+            .into_iter()
+            .enumerate()
+            .map(|(n, tree)| {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || run_thread(seed, n, tree, pool))
+            })
+            .collect();
+        let ends: Vec<ThreadEnd> = handles
+            .into_iter()
+            .map(|h| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !h.is_finished() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "seed {seed}: a thread hung"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                h.join()
+                    .unwrap_or_else(|_| panic!("seed {seed}: a thread panicked"))
+            })
+            .collect();
+        let ctx = |n: usize| {
+            format!(
+                "seed {seed} (fail after {fail_after} ops), table {n}, last: {}",
+                ends[n].log.join("; ")
+            )
+        };
+        let ctxs: Vec<String> = (0..ends.len()).map(ctx).collect();
+        let mut models = Vec::new();
+        disk.set_fail_after(Some(0));
+        for end in ends {
+            drop(end.open_txn);
+            drop(end.tree);
+            models.push((end.model, end.in_flight));
+        }
+        power_loss(&disk, pool, None, None);
+        let pool = open().unwrap_or_else(|e| panic!("seed {seed}: reopen: {e}"));
+        for (n, (model, alt)) in models.iter().enumerate() {
+            verify_table(&pool, metas[n], model, alt.as_ref(), &ctxs[n]);
+        }
+        // The recovered database keeps working.
+        let mut t = BTree::open(Arc::clone(&pool), metas[0]).expect("open");
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"after", b"recovery")
+            .expect("insert after recovery");
+        txn.commit().expect("commit after recovery");
+        t.check_invariants().expect("invariants after recovery");
+    }
+}

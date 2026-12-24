@@ -322,6 +322,15 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Test hook: when set, the next rollback step of `undo_to` fails (as
+    /// if the process died there) right after its index mtr committed,
+    /// before the undo mtr that pops its record. One-shot.
+    pub(crate) static FAIL_BEFORE_POP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 fn first_write_hook(id: u64) {
     FIRST_WRITE_HOOK.with(|h| {
         if let Some(f) = &*h.borrow() {
@@ -897,9 +906,9 @@ impl Txn {
     }
 
     /// Commits: one mtr moves the undo log to the history list and frees
-    /// the slot, carrying `Commit` (undo pages latched before the
-    /// transaction-system page; see `undo::history_push`, which may ask
-    /// for a fresh try); the log is made durable through it
+    /// the slot, carrying `Commit` (the log's first page latched before the
+    /// transaction-system page, the list's tail log after it; see
+    /// `undo::history_push`); the log is made durable through it
     /// (per the flush policy). Then the trees queued for dropping are
     /// destroyed: the transaction is over once `Commit` is logged, so a
     /// failure there leaks their pages but still reports the error. Finally
@@ -923,14 +932,12 @@ impl Txn {
         };
         let id = self.id.load(Ordering::Acquire);
         let sys = self.pool.trx_sys();
-        let end = loop {
+        let end = {
             let mtr = self.pool.mtr();
-            if !undo::history_push(&mtr, sys, id, log.first)? {
-                continue; // the history list changed meanwhile: try again
-            }
+            undo::history_push(&mtr, sys, id, log.first)?;
             undo::free_slot(&mtr, sys, slot)?;
             mtr.set_txn_record(Record::Commit { txn: id });
-            break mtr.commit()?;
+            mtr.commit()?
         };
         // Logged: from here on the transaction is committed or, if the log
         // never reaches the disk, lost whole. Never roll it back.
@@ -1067,6 +1074,12 @@ pub(crate) fn undo_to(
             // Still under the exclusive latch: the removed key's locks
             // move to the gap it leaves.
             Undone::Removed { key, next } => pool.locks.on_remove(tree, &key, &next),
+        }
+        #[cfg(test)]
+        if FAIL_BEFORE_POP.with(|f| f.replace(false)) {
+            return Err(Error::Io(std::io::Error::other(
+                "injected crash before the pop",
+            )));
         }
         // The inverse is in the log: now the record can go. No tree page
         // is latched any more.
@@ -1281,6 +1294,188 @@ mod tests {
             entry: b"entry".to_vec(),
         };
         txn.log_undo(tree.meta_page(), op).unwrap();
+    }
+
+    /// Power loss: nothing more is written (the pool's `Drop` flush and a
+    /// leftover rollback fail), then the disk keeps only synced data plus
+    /// a random part of the rest.
+    fn power_loss(disk: &SimDisk, pool: Arc<BufferPool>, tree: BTree) {
+        disk.set_fail_after(Some(0));
+        drop(tree);
+        drop(pool);
+        disk.crash();
+        disk.set_fail_after(None);
+    }
+
+    /// Commits one insert of `k` in its own transaction; returns its id.
+    fn commit_insert(pool: &Arc<BufferPool>, t: &mut BTree, k: &[u8]) -> u64 {
+        let txn = pool.begin();
+        t.insert(Some(&txn), k, b"v").unwrap();
+        let id = txn.id().unwrap();
+        txn.commit().unwrap();
+        id
+    }
+
+    /// A checkpoint that writes the header (its exact next id, unlogged)
+    /// and then dies before `wal.reset`: the header is on disk, synced,
+    /// next to the old log. After reopen the next id must be past every id
+    /// a committed write used. With `margin_rolled_back`, a first write
+    /// whose undo mtr crossed the margin (writing the header) and rolled
+    /// back preceded the checkpoint.
+    fn checkpoint_crash_after_header_write(seed: u64, margin_rolled_back: bool) {
+        use crate::buffer::Io;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (disk, pool) = setup(seed);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let meta = t.meta_page();
+        let mut ids: Vec<u64> = (0..5u32)
+            .map(|i| commit_insert(&pool, &mut t, &key(i)))
+            .collect();
+        // The persisted bound is now the exact next id: the next first
+        // write crosses the margin.
+        pool.checkpoint().unwrap();
+        if margin_rolled_back {
+            let txn = pool.begin();
+            let huge = vec![0u8; PAGE_USABLE];
+            let burned = next_txn_id(&pool);
+            assert!(txn.leave_entry(meta, meta, b"x", &huge).is_err());
+            assert_eq!(next_txn_id(&pool), burned + 1, "the id is burned");
+            drop(txn);
+        }
+        ids.extend((5..10u32).map(|i| commit_insert(&pool, &mut t, &key(i))));
+        let seen_header = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+        let data = Mutex::new(disk.file("data"));
+        {
+            let (seen_header, fired) = (Arc::clone(&seen_header), Arc::clone(&fired));
+            pool.set_io_hook(Some(Arc::new(move |io, id| {
+                if io != Io::Write || fired.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if id == PageId::HEADER {
+                    seen_header.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                if seen_header.load(Ordering::SeqCst) {
+                    // The header write is done: make it durable, then die.
+                    use crate::io::FileIo;
+                    data.lock().unwrap().sync()?;
+                    fired.store(true, Ordering::SeqCst);
+                    return Err(crate::error::Error::Io(std::io::Error::other(
+                        "injected crash inside the checkpoint",
+                    )));
+                }
+                Ok(())
+            })));
+        }
+        assert!(pool.checkpoint().is_err(), "the checkpoint died");
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "the crash struck after the header write"
+        );
+        pool.set_io_hook(None);
+        power_loss(&disk, pool, t);
+
+        let pool = sim_pool(&disk, 32);
+        let max = *ids.iter().max().unwrap();
+        assert!(
+            next_txn_id(&pool) > max,
+            "next {} after id {max}",
+            next_txn_id(&pool)
+        );
+        let mut t = BTree::open(Arc::clone(&pool), meta).unwrap();
+        t.check_invariants().unwrap();
+        assert_eq!(contents(&t).len(), 10);
+        assert!(commit_insert(&pool, &mut t, b"after") > max);
+        assert!(slots(&pool).is_empty());
+    }
+
+    #[test]
+    fn checkpoint_crash_after_header_write_keeps_ids_unique() {
+        checkpoint_crash_after_header_write(90, false);
+    }
+
+    #[test]
+    fn checkpoint_crash_after_rolled_back_margin_keeps_ids_unique() {
+        checkpoint_crash_after_header_write(91, true);
+    }
+
+    /// With `FlushPolicy::NoSync` a power loss drops an unsynced tail of the
+    /// log, commits included. The reopened transaction system must still
+    /// hand out ids past every id visible in the tree (on 8 seeds, so the
+    /// tail is torn at different points).
+    #[test]
+    fn no_sync_crash_keeps_next_id_past_visible_ids() {
+        for seed in 0..8 {
+            let disk = SimDisk::new(100 + seed);
+            let pool = sim_pool(&disk, 64);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let meta = t.meta_page();
+            pool.checkpoint().unwrap(); // the tree itself survives
+            pool.set_flush_policy(FlushPolicy::NoSync);
+            let mut last = 0;
+            for i in 0..(TXN_ID_MARGIN as u32 + 150) {
+                let txn = pool.begin();
+                t.put_version(&txn, &key(i % 40), &value(i, 30)).unwrap();
+                last = txn.id().unwrap();
+                txn.commit().unwrap();
+            }
+            power_loss(&disk, pool, t);
+
+            let pool = sim_pool(&disk, 64);
+            let t = BTree::open(Arc::clone(&pool), meta).unwrap();
+            t.check_invariants().unwrap();
+            let visible = t
+                .iter()
+                .unwrap()
+                .map(|r| crate::mvcc::decode_version(&r.unwrap().1).unwrap().trx)
+                .max()
+                .unwrap_or(0);
+            assert!(visible <= last);
+            assert!(
+                next_txn_id(&pool) > visible,
+                "seed {seed}: next {} but id {visible} is in the tree",
+                next_txn_id(&pool)
+            );
+        }
+    }
+
+    /// A rollback step dies after its inverse's index mtr committed and
+    /// before its undo record was popped (`FAIL_BEFORE_POP`). Recovery
+    /// runs that record again (its change is absent now: skipped) and the
+    /// rest, then frees the slot.
+    #[test]
+    fn crash_between_rollback_step_and_pop_recovers() {
+        use super::FAIL_BEFORE_POP;
+
+        let (disk, pool) = setup(70);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        let meta = t.meta_page();
+        t.insert(None, b"a", b"1").unwrap();
+        t.insert(None, b"b", b"2").unwrap();
+        pool.checkpoint().unwrap();
+        let txn = pool.begin();
+        t.insert(Some(&txn), b"c", b"3").unwrap();
+        t.insert(Some(&txn), b"a", b"9").unwrap();
+        assert_eq!(t.delete(Some(&txn), b"b").unwrap(), Some(b"2".to_vec()));
+        FAIL_BEFORE_POP.with(|f| f.set(true));
+        assert!(txn.rollback().is_err());
+        // The last step's inverse is in: `b` is back, but its record and
+        // the two before it are still logged.
+        assert_eq!(t.get(b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(t.get(b"a").unwrap(), Some(b"9".to_vec()));
+        let s = slots(&pool);
+        assert_eq!((s.len(), s[0].2.count), (1, 3));
+        pool.wal().flush_to(pool.wal().end_lsn()).unwrap();
+        power_loss(&disk, pool, t);
+
+        let pool = sim_pool(&disk, 32);
+        let t = BTree::open(Arc::clone(&pool), meta).unwrap();
+        t.check_invariants().unwrap();
+        assert_eq!(contents(&t), vec![kv("a", "1"), kv("b", "2")]);
+        assert!(slots(&pool).is_empty(), "no transaction slot remains");
     }
 
     #[test]
