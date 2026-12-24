@@ -1,6 +1,8 @@
 //! Name resolution: binds the FROM clause to table definitions and qualifies column
 //! references with the label of the table they come from.
 
+use std::sync::Arc;
+
 use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableWithJoins};
 
 use crate::catalog::TableDef;
@@ -13,7 +15,7 @@ const ON_CLAUSE: &str = "on clause";
 
 /// A table in the FROM clause under the label its columns are qualified with.
 pub(crate) struct BoundTable {
-    pub def: TableDef,
+    pub def: Arc<TableDef>,
     /// Lowercased alias, else the table name.
     pub label: String,
 }

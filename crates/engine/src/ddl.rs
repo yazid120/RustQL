@@ -1,6 +1,7 @@
 //! DDL statements: CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE.
 
 use std::ops::Bound;
+use std::sync::Arc;
 
 use rustql_sql::{CreateIndex, CreateTable, DataType, Expr, Literal, UnaryOp};
 use rustql_storage::{BTree, PageId, ReadMode};
@@ -97,8 +98,9 @@ fn check_def_size(def: &TableDef) -> Result<()> {
 }
 
 impl Shared {
-    pub(crate) fn lookup(&self, name: &str) -> Result<TableDef> {
-        self.catalog().get(name)?.ok_or_else(|| no_such_table(name))
+    /// Table `name`'s definition (cached: see `table_def`), or ERROR 1146.
+    pub(crate) fn lookup(&self, name: &str) -> Result<Arc<TableDef>> {
+        self.table_def(name)?.ok_or_else(|| no_such_table(name))
     }
 }
 
@@ -269,13 +271,14 @@ impl Exec<'_> {
     /// Runs in the statement's transaction: on failure, its rollback undoes
     /// the trees' creation and frees them.
     fn create_trees(&mut self, def: &mut TableDef) -> Result<()> {
-        def.tree_meta =
-            BTree::create(std::sync::Arc::clone(&self.pool), self.st.txn.as_ref())?.meta_page();
+        def.tree_meta = BTree::create(Arc::clone(&self.pool), self.st.txn.as_ref())?.meta_page();
         for idx in &mut def.indexes {
             idx.tree_meta =
-                BTree::create(std::sync::Arc::clone(&self.pool), self.st.txn.as_ref())?.meta_page();
+                BTree::create(Arc::clone(&self.pool), self.st.txn.as_ref())?.meta_page();
         }
-        match self.catalog().put(self.st.txn.as_ref(), def) {
+        let r = self.catalog().put(self.st.txn.as_ref(), def);
+        self.forget_def(&def.name);
+        match r {
             Err(Error::Storage(rustql_storage::Error::EntryTooLarge { .. })) => {
                 Err(row_too_large())
             }
@@ -284,7 +287,7 @@ impl Exec<'_> {
     }
 
     pub(crate) fn create_index(&mut self, ci: &CreateIndex) -> Result<QueryResult> {
-        let mut def = self.lookup(&ci.table)?;
+        let mut def = (*self.lookup(&ci.table)?).clone();
         let (name, columns) = validate_index(&def, Some(&ci.name), &ci.columns)?;
         let mut idx = IndexDef {
             name,
@@ -297,11 +300,12 @@ impl Exec<'_> {
         def.indexes.pop();
 
         // On failure, the statement's rollback undoes the tree's creation.
-        let mut tree = BTree::create(std::sync::Arc::clone(&self.pool), self.st.txn.as_ref())?;
+        let mut tree = BTree::create(Arc::clone(&self.pool), self.st.txn.as_ref())?;
         idx.tree_meta = tree.meta_page();
         self.fill_index(&def, &idx, &mut tree)?;
         def.indexes.push(idx);
         self.catalog().put(self.st.txn.as_ref(), &def)?;
+        self.forget_def(&def.name);
         Ok(QueryResult::Affected { rows: 0 })
     }
 
@@ -329,7 +333,7 @@ impl Exec<'_> {
     }
 
     pub(crate) fn drop_index(&mut self, name: &str, table: &str) -> Result<QueryResult> {
-        let mut def = self.lookup(table)?;
+        let mut def = (*self.lookup(table)?).clone();
         let pos = def
             .indexes
             .iter()
@@ -344,6 +348,7 @@ impl Exec<'_> {
         // The catalog change is undoable; the tree's pages are freed only
         // once the transaction's commit is durable.
         self.catalog().put(self.st.txn.as_ref(), &def)?;
+        self.forget_def(&def.name);
         self.drop_tree_at_commit(idx.tree_meta);
         Ok(QueryResult::Affected { rows: 0 })
     }
@@ -403,6 +408,7 @@ impl Exec<'_> {
             // once the transaction's commit is durable (a crash in between
             // leaks them).
             self.catalog().remove(self.st.txn.as_ref(), name)?;
+            self.forget_def(name);
             // If the DROP rolls back, the counters are loaded again from
             // the catalog (values handed out since their last persist may
             // then be handed out again: no row holds them).

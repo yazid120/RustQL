@@ -15,6 +15,8 @@
 //! after.
 //! The schema lock is never taken while holding the catalog mutex or a
 //! tree latch.
+//! The table-definition cache's lock (`Shared::table_def`) comes right
+//! after the catalog mutex, and nothing is taken while it is held.
 //!
 //! The purge mutex is waited for only with no tree latch, mtr or catalog
 //! guard held, and its holder never waits for a row lock (purge's row-lock

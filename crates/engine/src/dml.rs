@@ -171,7 +171,7 @@ impl Exec<'_> {
     /// row the path yields.
     fn matching(
         &mut self,
-        def: &TableDef,
+        def: &Arc<TableDef>,
         scope: &Scope,
         selection: Option<&Expr>,
     ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
@@ -260,7 +260,11 @@ impl Exec<'_> {
         }
         stored.next_auto_inc = auto_inc;
         stored.next_row_id = row_id;
-        catalog.put(None, &stored)
+        catalog.put(None, &stored)?;
+        // Still under the catalog mutex: a miss can't cache an older entry
+        // over this one.
+        self.refresh_def(&stored);
+        Ok(())
     }
 
     pub(crate) fn insert(&mut self, ins: &Insert) -> Result<QueryResult> {

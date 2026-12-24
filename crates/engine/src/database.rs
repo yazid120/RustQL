@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use rustql_storage::{BufferPool, FileIo, PageId, StorageOptions};
@@ -58,6 +58,11 @@ pub struct Database {
 pub(crate) struct Shared {
     pub(crate) pool: Arc<BufferPool>,
     pub(crate) catalog: Mutex<Catalog>,
+    /// Table definitions by lowercased name, read through the catalog
+    /// (see `table_def`); statements look tables up here, not in the
+    /// catalog. Taken after the catalog mutex, and nothing is taken while
+    /// it is held.
+    defs: RwLock<HashMap<String, Arc<TableDef>>>,
     pub(crate) name: String,
     /// Set by a failed commit, rollback or statement rollback, or by an
     /// error reporting the log poisoned; cleared only by reopening.
@@ -69,6 +74,9 @@ pub(crate) struct Shared {
     /// Each table's AUTO_INCREMENT and hidden row-id counters, by table
     /// tree (see `Counters`); nothing else is taken while it is held.
     counters: Mutex<HashMap<PageId, Counters>>,
+    /// Test only: how many times the catalog mutex was taken.
+    #[cfg(test)]
+    pub(crate) catalog_locks: AtomicU64,
 }
 
 /// A table's next AUTO_INCREMENT value and next hidden row id, as MySQL
@@ -100,7 +108,75 @@ impl Shared {
     /// The catalog, behind its mutex (lock order: after the schema lock
     /// and the purge mutex, before any tree latch; see `crate::locks`).
     pub(crate) fn catalog(&self) -> MutexGuard<'_, Catalog> {
+        #[cfg(test)]
+        self.catalog_locks.fetch_add(1, Ordering::Relaxed);
         self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The definition of table `name`, or `None` if there is no such
+    /// table. A hit takes only the cache's read lock. A miss reads the
+    /// catalog and caches what it found while still holding the catalog
+    /// mutex, so the entry is never older than the catalog's last write
+    /// before the miss.
+    ///
+    /// Why no stale definition stays cached:
+    /// - Statements call this holding the schema lock shared, until their
+    ///   transaction ends; DDL holds it exclusive from before its catalog
+    ///   write until after its commit or rollback (`Exec::run_statement`).
+    ///   So no statement's lookup overlaps a DDL at all.
+    /// - DDL forgets the entries it changes after each catalog write
+    ///   (`forget_def`): an entry cached before the write goes, and one
+    ///   cached after it read the catalog after it.
+    /// - Releasing the exclusive schema lock clears the whole cache
+    ///   (`Exec::release_locks`), so a rolled-back DDL, whose catalog
+    ///   writes are undone, leaves nothing it cached behind.
+    /// - The only other catalog write, `Exec::persist_counters` (the
+    ///   AUTO_INCREMENT and row-id counters), refreshes the entry under the
+    ///   catalog mutex (`refresh_def`).
+    pub(crate) fn table_def(&self, name: &str) -> Result<Option<Arc<TableDef>>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(def) = self.defs_read().get(&key) {
+            return Ok(Some(Arc::clone(def)));
+        }
+        let catalog = self.catalog();
+        let Some(def) = catalog.get(&key)? else {
+            return Ok(None);
+        };
+        let def = Arc::new(def);
+        self.defs_write().insert(key, Arc::clone(&def));
+        Ok(Some(def))
+    }
+
+    /// Forgets the cached definition of table `name`. DDL calls it after
+    /// each catalog write, under the exclusive schema lock.
+    pub(crate) fn forget_def(&self, name: &str) {
+        self.defs_write().remove(&name.to_ascii_lowercase());
+    }
+
+    /// Forgets every cached definition (as the exclusive schema lock is
+    /// released, so a rolled-back DDL leaves no entry behind).
+    pub(crate) fn clear_defs(&self) {
+        self.defs_write().clear();
+    }
+
+    /// Replaces the cached definition of `def`'s table with `def`, if one
+    /// of the same table tree is cached. Called under the catalog mutex,
+    /// after `def` was written to the catalog.
+    pub(crate) fn refresh_def(&self, def: &TableDef) {
+        let mut defs = self.defs_write();
+        if let Some(cached) = defs.get_mut(&def.name.to_ascii_lowercase())
+            && cached.tree_meta == def.tree_meta
+        {
+            *cached = Arc::new(def.clone());
+        }
+    }
+
+    fn defs_read(&self) -> RwLockReadGuard<'_, HashMap<String, Arc<TableDef>>> {
+        self.defs.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn defs_write(&self) -> RwLockWriteGuard<'_, HashMap<String, Arc<TableDef>>> {
+        self.defs.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn is_broken(&self) -> bool {
@@ -204,12 +280,15 @@ impl Database {
         let shared = Shared {
             pool,
             catalog: Mutex::new(catalog),
+            defs: RwLock::new(HashMap::new()),
             name,
             broken: AtomicBool::new(false),
             schema: SchemaLock::default(),
             lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
             next_session: AtomicU64::new(1),
             counters: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            catalog_locks: AtomicU64::new(0),
         };
         // After recovery: nothing is open, so every log goes.
         shared.purge_all()?;
@@ -1192,5 +1271,113 @@ mod tests {
                 "t|0|n|2|w|YES|BTREE",
             ]
         );
+    }
+
+    /// The column names a `SELECT *` returns.
+    fn columns(mut r: Vec<QueryResult>) -> Vec<String> {
+        match r.pop() {
+            Some(QueryResult::Rows { columns, .. }) => columns,
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    fn catalog_locks(db: &Database) -> u64 {
+        db.shared.catalog_locks.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn def_cache_hit_takes_no_catalog_mutex() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, KEY (a)); \
+             INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+        )
+        .unwrap();
+        // Nothing left for a purge step to read the catalog for.
+        db.purge().unwrap();
+        // The first use after the DDL misses and fills the cache.
+        db.execute("SELECT * FROM t WHERE id = 1").unwrap();
+        let before = catalog_locks(&db);
+        for i in 0..100 {
+            let r = rows(
+                db.execute(&format!("SELECT a FROM t WHERE id = {}", i % 3 + 1))
+                    .unwrap(),
+            );
+            assert_eq!(r, [[Value::Int(10 * (i % 3 + 1))]]);
+        }
+        assert_eq!(catalog_locks(&db), before);
+    }
+
+    #[test]
+    fn ddl_invalidates_def_cache() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (a INT); INSERT INTO t VALUES (1)")
+            .unwrap();
+        assert_eq!(columns(db.execute("SELECT * FROM t").unwrap()), ["a"]);
+        db.execute("DROP TABLE t").unwrap();
+        assert!(err(&mut db, "SELECT * FROM t").starts_with("ERROR 1146"));
+        db.execute("CREATE TABLE t (x INT, y VARCHAR(5)); INSERT INTO t VALUES (2, 'b')")
+            .unwrap();
+        let r = db.execute("SELECT * FROM t").unwrap();
+        assert_eq!(columns(r.clone()), ["x", "y"]);
+        assert_eq!(rows(r), [[Value::Int(2), t("b")]]);
+    }
+
+    #[test]
+    fn create_index_invalidates_def_cache() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT); INSERT INTO t VALUES (1, 1)")
+            .unwrap();
+        db.execute("SELECT * FROM t").unwrap();
+        db.execute("CREATE INDEX ia ON t (a)").unwrap();
+        // The insert must see the new index, or it leaves no entry there.
+        db.execute("INSERT INTO t VALUES (2, 2)").unwrap();
+        crate::index::check_indexes(&db, "t").unwrap();
+        assert_eq!(index_names(&db, "t"), ["ia"]);
+        db.execute("DROP INDEX ia ON t").unwrap();
+        // ...and must not write to the dropped index's freed tree.
+        db.execute("INSERT INTO t VALUES (3, 3)").unwrap();
+        crate::index::check_indexes(&db, "t").unwrap();
+        assert!(index_names(&db, "t").is_empty());
+        assert_eq!(rows(db.execute("SELECT id FROM t").unwrap()).len(), 3);
+    }
+
+    #[test]
+    fn rolled_back_ddl_leaves_no_stale_def() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT); INSERT INTO t VALUES (1, 1), (2, 1)",
+        )
+        .unwrap();
+        db.execute("SELECT * FROM t").unwrap();
+        // Fails after its catalog-free work: rolled back.
+        assert!(err(&mut db, "CREATE UNIQUE INDEX ua ON t (a)").starts_with("ERROR 1062"));
+        assert!(index_names(&db, "t").is_empty());
+        db.execute("INSERT INTO t VALUES (3, 1)").unwrap();
+        crate::index::check_indexes(&db, "t").unwrap();
+        let cached = db.shared.table_def("t").unwrap().unwrap();
+        let stored = db.shared.catalog().get("t").unwrap().unwrap();
+        assert_eq!(*cached, stored);
+    }
+
+    #[test]
+    fn def_cache_follows_persisted_counters() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT)")
+            .unwrap();
+        db.execute("INSERT INTO t (a) VALUES (1), (2), (3)")
+            .unwrap();
+        let cached = db.shared.table_def("t").unwrap().unwrap();
+        let stored = db.shared.catalog().get("t").unwrap().unwrap();
+        assert_eq!(stored.next_auto_inc, 4);
+        assert_eq!(*cached, stored);
+        db.execute("INSERT INTO t (a) VALUES (4)").unwrap();
+        let r = rows(db.execute("SELECT id FROM t").unwrap());
+        assert_eq!(r.last(), Some(&vec![Value::Int(4)]));
     }
 }

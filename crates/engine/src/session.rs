@@ -635,6 +635,9 @@ impl<'a> Exec<'a> {
             self.st.holds_schema = false;
         }
         if self.st.holds_schema_exclusive {
+            // The DDL has committed or rolled back: drop whatever was
+            // cached meanwhile (see `Shared::table_def`).
+            self.shared.clear_defs();
             self.shared.schema.unlock_exclusive(self.st.id);
             self.st.holds_schema_exclusive = false;
         }

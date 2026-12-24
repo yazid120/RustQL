@@ -12,6 +12,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use rustql_sql::{DataType, Expr, JoinKind};
 use rustql_storage::{BTree, ReadMode};
@@ -607,7 +608,7 @@ struct IndexNestedLoopJoin<'a> {
 struct LockedLookup<'a> {
     db: &'a Shared,
     lock: &'a RowLocking<'a>,
-    table: TableDef,
+    table: Arc<TableDef>,
     index: IndexChoice,
     eq_unique: bool,
 }
