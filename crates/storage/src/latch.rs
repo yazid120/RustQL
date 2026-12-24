@@ -338,6 +338,10 @@ struct LatchState {
     writer: bool,
     /// Threads waiting for X: new S requests wait behind them.
     x_waiters: usize,
+    /// Threads waiting for S. Only `unlock_x` can let them in, and it
+    /// notifies only when this or `x_waiters` is non-zero (see "Wake-ups"
+    /// on [`PageLatch`]).
+    s_waiters: usize,
     /// The X holder's thread (debug builds): a thread asking again for a
     /// latch it holds X would wait for itself, so it panics instead.
     #[cfg(debug_assertions)]
@@ -379,6 +383,35 @@ impl LatchState {
 }
 
 /// A page's bytes behind an S/X latch; see the module docs.
+///
+/// # Wake-ups
+///
+/// A release notifies the condvar only when a waiter could now get in: an
+/// uncontended release then costs no wake-up syscall (std's futex
+/// `notify_all` makes one even when nobody waits). Waiters count
+/// themselves in `s_waiters`/`x_waiters` under the state mutex before they
+/// wait, and a release decides under the same mutex, so it sees every
+/// waiter that is (or is about to be, atomically with the mutex release)
+/// blocked in `cv.wait`. No wake-up is lost:
+///
+/// - An S waiter waits while `writer || x_waiters > 0`. `x_waiters` only
+///   falls when an X waiter becomes the writer (there is no timeout or
+///   give-up path, and the reentrancy panic comes before the count), so
+///   only `writer` turning false lets an S waiter in, and that is
+///   `unlock_x`, which notifies when `s_waiters > 0`.
+/// - An X waiter waits while `writer || readers > 0`. That turns false
+///   either in `unlock_x` (notifies when `x_waiters > 0`) or in the last
+///   `unlock_s` (notifies when `readers == 0 && x_waiters > 0`).
+/// - `try_lock_x` and `try_lock_x_unchecked` only ever acquire (or change
+///   nothing on failure), which never makes a waiter's condition false, so
+///   they notify nobody. The unchecked variants share `lock_*_held` and the
+///   same unlocks.
+/// - `notify_all`, not `notify_one`: several S waiters can all get in at
+///   once, and a woken waiter that loses the race re-checks and waits
+///   again; the winner's own release notifies it later.
+/// - A waiter that panics while waiting cannot happen: the reentrancy
+///   check runs before it counts itself, and a poisoned mutex is recovered
+///   (`unwrap_or_else(PoisonError::into_inner)`) rather than unwinding.
 pub(crate) struct PageLatch {
     state: Mutex<LatchState>,
     cv: Condvar,
@@ -451,8 +484,12 @@ impl PageLatch {
     fn lock_s_held(&self, level: Level) {
         let mut s = self.lock_state();
         s.check_not_reentrant(level);
-        while s.writer || s.x_waiters > 0 {
-            s = self.wait(s);
+        if s.writer || s.x_waiters > 0 {
+            s.s_waiters += 1;
+            while s.writer || s.x_waiters > 0 {
+                s = self.wait(s);
+            }
+            s.s_waiters -= 1;
         }
         s.readers += 1;
     }
@@ -523,9 +560,11 @@ impl PageLatch {
         let mut s = self.lock_state();
         debug_assert!(s.readers > 0, "unlock_s without S held");
         s.readers -= 1;
-        let last = s.readers == 0;
+        // Only an X waiter can be waiting for the readers to leave (S
+        // waiters wait for a writer); see "Wake-ups".
+        let wake = s.readers == 0 && s.x_waiters > 0;
         drop(s);
-        if last {
+        if wake {
             self.cv.notify_all();
         }
         latch_released(level);
@@ -537,8 +576,11 @@ impl PageLatch {
         debug_assert!(s.writer, "unlock_x without X held");
         s.writer = false;
         s.set_x_owner(false);
+        let wake = s.x_waiters > 0 || s.s_waiters > 0;
         drop(s);
-        self.cv.notify_all();
+        if wake {
+            self.cv.notify_all();
+        }
         latch_released(level);
     }
 
@@ -773,6 +815,88 @@ mod tests {
         join_within(x);
         join_within(s);
         assert_eq!(*log.lock().unwrap(), ["X", "S"], "X first, then the new S");
+    }
+
+    /// Blocks until `n` threads wait on `latch` (a guard, not an assertion
+    /// of timing).
+    fn await_waiters(latch: &PageLatch, n: usize) {
+        let deadline = std::time::Instant::now() + crate::test_util::GUARD;
+        while latch.waiters() < n {
+            assert!(std::time::Instant::now() < deadline, "waiter never queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Each release wakes the waiters it lets in: S waiters queued behind
+    /// an X wake on `unlock_x`; an X waiter queued behind S wakes on the
+    /// last `unlock_s` (not an earlier one); an X waiter queued behind X
+    /// wakes on `unlock_x`. A missing notify leaves a thread asleep and
+    /// fails the bounded join.
+    #[test]
+    fn releases_wake_queued_waiters() {
+        // S waiters behind X.
+        let latch = Arc::new(PageLatch::new());
+        latch.lock_x(Level::Page);
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let latch = Arc::clone(&latch);
+                thread::spawn(move || {
+                    latch.lock_s(Level::Page);
+                    latch.unlock_s(Level::Page);
+                })
+            })
+            .collect();
+        await_waiters(&latch, 3);
+        latch.unlock_x(Level::Page);
+        for r in readers {
+            join_within(r);
+        }
+
+        // X waiter behind two S holders: released by the last one.
+        let s2 = {
+            let latch = Arc::clone(&latch);
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let h = thread::spawn(move || {
+                latch.lock_s(Level::Page);
+                rx.recv().unwrap();
+                latch.unlock_s(Level::Page);
+            });
+            (h, tx)
+        };
+        latch.lock_s(Level::Page);
+        while latch.lock_state().readers < 2 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let x = {
+            let latch = Arc::clone(&latch);
+            thread::spawn(move || {
+                latch.lock_x(Level::Page);
+                latch.unlock_x(Level::Page);
+            })
+        };
+        await_waiters(&latch, 1);
+        latch.unlock_s(Level::Page);
+        s2.1.send(()).unwrap();
+        join_within(s2.0);
+        join_within(x);
+
+        // X waiter behind X.
+        latch.lock_x(Level::Page);
+        let x = {
+            let latch = Arc::clone(&latch);
+            thread::spawn(move || {
+                latch.lock_x(Level::Page);
+                latch.unlock_x(Level::Page);
+            })
+        };
+        await_waiters(&latch, 1);
+        latch.unlock_x(Level::Page);
+        join_within(x);
+        let s = latch.lock_state();
+        assert_eq!(
+            (s.readers, s.writer, s.x_waiters, s.s_waiters),
+            (0, false, 0, 0)
+        );
     }
 
     #[test]
