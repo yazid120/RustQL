@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rustql_storage::{BufferPool, FileIo, PageId, StorageOptions};
@@ -15,6 +16,7 @@ use crate::index::CatalogKeys;
 use crate::locks::SchemaLock;
 use crate::session::{Exec, Session, SessionState};
 use crate::stats::TableStats;
+use crate::stats::recalc::{self, Recalc};
 use crate::stats::store::StatsStore;
 use crate::value::Value;
 
@@ -47,7 +49,9 @@ pub enum QueryResult {
 /// `broken_error`), `close` only releases the files, and the next open
 /// recovers from the log.
 pub struct Database {
-    pub(crate) shared: Shared,
+    pub(crate) shared: Arc<Shared>,
+    /// The statistics thread (`stats::recalc`); `None` once joined.
+    stats_thread: Option<JoinHandle<()>>,
     /// The session `execute` runs in.
     default: SessionState,
     /// The shared lock-wait timeout the default session last followed; the
@@ -81,6 +85,8 @@ pub(crate) struct Shared {
     /// with neither the catalog mutex nor any tree latch held (lock order:
     /// where the catalog mutex is, never together with it).
     stats: Mutex<StatsState>,
+    /// The change counters and the statistics thread's queue.
+    pub(crate) recalc: Recalc,
     /// Test only: how many times the catalog mutex was taken.
     #[cfg(test)]
     pub(crate) catalog_locks: AtomicU64,
@@ -255,11 +261,46 @@ impl Shared {
         stats
     }
 
-    /// Stores `stats` as table `name`'s statistics (redo-only: never
-    /// rolled back) and caches them.
+    /// Test only: stores `stats` as table `name`'s statistics as they are.
+    #[cfg(test)]
     pub(crate) fn save_stats(&self, name: &str, stats: TableStats) -> Result<()> {
+        self.update_stats(name, |_| Some(stats))
+    }
+
+    /// Stores `fresh`, a new `analyze` of table `name`, as its statistics,
+    /// with the histograms stored at this moment (none if it had no
+    /// statistics), and resets its change counter. Taking them under the
+    /// statistics mutex, not before the scan, keeps a histogram made or
+    /// dropped meanwhile (a concurrent `UPDATE`/`DROP HISTOGRAM`) as it is.
+    pub(crate) fn save_analyzed(&self, name: &str, fresh: TableStats) -> Result<()> {
+        self.update_stats(name, |current| {
+            let mut fresh = fresh;
+            fresh.histograms = current.map(|s| s.histograms.clone()).unwrap_or_default();
+            Some(fresh)
+        })?;
+        self.recalc.reset(&name.to_ascii_lowercase());
+        Ok(())
+    }
+
+    /// Replaces table `name`'s statistics by `f` of the current ones (read
+    /// and written under one hold of the statistics mutex); `None` from `f`
+    /// leaves them as they are. The write is redo-only (never rolled back)
+    /// and cached; unreadable current statistics count as none. `f` must
+    /// not take any lock.
+    pub(crate) fn update_stats(
+        &self,
+        name: &str,
+        f: impl FnOnce(Option<&TableStats>) -> Option<TableStats>,
+    ) -> Result<()> {
         let key = name.to_ascii_lowercase();
         let mut st = self.stats_state();
+        let current = match st.cache.get(&key) {
+            Some(cached) => cached.clone(),
+            None => st.store.get(&key).ok().flatten().map(Arc::new),
+        };
+        let Some(stats) = f(current.as_deref()) else {
+            return Ok(());
+        };
         // Whatever happens, what is cached must not outlive the write.
         st.cache.remove(&key);
         st.store.put(&key, &stats)?;
@@ -267,12 +308,13 @@ impl Shared {
         Ok(())
     }
 
-    /// Deletes table `name`'s statistics (DROP TABLE, once committed; CREATE
-    /// TABLE). Errors are ignored (an error reporting the log poisoned
+    /// Deletes table `name`'s statistics and its change counter (DROP
+    /// TABLE, once committed; CREATE TABLE). Errors are ignored (an error reporting the log poisoned
     /// breaks the database, as any does): stale statistics are only
     /// advisory.
     pub(crate) fn forget_stats(&self, name: &str) {
         let key = name.to_ascii_lowercase();
+        self.recalc.reset(&key);
         let mut st = self.stats_state();
         match st.store.remove(&key) {
             Ok(()) => {
@@ -394,6 +436,7 @@ impl Database {
                 store,
                 cache: HashMap::new(),
             }),
+            recalc: Recalc::new(),
             #[cfg(test)]
             catalog_locks: AtomicU64::new(0),
             #[cfg(test)]
@@ -401,10 +444,13 @@ impl Database {
         };
         // After recovery: nothing is open, so every log goes.
         shared.purge_all()?;
+        let shared = Arc::new(shared);
+        let stats_thread = Some(recalc::spawn(Arc::clone(&shared))?);
         let default_synced = shared.lock_wait_timeout();
         let default = SessionState::new(shared.next_session_id(), default_synced);
         Ok(Database {
             shared,
+            stats_thread,
             default,
             default_synced,
         })
@@ -462,9 +508,27 @@ impl Database {
         }
         Exec::new(&self.shared, &mut self.default).rollback_open()?;
         let pool = Arc::clone(&self.shared.pool);
-        // Drops the catalog's and `self`'s handles: `pool` is the last one.
+        // Joins the statistics thread and drops the catalog's and `self`'s
+        // handles: `pool` is the last one.
         drop(self);
         Ok(pool.close()?)
+    }
+
+    /// Turns automatic statistics recalculation on or off
+    /// (`SET GLOBAL innodb_stats_auto_recalc`; on by default): with it on,
+    /// a table whose statements changed more than `max(1000, rows / 10)`
+    /// rows since its last analyze is re-analyzed by a background thread.
+    pub fn set_stats_auto_recalc(&self, on: bool) {
+        self.shared.recalc.set_auto(on);
+    }
+
+    /// Stops the statistics thread and joins it (it finishes the table in
+    /// progress first).
+    fn stop_stats_thread(&mut self) {
+        self.shared.recalc.stop();
+        if let Some(h) = self.stats_thread.take() {
+            let _ = h.join();
+        }
     }
 
     /// Purges every undo log no open read view needs (all of them if none
@@ -488,10 +552,11 @@ impl Database {
 
 impl Drop for Database {
     /// Without `close`: rolls back the default session's open transaction
-    /// (best effort, and not when broken) and does nothing else; the next
-    /// open recovers from the log.
+    /// (best effort, and not when broken) and stops the statistics thread,
+    /// and does nothing else; the next open recovers from the log.
     fn drop(&mut self) {
         Exec::new(&self.shared, &mut self.default).finish();
+        self.stop_stats_thread();
     }
 }
 

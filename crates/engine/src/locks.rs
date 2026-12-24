@@ -153,6 +153,12 @@ impl SchemaLock {
             self.cv.notify_all();
         }
     }
+
+    /// Test only: how many sessions wait for the lock exclusive.
+    #[cfg(test)]
+    pub(crate) fn exclusive_waiters(&self) -> usize {
+        self.lock_state().waiting.len()
+    }
 }
 
 #[cfg(test)]

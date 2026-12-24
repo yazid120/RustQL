@@ -7,6 +7,7 @@
 //! statistics", never an error to a query.
 
 pub(crate) mod histogram;
+pub(crate) mod recalc;
 pub(crate) mod store;
 
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use rustql_storage::{BTree, LeafSample};
 use crate::catalog::TableDef;
 use crate::database::Shared;
 use crate::encoding::key_column_end;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::index::open_tree;
 use histogram::Histogram;
 
@@ -112,6 +113,27 @@ pub(crate) fn analyze(db: &Shared, def: &TableDef) -> Result<TableStats> {
         indexes,
         histograms: Vec::new(),
     })
+}
+
+impl Shared {
+    /// Re-analyzes table `name` and saves the result, keeping its
+    /// histograms (`save_analyzed`); with `only_if_analyzed`, a table
+    /// without statistics is left without. A table that does not exist is
+    /// skipped. The caller holds the schema lock, shared or exclusive.
+    /// Errors are dropped (statistics are advisory), except that one
+    /// reporting the log poisoned breaks the database, as any does.
+    pub(crate) fn refresh_stats(&self, name: &str, only_if_analyzed: bool) {
+        if only_if_analyzed && self.table_stats(name).is_none() {
+            return;
+        }
+        let r = self.table_def(name).and_then(|def| match def {
+            Some(def) => self.save_analyzed(&def.name, analyze(self, &def)?),
+            None => Ok(()),
+        });
+        if let Err(Error::Storage(rustql_storage::Error::WalPoisoned)) = r {
+            self.set_broken();
+        }
+    }
 }
 
 /// The records of the clustered sample: exact when every leaf was read,

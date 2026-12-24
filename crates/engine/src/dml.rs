@@ -382,9 +382,9 @@ impl Exec<'_> {
             self.st.stmt_insert_id = id;
             self.st.last_insert_id = id;
         }
-        Ok(QueryResult::Affected {
-            rows: prepared.len() as u64,
-        })
+        let rows = prepared.len() as u64;
+        self.note_changes(&def, rows);
+        Ok(QueryResult::Affected { rows })
     }
 
     /// Inserts `row` (encoded `bytes`) under `key` of `tree`, `def`'s table,
@@ -562,9 +562,9 @@ impl Exec<'_> {
             let same_key = new_key == old_key;
             leave_entries(self, &def, old, old_key, same_key.then_some(new.as_slice()))?;
         }
-        Ok(QueryResult::Affected {
-            rows: changes.len() as u64,
-        })
+        let rows = changes.len() as u64;
+        self.note_changes(&def, rows);
+        Ok(QueryResult::Affected { rows })
     }
 
     pub(crate) fn delete(&mut self, del: &Delete) -> Result<QueryResult> {
@@ -580,9 +580,9 @@ impl Exec<'_> {
             delete_mark(&mut tree, txn, key)?;
             leave_entries(self, &def, row, key, None)?;
         }
-        Ok(QueryResult::Affected {
-            rows: doomed.len() as u64,
-        })
+        let rows = doomed.len() as u64;
+        self.note_changes(&def, rows);
+        Ok(QueryResult::Affected { rows })
     }
 }
 

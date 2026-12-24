@@ -4,7 +4,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use rustql_sql::{IsolationLevel, IsolationScope, Statement, parse, parse_first};
+use rustql_sql::{CreateIndex, IsolationLevel, IsolationScope, Statement, parse, parse_first};
 use rustql_storage::{ReadMode, ReadView, Txn};
 
 use crate::coltype::{ColumnType, types_from_rows};
@@ -524,6 +524,17 @@ impl<'a> Exec<'a> {
                         Ok(())
                     })
                     .and_then(|()| self.in_own_txn(|x| x.run(stmt)));
+                // Committed: a table with statistics gets them again for its
+                // new set of indexes (histograms kept); errors are dropped,
+                // statistics being advisory.
+                if let (
+                    Ok(_),
+                    Statement::CreateIndex(CreateIndex { table, .. })
+                    | Statement::DropIndex { table, .. },
+                ) = (&r, stmt)
+                {
+                    self.shared.refresh_stats(table, true);
+                }
                 self.release_locks();
                 r
             }

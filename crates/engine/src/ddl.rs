@@ -454,12 +454,9 @@ impl Exec<'_> {
                 |kind: &str, msg: &str| vec![text(&full), text("analyze"), text(kind), text(msg)];
             match self.table_def(t)? {
                 Some(def) => {
-                    let mut stats = analyze(self.shared, &def)?;
                     // The histograms are kept: they only change on request.
-                    if let Some(old) = self.table_stats(&def.name) {
-                        stats.histograms = old.histograms.clone();
-                    }
-                    self.save_stats(&def.name, stats)?;
+                    let stats = analyze(self.shared, &def)?;
+                    self.save_analyzed(&def.name, stats)?;
                     rows.push(row("status", "OK"));
                 }
                 None => {
@@ -559,31 +556,41 @@ impl Exec<'_> {
             if chosen.is_empty() {
                 continue;
             }
-            let old = self.table_stats(&def.name);
+            // The statistics are changed under the statistics mutex, from
+            // what is stored then: a background recalculation saving
+            // meanwhile is neither lost nor undone.
             if !update {
-                if let Some(mut stats) = old.map(|s| (*s).clone()) {
+                self.update_stats(&def.name, |current| {
+                    let mut stats = current?.clone();
                     let before = stats.histograms.len();
                     stats.histograms.retain(|(n, _)| {
                         !chosen
                             .iter()
                             .any(|&i| def.columns[i].name.eq_ignore_ascii_case(n))
                     });
-                    if stats.histograms.len() != before {
-                        self.save_stats(&def.name, stats)?;
-                    }
-                }
+                    (stats.histograms.len() != before).then_some(stats)
+                })?;
                 continue;
             }
-            let mut stats = match old {
-                Some(s) => (*s).clone(),
-                None => analyze(self.shared, &def)?,
+            // A table without statistics gets them too. (They can't be
+            // forgotten meanwhile: that takes the schema lock exclusive.)
+            let fresh = match self.table_stats(&def.name) {
+                Some(_) => None,
+                None => Some(analyze(self.shared, &def)?),
             };
+            let analyzed = fresh.is_some();
             let buckets = buckets.unwrap_or(DEFAULT_BUCKETS);
             let built = self.read_histograms(&def, &chosen, buckets)?;
-            for (i, h) in chosen.into_iter().zip(built) {
-                set_histogram(&mut stats, &def.columns[i].name, h);
+            self.update_stats(&def.name, |current| {
+                let mut stats = current.cloned().or(fresh)?;
+                for (i, h) in chosen.into_iter().zip(built) {
+                    set_histogram(&mut stats, &def.columns[i].name, h);
+                }
+                Some(stats)
+            })?;
+            if analyzed {
+                self.recalc.reset(&def.name.to_ascii_lowercase());
             }
-            self.save_stats(&def.name, stats)?;
         }
         let columns = ["Table", "Op", "Msg_type", "Msg_text"]
             .iter()
