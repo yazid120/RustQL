@@ -78,7 +78,12 @@
 //!   table's shared latch and the index's exclusive one, after checking
 //!   that the row's latest record is still the one checked; if not, the
 //!   check is made again. (The engine writes a row's clustered record
-//!   before its entries, so a re-inserted row is seen there first.)
+//!   before its entries, so a re-inserted row is seen there first.) The
+//!   table's shared latch does not keep out an optimistic insert of the
+//!   clustered record (`crate::btree`), which may land just after the
+//!   check; but the row's entry is written after it, and needs the
+//!   index's latch, which purge holds exclusively from the check until
+//!   the removal: the entry is written again after it is removed.
 //! - A `Version` record's check and removal happen under one hold of the
 //!   tree's exclusive latch.
 //! - A head log whose transaction is still in `active` (its commit mtr

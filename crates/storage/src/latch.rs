@@ -112,10 +112,23 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// `Level::Page` latches this thread holds (or is waiting for) now,
-    /// and the most it has held at once since `reset_page_latch_peak`.
-    static PAGE_LATCHES: std::cell::Cell<(usize, usize)> =
-        const { std::cell::Cell::new((0, 0)) };
+    /// This thread's `Level::Page` latch count (see `PageLatchCount`).
+    static PAGE_LATCHES: std::cell::Cell<PageLatchCount> =
+        const { std::cell::Cell::new(PageLatchCount { held: 0, peak: 0, overlaps: 0 }) };
+}
+
+/// Test aid: a thread's `Level::Page` latches.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PageLatchCount {
+    /// Held (or waited for) now.
+    pub(crate) held: usize,
+    /// The most held at once since `reset_page_latch_peak`.
+    pub(crate) peak: usize,
+    /// Acquisitions made while at least one was already held, since
+    /// `reset_page_latch_peak`: a latch-coupled descent makes one per
+    /// level it latches below the first page.
+    pub(crate) overlaps: usize,
 }
 
 /// Counts a `Level::Page` latch taken (`up`) or released by this thread.
@@ -124,9 +137,17 @@ fn count_page_latch(level: Level, up: bool) {
     #[cfg(test)]
     if level == Level::Page {
         PAGE_LATCHES.with(|c| {
-            let (held, peak) = c.get();
-            let held = if up { held + 1 } else { held.saturating_sub(1) };
-            c.set((held, peak.max(held)));
+            let mut n = c.get();
+            if up {
+                if n.held >= 1 {
+                    n.overlaps += 1;
+                }
+                n.held += 1;
+            } else {
+                n.held = n.held.saturating_sub(1);
+            }
+            n.peak = n.peak.max(n.held);
+            c.set(n);
         });
     }
     #[cfg(not(test))]
@@ -134,19 +155,22 @@ fn count_page_latch(level: Level, up: bool) {
 }
 
 /// Test aid: restarts this thread's page-latch peak from the number it
-/// holds now.
+/// holds now, and its overlap count from 0.
 #[cfg(test)]
 pub(crate) fn reset_page_latch_peak() {
     PAGE_LATCHES.with(|c| {
-        let (held, _) = c.get();
-        c.set((held, held));
+        let n = c.get();
+        c.set(PageLatchCount {
+            held: n.held,
+            peak: n.held,
+            overlaps: 0,
+        });
     });
 }
 
-/// Test aid: `(held now, most held at once)` of this thread's
-/// `Level::Page` latches since `reset_page_latch_peak`.
+/// Test aid: this thread's `Level::Page` latch count.
 #[cfg(test)]
-pub(crate) fn page_latches() -> (usize, usize) {
+pub(crate) fn page_latches() -> PageLatchCount {
     PAGE_LATCHES.with(std::cell::Cell::get)
 }
 

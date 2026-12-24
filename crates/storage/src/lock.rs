@@ -65,11 +65,14 @@
 //! shared latch (the clustered tree's, then the index's, for a secondary
 //! entry) and the S latch of the record's leaf and, still under both,
 //! `convert_implicit` asks the transaction system (its mutex taken inside
-//! the lock-system mutex) for the id's owner. If the id is active, still holds its locks, and is not the
-//! requester's, the owner is given a granted X record-only entry (unless
-//! it has one covering it). Removal (`on_remove`) runs under the tree's
-//! exclusive latch, so a record is never converted after it is gone. The
-//! latch is then released and the request queues as usual.
+//! the lock-system mutex) for the id's owner. If the id is active, still
+//! holds its locks, and is not the requester's, the owner is given a
+//! granted X record-only entry (unless it has one covering it). A write
+//! changes the record only under that leaf's X latch, so the writer read
+//! is the record's latest until the conversion is made. Removal
+//! (`on_remove`) runs under the tree's exclusive latch, so a record is
+//! never converted after it is gone. The latches are then released and
+//! the request queues as usual.
 //! Commit and rollback take the id out of `active` (or mark it as holding
 //! no locks: `abandon`, a failed rollback) before `release_all`, so a lock
 //! is never made in the name of an owner that has already released.
@@ -641,8 +644,9 @@ impl LockSys {
     /// granted X record-only lock on `key` of `tree`, unless it holds one
     /// covering it. The check and the creation are one hold of the table,
     /// so an owner that has released its locks never gets one. Called
-    /// under the tree latch the holder was read under, so the record cannot
-    /// be removed (`on_remove`, under the exclusive latch) in between.
+    /// under the tree latch and the leaf S latch the holder was read under,
+    /// so the record can neither change (a write needs the leaf X) nor be
+    /// removed (`on_remove`, under the exclusive latch) in between.
     pub(crate) fn convert_implicit(
         &self,
         requester: u64,
@@ -874,8 +878,9 @@ impl LockSys {
     /// gap before `n` of `tree`, gets a granted gap-only copy of every
     /// granted lock with a gap part on `n` (only the inserter's can be
     /// there: another owner's would have blocked its insert intention).
-    /// Called by `BTree::try_insert_*` under the tree's exclusive latch,
-    /// once the insert has committed.
+    /// Called by `BTree::try_insert_*` with the insert made: under the
+    /// leaf's X latch, in the insert's mtr, before it commits (optimistic),
+    /// or under the tree's exclusive latch once it has committed.
     pub(crate) fn on_insert(&self, tree: PageId, k: &[u8], n: &LockKey) {
         let from = (tree, n.clone());
         let to = (tree, LockKey::Key(k.to_vec()));

@@ -413,3 +413,108 @@ fn free_list_survives_reopen() {
         assert_eq!(tree.get(&key(i)).expect("get"), Some(val(i, generation)));
     }
 }
+
+/// Joins `h`, failing if it is still running after a 10 s guard (only a
+/// guard against a hang, never the assertion).
+fn join_within<T>(h: std::thread::JoinHandle<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "thread did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.join().expect("thread panicked")
+}
+
+/// `matches_btreemap` with 4 threads on one tree (optimistic writes,
+/// pessimistic splits and merges racing). Each thread's keys end in its
+/// own tag byte, so the threads' ranges are disjoint but interleaved
+/// (they share leaves); each checks its own keys against its own model
+/// as it goes. A shared range (tag `SHARED`) takes inserts and gets from
+/// every thread: a key's value there is a function of the key, so a get
+/// sees it or nothing, and the range ends as the union of the keys
+/// inserted. At the end the whole tree is checked against the models.
+#[test]
+fn matches_btreemap_multithreaded() {
+    const THREADS: u8 = 4;
+    const SHARED: u8 = 0xFF;
+    const OPS: usize = 1500;
+    for seed in 0..4u64 {
+        let mut rng = Rng::new(5_000 + seed);
+        let keys = Arc::new(key_pool(&mut rng, KEY_POOL));
+        let tmp = TempPath::new("mt");
+        // Room for every thread's pins at once (a split pins its path).
+        let (pool, tree) = open_tree(tmp.path(), 256, None);
+        let meta = tree.meta_page();
+        let tagged = |key: &[u8], tag: u8| [key, &[tag]].concat();
+        let shared_value = |key: &[u8]| key.iter().rev().copied().take(300).collect::<Vec<u8>>();
+        let handles: Vec<_> = (0..THREADS)
+            .map(|tag| {
+                let (pool, keys) = (Arc::clone(&pool), Arc::clone(&keys));
+                std::thread::spawn(move || {
+                    let mut tree = BTree::open(pool, meta).expect("open tree");
+                    let mut rng = Rng::new(seed * 100 + u64::from(tag));
+                    let mut model = Model::new();
+                    let mut shared = std::collections::BTreeSet::new();
+                    for i in 0..OPS {
+                        let ctx = format!("seed {seed} thread {tag} op {i}");
+                        // One byte short of the longest key: room for the tag.
+                        let base = pick_key(&mut rng, &keys);
+                        let base = &base[..base.len().min(1023)];
+                        if rng.below(5) == 0 {
+                            let key = tagged(base, SHARED);
+                            let want = shared_value(&key);
+                            if rng.below(2) == 0 {
+                                let got = tree.insert(None, &key, &want).expect("insert");
+                                assert!(got.is_none() || got == Some(want), "shared: {ctx}");
+                                shared.insert(key);
+                            } else {
+                                let got = tree.get(&key).expect("get");
+                                assert!(got.is_none() || got == Some(want), "shared: {ctx}");
+                            }
+                            continue;
+                        }
+                        let key = tagged(base, tag);
+                        match rng.below(3) {
+                            0 => {
+                                let val = value_for(&mut rng, &key);
+                                let got = tree.insert(None, &key, &val).expect("insert");
+                                assert_eq!(got, model.insert(key, val), "insert: {ctx}");
+                            }
+                            1 => {
+                                let got = tree.delete(None, &key).expect("delete");
+                                assert_eq!(got, model.remove(&key), "delete: {ctx}");
+                            }
+                            _ => {
+                                let got = tree.get(&key).expect("get");
+                                assert_eq!(got, model.get(&key).cloned(), "get: {ctx}");
+                            }
+                        }
+                    }
+                    (model, shared)
+                })
+            })
+            .collect();
+        let mut want = Model::new();
+        for h in handles {
+            let (model, shared) = join_within(h);
+            want.extend(model);
+            for key in shared {
+                let value = shared_value(&key);
+                want.insert(key, value);
+            }
+        }
+        let ctx = format!("seed {seed} end");
+        check_invariants(&tree, &ctx);
+        let got: Entries = tree
+            .iter()
+            .expect("iter")
+            .collect::<Result<_, _>>()
+            .expect("iter item");
+        let want: Entries = want.into_iter().collect();
+        assert_eq!(got.len(), want.len(), "entry count: {ctx}");
+        assert!(got == want, "contents: {ctx}");
+    }
+}

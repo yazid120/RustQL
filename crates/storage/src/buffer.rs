@@ -118,6 +118,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -194,6 +195,29 @@ impl Inner {
     }
 }
 
+/// `TreeLatch::height` before a descent has measured the tree.
+pub(crate) const HEIGHT_UNKNOWN: usize = usize::MAX;
+
+/// A tree's latch (`BufferPool::tree_latch`), dereferencing to its
+/// `RwLock`, with what every handle on the tree shares besides it.
+pub struct TreeLatch {
+    latch: RwLock<()>,
+    /// The tree's height as the last optimistic write found it: how many
+    /// internal levels lie above its leaves (0: the root is a leaf), or
+    /// `HEIGHT_UNKNOWN`. Only a hint: an optimistic write X-latches the
+    /// page at this depth directly and corrects the hint if that page is
+    /// not a leaf (see "Concurrency" in `crate::btree`).
+    pub(crate) height: AtomicUsize,
+}
+
+impl Deref for TreeLatch {
+    type Target = RwLock<()>;
+
+    fn deref(&self) -> &RwLock<()> {
+        &self.latch
+    }
+}
+
 /// How long `pin_page` waits for a frame when every frame is pinned before
 /// it fails with `PoolExhausted`. Concurrent mtrs each pin every page they
 /// latch until they commit, so a small pool can be briefly full of pins
@@ -230,7 +254,7 @@ pub struct BufferPool {
     /// The checkpoint gate: mtrs hold it shared, `checkpoint` exclusively.
     pub(crate) gate: RwLock<()>,
     /// The latch of each open tree, by meta page (a leaf lock).
-    latches: Mutex<HashMap<PageId, Weak<RwLock<()>>>>,
+    latches: Mutex<HashMap<PageId, Weak<TreeLatch>>>,
     /// Active transaction ids and read views (see `crate::txn`).
     pub(crate) txns: Mutex<TxnSys>,
     /// The row locks (see `crate::lock`).
@@ -622,13 +646,16 @@ impl BufferPool {
 
     /// The latch of the tree with meta page `meta`: one per tree, shared
     /// by every handle on it while any is alive (see `crate::btree`).
-    pub fn tree_latch(&self, meta: PageId) -> Arc<RwLock<()>> {
+    pub fn tree_latch(&self, meta: PageId) -> Arc<TreeLatch> {
         let mut map = self.latches.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(latch) = map.get(&meta).and_then(Weak::upgrade) {
             return latch;
         }
         map.retain(|_, w| w.strong_count() > 0);
-        let latch = Arc::new(RwLock::new(()));
+        let latch = Arc::new(TreeLatch {
+            latch: RwLock::new(()),
+            height: AtomicUsize::new(HEIGHT_UNKNOWN),
+        });
         map.insert(meta, Arc::downgrade(&latch));
         latch
     }

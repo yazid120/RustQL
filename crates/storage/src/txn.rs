@@ -34,9 +34,12 @@
 //! (see below).
 //!
 //! The write computes the undo record from the record it is about to
-//! change, read under the tree latch it holds; once its index mtr has the
-//! page, it checks the record is still that one (the tree latch, and from
-//! row locks on, the row lock, keep it so).
+//! change, read under the tree latch it holds (shared, as B+tree writes
+//! are optimistic first: see `crate::btree`); once its index mtr has the
+//! leaf, it checks the record is still that one. The caller's row lock
+//! keeps it so, as the shared latch does not; a checked insert of a key
+//! that is absent repeats its checks under the leaf latch instead, and a
+//! race there leaves an undo record whose change never happens.
 //!
 //! # Commit
 //!

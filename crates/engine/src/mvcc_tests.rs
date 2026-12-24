@@ -2117,11 +2117,12 @@ mod locking_reads {
         assert_eq!(pool.lock_count(), 0);
         at_once(&mut b, "UPDATE t SET v = 0 WHERE id = 1");
 
-        // A's commit wakes a waiting UPDATE. B's timeout is long (10 s), so
-        // its success proves the wake-up: a lost one would end in ERROR
-        // 1205, never in success. No wall-clock bound on either side.
+        // A's commit wakes a waiting UPDATE. B's timeout is long (8 s, under
+        // the 10 s join guard), so its success proves the wake-up: a lost
+        // one would end in ERROR 1205, never in success. No wall-clock
+        // bound on either side.
         run(&mut a, "BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE");
-        b.execute("SET innodb_lock_wait_timeout = 10").unwrap();
+        b.execute("SET innodb_lock_wait_timeout = 8").unwrap();
         thread::scope(|sc| {
             let h = sc.spawn(move || {
                 b.execute("UPDATE t SET v = 5 WHERE id = 1")

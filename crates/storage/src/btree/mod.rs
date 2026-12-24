@@ -15,9 +15,11 @@
 //!
 //! `create`, `insert` and `delete` each change the tree inside exactly one
 //! mtr and commit at the end, so each change is atomic in the log (and on
-//! recovery). On error the `?` drops the mtr, which restores every page it
-//! changed: a failed operation (an I/O error, a pool exhausted mid-split)
-//! leaves the tree exactly as it was. `destroy` frees pages in mtrs of at
+//! recovery); an optimistic attempt that restarts pessimistically (see
+//! "Concurrency") drops its mtr having changed nothing. On error the `?`
+//! drops the mtr, which restores every page it changed: a failed
+//! operation (an I/O error, a pool exhausted mid-split) leaves the tree
+//! exactly as it was. `destroy` frees pages in mtrs of at
 //! most `DESTROY_BATCH` frees each, the meta page last. Given a
 //! transaction (`crate::txn`), a write first logs the change's undo record
 //! in an undo mtr of its own (`Txn::log_undo`), then makes the change in
@@ -43,10 +45,12 @@
 //!
 //! # Guard discipline
 //!
-//! A write (`put_in`, `delete_in`) X-latches every node on its root-to-leaf
-//! path through its mtr, whose memo keeps the latches (and pins) until it
-//! commits (`crate::mtr`): InnoDB's pessimistic descent. Splits and merges
-//! then re-fetch path nodes through the mtr without locking again. All
+//! An optimistic write X-latches only its leaf through its mtr (see
+//! "Concurrency"). A pessimistic write (`put_in`, `delete_in`) X-latches
+//! every node on its root-to-leaf path through its mtr, whose memo keeps
+//! the latches (and pins) until it commits (`crate::mtr`): InnoDB's
+//! pessimistic descent. Splits and merges then re-fetch path nodes
+//! through the mtr without locking again. All
 //! tree pages are at `Level::Page`, so the checker does not see the order
 //! among them; under the tree's exclusive latch no other thread latches
 //! them, which is what keeps the paths below deadlock-free, not the global
@@ -112,45 +116,80 @@
 //!
 //! # Concurrency
 //!
-//! Each tree has one latch (`BufferPool::tree_latch`, an `RwLock<()>` by
-//! meta page), fetched once by `create`/`open`, so every handle on a tree
-//! shares it. Every read (`get`, `get_row`, each `RangeIter`/`RowIter`
-//! batch, `check_invariants`) holds it shared for that one operation;
-//! every write (`insert`, `delete`, `put_version`, `delete_mark`,
-//! `try_insert_version`, `try_insert_entry`, `destroy`) holds it exclusively for the whole operation, splits and
-//! merges included, and so does each rollback step on the tree
+//! Each tree has one latch (`BufferPool::tree_latch`: an `RwLock<()>` by
+//! meta page, with the tree's height hint), fetched once by
+//! `create`/`open`, so every handle on a tree shares it. Every read
+//! (`get`, `get_row`, each `RangeIter`/`RowIter` batch,
+//! `check_invariants`) holds it shared for that one operation.
+//!
+//! Every write first tries **optimistically**, also under the shared
+//! latch: `insert`, `delete`, `put_version`, `delete_mark`,
+//! `try_insert_version` and `try_insert_entry` open their index mtr,
+//! descend latch-coupled to the leaf, X-latch it in the mtr
+//! (`descend_x`), and make the change there if it fits: an upsert that
+//! needs no split, a removal that leaves the leaf non-empty and at least
+//! `UNDERFULL` (the merge threshold: a node the pessimistic delete would
+//! not merge), or any removal from a root leaf. Otherwise the mtr is
+//! dropped unchanged, everything is released, and the write restarts
+//! **pessimistically** under the exclusive latch, with the algorithms
+//! below (splits, merges, root growth and collapse). A transaction's undo
+//! record is logged once, before the index mtr, with only the tree latch
+//! held; the restart reuses it. `destroy`, each rollback step on the tree
 //! (`crate::txn::undo_to`, around `put_in`/`delete_in`, which take no
-//! latch themselves). The latch comes before the checkpoint gate in the
-//! lock order, so it is taken before the operation's mtr. Writers on one
-//! tree are serialized; the latch is not reentrant, so no operation calls
+//! latch themselves) and purge's removals hold the latch exclusively.
+//!
+//! So every change of a tree's shape (a split, a merge, a root change, a
+//! page freed or unlinked) is made under its exclusive latch; under the
+//! shared one only leaf contents change. `walk` (one guard at a time,
+//! uncoupled) and `RangeIter`'s re-seeks rely on that. The latch comes
+//! before the checkpoint gate in the lock order, so it is taken before
+//! the operation's mtr. It is not reentrant, so no operation calls
 //! another public one on the same tree. Every latch guard is a
 //! `crate::lock::Latched`, counted per thread, so a row-lock wait with a
 //! latch held is caught in debug builds.
 //!
-//! Under the tree latch, readers descend with S **latch coupling**
-//! (`seek_leaf`): from the meta page down, each child is latched before
-//! its parent is released, so a reader holds at most two page latches, a
-//! parent and its child, never two pages that aren't adjacent on its path.
-//! Moving along the leaf chain is coupled the same way, left before right
-//! (`next_leaf`). A reader reads the leaf under its S latch
-//! (`with_leaf`: `Txn::holder` also converts an implicit lock there, the
-//! lock-system mutex under the page latch, never waiting) and releases
-//! every page latch before it returns; iterators hold nothing between
-//! batches. MVCC versions are resolved with no page latch held but still
-//! under the tree latch, so a rollback (tree exclusive across its pop)
-//! never frees an undo page a reader is about to follow. Writers are
-//! still pessimistic (tree exclusive), so the coupling only matters once
-//! writers stop excluding readers.
+//! Page latches go top-down and left to right only. Readers descend with
+//! S **latch coupling** (`seek_leaf`): from the meta page down, each child
+//! is latched before its parent is released, so a reader holds at most
+//! two page latches, a parent and its child, never two pages that aren't
+//! adjacent on its path. Moving along the leaf chain is coupled the same
+//! way, left before right (`next_leaf`). A reader reads the leaf under its
+//! S latch (`with_leaf`: `Txn::holder` also converts an implicit lock
+//! there, the lock-system mutex under the page latch, never waiting) and
+//! releases every page latch before it returns; iterators hold nothing
+//! between batches.
+//!
+//! An optimistic writer descends the same way and X-latches the leaf
+//! directly in its mtr while still holding the parent, at the depth the
+//! height hint (`TreeLatch::height`) names; a hint made stale by another
+//! thread's root split or collapse is corrected without a latch upgrade
+//! (`descend_x`). Holding the leaf X it may S-latch leaves to its right
+//! (`successor_in`, `prefixed_in`), never one to its left and never a
+//! parent: a coupled reader holds a parent while it waits for the child,
+//! so a writer latching child then parent could deadlock with it. A write
+//! that would need its leaf's predecessor runs pessimistically instead:
+//! a unique check whose prefix may reach into the left neighbour
+//! (`try_insert_entry`); removals that move row locks to the next record
+//! (rollback, purge) stay under the exclusive latch anyway.
+//!
+//! MVCC versions are resolved with no page latch held but still under the
+//! tree latch, so a rollback (tree exclusive across its pop) never frees
+//! an undo page a reader is about to follow; optimistic writers free no
+//! page at all.
 //!
 //! # Checked inserts
 //!
 //! `try_insert_version` (a clustered tree) and `try_insert_entry` (a
 //! secondary index) make an insert's duplicate check, its insert-intention
-//! check (`LockSys::insert_blocked`, which never waits) and the write in
-//! one hold of the tree's exclusive latch, so two inserters can't both
-//! find a key free. When a check fails nothing is written and the caller,
-//! with no latch held, takes the lock it names and tries again from the
-//! start (`TryInsert`).
+//! check (`LockSys::insert_blocked`, which never waits), the write and the
+//! gap-lock inheritance (`LockSys::on_insert`) as one atomic unit: under
+//! the leaf's X latch, in the index mtr (the next key's leaf, if it is to
+//! the right, S-latched until the mtr commits), or, on the pessimistic
+//! restart, under the tree's exclusive latch. So two inserters can't both
+//! find a key free. The checks are made once beforehand with no page
+//! latched, so a blocked insert logs no undo record. When a check fails
+//! nothing is written and the caller, with no latch held, takes the lock
+//! it names and tries again from the start (`TryInsert`).
 //!
 //! # Two trees
 //!
@@ -159,7 +198,8 @@
 //! under them. The paths that touch two trees:
 //!
 //! - `try_insert_entry` with a `UniqueCheck`: the clustered tree shared,
-//!   then the index exclusive, held together;
+//!   then the index shared (optimistic) or exclusive (the restart), held
+//!   together;
 //! - `Txn::lock` reading an `Implicit::Clustered` holder: the clustered
 //!   tree shared, then the index shared, held together;
 //! - purge's `LeftEntry`: the table tree shared to read the row's
@@ -170,14 +210,25 @@
 //!   undo record, never two.
 //!
 //! Every other operation latches one tree.
+//!
+//! Page latches across two trees go one way only: from a secondary index
+//! to its clustered tree. The optimistic unique check reads clustered
+//! records (S, coupled) while it holds the index leaf X; nothing latches
+//! an index page while it holds a clustered page (`Txn::holder` releases
+//! the index leaf before it latches the clustered one). And a secondary
+//! index's entries are removed only pessimistically, under the index's
+//! exclusive latch (rollback and purge through `delete_in`; `delete` is
+//! not for indexes): `holder`'s `Implicit::Clustered` case converts a lock
+//! for an entry whose existence only that guarantees.
 
 pub(crate) mod node;
 
 use std::collections::{HashSet, VecDeque};
-use std::ops::Bound;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::ops::{Bound, ControlFlow};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::buffer::{BufferPool, PageReadGuard};
+use crate::buffer::{BufferPool, HEIGHT_UNKNOWN, PageReadGuard, TreeLatch};
 use crate::error::{Error, Result};
 use crate::latch::Level;
 use crate::lock::{Latched, LockKey};
@@ -246,6 +297,12 @@ pub enum TryInsert {
     GapLocked(LockKey),
 }
 
+/// What a checked insert's checks found (`BTree::version_check`,
+/// `BTree::entry_check`): `Break` with the outcome if the insert can't go
+/// ahead, else `Continue` with the record at the key, if any, and (if
+/// there is none) the next key.
+type Checked = ControlFlow<TryInsert, (Option<Vec<u8>>, Option<LockKey>)>;
+
 /// The duplicate check of a unique secondary index, for
 /// `BTree::try_insert_entry`.
 #[derive(Clone, Copy)]
@@ -258,7 +315,8 @@ pub struct UniqueCheck<'a> {
     /// `live(clustered_key, latest)`: whether that row's latest version
     /// (`None`: no record) still has these index values and is not
     /// deleted. Called under the clustered tree's shared latch and the
-    /// index's exclusive latch: it must take no latch.
+    /// index's latch (shared, with the index leaf X-latched, or
+    /// exclusive): it must take no latch.
     pub live: &'a dyn Fn(&[u8], Option<&LatestVersion>) -> bool,
 }
 
@@ -267,7 +325,7 @@ pub struct BTree {
     pool: Arc<BufferPool>,
     meta: PageId,
     /// The tree's latch, shared with every other handle on it.
-    latch: Arc<RwLock<()>>,
+    latch: Arc<TreeLatch>,
 }
 
 impl BTree {
@@ -428,38 +486,80 @@ impl BTree {
     /// Inserts or replaces `key`, returning the previous value if any. With
     /// a transaction, the `Put` undo record is logged first, in its own
     /// undo mtr (`Txn::log_undo`), then the change is made in the index
-    /// mtr; with `None` the change is redo-only.
+    /// mtr; with `None` the change is redo-only. Optimistic first (see
+    /// "Concurrency" in the module docs): a change that needs a split
+    /// restarts under the exclusive latch, reusing the undo record.
     ///
     /// With a transaction, the caller must hold, until the transaction
     /// ends, a lock that excludes every other transaction's write of `key`
     /// (the schema lock X, or the row lock of the clustered row `key`
     /// embeds): rollback's `Put` inverse relies on it (see "Rollback" in
-    /// `crate::txn`).
+    /// `crate::txn`), and so does the index mtr's check that the key still
+    /// holds the record the undo record was made from, read under the
+    /// shared latch only.
     pub fn insert(
         &mut self,
         txn: Option<&Txn>,
         key: &[u8],
         value: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        let _x = self.exclusive();
-        let Some(t) = txn else {
-            let mtr = self.pool.mtr();
-            let old = self.put_in(&mtr, key, value)?;
-            mtr.commit()?;
-            return Ok(old);
-        };
         check_entry(key, value.len())?;
-        let old = self.lookup(key)?;
-        t.log_undo(
-            self.meta,
-            UndoOp::Put {
-                key: key.to_vec(),
-                old: old.clone(),
-            },
-        )?;
-        after_undo()?;
+        let s = self.shared();
+        let logged = match txn {
+            None => None,
+            Some(t) => {
+                let old = self.lookup(key)?;
+                t.log_undo(
+                    self.meta,
+                    UndoOp::Put {
+                        key: key.to_vec(),
+                        old: old.clone(),
+                    },
+                )?;
+                after_undo()?;
+                Some(old)
+            }
+        };
+        if let Some(old) = self.try_put(key, value, logged.as_ref())? {
+            return Ok(old);
+        }
+        drop(s);
+        let _x = self.exclusive();
+        self.put_pessimistic(key, value, logged.as_ref())
+    }
+
+    /// The optimistic upsert of `key` -> `value` (the caller holds the
+    /// shared latch): the previous value once written, `None` (nothing
+    /// changed, nothing held) if the leaf needs a split. With `logged`,
+    /// first checks the key still holds that record (see `unchanged`).
+    fn try_put(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        logged: Option<&Option<Vec<u8>>>,
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        self.optimistic(key, |mtr, leaf| {
+            let mut g = mtr.fetch_write(leaf.page)?;
+            if let Some(l) = logged {
+                unchanged(current(&g, key), l)?;
+            }
+            leaf_put(&mut g, leaf.page, key, value)
+        })
+    }
+
+    /// The pessimistic upsert (the caller holds the exclusive latch): one
+    /// mtr, `put_in`, checked against `logged` as `try_put` does.
+    fn put_pessimistic(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        logged: Option<&Option<Vec<u8>>>,
+    ) -> Result<Option<Vec<u8>>> {
         let mtr = self.pool.mtr();
-        unchanged(self.put_in(&mtr, key, value)?, &old)?;
+        let old = self.put_in(&mtr, key, value)?;
+        if let Some(l) = logged {
+            unchanged(old.clone(), l)?;
+        }
         mtr.commit()?;
         Ok(old)
     }
@@ -491,39 +591,76 @@ impl BTree {
         Ok(old)
     }
 
-    /// Removes `key`, returning its value if it was present. Underfull nodes
-    /// on the path are merged with a sibling when the result fits a page.
-    /// With a transaction, a key that is present gets its `Del` undo record
-    /// logged first, in its own undo mtr, then is removed in the index mtr;
+    /// Removes `key`, returning its value if it was present. Optimistic
+    /// first: a removal that leaves its leaf non-empty and at least
+    /// `UNDERFULL` (the merge threshold), or any removal from a root leaf, is
+    /// made under the shared latch with only the leaf X-latched; any other
+    /// restarts under the exclusive latch, where underfull nodes on the
+    /// path are merged with a sibling when the result fits a page. With a
+    /// transaction, a key that is present gets its `Del` undo record logged
+    /// first, in its own undo mtr, then is removed in the index mtr;
     /// deleting a missing key logs nothing.
+    ///
+    /// Not for a secondary index: its entries are removed only
+    /// pessimistically, under its exclusive latch (rollback and purge,
+    /// through `delete_in`), which `Txn::holder`'s `Implicit::Clustered`
+    /// case relies on (see "Two trees" in the module docs). The engine
+    /// calls `delete` only on the catalog.
     ///
     /// With a transaction, the caller must hold, until the transaction
     /// ends, a lock that excludes every other transaction's write of `key`
     /// (the schema lock X, or the row lock of the clustered row `key`
     /// embeds): rollback's `Del` inverse relies on it (see "Rollback" in
-    /// `crate::txn`).
+    /// `crate::txn`), as does the check `insert` describes.
     pub fn delete(&mut self, txn: Option<&Txn>, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let _x = self.exclusive();
-        if let Some(t) = txn {
-            let Some(old) = self.lookup(key)? else {
-                return Ok(None);
-            };
-            t.log_undo(
-                self.meta,
-                UndoOp::Del {
-                    key: key.to_vec(),
-                    old: old.clone(),
-                },
-            )?;
-            after_undo()?;
-            let mtr = self.pool.mtr();
-            let old = Some(old);
-            unchanged(self.delete_in(&mtr, key)?, &old)?;
-            mtr.commit()?;
+        // A key that is too long can never have been inserted.
+        if key.len() > MAX_KEY {
+            return Ok(None);
+        }
+        let s = self.shared();
+        let logged = match txn {
+            None => None,
+            Some(t) => {
+                let Some(old) = self.lookup(key)? else {
+                    return Ok(None);
+                };
+                t.log_undo(
+                    self.meta,
+                    UndoOp::Del {
+                        key: key.to_vec(),
+                        old: old.clone(),
+                    },
+                )?;
+                after_undo()?;
+                Some(Some(old))
+            }
+        };
+        let done = self.optimistic(key, |mtr, leaf| {
+            let mut g = mtr.fetch_write(leaf.page)?;
+            let found = node::search(&g, key).ok();
+            if let Some(l) = &logged {
+                unchanged(found.map(|i| node::value_at(&g, i).to_vec()), l)?;
+            }
+            match found {
+                None => Ok(Some(None)),
+                Some(i) if removal_fits(&g, i, leaf.root) => {
+                    let old = node::value_at(&g, i).to_vec();
+                    node::remove_at(&mut g, i);
+                    Ok(Some(Some(old)))
+                }
+                Some(_) => Ok(None),
+            }
+        })?;
+        if let Some(old) = done {
             return Ok(old);
         }
+        drop(s);
+        let _x = self.exclusive();
         let mtr = self.pool.mtr();
         let old = self.delete_in(&mtr, key)?;
+        if let Some(l) = &logged {
+            unchanged(old.clone(), l)?;
+        }
         mtr.commit()?;
         Ok(old)
     }
@@ -597,11 +734,18 @@ impl BTree {
     }
 
     /// Versioned tree: writes `row` as the new latest version of `key`, by
-    /// `txn`. One mtr appends the `Version { old }` undo record (`old`: the
-    /// previous latest record, if any) and writes the record, whose roll
-    /// pointer names that undo record (`RollPtr::NONE` if there was no
-    /// previous record). Fails with `EntryTooLarge` if the key, or key +
-    /// header + row, is too large; nothing changes then.
+    /// `txn`. The `Version { old }` undo record (`old`: the previous latest
+    /// record, if any) is logged first, in its own undo mtr; then the index
+    /// mtr writes the record, whose roll pointer names that undo record
+    /// (`RollPtr::NONE` if there was no previous record), optimistically
+    /// if it fits its leaf. Fails with `EntryTooLarge` if the key, or key
+    /// + header + row, is too large; nothing changes then.
+    ///
+    /// `old` is read under the shared latch only, so the caller must keep
+    /// every other transaction from writing `key` meanwhile (the engine
+    /// holds the row's X lock; it inserts new rows with
+    /// `try_insert_version`); the index mtr checks it (`unchanged`) and
+    /// fails with `Corrupt` if another write got in between.
     pub fn put_version(&mut self, txn: &Txn, key: &[u8], row: &[u8]) -> Result<()> {
         if key.len() > MAX_KEY {
             return Err(Error::EntryTooLarge {
@@ -609,18 +753,26 @@ impl BTree {
                 max: MAX_KEY,
             });
         }
-        let _x = self.exclusive();
+        let s = self.shared();
         let old = self.lookup(key)?;
         if let Some(old) = &old {
             mvcc::decode_version(old)?;
         }
-        self.write_version(txn, key, old, row, false)
+        let rec = self.log_version(txn, key, &old, row, false)?;
+        if self.try_put(key, &rec, Some(&old))?.is_some() {
+            return Ok(());
+        }
+        drop(s);
+        let _x = self.exclusive();
+        self.put_pessimistic(key, &rec, Some(&old))?;
+        Ok(())
     }
 
     /// Versioned tree: inserts `row` as `key`'s record by `txn`, with the
-    /// duplicate and insert-intention checks made in the same hold of the
-    /// exclusive latch as the write (see `TryInsert` for the caller's
-    /// loop):
+    /// duplicate and insert-intention checks made atomically with the
+    /// write: under the X latch of the record's leaf, in the index mtr
+    /// (optimistic), or under the exclusive tree latch (pessimistic, when
+    /// the leaf must split). See `TryInsert` for the caller's loop:
     ///
     /// - a record at `key`, live or delete-marked: `Exists(key)`, unless it
     ///   is delete-marked and `txn` holds an X lock on it (explicit,
@@ -634,14 +786,22 @@ impl BTree {
     ///   it (`LockSys::on_insert`), and the new record is locked only
     ///   implicitly.
     ///
+    /// The checks are made first with no page latched (`version_check`),
+    /// so a blocked insert logs nothing; then the undo record is logged,
+    /// and the index mtr makes them again under the leaf's X latch (a
+    /// right sibling S-latched for N, see `successor_in`), where they
+    /// count. A race between the two (another insert of `key`, a new gap
+    /// lock) leaves an undo record whose change never happens: rollback
+    /// skips it (a `Version` inverse needs this transaction's record
+    /// naming it), purge finds nothing to do.
+    ///
     /// Another transaction's implicit lock on the record is not converted
     /// here: `Exists` sends the caller to `Txn::lock`, which does it. An S
     /// lock lets the caller check the record. If the record is still live
     /// once the S lock is granted, that is a duplicate-key error (ERROR
-    /// 1062). To write over a
-    /// delete-marked one it must take X (record-only suffices) before
-    /// retrying, or the retry returns `Exists` again. Fails
-    /// with `EntryTooLarge` as `put_version` does.
+    /// 1062). To write over a delete-marked one it must take X
+    /// (record-only suffices) before retrying, or the retry returns
+    /// `Exists` again. Fails with `EntryTooLarge` as `put_version` does.
     pub fn try_insert_version(&mut self, txn: &Txn, key: &[u8], row: &[u8]) -> Result<TryInsert> {
         if key.len() > MAX_KEY {
             return Err(Error::EntryTooLarge {
@@ -649,14 +809,69 @@ impl BTree {
                 max: MAX_KEY,
             });
         }
+        let s = self.shared();
+        let old = match self.version_check(txn, key)? {
+            ControlFlow::Break(outcome) => return Ok(outcome),
+            ControlFlow::Continue((old, _)) => old,
+        };
+        let rec = self.log_version(txn, key, &old, row, false)?;
+        let done = self.optimistic(key, |mtr, leaf| {
+            let mut g = mtr.fetch_write(leaf.page)?;
+            if current(&g, key) != old {
+                return Ok(None); // raced: the pessimistic run checks again
+            }
+            let next = match old {
+                Some(_) => None,
+                None => {
+                    let next = self.successor_in(mtr, &g, leaf.page, key)?;
+                    if self
+                        .pool
+                        .locks
+                        .insert_blocked(txn.owner(), self.meta, &next)
+                    {
+                        return Ok(Some(TryInsert::GapLocked(next)));
+                    }
+                    Some(next)
+                }
+            };
+            if leaf_put(&mut g, leaf.page, key, &rec)?.is_none() {
+                return Ok(None);
+            }
+            if let Some(next) = next {
+                self.pool.locks.on_insert(self.meta, key, &next);
+            }
+            Ok(Some(TryInsert::Inserted))
+        })?;
+        if let Some(outcome) = done {
+            return Ok(outcome);
+        }
+        drop(s);
         let _x = self.exclusive();
+        let next = match self.version_check(txn, key)? {
+            ControlFlow::Break(outcome) => return Ok(outcome),
+            ControlFlow::Continue((now, next)) => {
+                unchanged(now, &old)?;
+                next
+            }
+        };
+        self.put_pessimistic(key, &rec, Some(&old))?;
+        if let Some(next) = next {
+            self.pool.locks.on_insert(self.meta, key, &next);
+        }
+        Ok(TryInsert::Inserted)
+    }
+
+    /// `try_insert_version`'s checks, read with no page latch held (the
+    /// caller holds the tree latch): `Break` with the outcome if the insert
+    /// can't go ahead, else `Continue` with the record it writes over (a
+    /// delete-marked one `txn` X-locks) or, if there is none, the next key.
+    fn version_check(&self, txn: &Txn, key: &[u8]) -> Result<Checked> {
         if let Some(old) = self.lookup(key)? {
             let v = mvcc::decode_version(&old)?;
             if !(v.deleted && txn.x_locks_record(self, key, v.trx)) {
-                return Ok(TryInsert::Exists(key.to_vec()));
+                return Ok(ControlFlow::Break(TryInsert::Exists(key.to_vec())));
             }
-            self.write_version(txn, key, Some(old), row, false)?;
-            return Ok(TryInsert::Inserted);
+            return Ok(ControlFlow::Continue((Some(old), None)));
         }
         let next = self.successor(Bound::Included(key))?;
         if self
@@ -664,19 +879,18 @@ impl BTree {
             .locks
             .insert_blocked(txn.owner(), self.meta, &next)
         {
-            return Ok(TryInsert::GapLocked(next));
+            return Ok(ControlFlow::Break(TryInsert::GapLocked(next)));
         }
-        self.write_version(txn, key, None, row, false)?;
-        self.pool.locks.on_insert(self.meta, key, &next);
-        Ok(TryInsert::Inserted)
+        Ok(ControlFlow::Continue((None, Some(next))))
     }
 
     /// Secondary (unversioned) tree: inserts the entry `key` -> `value`
     /// (its row's clustered key) by `txn`, with the `Put` undo record as
-    /// `insert`, the checks and the write in one hold of the exclusive
-    /// latch (see `TryInsert` for the caller's loop). With `unique`, the
-    /// clustered tree's shared latch is taken first (clustered before
-    /// secondary), then:
+    /// `insert`, the checks made atomically with the write as in
+    /// `try_insert_version` (first with no page latched, then again under
+    /// the leaf's X latch or the exclusive tree latch; see `TryInsert` for
+    /// the caller's loop). With `unique`, the clustered tree's shared latch
+    /// is taken first (clustered before secondary), then:
     ///
     /// - every entry sharing `key`'s first `prefix_len` bytes, other than
     ///   `key` itself (its own row's, from an earlier version), is a
@@ -684,6 +898,15 @@ impl BTree {
     ///   that version's writer is an active transaction other than `txn`
     ///   (it may yet roll back to a live one: the caller locks the entry
     ///   and checks again). The first duplicate gives `Exists(entry)`.
+    ///
+    /// Under the leaf's X latch the entries are read from the leaf and the
+    /// leaves to its right, never its left: if one sharing the prefix
+    /// could lie in a leaf to the left (the leaf is not the leftmost and
+    /// its first key is not below the prefix), the insert runs
+    /// pessimistically instead. The clustered records are read under the
+    /// clustered tree's shared latch and its leaves' S latches, while the
+    /// index leaf stays X-latched: page latches go from a secondary index
+    /// to its clustered tree, never the other way (module docs).
     ///
     /// Then, unless `key` is already there (it is rewritten in place,
     /// inheriting nothing), the insert-intention check as in
@@ -693,7 +916,8 @@ impl BTree {
     /// The caller must hold, until `txn` ends, a lock that excludes every
     /// other transaction's write of `key`: the row lock of the clustered
     /// row whose key `key` embeds. Rollback's `Put` inverse relies on it
-    /// (see "Rollback" in `crate::txn`).
+    /// (see "Rollback" in `crate::txn`), and makes the undo record of a
+    /// check that fails only in the index mtr harmless.
     pub fn try_insert_entry(
         &mut self,
         txn: &Txn,
@@ -708,26 +932,10 @@ impl BTree {
             });
         }
         let _c = unique.map(|u| u.clustered.shared());
-        let _x = self.exclusive_secondary();
-        if let Some(u) = unique
-            && let Some(dup) = self.duplicate(txn, key, &u)?
-        {
-            return Ok(TryInsert::Exists(dup));
-        }
-        let old = self.lookup(key)?;
-        let next = match old {
-            Some(_) => None,
-            None => {
-                let next = self.successor(Bound::Included(key))?;
-                if self
-                    .pool
-                    .locks
-                    .insert_blocked(txn.owner(), self.meta, &next)
-                {
-                    return Ok(TryInsert::GapLocked(next));
-                }
-                Some(next)
-            }
+        let s = self.shared_secondary();
+        let old = match self.entry_check(txn, key, unique.as_ref())? {
+            ControlFlow::Break(outcome) => return Ok(outcome),
+            ControlFlow::Continue((old, _)) => old,
         };
         check_entry(key, value.len())?;
         txn.log_undo(
@@ -738,21 +946,125 @@ impl BTree {
             },
         )?;
         after_undo()?;
-        let mtr = self.pool.mtr();
-        unchanged(self.put_in(&mtr, key, value)?, &old)?;
-        mtr.commit()?;
+        let done = self.optimistic(key, |mtr, leaf| {
+            let mut g = mtr.fetch_write(leaf.page)?;
+            if current(&g, key) != old {
+                return Ok(None); // raced: the pessimistic run checks again
+            }
+            if let Some(u) = &unique {
+                let prefix = &key[..u.prefix_len.min(key.len())];
+                // No predecessor access under a leaf X latch: an entry
+                // sharing the prefix might lie in a leaf to the left, so
+                // the pessimistic run makes the check. A first key below
+                // the prefix bounds every key to the left below it too.
+                let left_clear =
+                    leaf.leftmost || (node::len(&g) > 0 && node::key_at(&g, 0) < prefix);
+                if !left_clear {
+                    return Ok(None);
+                }
+                let entries = self.prefixed_in(&g, leaf.page, prefix)?;
+                if let Some(dup) = self.first_duplicate(txn, key, u, entries)? {
+                    return Ok(Some(TryInsert::Exists(dup)));
+                }
+            }
+            let next = match old {
+                Some(_) => None,
+                None => {
+                    let next = self.successor_in(mtr, &g, leaf.page, key)?;
+                    if self
+                        .pool
+                        .locks
+                        .insert_blocked(txn.owner(), self.meta, &next)
+                    {
+                        return Ok(Some(TryInsert::GapLocked(next)));
+                    }
+                    Some(next)
+                }
+            };
+            if leaf_put(&mut g, leaf.page, key, value)?.is_none() {
+                return Ok(None);
+            }
+            if let Some(next) = next {
+                self.pool.locks.on_insert(self.meta, key, &next);
+            }
+            Ok(Some(TryInsert::Inserted))
+        })?;
+        if let Some(outcome) = done {
+            return Ok(outcome);
+        }
+        drop(s);
+        let _x = self.exclusive_secondary();
+        let next = match self.entry_check(txn, key, unique.as_ref())? {
+            ControlFlow::Break(outcome) => return Ok(outcome),
+            ControlFlow::Continue((now, next)) => {
+                unchanged(now, &old)?;
+                next
+            }
+        };
+        self.put_pessimistic(key, value, Some(&old))?;
         if let Some(next) = next {
             self.pool.locks.on_insert(self.meta, key, &next);
         }
         Ok(TryInsert::Inserted)
     }
 
-    /// `try_insert_entry`'s duplicate search (see there): the first entry
-    /// sharing `key`'s prefix whose row may be live. The caller holds the
-    /// clustered tree's shared latch and this tree's exclusive one.
+    /// `try_insert_entry`'s checks, read with no page latch held (the
+    /// caller holds the tree latches): `Break` with the outcome if the
+    /// insert can't go ahead, else `Continue` with the entry already at
+    /// `key`, or, if there is none, the next key.
+    fn entry_check(
+        &self,
+        txn: &Txn,
+        key: &[u8],
+        unique: Option<&UniqueCheck<'_>>,
+    ) -> Result<Checked> {
+        if let Some(u) = unique
+            && let Some(dup) = self.duplicate(txn, key, u)?
+        {
+            return Ok(ControlFlow::Break(TryInsert::Exists(dup)));
+        }
+        if let Some(old) = self.lookup(key)? {
+            return Ok(ControlFlow::Continue((Some(old), None)));
+        }
+        let next = self.successor(Bound::Included(key))?;
+        if self
+            .pool
+            .locks
+            .insert_blocked(txn.owner(), self.meta, &next)
+        {
+            return Ok(ControlFlow::Break(TryInsert::GapLocked(next)));
+        }
+        Ok(ControlFlow::Continue((None, Some(next))))
+    }
+
+    /// `try_insert_entry`'s duplicate search (see there) with no page
+    /// latch held: the first entry sharing `key`'s prefix whose row may be
+    /// live. The caller holds the clustered tree's shared latch and this
+    /// tree's latch.
     fn duplicate(&self, txn: &Txn, key: &[u8], u: &UniqueCheck<'_>) -> Result<Option<Vec<u8>>> {
         let prefix = &key[..u.prefix_len.min(key.len())];
-        for (entry, clustered_key) in self.prefixed(prefix)? {
+        let entries = self.prefixed(prefix)?;
+        self.first_duplicate(txn, key, u, entries)
+    }
+
+    /// The first of `entries` (index entry, clustered key), other than
+    /// `key` itself, whose row may be live (see `try_insert_entry`). The
+    /// clustered records are read latch-coupled under the clustered tree's
+    /// shared latch, which the caller holds (`try_insert_entry` takes it
+    /// before this tree's): taking it here again could wait behind a
+    /// queued exclusive request forever.
+    fn first_duplicate(
+        &self,
+        txn: &Txn,
+        key: &[u8],
+        u: &UniqueCheck<'_>,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Option<Vec<u8>>> {
+        debug_assert!(
+            u.clustered.latch.try_write().is_err(),
+            "the unique check runs under the clustered tree's latch"
+        );
+        for (entry, clustered_key) in entries {
             if entry == key {
                 continue;
             }
@@ -772,18 +1084,13 @@ impl BTree {
     }
 
     /// The entries whose keys start with `prefix`, ascending, copied leaf
-    /// by leaf, latch-coupled. The caller holds the latch.
+    /// by leaf, latch-coupled. The caller holds the latch and no page.
     fn prefixed(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         let mut g = seek_leaf(&self.pool, self.meta, Bound::Included(prefix))?;
         for _ in 0..self.pool.page_count() {
-            let from = node::search(&g, prefix).unwrap_or_else(|i| i);
-            for i in from..node::len(&g) {
-                let key = node::key_at(&g, i);
-                if !key.starts_with(prefix) {
-                    return Ok(out);
-                }
-                out.push((key.to_vec(), node::value_at(&g, i).to_vec()));
+            if !copy_prefixed(&g, prefix, &mut out) {
+                return Ok(out);
             }
             match next_leaf(&self.pool, g)? {
                 Some(next) => g = next,
@@ -793,15 +1100,59 @@ impl BTree {
         Err(cycle())
     }
 
+    /// `prefixed` from leaf `g` (page `page`), X-latched by an optimistic
+    /// write, rightward only: the entries in `g` from `prefix` on, then
+    /// those of the leaves to its right, each S-latched (left before
+    /// right) before the previous one is released. The caller has made
+    /// sure none lies to the left.
+    fn prefixed_in(
+        &self,
+        g: &PageBuf,
+        page: PageId,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        if !copy_prefixed(g, prefix, &mut out) {
+            return Ok(out);
+        }
+        let mut next = node::aux(g);
+        let mut right: Option<PageReadGuard<'_>> = None;
+        for _ in 0..self.pool.page_count() {
+            if next == PageId::HEADER {
+                return Ok(out);
+            }
+            if next == page || right.as_ref().is_some_and(|r| r.page_id() == next) {
+                return Err(cycle()); // re-latching a held page would hang
+            }
+            // The next leaf first, then the previous one goes.
+            let r = self.pool.fetch_read(next)?;
+            right = Some(r);
+            let r = right.as_ref().expect("just set");
+            node::validate(r)?;
+            if node::kind(r)? != NodeKind::Leaf {
+                return Err(Error::Corrupt(format!(
+                    "leaf chain reaches non-leaf page {next:?}"
+                )));
+            }
+            if !copy_prefixed(r, prefix, &mut out) {
+                return Ok(out);
+            }
+            next = node::aux(r);
+        }
+        Err(cycle())
+    }
+
     /// Versioned tree: delete-marks the latest version of `key`, by `txn`:
     /// a new version with the same row bytes and the delete mark, written
-    /// as `put_version` does. Returns false, changing nothing, if `key`
-    /// has no record or its latest version is already delete-marked.
+    /// as `put_version` does (it always fits its leaf: the same size as
+    /// the record it replaces). Returns false, changing nothing, if `key`
+    /// has no record or its latest version is already delete-marked. The
+    /// caller excludes other writers of `key` as for `put_version`.
     pub fn delete_mark(&mut self, txn: &Txn, key: &[u8]) -> Result<bool> {
         if key.len() > MAX_KEY {
             return Ok(false);
         }
-        let _x = self.exclusive();
+        let s = self.shared();
         let Some(old) = self.lookup(key)? else {
             return Ok(false);
         };
@@ -810,24 +1161,29 @@ impl BTree {
             return Ok(false);
         }
         let row = v.row.to_vec();
-        self.write_version(txn, key, Some(old), &row, true)?;
+        let old = Some(old);
+        let rec = self.log_version(txn, key, &old, &row, true)?;
+        if self.try_put(key, &rec, Some(&old))?.is_none() {
+            drop(s);
+            let _x = self.exclusive();
+            self.put_pessimistic(key, &rec, Some(&old))?;
+        }
         Ok(true)
     }
 
-    /// The writes behind `put_version` and `delete_mark`; the caller holds
-    /// the exclusive latch and read `old`, the key's latest record, under
-    /// it. The `Version` undo record is logged first, in its own undo mtr;
-    /// then the index mtr writes the record, whose roll pointer names that
-    /// undo record (`RollPtr::NONE` if there was no previous record), after
-    /// checking the key still holds `old`.
-    fn write_version(
+    /// The undo half of `put_version`, `delete_mark` and
+    /// `try_insert_version`: logs the `Version` undo record of replacing
+    /// `old` (the key's latest record, if any) in its own undo mtr, and
+    /// returns the record to write, whose roll pointer names that undo
+    /// record (`RollPtr::NONE` if there was no previous record).
+    fn log_version(
         &self,
         txn: &Txn,
         key: &[u8],
-        old: Option<Vec<u8>>,
+        old: &Option<Vec<u8>>,
         row: &[u8],
         deleted: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         check_entry(key, mvcc::VERSION_HDR + row.len())?;
         let step = txn.log_undo(
             self.meta,
@@ -842,11 +1198,147 @@ impl BTree {
         } else {
             RollPtr::NONE
         };
-        let rec = mvcc::encode_version(step.txn_id(), roll_ptr, deleted, row);
+        Ok(mvcc::encode_version(step.txn_id(), roll_ptr, deleted, row))
+    }
+
+    /// An optimistic write's attempt (see "Concurrency" in the module
+    /// docs): the caller holds the tree latch shared. Opens the index mtr,
+    /// X-latches the leaf for `key` in it (`descend_x`) and runs `f` on
+    /// it: `Some` commits the mtr (whether `f` changed the leaf or not)
+    /// and returns the result; `None`, which `f` returns only with nothing
+    /// changed, drops the mtr, releasing everything, for the caller to
+    /// restart pessimistically.
+    fn optimistic<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&Mtr<'_>, &OptLeaf) -> Result<Option<R>>,
+    ) -> Result<Option<R>> {
+        #[cfg(test)]
+        WRITE_RUNS.with(|c| c.set((c.get().0 + 1, c.get().1)));
         let mtr = self.pool.mtr();
-        unchanged(self.put_in(&mtr, key, &rec)?, &old)?;
-        mtr.commit()?;
-        Ok(())
+        let leaf = self.descend_x(&mtr, key)?;
+        #[cfg(test)]
+        if let Some(hook) = OPTIMISTIC_LEAF_HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        match f(&mtr, &leaf)? {
+            Some(r) => {
+                mtr.commit()?;
+                Ok(Some(r))
+            }
+            None => {
+                drop(mtr);
+                #[cfg(test)]
+                WRITE_RUNS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+                Ok(None)
+            }
+        }
+    }
+
+    /// The optimistic descent to the leaf for `key`: from the meta page,
+    /// internal pages are S-latched with coupling (each child latched
+    /// before its parent is released, top-down only) and the leaf is
+    /// X-latched in `mtr` directly, while its parent is still held, at the
+    /// depth the tree's height hint names (`TreeLatch::height`). Under the
+    /// shared tree latch the tree's shape can't change, so the hint is
+    /// only wrong after another thread's root split or collapse: a page
+    /// X-latched at that depth that turns out internal is handed back
+    /// (unchanged) and read shared like the others, and a leaf reached
+    /// above it is released and taken X while its parent is still held;
+    /// both correct the hint. Neither is a latch upgrade. Holds only the
+    /// leaf (in `mtr`) on return.
+    fn descend_x(&self, mtr: &Mtr<'_>, key: &[u8]) -> Result<OptLeaf> {
+        let height = &self.latch.height;
+        let mut hint = height.load(Ordering::Relaxed);
+        let mut parent = self.pool.fetch_read(self.meta)?;
+        let mut page = parse_root(&parent, self.meta)?;
+        let mut leftmost = true;
+        for depth in 0..MAX_DEPTH {
+            let leaf = OptLeaf {
+                page,
+                leftmost,
+                root: depth == 0,
+            };
+            if depth == hint {
+                let g = mtr.fetch_write(page)?;
+                node::validate(&g)?;
+                if node::kind(&g)? == NodeKind::Leaf {
+                    return Ok(leaf);
+                }
+                // The tree grew past the hint: the page is unchanged.
+                drop(g);
+                mtr.release_early(page);
+                hint = HEIGHT_UNKNOWN;
+                height.store(HEIGHT_UNKNOWN, Ordering::Relaxed);
+            }
+            // The child first, then the parent goes (the assignment
+            // drops it).
+            let g = self.pool.fetch_read(page)?;
+            node::validate(&g)?;
+            if node::kind(&g)? == NodeKind::Leaf {
+                drop(g);
+                height.store(depth, Ordering::Relaxed);
+                let g = mtr.fetch_write(page)?;
+                if node::kind(&g)? != NodeKind::Leaf {
+                    return Err(Error::Corrupt(format!(
+                        "leaf {page:?} changed kind under the tree latch"
+                    )));
+                }
+                return Ok(leaf);
+            }
+            let pos = child_pos(&g, key);
+            let child = child_at_pos(&g, pos)?;
+            if child == page || child == self.meta {
+                return Err(Error::Corrupt(format!(
+                    "internal node {page:?} points at {child:?}"
+                )));
+            }
+            leftmost &= pos == 0;
+            parent = g;
+            page = child;
+        }
+        drop(parent);
+        Err(too_deep())
+    }
+
+    /// The first key after `key` as an optimistic write sees it from leaf
+    /// `g` (page `page`, X-latched in `mtr`): in `g`, else the first key
+    /// of the leaves to its right, each S-latched through `mtr` (left
+    /// before right) and kept until it commits, so nothing can be inserted
+    /// between `key` and that key before the write and its `on_insert`
+    /// are done; `Supremum` past the last leaf.
+    fn successor_in(
+        &self,
+        mtr: &Mtr<'_>,
+        g: &PageBuf,
+        page: PageId,
+        key: &[u8],
+    ) -> Result<LockKey> {
+        let from = node::search(g, key).map_or_else(|i| i, |i| i + 1);
+        if from < node::len(g) {
+            return Ok(LockKey::Key(node::key_at(g, from).to_vec()));
+        }
+        let mut next = node::aux(g);
+        for _ in 0..self.pool.page_count() {
+            if next == PageId::HEADER {
+                return Ok(LockKey::Supremum);
+            }
+            if next == page {
+                return Err(cycle()); // its bytes are borrowed as `g`
+            }
+            let r = mtr.fetch_read(next)?;
+            node::validate(&r)?;
+            if node::kind(&r)? != NodeKind::Leaf {
+                return Err(Error::Corrupt(format!(
+                    "leaf chain reaches non-leaf page {next:?}"
+                )));
+            }
+            if node::len(&r) > 0 {
+                return Ok(LockKey::Key(node::key_at(&r, 0).to_vec()));
+            }
+            next = node::aux(&r);
+        }
+        Err(cycle())
     }
 
     /// Versioned tree: the row bytes of the version of `key` that `mode`
@@ -1124,25 +1616,13 @@ impl BTree {
         value: &[u8],
     ) -> Result<(Option<Vec<u8>>, Split)> {
         let mut g = mtr.fetch_write(page)?;
+        if let Some(old) = leaf_put(&mut g, page, key, value)? {
+            return Ok((old, None));
+        }
         let (pos, old) = match node::search(&g, key) {
             Ok(i) => (i, Some(node::value_at(&g, i).to_vec())),
             Err(i) => (i, None),
         };
-        let need = node::leaf_cell_need(key.len(), value.len());
-        let reclaimed = old
-            .as_ref()
-            .map_or(0, |v| node::leaf_cell_need(key.len(), v.len()));
-        if need <= node::free_bytes(&g) + reclaimed {
-            if old.is_some() {
-                node::remove_at(&mut g, pos);
-            }
-            if !node::leaf_insert_at(&mut g, pos, key, value) {
-                return Err(Error::Corrupt(format!(
-                    "leaf {page:?} rejected an entry that fits"
-                )));
-            }
-            return Ok((old, None));
-        }
 
         // Split. Gather every entry with the new one in place, then build
         // both halves in scratch buffers; the leaf is only overwritten once
@@ -1463,7 +1943,7 @@ impl BTree {
 pub struct RangeIter {
     pool: Arc<BufferPool>,
     meta: PageId,
-    latch: Arc<RwLock<()>>,
+    latch: Arc<TreeLatch>,
     /// For a `RowIter`: how each record is resolved to a row.
     mode: Option<ReadMode>,
     /// Where the next refill starts: the range's start bound until the
@@ -1656,6 +2136,19 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test counter: `(optimistic attempts, pessimistic restarts)` of this
+    /// thread's writes (`BTree::optimistic`).
+    pub(crate) static WRITE_RUNS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+
+    /// Test hook: run (once) by the next optimistic write on this thread
+    /// while it holds its leaf X-latched, before it changes anything.
+    pub(crate) static OPTIMISTIC_LEAF_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Called between a write's undo mtr and its index mtr (see
 /// `FAIL_AFTER_UNDO`).
 fn after_undo() -> Result<()> {
@@ -1700,6 +2193,81 @@ fn unchanged(found: Option<Vec<u8>>, logged: &Option<Vec<u8>>) -> Result<()> {
     Ok(())
 }
 
+/// The leaf an optimistic write X-latched in its mtr (`BTree::descend_x`).
+struct OptLeaf {
+    page: PageId,
+    /// The descent took the leftmost child at every level: no leaf lies to
+    /// its left.
+    leftmost: bool,
+    /// The leaf is the root: it has no sibling to merge with.
+    root: bool,
+}
+
+/// The value stored at `key` in leaf `g`, if any.
+fn current(g: &PageBuf, key: &[u8]) -> Option<Vec<u8>> {
+    node::search(g, key)
+        .ok()
+        .map(|i| node::value_at(g, i).to_vec())
+}
+
+/// Upserts `key` -> `value` into leaf `g` (page `page`) if it fits without
+/// a split: `Some(previous value)` once written, `None` (`g` unchanged) if
+/// the leaf must split.
+fn leaf_put(
+    g: &mut PageBuf,
+    page: PageId,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Option<Option<Vec<u8>>>> {
+    let (pos, old) = match node::search(g, key) {
+        Ok(i) => (i, Some(node::value_at(g, i).to_vec())),
+        Err(i) => (i, None),
+    };
+    let need = node::leaf_cell_need(key.len(), value.len());
+    let reclaimed = old
+        .as_ref()
+        .map_or(0, |v| node::leaf_cell_need(key.len(), v.len()));
+    if need > node::free_bytes(g) + reclaimed {
+        return Ok(None);
+    }
+    if old.is_some() {
+        node::remove_at(g, pos);
+    }
+    if !node::leaf_insert_at(g, pos, key, value) {
+        return Err(Error::Corrupt(format!(
+            "leaf {page:?} rejected an entry that fits"
+        )));
+    }
+    Ok(Some(old))
+}
+
+/// Whether removing entry `i` from leaf `g` leaves a node the pessimistic
+/// delete would not try to merge (`delete_from` merges a node left below
+/// `UNDERFULL`, the merge threshold): non-empty and at least `UNDERFULL`,
+/// or the root, which has no sibling.
+fn removal_fits(g: &PageBuf, i: usize, root: bool) -> bool {
+    if root {
+        return true;
+    }
+    let cell = node::leaf_cell_need(node::key_at(g, i).len(), node::value_at(g, i).len());
+    node::len(g) > 1 && node::used_bytes(g) - cell >= UNDERFULL
+}
+
+/// Appends to `out` the entries of leaf `g` that start with `prefix`, from
+/// the first at or above it; false once one does not (no later leaf can
+/// hold any), true if the next leaf may.
+fn copy_prefixed(g: &PageBuf, prefix: &[u8], out: &mut Vec<(Vec<u8>, Vec<u8>)>) -> bool {
+    let from = node::search(g, prefix).unwrap_or_else(|i| i);
+    for i in from..node::len(g) {
+        let key = node::key_at(g, i);
+        if !key.starts_with(prefix) {
+            return false;
+        }
+        out.push((key.to_vec(), node::value_at(g, i).to_vec()));
+    }
+    true
+}
+
 /// Reads the root id from meta page `meta`.
 fn read_root(pool: &BufferPool, meta: PageId) -> Result<PageId> {
     parse_root(&*pool.fetch_read(meta)?, meta)
@@ -1741,6 +2309,14 @@ fn seek_leaf<'p>(
                 page = match lower {
                     Bound::Unbounded => child_at_pos(&g, 0)?,
                     Bound::Included(k) | Bound::Excluded(k) => child_for(&g, k)?,
+                };
+                // S-latching the held page again would hang behind a
+                // queued X request.
+                if page == g.page_id() || page == meta {
+                    return Err(Error::Corrupt(format!(
+                        "internal node {:?} points at {page:?}",
+                        g.page_id()
+                    )));
                 }
             }
         }
@@ -1755,6 +2331,10 @@ fn next_leaf<'p>(pool: &'p BufferPool, g: PageReadGuard<'p>) -> Result<Option<Pa
     let page = node::aux(&g);
     if page == PageId::HEADER {
         return Ok(None);
+    }
+    if page == g.page_id() {
+        // S-latching the held page again would hang behind a queued X.
+        return Err(cycle());
     }
     let next = pool.fetch_read(page)?;
     drop(g);
@@ -2945,7 +3525,8 @@ mod tests {
     fn reader_never_holds_two_non_adjacent_latches() {
         use crate::latch::{page_latches, reset_page_latch_peak};
         let d = SimDisk::new(17);
-        let pool = sim_pool(&d, 256);
+        // Room for every page, so the counted runs read no page from disk.
+        let pool = sim_pool(&d, 4096);
         let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
         // Long keys: a small fan-out, so a few thousand rows make 4 levels.
         let key = |i: u32| format!("{i:06}{}", "k".repeat(900)).into_bytes();
@@ -2955,46 +3536,80 @@ mod tests {
         }
         txn.commit().unwrap();
         assert!(height(&t) >= 4, "height {}", height(&t));
-        let check = |what: &str, f: &dyn Fn(), coupled: bool| {
-            assert_eq!(page_latches().0, 0, "{what}: none held before");
+        // `Coupled(n)`: exactly `n` latches taken while another was held.
+        // A descent from the meta page takes one per node on its path
+        // (`height`), a coupled leaf hop one more: a level that released
+        // its parent before latching the child would count one less.
+        #[derive(Clone, Copy)]
+        enum Expect {
+            Coupled(usize),
+            /// Iterators: some latch taken while another was held.
+            AnyCoupled,
+            Uncoupled,
+        }
+        let h = height(&t);
+        let check = |what: &str, f: &dyn Fn(), expect: Expect| {
+            assert_eq!(page_latches().held, 0, "{what}: none held before");
+            // Once to cache every page it reads: a disk read or an
+            // eviction latches frames too, which would count.
+            f();
             reset_page_latch_peak();
             f();
-            let (held, peak) = page_latches();
-            assert_eq!(held, 0, "{what}: all released on return");
-            assert!(peak <= 2, "{what}: {peak} page latches held at once");
-            if coupled {
-                assert_eq!(peak, 2, "{what}: child latched before parent released");
+            let n = page_latches();
+            assert_eq!(n.held, 0, "{what}: all released on return");
+            assert!(n.peak <= 2, "{what}: {} page latches held at once", n.peak);
+            match expect {
+                Expect::Coupled(want) => {
+                    assert_eq!(n.peak, 2, "{what}: child latched before parent released");
+                    assert_eq!(n.overlaps, want, "{what}: a latch taken with none held");
+                }
+                Expect::AnyCoupled => assert_eq!(n.peak, 2, "{what}: coupled"),
+                Expect::Uncoupled => {}
             }
         };
         let k = key(450);
-        check("get", &|| assert!(t.get(&k).unwrap().is_some()), true);
-        check("latest", &|| assert!(t.latest(&k).unwrap().is_some()), true);
+        let point = Expect::Coupled(h);
+        check("get", &|| assert!(t.get(&k).unwrap().is_some()), point);
+        check(
+            "latest",
+            &|| assert!(t.latest(&k).unwrap().is_some()),
+            point,
+        );
         let mode = ReadMode::Latest;
         check(
             "get_row",
             &|| assert!(t.get_row(&k, &mode).unwrap().is_some()),
-            true,
+            point,
         );
         let after = || t.key_after(Bound::Included(&k)).unwrap();
+        let same_leaf = t.leaf_page(&k).unwrap() == t.leaf_page(&key(451)).unwrap();
         check(
             "key_after",
             &|| assert_eq!(after(), LockKey::Key(key(451))),
-            true,
+            Expect::Coupled(if same_leaf { h } else { h + 1 }),
         );
         check(
             "range",
             &|| assert_eq!(t.iter().unwrap().count(), 3000),
-            true,
+            Expect::AnyCoupled,
         );
         let rows = || t.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest);
-        check("rows", &|| assert_eq!(rows().unwrap().count(), 3000), true);
+        check(
+            "rows",
+            &|| assert_eq!(rows().unwrap().count(), 3000),
+            Expect::AnyCoupled,
+        );
         let latest = || t.latest_range(Bound::Unbounded, Bound::Unbounded);
         check(
             "latest_range",
             &|| assert_eq!(latest().unwrap().count(), 3000),
-            true,
+            Expect::AnyCoupled,
         );
-        check("check_invariants", &|| t.check_invariants().unwrap(), false);
+        check(
+            "check_invariants",
+            &|| t.check_invariants().unwrap(),
+            Expect::Uncoupled,
+        );
         // A leaf with nothing after the bound is crossed to the next one
         // coupled too (left before right).
         let last = {
@@ -3015,13 +3630,13 @@ mod tests {
         check(
             "key_after, next leaf",
             &|| assert_eq!(after(), LockKey::Key(key(i + 1))),
-            true,
+            Expect::Coupled(h + 1),
         );
         let from = || t.range(Bound::Excluded(&last), Bound::Unbounded).unwrap();
         check(
             "range, next leaf",
             &|| assert_eq!(from().next().unwrap().unwrap().0, key(i + 1)),
-            true,
+            Expect::Coupled(h + 1),
         );
         t.check_invariants().unwrap();
         assert_eq!(crate::lock::latches_held(), 0);
@@ -3485,6 +4100,613 @@ mod tests {
             txn.rollback().unwrap();
             assert_eq!(u.index.get(&e5).unwrap(), None);
             assert_eq!(u.index.get(&e2).unwrap(), None);
+        }
+    }
+
+    /// Optimistic writes: tree latch shared, the leaf X-latched, a
+    /// pessimistic restart under the exclusive latch when the change
+    /// doesn't fit (see "Concurrency" in the module docs).
+    mod optimistic {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::thread;
+
+        use super::*;
+        use crate::lock::{Implicit, LockKind, LockMode, LockWait, Locked, latches_held};
+        use crate::test_util::{GUARD, assert_page_accounting, join_within};
+
+        /// Taken by the heavy tests below (thousands of writes on 4 to 8
+        /// threads), so they run one at a time and the test harness's
+        /// other threads still get the CPU within their join guards.
+        fn heavy() -> std::sync::MutexGuard<'static, ()> {
+            static HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            HEAVY
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// This thread's `(optimistic attempts, pessimistic restarts)`
+        /// since the last call.
+        fn runs() -> (usize, usize) {
+            WRITE_RUNS.with(|c| c.replace((0, 0)))
+        }
+
+        fn k(i: u32) -> Vec<u8> {
+            format!("k{i:08}").into_bytes()
+        }
+
+        /// `v` in an order fixed by `seed`. Threads that insert their keys
+        /// in ascending order all crowd the same leaf, a convoy that
+        /// crawls on a loaded machine; shuffled, they spread over the tree.
+        fn shuffled(mut v: Vec<u32>, seed: u64) -> Vec<u32> {
+            let mut rng = Lcg(seed);
+            for i in (1..v.len()).rev() {
+                v.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+            }
+            v
+        }
+
+        fn num(key: &[u8]) -> u32 {
+            std::str::from_utf8(&key[1..9]).unwrap().parse().unwrap()
+        }
+
+        /// Makes this thread's next optimistic write, once it holds its
+        /// leaf X-latched, signal `held` and wait for `go`.
+        fn pause_next_write(held: mpsc::Sender<()>, go: mpsc::Receiver<()>) {
+            OPTIMISTIC_LEAF_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    held.send(()).unwrap();
+                    go.recv_timeout(GUARD).expect("released");
+                }));
+            });
+        }
+
+        /// Makes this thread's next optimistic write run `f` while it holds
+        /// its leaf X-latched.
+        fn on_next_write(f: impl FnOnce() + 'static) {
+            OPTIMISTIC_LEAF_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+        }
+
+        /// Every leaf, left to right, with its keys.
+        fn leaves(t: &BTree) -> Vec<(PageId, Vec<Vec<u8>>)> {
+            let mut out = Vec::new();
+            let mut page = t.leaf_page(b"").unwrap();
+            while page != PageId::HEADER {
+                let g = t.pool.fetch_read(page).unwrap();
+                let keys = (0..node::len(&g))
+                    .map(|i| node::key_at(&g, i).to_vec())
+                    .collect();
+                out.push((page, keys));
+                page = node::aux(&g);
+            }
+            out
+        }
+
+        /// While one insert holds its leaf X-latched (paused in the hook),
+        /// another thread's insert into a different leaf of the same tree
+        /// completes: both hold the tree latch shared only.
+        #[test]
+        fn optimistic_insert_takes_tree_latch_shared() {
+            let d = SimDisk::new(100);
+            let pool = sim_pool(&d, 256);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            for i in 0..2000 {
+                t.insert(None, &k(i * 2), &[7u8; 100]).unwrap();
+            }
+            let (a_key, b_key) = (k(1), k(3999));
+            assert_ne!(t.leaf_page(&a_key).unwrap(), t.leaf_page(&b_key).unwrap());
+            let meta = t.meta_page();
+            let (held_tx, held_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            let (p, key) = (Arc::clone(&pool), a_key.clone());
+            let a = thread::spawn(move || {
+                let mut t = BTree::open(p, meta).unwrap();
+                runs();
+                pause_next_write(held_tx, go_rx);
+                t.insert(None, &key, b"a").unwrap();
+                runs()
+            });
+            held_rx.recv_timeout(GUARD).expect("A holds its leaf");
+            let (p, key) = (Arc::clone(&pool), b_key.clone());
+            let b = thread::spawn(move || {
+                let mut t = BTree::open(p, meta).unwrap();
+                runs();
+                t.insert(None, &key, b"b").unwrap();
+                runs()
+            });
+            assert_eq!(join_within(b), (1, 0), "B finished, optimistically");
+            assert_eq!(t.get(&b_key).unwrap(), Some(b"b".to_vec()));
+            go_tx.send(()).unwrap();
+            assert_eq!(join_within(a), (1, 0));
+            assert_eq!(t.get(&a_key).unwrap(), Some(b"a".to_vec()));
+            t.check_invariants().unwrap();
+            assert_page_accounting(&pool, &[&t]);
+        }
+
+        /// The insert that splits the root leaf tries optimistically, finds
+        /// no room, and restarts pessimistically once; every insert before
+        /// it fits optimistically.
+        #[test]
+        fn full_leaf_falls_back_to_pessimistic() {
+            let d = SimDisk::new(101);
+            let pool = sim_pool(&d, 64);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            runs();
+            let mut n = 0;
+            loop {
+                t.insert(None, &k(n), &[1u8; 1000]).unwrap();
+                let r = runs();
+                n += 1;
+                if root_kind(&t) == NodeKind::Internal {
+                    assert_eq!(r, (1, 1), "the split: one attempt, one pessimistic run");
+                    break;
+                }
+                assert_eq!(r, (1, 0), "insert {n} fits the root leaf");
+                assert!(n < 100, "the root never split");
+            }
+            assert!(n > 2);
+            for i in 0..n {
+                assert_eq!(t.get(&k(i)).unwrap(), Some(vec![1u8; 1000]));
+            }
+            t.check_invariants().unwrap();
+            assert_page_accounting(&pool, &[&t]);
+        }
+
+        /// One leaf emptied key by key: each delete that leaves it at or
+        /// above the merge threshold (`UNDERFULL`) is optimistic and keeps
+        /// the page; the first one that would leave it below restarts
+        /// pessimistically, and that run merges the leaf away.
+        #[test]
+        fn optimistic_delete_stops_at_merge_threshold() {
+            let d = SimDisk::new(107);
+            let pool = sim_pool(&d, 64);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            for i in 0..400 {
+                t.insert(None, &k(i), &[3u8; 200]).unwrap();
+            }
+            let leaf = t.leaf_page(&k(200)).unwrap();
+            let victims = leaves(&t).into_iter().find(|(p, _)| *p == leaf).unwrap().1;
+            let pages = t.reachable_pages().unwrap();
+            runs();
+            for (n, key) in victims.iter().enumerate() {
+                let (used, len) = {
+                    let g = pool.fetch_read(leaf).unwrap();
+                    (node::used_bytes(&g), node::len(&g))
+                };
+                let cell = node::leaf_cell_need(key.len(), 200);
+                let stays = len > 1 && used - cell >= UNDERFULL;
+                assert!(t.delete(None, key).unwrap().is_some());
+                if stays {
+                    assert_eq!(runs(), (1, 0), "delete {n}: optimistic");
+                    assert_eq!(t.leaf_page(key).unwrap(), leaf);
+                    continue;
+                }
+                assert_eq!(runs(), (1, 1), "delete {n}: below the threshold");
+                assert_eq!(t.reachable_pages().unwrap(), pages - 1, "merged");
+                assert!(n > 0, "the leaf started above the threshold");
+                break;
+            }
+            t.check_invariants().unwrap();
+            assert_page_accounting(&pool, &[&t]);
+        }
+
+        /// 4 threads delete random keys of a 20,000-key tree (each from its
+        /// own residue class, within the first `HOT` keys, so most of their
+        /// leaves fall below the merge threshold) while 2 insert new keys
+        /// between them; both optimistic deletes and pessimistic restarts
+        /// (merges) happen. The tree stays valid and holds exactly the
+        /// model's keys.
+        #[test]
+        fn optimistic_delete_respects_merge_threshold() {
+            let _heavy = heavy();
+            const KEYS: u32 = 20_000;
+            const HOT: u32 = 6000;
+            let d = SimDisk::new(102);
+            let pool = sim_pool(&d, 512);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let val = |i: u32| vec![(i % 251) as u8; 40 + (i as usize * 7) % 160];
+            for i in 0..KEYS {
+                t.insert(None, &k(i), &val(i)).unwrap();
+            }
+            let meta = t.meta_page();
+            let deleters: Vec<_> = (0..4u32)
+                .map(|n| {
+                    let pool = Arc::clone(&pool);
+                    thread::spawn(move || {
+                        let mut t = BTree::open(pool, meta).unwrap();
+                        runs();
+                        let mut rng = Lcg(u64::from(n) + 7);
+                        let mut gone = BTreeSet::new();
+                        for _ in 0..2500 {
+                            let i = (rng.next() % u64::from(HOT / 4)) as u32 * 4 + n;
+                            let had = t.delete(None, &k(i)).unwrap();
+                            assert_eq!(had.is_some(), gone.insert(k(i)), "key {i}");
+                            if let Some(v) = had {
+                                assert_eq!(v, val(i), "key {i}");
+                            }
+                        }
+                        (gone, runs())
+                    })
+                })
+                .collect();
+            let inserters: Vec<_> = (0..2u32)
+                .map(|n| {
+                    let pool = Arc::clone(&pool);
+                    thread::spawn(move || {
+                        let mut t = BTree::open(pool, meta).unwrap();
+                        runs();
+                        let mut added = BTreeSet::new();
+                        for j in shuffled((0..1000).collect(), u64::from(n) + 20) {
+                            let i = (j * 2 + n) * 3;
+                            let mut key = k(i);
+                            key.push(b'+');
+                            assert_eq!(t.insert(None, &key, &val(i)).unwrap(), None);
+                            added.insert(key);
+                        }
+                        (added, runs())
+                    })
+                })
+                .collect();
+            let mut model: BTreeSet<Vec<u8>> = (0..KEYS).map(k).collect();
+            let (mut tries, mut restarts) = (0, 0);
+            for h in deleters {
+                let (gone, (a, r)) = join_within(h);
+                model.retain(|key| !gone.contains(key));
+                tries += a;
+                restarts += r;
+            }
+            for h in inserters {
+                let (added, _) = join_within(h);
+                model.extend(added);
+            }
+            assert!(
+                restarts > 0 && tries > restarts,
+                "both paths ran: {tries} attempts, {restarts} restarts"
+            );
+            t.check_invariants().unwrap();
+            let want: Vec<Vec<u8>> = model.into_iter().collect();
+            assert_eq!(keys(t.iter().unwrap()), want);
+            assert_page_accounting(&pool, &[&t]);
+        }
+
+        /// A scanner runs full scans while 4 threads insert the odd keys
+        /// between 5,000 preloaded even ones, splitting leaves: every scan
+        /// returns every even key exactly once, in order, and nothing out
+        /// of order or twice.
+        #[test]
+        fn range_scan_during_concurrent_splits_sees_each_key_once() {
+            let _heavy = heavy();
+            const N: u32 = 10_000;
+            let d = SimDisk::new(103);
+            let pool = sim_pool(&d, 512);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            for i in (0..N).step_by(2) {
+                t.insert(None, &k(i), &[0u8; 150]).unwrap();
+            }
+            let pages = t.reachable_pages().unwrap();
+            let meta = t.meta_page();
+            let done = Arc::new(AtomicBool::new(false));
+            let (p, stop) = (Arc::clone(&pool), Arc::clone(&done));
+            let scanner = thread::spawn(move || {
+                let t = BTree::open(p, meta).unwrap();
+                let evens: Vec<u32> = (0..N).step_by(2).collect();
+                let mut scans = 0;
+                loop {
+                    let last = stop.load(Ordering::SeqCst);
+                    let got: Vec<u32> = keys(t.iter().unwrap()).iter().map(|k| num(k)).collect();
+                    assert!(
+                        got.windows(2).all(|w| w[0] < w[1]),
+                        "scan {scans} ascending"
+                    );
+                    let seen: Vec<u32> = got.into_iter().filter(|i| i % 2 == 0).collect();
+                    assert_eq!(seen, evens, "scan {scans}: every even key once");
+                    scans += 1;
+                    if last && scans >= 2 {
+                        return scans;
+                    }
+                }
+            });
+            let inserters: Vec<_> = (0..4u32)
+                .map(|n| {
+                    let pool = Arc::clone(&pool);
+                    thread::spawn(move || {
+                        let mut t = BTree::open(pool, meta).unwrap();
+                        let mine = (1..N).step_by(2).filter(|i| (i / 2) % 4 == n).collect();
+                        for i in shuffled(mine, u64::from(n) + 30) {
+                            t.insert(None, &k(i), &[1u8; 150]).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for h in inserters {
+                join_within(h);
+            }
+            done.store(true, Ordering::SeqCst);
+            assert!(join_within(scanner) >= 2);
+            assert!(t.reachable_pages().unwrap() > pages, "leaves split");
+            let all: Vec<u32> = keys(t.iter().unwrap()).iter().map(|k| num(k)).collect();
+            assert_eq!(all, (0..N).collect::<Vec<_>>());
+            t.check_invariants().unwrap();
+            assert_page_accounting(&pool, &[&t]);
+        }
+
+        /// 8 threads insert 5,000 keys each into one tree, interleaved (and
+        /// in shuffled order) so they share leaves and split them: all
+        /// 40,000 are there.
+        #[test]
+        fn concurrent_inserts_same_tree_all_present() {
+            let _heavy = heavy();
+            const THREADS: u32 = 8;
+            const EACH: u32 = 5000;
+            let d = SimDisk::new(108);
+            let pool = sim_pool(&d, 512);
+            let t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let meta = t.meta_page();
+            let handles: Vec<_> = (0..THREADS)
+                .map(|n| {
+                    let pool = Arc::clone(&pool);
+                    thread::spawn(move || {
+                        let mut t = BTree::open(pool, meta).unwrap();
+                        runs();
+                        for j in shuffled((0..EACH).collect(), u64::from(n) + 40) {
+                            let i = j * THREADS + n;
+                            assert_eq!(t.insert(None, &k(i), &[n as u8; 60]).unwrap(), None);
+                        }
+                        runs()
+                    })
+                })
+                .collect();
+            let (mut tries, mut restarts) = (0, 0);
+            for h in handles {
+                let (a, r) = join_within(h);
+                tries += a;
+                restarts += r;
+            }
+            assert_eq!(
+                tries,
+                (THREADS * EACH) as usize,
+                "every insert tried optimistically"
+            );
+            assert!(restarts > 0, "some split");
+            let mut i = 0;
+            for r in t.iter().unwrap() {
+                let (key, value) = r.unwrap();
+                assert_eq!(key, k(i));
+                assert_eq!(value, vec![(i % THREADS) as u8; 60], "key {i}");
+                i += 1;
+            }
+            assert_eq!(i, THREADS * EACH);
+            t.check_invariants().unwrap();
+            assert_page_accounting(&pool, &[&t]);
+        }
+
+        /// A gap lock on the next key blocks an insert into the gap: found
+        /// before anything is logged or latched if it is already there,
+        /// and under the leaf's X latch if it arrives meanwhile. Either way
+        /// the insert returns `GapLocked` holding no latch, and succeeds
+        /// once the lock is gone.
+        #[test]
+        fn optimistic_insert_vs_gap_lock_same_leaf() {
+            let d = SimDisk::new(104);
+            let pool = sim_pool(&d, 64);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t0 = pool.begin();
+            t.put_version(&t0, b"a", b"old").unwrap();
+            t.put_version(&t0, b"z", b"old").unwrap();
+            t0.commit().unwrap();
+            let z = LockKey::Key(b"z".to_vec());
+            let (s, gap, nw) = (LockMode::Shared, LockKind::GapOnly, LockWait::NoWait);
+            // 1. Already there.
+            let t1 = pool.begin();
+            let r = t1.lock(&t, z.clone(), s, gap, nw, Implicit::None);
+            assert_eq!(r.unwrap(), Locked::Granted);
+            let t2 = pool.begin();
+            runs();
+            let r = t.try_insert_version(&t2, b"m", b"row").unwrap();
+            assert_eq!(r, TryInsert::GapLocked(z.clone()));
+            assert_eq!(runs(), (0, 0), "found before the index mtr");
+            assert_eq!(latches_held(), 0);
+            assert!(!t2.has_writes(), "nothing logged");
+            t1.commit().unwrap();
+            assert_eq!(
+                t.try_insert_version(&t2, b"m", b"row").unwrap(),
+                TryInsert::Inserted
+            );
+            t2.rollback().unwrap();
+            // 2. Granted while the insert holds the leaf X-latched.
+            let meta = t.meta_page();
+            let (held_tx, held_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            let (res_tx, res_rx) = mpsc::channel();
+            let (retry_tx, retry_rx) = mpsc::channel::<()>();
+            let p = Arc::clone(&pool);
+            let ins = thread::spawn(move || {
+                let mut t = BTree::open(Arc::clone(&p), meta).unwrap();
+                let t2 = p.begin();
+                runs();
+                pause_next_write(held_tx, go_rx);
+                let first = t.try_insert_version(&t2, b"m", b"row").unwrap();
+                res_tx.send((first, runs(), latches_held())).unwrap();
+                retry_rx.recv_timeout(GUARD).expect("retry");
+                let second = t.try_insert_version(&t2, b"m", b"row").unwrap();
+                t2.commit().unwrap();
+                second
+            });
+            held_rx
+                .recv_timeout(GUARD)
+                .expect("the insert holds its leaf");
+            let t3 = pool.begin();
+            let r = t3.lock(&t, z.clone(), s, gap, nw, Implicit::None);
+            assert_eq!(r.unwrap(), Locked::Granted);
+            go_tx.send(()).unwrap();
+            let (first, r, latches) = res_rx.recv_timeout(GUARD).unwrap();
+            assert_eq!(first, TryInsert::GapLocked(z.clone()));
+            assert_eq!(r, (1, 0), "seen under the leaf latch, not by a restart");
+            assert_eq!(latches, 0);
+            assert_eq!(t.get(b"m").unwrap(), None);
+            t3.commit().unwrap();
+            retry_tx.send(()).unwrap();
+            assert_eq!(join_within(ins), TryInsert::Inserted);
+            assert_eq!(
+                t.get_row(b"m", &ReadMode::Latest).unwrap(),
+                Some(b"row".to_vec())
+            );
+            assert_eq!(pool.lock_count(), 0);
+            t.check_invariants().unwrap();
+        }
+
+        /// One thread writes row r in transaction after transaction (some
+        /// rolled back) while another keeps converting r's implicit lock
+        /// and requesting it: each conversion reads the writer under the
+        /// leaf latch that the write needs X, so no lock is ever made for
+        /// a writer that has already released, and none is left at the end.
+        #[test]
+        fn implicit_conversion_races_optimistic_update() {
+            let d = SimDisk::new(105);
+            let pool = sim_pool(&d, 128);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t0 = pool.begin();
+            t.put_version(&t0, b"r", b"v").unwrap();
+            t0.commit().unwrap();
+            let meta = t.meta_page();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (p, done) = (Arc::clone(&pool), Arc::clone(&stop));
+            let writer = thread::spawn(move || {
+                let mut t = BTree::open(Arc::clone(&p), meta).unwrap();
+                for i in 0..300 {
+                    let txn = p.begin();
+                    t.put_version(&txn, b"r", format!("v{i}").as_bytes())
+                        .unwrap();
+                    if i % 3 == 0 {
+                        txn.rollback().unwrap();
+                    } else {
+                        txn.commit().unwrap();
+                    }
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            let (p, done) = (Arc::clone(&pool), Arc::clone(&stop));
+            let locker = thread::spawn(move || {
+                let t = BTree::open(Arc::clone(&p), meta).unwrap();
+                let (x, ro) = (LockMode::Exclusive, LockKind::RecordOnly);
+                let r = LockKey::Key(b"r".to_vec());
+                let (mut granted, mut busy) = (0, 0);
+                while !done.load(Ordering::SeqCst) || granted == 0 {
+                    let tb = p.begin();
+                    match tb.lock(&t, r.clone(), x, ro, LockWait::NoWait, Implicit::Record) {
+                        Ok(Locked::Granted) => granted += 1,
+                        Err(Error::LockNotAvailable) => busy += 1,
+                        other => panic!("{other:?}"),
+                    }
+                    assert_eq!(latches_held(), 0);
+                    tb.rollback().unwrap();
+                }
+                (granted, busy)
+            });
+            join_within(writer);
+            let (granted, _busy) = join_within(locker);
+            assert!(granted > 0);
+            assert_eq!(pool.lock_count(), 0, "no orphan lock");
+            assert_eq!(
+                t.get_row(b"r", &ReadMode::Latest).unwrap(),
+                Some(b"v299".to_vec())
+            );
+            t.check_invariants().unwrap();
+        }
+
+        /// A unique insert whose leaf could have an entry sharing the
+        /// prefix to its left runs the duplicate check pessimistically,
+        /// which finds that entry: when the leaf's first key shares the
+        /// prefix, and when it is past the prefix but the leaf's range
+        /// starts inside it (its prefix entries deleted). The duplicate is
+        /// made live only once the insert holds its leaf (hook), so only
+        /// the check made there or later can see it.
+        #[test]
+        fn unique_check_near_left_boundary_goes_pessimistic() {
+            let d = SimDisk::new(106);
+            let pool = sim_pool(&d, 128);
+            let c = BTree::create(Arc::clone(&pool), None).unwrap();
+            let mut ix = BTree::create(Arc::clone(&pool), None).unwrap();
+            let pad = "x".repeat(900);
+            for i in 0..300u32 {
+                let entry = format!("k{i:05}{pad}");
+                ix.insert(None, entry.as_bytes(), format!("c{i:05}").as_bytes())
+                    .unwrap();
+            }
+            // Adjacent leaves whose boundary splits the keys sharing a
+            // 5-byte prefix (k0012 covers k00120..k00129), the right one
+            // keeping at least 6 other keys (above the merge threshold).
+            const PREFIX: usize = 5;
+            let all = leaves(&ix);
+            let (left, right) = all
+                .windows(2)
+                .map(|w| (&w[0].1, &w[1]))
+                .find(|(l, (_, r))| {
+                    let (last, first) = (l.last().unwrap(), &r[0]);
+                    let shared = r.iter().filter(|k| k[..PREFIX] == first[..PREFIX]).count();
+                    last[..PREFIX] == first[..PREFIX] && r.len() >= shared + 6
+                })
+                .expect("a boundary inside a prefix");
+            let dup = left.last().unwrap().clone();
+            let (right_page, right_keys) = (right.0, right.1.clone());
+            let prefix = right_keys[0][..PREFIX].to_vec();
+            let target = ix.get(&dup).unwrap().unwrap();
+            let live = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&live);
+            let live_fn = move |ck: &[u8], _: Option<&LatestVersion>| {
+                flag.load(Ordering::SeqCst) && ck == target.as_slice()
+            };
+            let u = UniqueCheck {
+                prefix_len: PREFIX,
+                clustered: &c,
+                live: &live_fn,
+            };
+            // Sorts right after the right leaf's first key: it goes there.
+            let mut new_key = right_keys[0].clone();
+            new_key.push(b'y');
+            let txn = pool.begin();
+            let arm = |live: &Arc<AtomicBool>| {
+                live.store(false, Ordering::SeqCst);
+                let flag = Arc::clone(live);
+                on_next_write(move || flag.store(true, Ordering::SeqCst));
+            };
+            // 1. The leaf's first key shares the prefix.
+            arm(&live);
+            runs();
+            let r = ix
+                .try_insert_entry(&txn, &new_key, b"cnew", Some(u))
+                .unwrap();
+            assert_eq!(r, TryInsert::Exists(dup.clone()));
+            assert_eq!(runs(), (1, 1), "restarted pessimistically");
+            assert_eq!(ix.get(&new_key).unwrap(), None);
+            // 2. The leaf's first key is past the prefix (redo-only
+            // deletes, single-threaded: a test may delete from a tree it
+            // treats as an index).
+            live.store(false, Ordering::SeqCst);
+            for key in right_keys.iter().filter(|k| k[..PREFIX] == prefix[..]) {
+                assert!(ix.delete(None, key).unwrap().is_some());
+                assert_eq!(runs(), (1, 0), "no merge");
+            }
+            assert_eq!(ix.leaf_page(&new_key).unwrap(), right_page);
+            let first = leaves(&ix)
+                .into_iter()
+                .find(|(p, _)| *p == right_page)
+                .unwrap()
+                .1[0]
+                .clone();
+            assert!(first[..] > prefix[..] && !first.starts_with(&prefix));
+            arm(&live);
+            let r = ix
+                .try_insert_entry(&txn, &new_key, b"cnew", Some(u))
+                .unwrap();
+            assert_eq!(r, TryInsert::Exists(dup.clone()));
+            assert_eq!(runs(), (1, 1), "restarted pessimistically");
+            txn.rollback().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+            assert_eq!(latches_held(), 0);
+            ix.check_invariants().unwrap();
+            c.check_invariants().unwrap();
         }
     }
 }

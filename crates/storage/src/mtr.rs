@@ -799,9 +799,20 @@ fn default_level(id: PageId) -> Level {
 /// are merged, carrying the unchanged bytes between them.
 pub(crate) fn diff_ranges(old: &[u8], new: &[u8]) -> Vec<(u16, Vec<u8>)> {
     debug_assert_eq!(old.len(), new.len());
+    // Equal stretches are skipped a block at a time with one slice
+    // comparison (a `memcmp`, fast even in debug builds, where this runs
+    // on every guard drop): the runs found are the same.
+    const BLOCK: usize = 64;
+    if old == new {
+        return Vec::new();
+    }
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < old.len() {
+        if i % BLOCK == 0 && i + BLOCK <= old.len() && old[i..i + BLOCK] == new[i..i + BLOCK] {
+            i += BLOCK;
+            continue;
+        }
         if old[i] == new[i] {
             i += 1;
             continue;
