@@ -99,32 +99,34 @@ cargo run --release -p rustql-bench -- --repeat 3 --threads 1,2,4,8 --secs 5 --n
 
 Other flags: `--workloads insert-one,point-select`, `--rows`, `--frames`, `--warmup`, `--checkpoint-bytes`. The default `Sync` policy fsyncs the log at every commit; `--nosync` writes it without fsync, which shows what the engine does when the disk is not the limit.
 
-Results on an 8-core machine (WSL2 on Windows 11, data on ext4), before 5c (commit `abddac0`, the same benchmark source copied in) and after (`1b80929`). Each cell is the median of 3 runs of 5 s, in transactions per second. Lock waits and deadlocks were 0 throughout. Full notes: [`docs/benchmarks/5c-baseline.md`](docs/benchmarks/5c-baseline.md), [`docs/benchmarks/5c-after.md`](docs/benchmarks/5c-after.md).
+Results on an 8-core machine (WSL2 on Windows 11, data on ext4), before 5c (commit `abddac0`, the same benchmark source copied in) and after (`587294a`). Each cell is the median of 3 runs of 5 s, in transactions per second. Lock waits and deadlocks were 0 throughout. Full notes: [`docs/benchmarks/5c-baseline.md`](docs/benchmarks/5c-baseline.md), [`docs/benchmarks/5c-after.md`](docs/benchmarks/5c-after.md).
 
 **Sync** (fsync at every commit), before → after:
 
 | workload | 1 thread | 2 threads | 4 threads | 8 threads |
 |---|---:|---:|---:|---:|
-| insert-one | 138 → 165 | 144 → 187 | 166 → **345** | 147 → **648** |
-| update-one | 137 → 162 | 103 → 153 | 157 → **282** | 141 → **474** |
-| insert-many | 132 → 129 | 135 → 165 | 144 → **224** | 143 → **589** |
-| point-select | 5680 → 5179 | 8922 → 7126 | 8512 → 6891 | 6742 → 5865 |
+| insert-one | 138 → 181 | 144 → 190 | 166 → **380** | 147 → 385* |
+| update-one | 137 → 165 | 103 → 179 | 157 → **328** | 141 → **563** |
+| insert-many | 132 → 163 | 135 → 166 | 144 → **321** | 143 → **563** |
+| point-select | 5680 → 6002 | 8922 → 8353 | 8512 → 7759 | 6742 → 6496 |
+
+\* Noise: re-run with 7 repetitions on both commits, this cell is 183 → **698**.
 
 **NoSync**, before → after:
 
 | workload | 1 thread | 2 threads | 4 threads | 8 threads |
 |---|---:|---:|---:|---:|
-| insert-one | 1627 → 2289 | 2227 → 2993 | 1849 → **2802** | 1853 → 1889 |
-| update-one | 1915 → 2064 | 2243 → 2985 | 1389 → **3178** | 1266 → 1790 |
-| insert-many | 1842 → 2749 | 2109 → 2968 | 1971 → **3893** | 1945 → 1889 |
-| point-select | 6270 → 5003 | 8086 → 7691 | 8083 → 6898 | 6706 → 5708 |
+| insert-one | 1627 → 3172 | 2227 → 3436 | 1849 → **3732** | 1853 → 1952 |
+| update-one | 1915 → 2748 | 2243 → 3181 | 1389 → **3427** | 1266 → 2292 |
+| insert-many | 1842 → 3187 | 2109 → 3482 | 1971 → **3506** | 1945 → 2606 |
+| point-select | 6270 → 5950 | 8086 → 8217 | 8083 → 8085 | 6706 → 6478 |
 
 What the numbers say:
 
-- **Sync writes now scale with threads**: 1.6-2.1x the old throughput at 4 threads and 3.4-4.4x at 8. Before 5c every commit paid its own fsync behind the global mtr mutex; with group commit, one fsync covers every commit appended while the previous one ran. A single thread still pays one fsync per commit.
-- **NoSync writes peak at 4 threads** at 1.5-2.3x the old throughput, and are up 8-49% even on one thread (transaction ids from memory, the table-definition cache, cheaper page diffing).
-- **At 8 threads NoSync gains little.** Re-run with 7 repetitions on both commits, the 8-thread writes are +9% to +38%: the remaining shared points below dominate.
-- **Point-select got slower** at 2-8 threads (-8% to -20% with 7 repetitions; level on one thread). Readers now take the tree latch and latch-couple through the hand-written page latch, whose S lock goes through an internal mutex, and every reader passes the same meta and root pages. Before 5c a page read was a std `RwLock` read lock. A lock-free reader fast path would be the fix; it is not part of 5c.
+- **Sync writes now scale with threads**: 2.1-2.3x the old throughput at 4 threads and about 4x at 8. Before 5c every commit paid its own fsync behind the global mtr mutex; with group commit, one fsync covers every commit appended while the previous one ran. A single thread still pays one fsync per commit.
+- **NoSync writes peak at 4 threads** at 1.8-2.5x the old throughput, and are up 43-95% even on one thread (transaction ids from memory, the table-definition cache, cheaper page diffing, and page latches that make no wake-up syscall when nobody waits). update-one gains most: an update rarely changes a tree's shape, so it rarely needs the tree X latch.
+- **At 8 threads NoSync gains less** (+5% to +81%, below the 4-thread numbers): the remaining shared points below dominate.
+- **Point-select is slightly slower** than before 5c in most cells. Re-run with 7 repetitions on both commits back to back, it is -1% to -12% in Sync and -9% to +3% in NoSync (it was up to -20% before the page latch stopped making a wake-up syscall on every uncontended release). Readers held the tree latch shared before 5c too; what is new is the descent below it, which latch-couples through the hand-written page latch, whose S lock goes through an internal mutex, and every reader passes the same meta and root pages. Before 5c a page read was a std `RwLock` read lock. A lock-free reader fast path would be the fix; it is not part of 5c.
 - Medians of 3 vary by some tens of percent on this machine, so only large differences mean anything; the near-baseline cells were re-run (see `5c-after.md`).
 
 **Where the gains stop.** What still serialises, roughly in order of how often a write meets it:
@@ -136,7 +138,7 @@ What the numbers say:
 - **Secondary-index removals stay pessimistic** (rollback and purge remove index entries under the index's tree X), to keep implicit-lock conversion sound.
 - **Sharp checkpoints**: a checkpoint takes the checkpoint gate exclusively and so waits for, and then stops, every mtr until it has flushed all dirty pages. The benchmark checkpoints at 1 GiB of log, so it rarely sees one.
 - **The data-file mutex**: one page read or write on the data file at a time. The benchmark's data fits in the pool, so it mostly hides this; a working set larger than the pool would not.
-- **A full pool**: when every frame is pinned, a fetch waits at most `FRAME_WAIT` (200 ms) for one to free up, then fails with `PoolExhausted`. Many concurrent mtrs on a small pool can hit this.
+- **A full pool**: when every frame is pinned, a fetch waits at most `FRAME_WAIT` (200 ms) for one to free up, then fails with `PoolExhausted`. Many concurrent mtrs on a small pool can hit this. `COMMIT` itself can fail this way: pushing the transaction's undo log onto the history list may have to fetch the list's last log page, and it waits `FRAME_WAIT` for a frame while holding the transaction-system page X (stalling every other commit meanwhile) before it gives up.
 - **AUTO_INCREMENT persistence**: an `INSERT` that advances an AUTO_INCREMENT counter or the hidden row id writes the catalog under the global catalog mutex. The benchmark tables use explicit primary keys, so it does not measure this.
 - **The WAL append mutex and the lock-system mutex**, both global and short, and the page latches, which sleep on a condition variable instead of spinning, so a contended hand-off costs a context switch.
 
