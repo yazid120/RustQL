@@ -152,7 +152,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::disk::{
-    DiskManager, FORMAT_VERSION, HDR_FREE_HEAD, HDR_NEXT_TXN, HDR_PAGE_COUNT, HDR_ROOT,
+    DiskManager, FORMAT_V4, FORMAT_VERSION, HDR_FREE_HEAD, HDR_NEXT_TXN, HDR_PAGE_COUNT, HDR_ROOT,
     HDR_TRX_SYS, HDR_VERSION, MAGIC, read_u32, read_u64,
 };
 use crate::error::{Error, Result};
@@ -443,8 +443,8 @@ impl BufferPool {
     /// Opens a database over the data file `data` and the log file `log`,
     /// recovering from a crash if needed. The open sequence:
     ///
-    /// 1. Check the data file's magic and version only (an empty file, or
-    ///    one whose header was never written, passes).
+    /// 1. Check the data file's magic and version only, v5 or v4 (an
+    ///    empty file, or one whose header was never written, passes).
     /// 2. Open the log, writing a fresh header if it is empty. A missing
     ///    log means the last shutdown was clean.
     /// 3. Recovery's redo (`crate::recovery`): every complete mtr group is
@@ -457,8 +457,9 @@ impl BufferPool {
     ///    Then the in-memory transaction system starts past both the
     ///    header's `next_txn_id` and every transaction id committed in the
     ///    log, with the header's value as its persisted bound.
-    /// 6. Checkpoint: everything is on disk (the exact next id in the
-    ///    header) and the log is empty.
+    /// 6. Upgrade a v4 header to v5 (a logged mtr), then checkpoint:
+    ///    everything is on disk (the exact next id in the header) and the
+    ///    log is empty.
     pub fn open_with(
         data: Box<dyn FileIo>,
         log: Box<dyn FileIo>,
@@ -478,8 +479,23 @@ impl BufferPool {
         pool.finish_header(max_txn)?;
         recovery::rollback_active(&pool)?;
         pool.init_txn_sys(max_txn)?;
+        pool.upgrade_format()?;
         pool.checkpoint()?;
         Ok(pool)
+    }
+
+    /// Open step 6's prelude: a v4 header gets version 5 in a logged mtr
+    /// (as `set_root_pointer` writes the header), made durable by the
+    /// checkpoint that follows. Nothing else differs between the formats.
+    fn upgrade_format(&self) -> Result<()> {
+        let version = read_u32(&self.fetch_read(PageId::HEADER)?[..], HDR_VERSION);
+        if version == FORMAT_V4 {
+            let mtr = self.mtr();
+            mtr.fetch_write(PageId::HEADER)?[HDR_VERSION..HDR_VERSION + 4]
+                .copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+            mtr.commit()?;
+        }
+        Ok(())
     }
 
     /// A pool with `opts.frames` frames over `disk`, logging to `wal`; no
@@ -550,7 +566,7 @@ impl BufferPool {
             let pages = len.div_ceil(PAGE_SIZE as u64).max(1);
             return self.bootstrap(max_txn + 1, pages);
         }
-        if !magic || version != FORMAT_VERSION {
+        if !magic || (version != FORMAT_VERSION && version != FORMAT_V4) {
             return Err(Error::Corrupt("bad header page after recovery".to_string()));
         }
         if count == 0 {
@@ -1587,6 +1603,53 @@ mod tests {
         assert_eq!(pool.root_pointer(), 42);
         let g = pool.fetch_read(PageId(4)).unwrap();
         assert_eq!(usable(&g), &[2u8; PAGE_USABLE][..]);
+    }
+
+    #[test]
+    fn v4_file_upgraded_to_v5() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let file_version = |p: &Path| {
+            let mut b = [0u8; 4];
+            let mut f = std::fs::File::open(p).unwrap();
+            f.seek(SeekFrom::Start(HDR_VERSION as u64)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            u32::from_le_bytes(b)
+        };
+        let patch_version = |p: &Path, v: u32| {
+            let mut f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.seek(SeekFrom::Start(HDR_VERSION as u64)).unwrap();
+            f.write_all(&v.to_le_bytes()).unwrap();
+            f.sync_all().unwrap();
+        };
+        let pool_version = |pool: &BufferPool| {
+            read_u32(&pool.fetch_read(PageId::HEADER).unwrap()[..], HDR_VERSION)
+        };
+        let (_g, p) = tmp();
+        {
+            let pool = os_pool(&p, MIN_CAPACITY);
+            fill_pages(&pool, 3);
+            pool.set_root_pointer(42).unwrap();
+            pool.close().unwrap();
+        }
+        assert_eq!(file_version(&p), 5);
+        patch_version(&p, 4);
+        for _ in 0..2 {
+            let pool = os_pool(&p, MIN_CAPACITY);
+            assert_eq!(pool_version(&pool), 5);
+            // Upgraded on disk at open, not only in the cached header.
+            assert_eq!(file_version(&p), 5);
+            assert_eq!(pool.root_pointer(), 42);
+            assert_eq!(pool.page_count(), 5);
+            let g = pool.fetch_read(PageId(4)).unwrap();
+            assert_eq!(usable(&g), &[2u8; PAGE_USABLE][..]);
+            drop(g);
+            pool.close().unwrap();
+        }
+        patch_version(&p, 3);
+        let err = BufferPool::open(&p, StorageOptions::default())
+            .err()
+            .expect("v3 refused");
+        assert!(matches!(err, Error::OldFormat(3)));
     }
 
     #[test]

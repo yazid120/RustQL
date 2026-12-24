@@ -228,6 +228,9 @@
 //! for an entry whose existence only that guarantees.
 
 pub(crate) mod node;
+mod stats;
+
+pub use stats::LeafSample;
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::{Bound, ControlFlow};
