@@ -273,7 +273,8 @@ fn kind(stmt: &Statement) -> Kind {
         | Statement::CreateIndex(_)
         | Statement::DropIndex { .. } => Kind::Ddl,
         Statement::Select(_)
-        | Statement::Explain(_)
+        | Statement::Explain { .. }
+        | Statement::Analyze(_)
         | Statement::ShowTables
         | Statement::ShowDatabases
         | Statement::Describe(_)
@@ -803,7 +804,12 @@ impl<'a> Exec<'a> {
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
-            Statement::Explain(sel) => self.explain(sel),
+            Statement::Explain {
+                analyze: false,
+                select,
+            } => self.explain(select),
+            Statement::Explain { analyze: true, .. } => Err(unsupported("EXPLAIN ANALYZE")),
+            Statement::Analyze(_) => Err(unsupported("ANALYZE TABLE")),
             Statement::Update(upd) => self.update(upd),
             Statement::Delete(del) => self.delete(del),
             // Handled by `run_in_txn`.

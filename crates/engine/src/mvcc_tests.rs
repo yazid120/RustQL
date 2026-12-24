@@ -1195,6 +1195,22 @@ fn serializable_refused_1235() {
 }
 
 #[test]
+fn analyze_statements_refused_1235_until_executed() {
+    let (_g, db) = setup();
+    let mut a = db.session();
+    for (sql, what) in [
+        ("EXPLAIN ANALYZE SELECT 1", "EXPLAIN ANALYZE"),
+        ("ANALYZE TABLE t", "ANALYZE TABLE"),
+    ] {
+        assert_eq!(
+            err(&mut a, sql),
+            format!("ERROR 1235: This version of RustQL doesn't yet support '{what}'"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn next_level_inside_txn_1568() {
     let (_g, db) = setup();
     let mut a = db.session();
