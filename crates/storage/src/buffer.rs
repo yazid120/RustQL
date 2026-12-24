@@ -730,7 +730,9 @@ impl BufferPool {
     /// LSN), then syncs the data file. Pages with changes of an open mtr are
     /// skipped: their records are not in the log yet. No I/O happens under
     /// the pool mutex: each page is pinned, copied under its shared latch
-    /// and marked `Writing` (and clean), then written without the mutex.
+    /// (before the mutex is taken), marked `Writing` (and clean) under the
+    /// mutex while that latch is still held, then written without the
+    /// mutex.
     pub fn flush_all(&self) -> Result<()> {
         let dirty: Vec<(usize, PageId)> = {
             let inner = self.lock_inner();
@@ -772,6 +774,13 @@ impl BufferPool {
             let (bytes, lsn) = {
                 // Blocks (without the mutex) until no writer holds the frame.
                 let buf = self.frames[frame].shared();
+                // Copied before the pool mutex is taken (a 16 KiB copy does
+                // not belong under it). The shared latch, held until the
+                // frame is marked `Writing` below, keeps every writer out,
+                // so the copy is the page as it is when marked clean; the
+                // checks below re-validate the frame and drop the copy if
+                // it no longer needs writing.
+                let copy = (Box::new(*buf), page_lsn(&buf));
                 let mut inner = self.lock_inner();
                 let m = &mut inner.meta[frame];
                 if m.mtr_pins > 0 || !m.dirty || m.state != FrameState::Ready {
@@ -783,7 +792,7 @@ impl BufferPool {
                 // A writer that changes the page from now on re-marks it
                 // dirty (`mtr_keep`, under its exclusive latch).
                 m.dirty = false;
-                (Box::new(*buf), page_lsn(&buf))
+                copy
             };
             let revert = IoRevert {
                 pool: self,
