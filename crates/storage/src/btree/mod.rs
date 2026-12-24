@@ -161,9 +161,11 @@
 //!
 //! An optimistic writer descends the same way and X-latches the leaf
 //! directly in its mtr while still holding the parent, at the depth the
-//! height hint (`TreeLatch::height`) names; a hint made stale by another
-//! thread's root split or collapse is corrected without a latch upgrade
-//! (`descend_x`). Holding the leaf X it may S-latch leaves to its right
+//! height hint (`TreeLatch::height`) names. Every pessimistic write
+//! stores the height it found under the exclusive latch (`set_height`),
+//! root splits and collapses included; a hint still wrong (unknown
+//! before the tree's first pessimistic write, say) is corrected without
+//! a latch upgrade (`descend_x`). Holding the leaf X it may S-latch leaves to its right
 //! (`successor_in`, `prefixed_in`), never one to its left and never a
 //! parent: a coupled reader holds a parent while it waits for the child,
 //! so a writer latching child then parent could deadlock with it. A write
@@ -582,12 +584,20 @@ impl BTree {
         // split, or the mtr held it already.
         let held = mtr.holds(self.meta);
         let root = parse_root(&*mtr.fetch_write(self.meta)?, self.meta)?;
-        let (old, split) = self.insert_into(mtr, root, key, value, 0)?;
+        let mut height = 0;
+        let (old, split) = self.insert_into(mtr, root, key, value, 0, &mut height)?;
         match split {
-            Some((sep, right)) => self.grow_root(mtr, root, &sep, right)?,
+            Some((sep, right)) => {
+                self.grow_root(mtr, root, &sep, right)?;
+                height += 1;
+            }
             None if !held => mtr.release_early(self.meta),
             None => {}
         }
+        // Under the exclusive latch, so no optimistic write races the
+        // store: after a root split, they find the new height at once
+        // instead of X-latching the root until one corrects the hint.
+        self.set_height(height);
         Ok(old)
     }
 
@@ -613,6 +623,11 @@ impl BTree {
     /// embeds): rollback's `Del` inverse relies on it (see "Rollback" in
     /// `crate::txn`), as does the check `insert` describes.
     pub fn delete(&mut self, txn: Option<&Txn>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self.latch.secondary.load(Ordering::Relaxed),
+            "BTree::delete on a secondary index"
+        );
         // A key that is too long can never have been inserted.
         if key.len() > MAX_KEY {
             return Ok(None);
@@ -679,10 +694,15 @@ impl BTree {
         // other page (a sibling at a level above, the meta page) could be
         // latched any more.
         let mut emptied = Vec::new();
-        let old = self.delete_from(mtr, root, key, 0, &mut emptied)?.0;
+        let mut height = 0;
+        let old = self
+            .delete_from(mtr, root, key, 0, &mut height, &mut emptied)?
+            .0;
         if old.is_some() {
-            self.collapse_root(mtr, root, &mut emptied)?;
+            height = height.saturating_sub(self.collapse_root(mtr, root, &mut emptied)?);
         }
+        // Under the exclusive latch, as in `put_in`.
+        self.set_height(height);
         for page in emptied {
             mtr.free_page(page)?;
         }
@@ -931,6 +951,8 @@ impl BTree {
                 max: MAX_KEY,
             });
         }
+        #[cfg(debug_assertions)]
+        self.latch.secondary.store(true, Ordering::Relaxed);
         let _c = unique.map(|u| u.clustered.shared());
         let s = self.shared_secondary();
         let old = match self.entry_check(txn, key, unique.as_ref())? {
@@ -1060,8 +1082,11 @@ impl BTree {
         u: &UniqueCheck<'_>,
         entries: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Option<Vec<u8>>> {
+        // This thread holds a clustered tree's latch (its own record: a
+        // failed `try_write` alone would pass if any thread held it), and
+        // the clustered tree's latch is held.
         debug_assert!(
-            u.clustered.latch.try_write().is_err(),
+            crate::latch::holds(Level::Tree) && u.clustered.latch.try_write().is_err(),
             "the unique check runs under the clustered tree's latch"
         );
         for (entry, clustered_key) in entries {
@@ -1240,8 +1265,9 @@ impl BTree {
     /// before its parent is released, top-down only) and the leaf is
     /// X-latched in `mtr` directly, while its parent is still held, at the
     /// depth the tree's height hint names (`TreeLatch::height`). Under the
-    /// shared tree latch the tree's shape can't change, so the hint is
-    /// only wrong after another thread's root split or collapse: a page
+    /// shared tree latch the tree's shape can't change, and pessimistic
+    /// writes store the height they leave (`set_height`), so the hint is
+    /// rarely wrong (unknown before the first such write, say): a page
     /// X-latched at that depth that turns out internal is handed back
     /// (unchanged) and read shared like the others, and a leaf reached
     /// above it is released and taken X while its parent is still held;
@@ -1570,7 +1596,8 @@ impl BTree {
         root
     }
 
-    /// Recursive insert into the subtree rooted at `page`. X-latches `page`
+    /// Recursive insert into the subtree rooted at `page`, `depth` levels
+    /// below the root; sets `height` to the leaf's depth. X-latches `page`
     /// in `mtr` (kept until commit); holds no guard across the recursive
     /// call.
     fn insert_into(
@@ -1580,6 +1607,7 @@ impl BTree {
         key: &[u8],
         value: &[u8],
         depth: usize,
+        height: &mut usize,
     ) -> Result<(Option<Vec<u8>>, Split)> {
         if depth >= MAX_DEPTH {
             return Err(too_deep());
@@ -1593,9 +1621,12 @@ impl BTree {
             }
         };
         match child {
-            None => self.insert_leaf(mtr, page, key, value),
+            None => {
+                *height = depth;
+                self.insert_leaf(mtr, page, key, value)
+            }
             Some(child) => {
-                let (old, split) = self.insert_into(mtr, child, key, value, depth + 1)?;
+                let (old, split) = self.insert_into(mtr, child, key, value, depth + 1, height)?;
                 let split = match split {
                     Some((sep, right)) => self.insert_internal(mtr, page, sep, right)?,
                     None => None,
@@ -1730,13 +1761,20 @@ impl BTree {
         self.set_root(mtr, new_root)
     }
 
+    /// Records the tree's height (`TreeLatch::height`), as a pessimistic
+    /// write found it under the exclusive latch.
+    fn set_height(&self, height: usize) {
+        self.latch.height.store(height, Ordering::Relaxed);
+    }
+
     fn set_root(&self, mtr: &Mtr<'_>, root: PageId) -> Result<()> {
         let mut meta = mtr.fetch_write(self.meta)?;
         meta[0..8].copy_from_slice(&root.0.to_le_bytes());
         Ok(())
     }
 
-    /// Recursive delete from the subtree rooted at `page`. Returns the old
+    /// Recursive delete from the subtree rooted at `page`, `depth` levels
+    /// below the root; sets `height` to the leaf's depth. Returns the old
     /// value and whether `page` lost an entry and is now underfull (so the
     /// caller should try to merge it). X-latches `page` in `mtr` (kept until
     /// commit); holds no guard across the recursion.
@@ -1746,6 +1784,7 @@ impl BTree {
         page: PageId,
         key: &[u8],
         depth: usize,
+        height: &mut usize,
         emptied: &mut Vec<PageId>,
     ) -> Result<(Option<Vec<u8>>, bool)> {
         if depth >= MAX_DEPTH {
@@ -1763,6 +1802,9 @@ impl BTree {
                 }
             }
         };
+        if !matches!(step, Step::Child(..)) {
+            *height = depth;
+        }
         match step {
             Step::Missing => Ok((None, false)),
             Step::Leaf => {
@@ -1778,7 +1820,7 @@ impl BTree {
             }
             Step::Child(pos, child) => {
                 let (old, child_underfull) =
-                    self.delete_from(mtr, child, key, depth + 1, emptied)?;
+                    self.delete_from(mtr, child, key, depth + 1, height, emptied)?;
                 let underfull = child_underfull && self.merge_child(mtr, page, pos, emptied)?;
                 Ok((old, underfull))
             }
@@ -1899,21 +1941,22 @@ impl BTree {
 
     /// While the root (`root`, as the delete found it) is an internal node
     /// with zero keys, makes its only child the root and adds the old root
-    /// page to `emptied` (`delete_in` frees it). The roots it reads are on
-    /// the delete's path, X-latched already: the meta page is latched only
-    /// to change the root.
+    /// page to `emptied` (`delete_in` frees it). Returns how many levels
+    /// the tree lost. The roots it reads are on the delete's path,
+    /// X-latched already: the meta page is latched only to change the
+    /// root.
     fn collapse_root(
         &self,
         mtr: &Mtr<'_>,
         mut root: PageId,
         emptied: &mut Vec<PageId>,
-    ) -> Result<()> {
-        for _ in 0..MAX_DEPTH {
+    ) -> Result<usize> {
+        for lost in 0..MAX_DEPTH {
             let child = {
                 let g = mtr.fetch_write(root)?;
                 node::validate(&g)?;
                 if node::kind(&g)? == NodeKind::Leaf || node::len(&g) > 0 {
-                    return Ok(());
+                    return Ok(lost);
                 }
                 child_at_pos(&g, 0)?
             };
@@ -4370,10 +4413,23 @@ mod tests {
             assert_page_accounting(&pool, &[&t]);
         }
 
+        /// Sets its flag when dropped, so a thread polling it stops even
+        /// when the test fails (unwinds) before setting it.
+        struct SetOnDrop(Arc<AtomicBool>);
+
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
         /// A scanner runs full scans while 4 threads insert the odd keys
-        /// between 5,000 preloaded even ones, splitting leaves: every scan
-        /// returns every even key exactly once, in order, and nothing out
-        /// of order or twice.
+        /// of the lower half between 5,000 preloaded even ones, splitting
+        /// leaves, and 2 threads delete the preloaded odd keys of the upper
+        /// half, whose large values leave their leaves underfull: those
+        /// deletes restart pessimistically and merge. Every scan returns
+        /// every even key exactly once, in order, and nothing out of order
+        /// or twice.
         #[test]
         fn range_scan_during_concurrent_splits_sees_each_key_once() {
             let _heavy = heavy();
@@ -4382,11 +4438,15 @@ mod tests {
             let pool = sim_pool(&d, 512);
             let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
             for i in (0..N).step_by(2) {
-                t.insert(None, &k(i), &[0u8; 150]).unwrap();
+                t.insert(None, &k(i), &[0u8; 16]).unwrap();
             }
-            let pages = t.reachable_pages().unwrap();
+            for i in (N / 2 + 1..N).step_by(2) {
+                t.insert(None, &k(i), &[3u8; 400]).unwrap();
+            }
             let meta = t.meta_page();
             let done = Arc::new(AtomicBool::new(false));
+            // Stops the scanner however the test ends.
+            let stop_scanner = SetOnDrop(Arc::clone(&done));
             let (p, stop) = (Arc::clone(&pool), Arc::clone(&done));
             let scanner = thread::spawn(move || {
                 let t = BTree::open(p, meta).unwrap();
@@ -4412,21 +4472,107 @@ mod tests {
                     let pool = Arc::clone(&pool);
                     thread::spawn(move || {
                         let mut t = BTree::open(pool, meta).unwrap();
-                        let mine = (1..N).step_by(2).filter(|i| (i / 2) % 4 == n).collect();
-                        for i in shuffled(mine, u64::from(n) + 30) {
-                            t.insert(None, &k(i), &[1u8; 150]).unwrap();
+                        runs();
+                        let mine = (1..N / 2).step_by(2).filter(|i| (i / 2) % 4 == n);
+                        for i in shuffled(mine.collect(), u64::from(n) + 30) {
+                            t.insert(None, &k(i), &[1u8; 400]).unwrap();
                         }
+                        runs().1
                     })
                 })
                 .collect();
-            for h in inserters {
-                join_within(h);
-            }
-            done.store(true, Ordering::SeqCst);
+            let deleters: Vec<_> = (0..2u32)
+                .map(|n| {
+                    let pool = Arc::clone(&pool);
+                    thread::spawn(move || {
+                        let mut t = BTree::open(pool, meta).unwrap();
+                        runs();
+                        let mine = (N / 2 + 1..N).step_by(2).filter(|i| (i / 2) % 2 == n);
+                        for i in shuffled(mine.collect(), u64::from(n) + 50) {
+                            assert!(t.delete(None, &k(i)).unwrap().is_some());
+                        }
+                        runs().1
+                    })
+                })
+                .collect();
+            let splits: usize = inserters.into_iter().map(join_within).sum();
+            let merges: usize = deleters.into_iter().map(join_within).sum();
+            assert!(splits > 0, "some inserts ran pessimistically (splits)");
+            assert!(merges > 0, "some deletes ran pessimistically");
+            // Nothing else here frees a page (no transaction, no undo).
+            assert!(
+                !crate::test_util::free_list(&pool).is_empty(),
+                "merges freed pages"
+            );
+            drop(stop_scanner);
             assert!(join_within(scanner) >= 2);
-            assert!(t.reachable_pages().unwrap() > pages, "leaves split");
             let all: Vec<u32> = keys(t.iter().unwrap()).iter().map(|k| num(k)).collect();
-            assert_eq!(all, (0..N).collect::<Vec<_>>());
+            let want: Vec<u32> = (0..N).filter(|i| i % 2 == 0 || *i < N / 2).collect();
+            assert_eq!(all, want);
+            t.check_invariants().unwrap();
+            assert_page_accounting(&pool, &[&t]);
+        }
+
+        /// R2 as a check: `delete` on a tree that took a secondary-index
+        /// entry trips a debug assertion.
+        #[cfg(debug_assertions)]
+        #[test]
+        #[should_panic(expected = "BTree::delete on a secondary index")]
+        fn delete_on_secondary_index_asserts() {
+            let d = SimDisk::new(110);
+            let pool = sim_pool(&d, 64);
+            let mut ix = BTree::create(Arc::clone(&pool), None).unwrap();
+            let txn = pool.begin();
+            let r = ix.try_insert_entry(&txn, b"a1", b"1", None).unwrap();
+            assert_eq!(r, TryInsert::Inserted);
+            txn.commit().unwrap();
+            let _ = ix.delete(None, b"a1");
+        }
+
+        /// The tree's height hint (`TreeLatch::height`).
+        fn hint(t: &BTree) -> usize {
+            t.latch.height.load(Ordering::Relaxed)
+        }
+
+        /// Pessimistic writes store the height they leave, root splits and
+        /// collapses included; an optimistic write corrects a hint that is
+        /// too low (the page at its depth is internal) or too high (a leaf
+        /// is reached above it), without a restart, and leaves no latch
+        /// held.
+        #[test]
+        fn height_hint_is_kept_and_corrected() {
+            use crate::latch::page_latches;
+            let d = SimDisk::new(109);
+            let pool = sim_pool(&d, 256);
+            let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+            // Root splits: the hint follows each one.
+            let mut i = 0;
+            while height(&t) < 3 {
+                t.insert(None, &k(i * 2), &[5u8; 900]).unwrap();
+                i += 1;
+                assert_eq!(hint(&t), height(&t) - 1, "after insert {i}");
+            }
+            let levels = height(&t) - 1;
+            runs();
+            for (n, wrong) in [(0, 0), (1, levels + 2), (2, HEIGHT_UNKNOWN)] {
+                t.latch.height.store(wrong, Ordering::Relaxed);
+                // A small upsert of an existing key: fits its leaf.
+                let key = k(2 * n);
+                assert!(t.insert(None, &key, b"small").unwrap().is_some());
+                assert_eq!(runs(), (1, 0), "hint {wrong}: optimistic, no restart");
+                assert_eq!(t.get(&key).unwrap().as_deref(), Some(&b"small"[..]));
+                assert_eq!(hint(&t), levels, "hint {wrong} corrected");
+                assert_eq!(latches_held(), 0);
+                assert_eq!(page_latches().held, 0);
+            }
+            // Root collapses: the hint follows them down.
+            for j in (0..i).rev() {
+                t.delete(None, &k(j * 2)).unwrap();
+                assert_eq!(hint(&t), height(&t) - 1, "after delete {j}");
+            }
+            assert_eq!(height(&t), 1, "collapsed to a root leaf");
+            t.insert(None, b"x", b"y").unwrap();
+            assert_eq!(hint(&t), 0, "a root leaf");
             t.check_invariants().unwrap();
             assert_page_accounting(&pool, &[&t]);
         }
@@ -4682,8 +4828,10 @@ mod tests {
             assert_eq!(ix.get(&new_key).unwrap(), None);
             // 2. The leaf's first key is past the prefix (redo-only
             // deletes, single-threaded: a test may delete from a tree it
-            // treats as an index).
+            // treats as an index, once it lifts the R2 check).
             live.store(false, Ordering::SeqCst);
+            #[cfg(debug_assertions)]
+            ix.latch.secondary.store(false, Ordering::Relaxed);
             for key in right_keys.iter().filter(|k| k[..PREFIX] == prefix[..]) {
                 assert!(ix.delete(None, key).unwrap().is_some());
                 assert_eq!(runs(), (1, 0), "no merge");

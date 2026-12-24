@@ -236,6 +236,21 @@ pub(crate) fn latch_released(level: Level) {
     let _ = level;
 }
 
+/// Whether this thread holds a latch at `level`, by its record of held
+/// latches: for debug assertions only (always true in release builds,
+/// which keep no record).
+pub(crate) fn holds(level: Level) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        HELD.with(|h| h.borrow().iter().any(|&(l, _)| l == level))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = level;
+        true
+    }
+}
+
 /// One latch recorded in the checker for this value's life.
 pub(crate) struct LevelHeld {
     level: Level,

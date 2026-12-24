@@ -202,12 +202,20 @@ pub(crate) const HEIGHT_UNKNOWN: usize = usize::MAX;
 /// `RwLock`, with what every handle on the tree shares besides it.
 pub struct TreeLatch {
     latch: RwLock<()>,
-    /// The tree's height as the last optimistic write found it: how many
-    /// internal levels lie above its leaves (0: the root is a leaf), or
-    /// `HEIGHT_UNKNOWN`. Only a hint: an optimistic write X-latches the
+    /// The tree's height as the last write found it (a pessimistic one
+    /// stores it under the exclusive latch, root splits and collapses
+    /// included): how many internal levels lie above its leaves (0: the
+    /// root is a leaf), or `HEIGHT_UNKNOWN`. Only a hint: an optimistic write X-latches the
     /// page at this depth directly and corrects the hint if that page is
     /// not a leaf (see "Concurrency" in `crate::btree`).
     pub(crate) height: AtomicUsize,
+    /// Debug builds: set once the tree took a secondary-index entry
+    /// (`BTree::try_insert_entry`), so `BTree::delete`, which a secondary
+    /// index must never get, can assert it is not one. The tree's kind is
+    /// not stored anywhere (no format change for a check), so a tree that
+    /// has taken no entry yet is not caught.
+    #[cfg(debug_assertions)]
+    pub(crate) secondary: std::sync::atomic::AtomicBool,
 }
 
 impl Deref for TreeLatch {
@@ -655,6 +663,8 @@ impl BufferPool {
         let latch = Arc::new(TreeLatch {
             latch: RwLock::new(()),
             height: AtomicUsize::new(HEIGHT_UNKNOWN),
+            #[cfg(debug_assertions)]
+            secondary: std::sync::atomic::AtomicBool::new(false),
         });
         map.insert(meta, Arc::downgrade(&latch));
         latch
@@ -787,6 +797,22 @@ impl BufferPool {
     /// Total pages in the file, including the header page.
     pub fn page_count(&self) -> u64 {
         self.lock_inner().page_count
+    }
+
+    /// The number of pages on the free list, for page accounting in tests
+    /// and tools: the list is read page by page, not atomically, so call it
+    /// while no write runs. Fails with `Corrupt` if the list loops.
+    pub fn free_page_count(&self) -> Result<u64> {
+        let mut next = read_u64(&self.fetch_read(PageId::HEADER)?[..], HDR_FREE_HEAD);
+        let mut n = 0;
+        while next != 0 {
+            n += 1;
+            if n > self.page_count() {
+                return Err(Error::Corrupt("the free list loops".to_string()));
+            }
+            next = read_u64(&self.fetch_read(PageId(next))?[..], 0);
+        }
+        Ok(n)
     }
 
     /// The opaque root pointer stored in the file header (0 if never set).

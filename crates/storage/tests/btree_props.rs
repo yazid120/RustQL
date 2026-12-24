@@ -516,5 +516,14 @@ fn matches_btreemap_multithreaded() {
         let want: Entries = want.into_iter().collect();
         assert_eq!(got.len(), want.len(), "entry count: {ctx}");
         assert!(got == want, "contents: {ctx}");
+        // Page accounting: every page is the header, the transaction-system
+        // page, the tree's, or free (no transaction ran: no undo pages).
+        let tree_pages = tree.reachable_pages().expect("reachable pages");
+        let free = pool.free_page_count().expect("free pages");
+        assert_eq!(
+            2 + tree_pages + free,
+            pool.page_count(),
+            "page accounting: {ctx}"
+        );
     }
 }
