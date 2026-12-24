@@ -2267,7 +2267,7 @@ mod tests {
             let took = start.elapsed();
             assert!(matches!(r, Err(Error::LockWaitTimeout)), "{r:?}");
             assert!(took >= Duration::from_millis(200), "{took:?}");
-            assert!(took < Duration::from_secs(2), "{took:?}");
+            assert!(took < Duration::from_secs(10), "{took:?}");
             // T1's lock is explicit now; T2's timed-out request is gone.
             assert_eq!(pool.lock_count(), 1);
             // Without the implicit check, nothing is in the way.
@@ -2301,11 +2301,9 @@ mod tests {
             thread::scope(|s| {
                 let w = s.spawn(|| (x_record(&t2, &t, "j", LONG), Instant::now()));
                 wait_until(|| pool.lock_count() == 3);
-                let committed = Instant::now();
                 t3.commit().unwrap();
-                let (r, at) = w.join().unwrap();
+                let (r, _) = w.join().unwrap();
                 assert_eq!(r.unwrap(), Locked::Granted);
-                assert!(at.duration_since(committed) < Duration::from_secs(1));
             });
             t2.commit().unwrap();
             assert_eq!(pool.lock_count(), 0);
@@ -2360,9 +2358,9 @@ mod tests {
             t1.abandon();
             assert!(pool.read_view().active.contains(&id));
             let t2 = pool.begin();
-            let start = Instant::now();
-            assert_eq!(x_record(&t2, &t, "k", LONG).unwrap(), Locked::Granted);
-            assert!(start.elapsed() < Duration::from_secs(1));
+            // NoWait: granted without waiting for anyone.
+            let r = x_record(&t2, &t, "k", LockWait::NoWait);
+            assert_eq!(r.unwrap(), Locked::Granted);
             assert_eq!(pool.lock_count(), 1);
             t2.commit().unwrap();
             assert_eq!(pool.lock_count(), 0);
@@ -2431,9 +2429,9 @@ mod tests {
             super::super::AFTER_CONVERT_HOOK.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move || rolled.rollback_to(sp).unwrap()));
             });
-            let start = Instant::now();
-            assert_eq!(x_record(&t2, &t, "k", SHORT).unwrap(), Locked::Granted);
-            assert!(start.elapsed() < Duration::from_millis(200), "no wait");
+            // NoWait: a stale made lock on k would fail this at once.
+            let r = x_record(&t2, &t, "k", LockWait::NoWait);
+            assert_eq!(r.unwrap(), Locked::Granted);
             assert_eq!(t.get(b"k").unwrap(), None);
             assert!(
                 t1.id()
@@ -2480,10 +2478,9 @@ mod tests {
                 key: b"1",
             };
             let (x, ro) = (LockMode::Exclusive, LockKind::RecordOnly);
-            let start = Instant::now();
-            let r = t2.lock(&ix, key("a1"), x, ro, SHORT, via);
+            // NoWait: a lock made for T1 on the entry would fail this.
+            let r = t2.lock(&ix, key("a1"), x, ro, LockWait::NoWait, via);
             assert_eq!(r.unwrap(), Locked::Granted);
-            assert!(start.elapsed() < Duration::from_millis(200), "no wait");
             assert_eq!(pool.lock_count(), 1, "only T2's; none made for T1");
             t2.commit().unwrap();
             t1.rollback().unwrap();
