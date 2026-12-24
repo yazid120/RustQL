@@ -3231,7 +3231,7 @@ mod tests {
                 }
                 writer.rollback().unwrap();
                 done.store(true, Ordering::Release);
-                assert!(reader.join().unwrap() >= 1);
+                assert!(crate::test_util::join_within(reader) >= 1);
             });
             t.check_invariants().unwrap();
             let latest: Vec<(Vec<u8>, Vec<u8>)> = t

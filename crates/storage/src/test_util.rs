@@ -19,9 +19,34 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// run is far below it.
 pub(crate) const GUARD: Duration = Duration::from_secs(10);
 
+/// A thread handle `join_result` can wait on: a spawned thread's or a
+/// scoped one's.
+pub(crate) trait Joinable<T> {
+    fn is_finished(&self) -> bool;
+    fn join(self) -> thread::Result<T>;
+}
+
+impl<T> Joinable<T> for thread::JoinHandle<T> {
+    fn is_finished(&self) -> bool {
+        thread::JoinHandle::is_finished(self)
+    }
+    fn join(self) -> thread::Result<T> {
+        thread::JoinHandle::join(self)
+    }
+}
+
+impl<T> Joinable<T> for thread::ScopedJoinHandle<'_, T> {
+    fn is_finished(&self) -> bool {
+        thread::ScopedJoinHandle::is_finished(self)
+    }
+    fn join(self) -> thread::Result<T> {
+        thread::ScopedJoinHandle::join(self)
+    }
+}
+
 /// Joins `h`, failing the test if it is still running after `GUARD`.
 /// `Err` carries the thread's panic, for a test that expects one.
-pub(crate) fn join_result<T>(h: thread::JoinHandle<T>) -> thread::Result<T> {
+pub(crate) fn join_result<T>(h: impl Joinable<T>) -> thread::Result<T> {
     let deadline = Instant::now() + GUARD;
     while !h.is_finished() {
         assert!(Instant::now() < deadline, "thread did not finish");
@@ -31,7 +56,7 @@ pub(crate) fn join_result<T>(h: thread::JoinHandle<T>) -> thread::Result<T> {
 }
 
 /// `join_result` for a thread that must not panic: its value.
-pub(crate) fn join_within<T>(h: thread::JoinHandle<T>) -> T {
+pub(crate) fn join_within<T>(h: impl Joinable<T>) -> T {
     join_result(h).expect("thread panicked")
 }
 

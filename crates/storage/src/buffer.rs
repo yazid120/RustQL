@@ -1619,7 +1619,7 @@ mod tests {
             })
             .collect();
         for h in handles {
-            h.join().unwrap();
+            join_within(h);
         }
     }
 
@@ -1649,7 +1649,7 @@ mod tests {
             mtr.commit().unwrap();
         }
         for h in readers {
-            h.join().unwrap();
+            join_within(h);
         }
         pool.flush_all().unwrap();
     }
