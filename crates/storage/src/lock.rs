@@ -63,9 +63,9 @@
 //! version's writer of the locked record, or for a secondary entry, of its
 //! clustered record. `Txn::lock` reads that writer's id under the tree's
 //! shared latch (the clustered tree's, then the index's, for a secondary
-//! entry) and, still under it, `convert_implicit` asks the transaction
-//! system (its mutex taken inside the lock-system mutex) for the id's
-//! owner. If the id is active, still holds its locks, and is not the
+//! entry) and the S latch of the record's leaf and, still under both,
+//! `convert_implicit` asks the transaction system (its mutex taken inside
+//! the lock-system mutex) for the id's owner. If the id is active, still holds its locks, and is not the
 //! requester's, the owner is given a granted X record-only entry (unless
 //! it has one covering it). Removal (`on_remove`) runs under the tree's
 //! exclusive latch, so a record is never converted after it is gone. The

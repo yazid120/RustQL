@@ -323,6 +323,14 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// Test hook: run once by `Txn::holder`, with conversion asked for,
+    /// after the holder was read and before `convert_implicit`.
+    pub(crate) static BEFORE_CONVERT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+thread_local! {
     /// Test hook: when set, the next rollback step of `undo_to` fails (as
     /// if the process died there) right after its index mtr committed,
     /// before the undo mtr that pops its record. One-shot.
@@ -705,11 +713,13 @@ impl Txn {
     /// The transaction holding `key` of `tree` implicitly, per `implicit`:
     /// the writer of the latest record it names, read under the shared
     /// latch of the tree holding that record (for `Clustered`, the
-    /// clustered tree's, then `tree`'s: clustered first). With `convert`,
-    /// still under the latches, an active holder other than this
-    /// transaction gets its explicit lock (`LockSys::convert_implicit`).
-    /// `None` for the supremum or a missing record (for `Clustered`, also
-    /// when the entry `key` itself is gone from `tree`).
+    /// clustered tree's, then `tree`'s: clustered first) and the S latch
+    /// of the leaf holding it. With `convert`, still under those latches,
+    /// an active holder other than this transaction gets its explicit lock
+    /// (`LockSys::convert_implicit`: the lock-system mutex under a page
+    /// latch, which never waits). `None` for the supremum or a missing
+    /// record (for `Clustered`, also when the entry `key` itself is gone
+    /// from `tree`).
     fn holder(
         &self,
         tree: &BTree,
@@ -720,37 +730,47 @@ impl Txn {
         let LockKey::Key(k) = key else {
             return Ok(None);
         };
-        let (_c, _s, latest) = match implicit {
-            Implicit::None => return Ok(None),
+        // Under the record's leaf latch: read its writer and convert.
+        let read = |rec: Option<&[u8]>| -> Result<Option<u64>> {
+            let trx = match rec {
+                Some(rec) => Some(LatestVersion::decode(rec)?.trx),
+                None => None,
+            };
+            #[cfg(test)]
+            if convert {
+                BEFORE_CONVERT_HOOK.with(|h| {
+                    if let Some(f) = h.borrow_mut().take() {
+                        f();
+                    }
+                });
+            }
+            if convert && let Some(trx) = trx {
+                let holder = || self.pool.active_owner(trx);
+                self.pool
+                    .locks
+                    .convert_implicit(self.owner, tree.meta_page(), k, &holder);
+            }
+            Ok(trx)
+        };
+        match implicit {
+            Implicit::None => Ok(None),
             Implicit::Record => {
-                let s = tree.shared();
-                let latest = tree.lookup(k)?;
-                (None, s, latest)
+                let _s = tree.shared();
+                tree.with_leaf(k, read)
             }
             Implicit::Clustered { tree: c, key: ck } => {
-                let cs = c.shared();
-                let s = tree.shared_secondary();
+                let _cs = c.shared();
+                let _s = tree.shared_secondary();
                 // The entry itself must still be there: it is removed
                 // (rollback, purge) under the index's exclusive latch,
-                // possibly before its clustered record is.
-                let latest = match tree.lookup(k)? {
-                    Some(_) => c.lookup(ck)?,
-                    None => None,
-                };
-                (Some(cs), s, latest)
+                // which `_s` holds off until the conversion is made, so
+                // only the clustered record's leaf stays latched for it.
+                if tree.lookup(k)?.is_none() {
+                    return Ok(None);
+                }
+                c.with_leaf(ck, read)
             }
-        };
-        let trx = match latest {
-            Some(rec) => Some(LatestVersion::decode(&rec)?.trx),
-            None => None,
-        };
-        if convert && let Some(trx) = trx {
-            let holder = || self.pool.active_owner(trx);
-            self.pool
-                .locks
-                .convert_implicit(self.owner, tree.meta_page(), k, &holder);
         }
-        Ok(trx)
     }
 
     /// Releases every row lock as the transaction ends. If its id is still
@@ -2465,6 +2485,69 @@ mod tests {
             t2.commit().unwrap();
             t1.rollback().unwrap();
             assert_eq!(pool.lock_count(), 0);
+        }
+
+        /// Whether another thread could X-latch `page` of `pool` now.
+        fn x_latchable(pool: &Arc<crate::buffer::BufferPool>, page: crate::PageId) -> bool {
+            let pool = Arc::clone(pool);
+            crate::test_util::join_within(thread::spawn(move || {
+                let frame = pool.frame_of(page).expect("cached");
+                let latch = pool.frame(frame);
+                let got = latch.try_lock_x(crate::latch::Level::Page);
+                if got {
+                    latch.unlock_x(crate::latch::Level::Page);
+                }
+                got
+            }))
+        }
+
+        /// The holder is read and converted under one hold of the S latch
+        /// of the leaf holding the record whose writer is read (for
+        /// `Clustered`, the clustered record's leaf): a hook between the
+        /// read and the conversion finds that leaf not X-latchable from
+        /// another thread, and it is free again once `lock` returns.
+        #[test]
+        fn holder_converts_under_leaf_latch() {
+            let (_disk, pool) = setup(39);
+            let mut c = BTree::create(Arc::clone(&pool), None).unwrap();
+            let mut ix = BTree::create(Arc::clone(&pool), None).unwrap();
+            let t1 = pool.begin();
+            c.put_version(&t1, b"1", b"a").unwrap();
+            ix.insert(Some(&t1), b"a1", b"").unwrap();
+            let leaf = c.leaf_page(b"1").unwrap();
+            let (x, ro) = (LockMode::Exclusive, LockKind::RecordOnly);
+            let via = Implicit::Clustered {
+                tree: &c,
+                key: b"1",
+            };
+            for (made, (t, k, implicit)) in [(&c, "1", Implicit::Record), (&ix, "a1", via)]
+                .into_iter()
+                .enumerate()
+            {
+                let t2 = pool.begin();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let p = Arc::clone(&pool);
+                super::super::BEFORE_CONVERT_HOOK.with(|h| {
+                    let f = move || tx.send(x_latchable(&p, leaf)).unwrap();
+                    *h.borrow_mut() = Some(Box::new(f));
+                });
+                let r = t2.lock(t, key(k), x, ro, LockWait::NoWait, implicit);
+                assert!(matches!(r, Err(Error::LockNotAvailable)), "{k}: {r:?}");
+                let latchable = rx.try_recv().expect("the hook ran");
+                assert!(
+                    !latchable,
+                    "{k}: the leaf is S-latched until the conversion"
+                );
+                // T1's made locks stay until it ends: one per round.
+                assert_eq!(pool.lock_count(), made + 1, "{k}: T1's lock was made");
+                assert!(x_latchable(&pool, leaf), "{k}: released on return");
+                assert_eq!(crate::lock::latches_held(), 0);
+                t2.rollback().unwrap();
+            }
+            t1.rollback().unwrap();
+            assert_eq!(pool.lock_count(), 0);
+            c.check_invariants().unwrap();
+            ix.check_invariants().unwrap();
         }
 
         /// A savepoint rollback of an insert moves the record's locks too,

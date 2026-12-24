@@ -1712,11 +1712,13 @@ mod scan_locks {
         );
     }
 
-    /// Runs `sql` in `s`, expecting it to succeed without waiting.
+    /// Runs `sql` in `s`, expecting it to succeed without waiting. No
+    /// wall-clock bound: nothing releases a lock while it runs, so a
+    /// statement that blocked on a row lock would fail with ERROR 1205
+    /// (and `run` panic) instead of succeeding slowly; a time bound would
+    /// only measure the machine's load (fsync included).
     fn at_once(s: &mut crate::session::Session<'_>, sql: &str) {
-        let t0 = Instant::now();
         run(s, sql);
-        assert!(t0.elapsed() < Duration::from_millis(250), "{sql}");
     }
 
     fn vs(s: &mut crate::session::Session<'_>) -> Vec<Vec<Value>> {
@@ -2082,11 +2084,13 @@ mod locking_reads {
         );
     }
 
-    /// Runs `sql` in `s`, expecting it to succeed without waiting.
+    /// Runs `sql` in `s`, expecting it to succeed without waiting. No
+    /// wall-clock bound: nothing releases a lock while it runs, so a
+    /// statement that blocked on a row lock would fail with ERROR 1205
+    /// (and `run` panic) instead of succeeding slowly; a time bound would
+    /// only measure the machine's load (fsync included).
     fn at_once(s: &mut Session<'_>, sql: &str) {
-        let t0 = Instant::now();
         run(s, sql);
-        assert!(t0.elapsed() < Duration::from_millis(1500), "{sql}");
     }
 
     fn rc_begin(s: &mut Session<'_>) {
@@ -2113,22 +2117,20 @@ mod locking_reads {
         assert_eq!(pool.lock_count(), 0);
         at_once(&mut b, "UPDATE t SET v = 0 WHERE id = 1");
 
-        // A's commit wakes a waiting UPDATE.
+        // A's commit wakes a waiting UPDATE. B's timeout is long (10 s), so
+        // its success proves the wake-up: a lost one would end in ERROR
+        // 1205, never in success. No wall-clock bound on either side.
         run(&mut a, "BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE");
-        b.execute("SET innodb_lock_wait_timeout = 2").unwrap();
+        b.execute("SET innodb_lock_wait_timeout = 10").unwrap();
         thread::scope(|sc| {
             let h = sc.spawn(move || {
-                let t0 = Instant::now();
-                let r = b.execute("UPDATE t SET v = 5 WHERE id = 1").map(|_| ());
-                (r.map_err(|e| e.to_string()), t0.elapsed())
+                b.execute("UPDATE t SET v = 5 WHERE id = 1")
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             });
             wait_for("B queues on row 1", || pool.lock_count() == 2);
-            let t0 = Instant::now();
             run(&mut a, "COMMIT");
-            assert!(t0.elapsed() < Duration::from_millis(1500));
-            let (r, waited) = join_in_time(h);
-            r.unwrap();
-            assert!(waited < Duration::from_secs(2), "{waited:?}");
+            join_in_time(h).unwrap();
         });
         assert_eq!(pool.lock_count(), 0);
         assert_eq!(ints(&mut a, "SELECT v FROM t WHERE id = 1"), [5]);
@@ -2143,12 +2145,12 @@ mod locking_reads {
         run(&mut a, "BEGIN");
         assert_eq!(ints(&mut a, "SELECT id FROM t WHERE id = 1 FOR SHARE"), [1]);
         run(&mut b, "BEGIN");
-        let t0 = Instant::now();
+        // Granted, not waited for: a wait would end in ERROR 1205 (nothing
+        // releases A's lock meanwhile), and both S locks are held after.
         assert_eq!(
             ints(&mut b, "SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE"),
             [1]
         );
-        assert!(t0.elapsed() < Duration::from_millis(1500));
         assert_eq!(pool.lock_count(), 2);
         run(&mut a, "COMMIT");
         run(&mut b, "COMMIT");

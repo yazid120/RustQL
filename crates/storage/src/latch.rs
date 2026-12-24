@@ -110,10 +110,51 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `Level::Page` latches this thread holds (or is waiting for) now,
+    /// and the most it has held at once since `reset_page_latch_peak`.
+    static PAGE_LATCHES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a `Level::Page` latch taken (`up`) or released by this thread.
+#[inline]
+fn count_page_latch(level: Level, up: bool) {
+    #[cfg(test)]
+    if level == Level::Page {
+        PAGE_LATCHES.with(|c| {
+            let (held, peak) = c.get();
+            let held = if up { held + 1 } else { held.saturating_sub(1) };
+            c.set((held, peak.max(held)));
+        });
+    }
+    #[cfg(not(test))]
+    let _ = (level, up);
+}
+
+/// Test aid: restarts this thread's page-latch peak from the number it
+/// holds now.
+#[cfg(test)]
+pub(crate) fn reset_page_latch_peak() {
+    PAGE_LATCHES.with(|c| {
+        let (held, _) = c.get();
+        c.set((held, held));
+    });
+}
+
+/// Test aid: `(held now, most held at once)` of this thread's
+/// `Level::Page` latches since `reset_page_latch_peak`.
+#[cfg(test)]
+pub(crate) fn page_latches() -> (usize, usize) {
+    PAGE_LATCHES.with(std::cell::Cell::get)
+}
+
 /// Records that this thread is about to acquire latch `name` at `level`.
 /// Debug builds panic if a higher level is held (see the module docs).
 #[inline]
 pub(crate) fn latch_acquired(level: Level, name: &'static str) {
+    count_page_latch(level, true);
     #[cfg(debug_assertions)]
     {
         let held = HELD.with(|h| {
@@ -142,6 +183,7 @@ pub(crate) fn latch_acquired(level: Level, name: &'static str) {
 /// "Unreachable pages" in the module docs).
 #[inline]
 pub(crate) fn latch_acquired_unchecked(level: Level, name: &'static str) {
+    count_page_latch(level, true);
     #[cfg(debug_assertions)]
     HELD.with(|h| h.borrow_mut().push((level, name)));
     #[cfg(not(debug_assertions))]
@@ -152,6 +194,7 @@ pub(crate) fn latch_acquired_unchecked(level: Level, name: &'static str) {
 /// one at that level).
 #[inline]
 pub(crate) fn latch_released(level: Level) {
+    count_page_latch(level, false);
     #[cfg(debug_assertions)]
     HELD.with(|h| {
         let mut h = h.borrow_mut();

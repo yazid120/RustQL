@@ -96,12 +96,13 @@
 //! the scan loop). The iterator never trusts a page id across `next` calls.
 //! Each time its buffer of copied entries runs dry it takes the tree latch
 //! shared, re-seeks from the root to the key just past the last one it
-//! copied, fills the buffer from the leaf there (following `aux` while it
-//! still holds the latch, past leaves with nothing to return), and drops
-//! the latch. So it never follows a link into a page that has since been
-//! freed or reused, and never holds the latch while the caller runs. The
-//! output stays strictly ascending, never repeats a key, and never goes
-//! back below the last copied key. Keys strictly after it reflect the tree
+//! copied, fills the buffer from the leaf there (latching the leaf `aux`
+//! names before releasing one with no entry to copy; seeking again from
+//! the root past a batch with no visible row), and drops the latch. So it
+//! never follows a link into a page that has since been freed or reused,
+//! and never holds the latch while the caller runs. The output stays
+//! strictly ascending, never repeats a key, and never goes back below the
+//! last copied key. Keys strictly after it reflect the tree
 //! as it is when each batch is filled: entries already copied are returned
 //! even if deleted meanwhile, and inserts behind the cursor are not seen.
 //! A `RowIter` resolves each copied record to the version its `ReadMode`
@@ -125,6 +126,21 @@
 //! another public one on the same tree. Every latch guard is a
 //! `crate::lock::Latched`, counted per thread, so a row-lock wait with a
 //! latch held is caught in debug builds.
+//!
+//! Under the tree latch, readers descend with S **latch coupling**
+//! (`seek_leaf`): from the meta page down, each child is latched before
+//! its parent is released, so a reader holds at most two page latches, a
+//! parent and its child, never two pages that aren't adjacent on its path.
+//! Moving along the leaf chain is coupled the same way, left before right
+//! (`next_leaf`). A reader reads the leaf under its S latch
+//! (`with_leaf`: `Txn::holder` also converts an implicit lock there, the
+//! lock-system mutex under the page latch, never waiting) and releases
+//! every page latch before it returns; iterators hold nothing between
+//! batches. MVCC versions are resolved with no page latch held but still
+//! under the tree latch, so a rollback (tree exclusive across its pop)
+//! never frees an undo page a reader is about to follow. Writers are
+//! still pessimistic (tree exclusive), so the coupling only matters once
+//! writers stop excluding readers.
 //!
 //! # Checked inserts
 //!
@@ -161,7 +177,7 @@ use std::collections::{HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::buffer::BufferPool;
+use crate::buffer::{BufferPool, PageReadGuard};
 use crate::error::{Error, Result};
 use crate::latch::Level;
 use crate::lock::{Latched, LockKey};
@@ -391,20 +407,22 @@ impl BTree {
 
     /// `get` without the latch: the caller holds it.
     pub(crate) fn lookup(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut page = self.root()?;
-        for _ in 0..MAX_DEPTH {
-            let g = self.pool.fetch_read(page)?;
-            node::validate(&g)?;
-            match node::kind(&g)? {
-                NodeKind::Leaf => {
-                    return Ok(node::search(&g, key)
-                        .ok()
-                        .map(|i| node::value_at(&g, i).to_vec()));
-                }
-                NodeKind::Internal => page = child_for(&g, key)?,
-            }
-        }
-        Err(too_deep())
+        self.with_leaf(key, |value| Ok(value.map(<[u8]>::to_vec)))
+    }
+
+    /// Runs `f` on the value stored at `key` (`None` if there is none)
+    /// while still holding the S latch of the leaf it was read from,
+    /// reached by latch coupling (see "Concurrency" in the module docs);
+    /// everything is released before it returns. The caller holds the
+    /// tree latch. `f` must not wait (it may take the lock-system mutex:
+    /// `Txn::holder`'s conversion).
+    pub(crate) fn with_leaf<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(Option<&[u8]>) -> Result<R>,
+    ) -> Result<R> {
+        let g = seek_leaf(&self.pool, self.meta, Bound::Included(key))?;
+        f(node::search(&g, key).ok().map(|i| node::value_at(&g, i)))
     }
 
     /// Inserts or replaces `key`, returning the previous value if any. With
@@ -753,19 +771,12 @@ impl BTree {
         Ok(None)
     }
 
-    /// The entries whose keys start with `prefix`, ascending, copied with
-    /// one page guard at a time. The caller holds the latch.
+    /// The entries whose keys start with `prefix`, ascending, copied leaf
+    /// by leaf, latch-coupled. The caller holds the latch.
     fn prefixed(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
-        let mut page = seek_leaf(&self.pool, self.meta, &Bound::Included(prefix.to_vec()))?;
+        let mut g = seek_leaf(&self.pool, self.meta, Bound::Included(prefix))?;
         for _ in 0..self.pool.page_count() {
-            let g = self.pool.fetch_read(page)?;
-            node::validate(&g)?;
-            if node::kind(&g)? != NodeKind::Leaf {
-                return Err(Error::Corrupt(format!(
-                    "leaf chain reaches non-leaf page {page:?}"
-                )));
-            }
             let from = node::search(&g, prefix).unwrap_or_else(|i| i);
             for i in from..node::len(&g) {
                 let key = node::key_at(&g, i);
@@ -774,12 +785,12 @@ impl BTree {
                 }
                 out.push((key.to_vec(), node::value_at(&g, i).to_vec()));
             }
-            page = node::aux(&g);
-            if page == PageId::HEADER {
-                return Ok(out);
+            match next_leaf(&self.pool, g)? {
+                Some(next) => g = next,
+                None => return Ok(out),
             }
         }
-        Err(Error::Corrupt("cycle in the B+tree leaf chain".to_string()))
+        Err(cycle())
     }
 
     /// Versioned tree: delete-marks the latest version of `key`, by `txn`:
@@ -896,17 +907,10 @@ impl BTree {
             Bound::Included(k) => Bound::Excluded(k.to_vec()),
             Bound::Excluded(k) => Bound::Included(k.to_vec()),
         };
-        let mut page = seek_leaf(&self.pool, self.meta, &lower)?;
+        let mut g = seek_leaf(&self.pool, self.meta, as_slices(&lower))?;
         // Past the seek leaf only when it has nothing after the bound
-        // (emptied by deletes, or ending below it).
+        // (emptied by deletes, or ending below it): coupled, left to right.
         for _ in 0..self.pool.page_count() {
-            let g = self.pool.fetch_read(page)?;
-            node::validate(&g)?;
-            if node::kind(&g)? != NodeKind::Leaf {
-                return Err(Error::Corrupt(format!(
-                    "leaf chain reaches non-leaf page {page:?}"
-                )));
-            }
             let from = match &lower {
                 Bound::Included(k) => node::search(&g, k).unwrap_or_else(|i| i),
                 Bound::Excluded(k) => node::search(&g, k).map_or_else(|i| i, |i| i + 1),
@@ -915,12 +919,12 @@ impl BTree {
             if from < node::len(&g) {
                 return Ok(LockKey::Key(node::key_at(&g, from).to_vec()));
             }
-            page = node::aux(&g);
-            if page == PageId::HEADER {
-                return Ok(LockKey::Supremum);
+            match next_leaf(&self.pool, g)? {
+                Some(next) => g = next,
+                None => return Ok(LockKey::Supremum),
             }
         }
-        Err(Error::Corrupt("cycle in the B+tree leaf chain".to_string()))
+        Err(cycle())
     }
 
     /// Testing aid, not part of the stable API: walks the whole tree and
@@ -929,7 +933,8 @@ impl BTree {
     /// every key lies within the bounds its parent's separators give it, all
     /// leaves are at the same depth, each leaf's `aux` is its in-order
     /// successor (0 for the last), and no page is reachable twice. Reads every
-    /// page, holding one guard at a time.
+    /// page, holding one guard at a time: not coupled, as the tree latch
+    /// (shared) keeps out every change to the tree's shape.
     #[doc(hidden)]
     pub fn check_invariants(&self) -> Result<()> {
         self.walk().map(|_| ())
@@ -941,6 +946,13 @@ impl BTree {
     #[doc(hidden)]
     pub fn reachable_pages(&self) -> Result<u64> {
         Ok(self.walk()?.len() as u64)
+    }
+
+    /// The leaf whose range holds `key`, for tests that latch it.
+    #[cfg(test)]
+    pub(crate) fn leaf_page(&self, key: &[u8]) -> Result<PageId> {
+        let _s = self.shared();
+        Ok(seek_leaf(&self.pool, self.meta, Bound::Included(key))?.page_id())
     }
 
     /// The pages `reachable_pages` counts, for tests that check page
@@ -1466,11 +1478,13 @@ pub struct RangeIter {
 
 impl RangeIter {
     /// Under the shared latch: seeks from the root to the leaf where `lower`
-    /// falls and copies its qualifying entries into `buf` (resolved through
-    /// `mode`, if set). A leaf with nothing to return (emptied by deletes,
-    /// ending just before `lower`, or holding no visible row) is skipped by
-    /// following `aux` within this call, one guard at a time, at most
-    /// `page_count` hops. Sets `done` on reaching the end bound or the last
+    /// falls (latch-coupled) and copies its qualifying entries into `buf`
+    /// (resolved through `mode`, if set, after the leaf's latch is
+    /// released). A leaf with no entry to copy (emptied by deletes, or
+    /// ending just before `lower`) is skipped by latching the next one
+    /// through `aux` before releasing it, at most `page_count` hops; a leaf
+    /// whose copied entries hold no visible row by seeking again from the
+    /// root past them. Sets `done` on reaching the end bound or the last
     /// leaf.
     fn refill(&mut self) -> Result<()> {
         // Separate handles, so a guard can be held while `self` is mutated.
@@ -1479,20 +1493,29 @@ impl RangeIter {
         let _s = Latched::new(Level::Tree, "tree latch", || {
             latch.read().unwrap_or_else(PoisonError::into_inner)
         });
-        let mut page = seek_leaf(&pool, self.meta, &self.lower)?;
+        let mut g = seek_leaf(&pool, self.meta, as_slices(&self.lower))?;
         let max_hops = pool.page_count();
         let mut hops = 0;
         loop {
-            let (next, batch) = {
-                let g = pool.fetch_read(page)?;
-                node::validate(&g)?;
-                if node::kind(&g)? != NodeKind::Leaf {
-                    return Err(Error::Corrupt(format!(
-                        "leaf chain reaches non-leaf page {page:?}"
-                    )));
+            let next = node::aux(&g);
+            let batch = self.copy_entries(g.page_id(), &g)?;
+            if next == PageId::HEADER {
+                // The last leaf covers every key above it.
+                self.done = true;
+            }
+            if batch.is_empty() {
+                if self.done {
+                    return Ok(());
                 }
-                (node::aux(&g), self.copy_entries(page, &g)?)
-            };
+                // Nothing here: on to the next leaf, coupled.
+                hops += 1;
+                if hops >= max_hops {
+                    return Err(cycle());
+                }
+                g = next_leaf(&pool, g)?.ok_or_else(cycle)?;
+                continue;
+            }
+            drop(g);
             if let Some((last, _)) = batch.last() {
                 self.lower = Bound::Excluded(last.clone());
             }
@@ -1507,18 +1530,12 @@ impl RangeIter {
                     }
                 }
             }
-            if next == PageId::HEADER {
-                // The last leaf covers every key above it.
-                self.done = true;
-            }
             if self.done || !self.buf.is_empty() {
                 return Ok(());
             }
-            hops += 1;
-            if hops >= max_hops {
-                return Err(Error::Corrupt("cycle in the B+tree leaf chain".to_string()));
-            }
-            page = next;
+            // No copied record was visible. The leaf's latch is gone, so
+            // seek again past the last one rather than follow `next`.
+            g = seek_leaf(&pool, self.meta, as_slices(&self.lower))?;
         }
     }
 
@@ -1701,16 +1718,25 @@ fn parse_root(g: &PageBuf, meta: PageId) -> Result<PageId> {
     Ok(root)
 }
 
-/// Descends from the root of the tree with meta page `meta` to the leaf
-/// whose range contains the first key admitted by `lower` (the leftmost
-/// leaf for `Unbounded`). Holds one guard at a time.
-fn seek_leaf(pool: &BufferPool, meta: PageId, lower: &Bound<Vec<u8>>) -> Result<PageId> {
-    let mut page = read_root(pool, meta)?;
+/// Descends from the meta page `meta` to the leaf whose range contains
+/// the first key admitted by `lower` (the leftmost leaf for `Unbounded`),
+/// and returns that leaf, validated, still S-latched. Latch coupling: each
+/// child is latched before its parent is released, so at most two page
+/// latches are held, a parent and its child, and the path can't change
+/// between them (see "Concurrency" in the module docs).
+fn seek_leaf<'p>(
+    pool: &'p BufferPool,
+    meta: PageId,
+    lower: Bound<&[u8]>,
+) -> Result<PageReadGuard<'p>> {
+    let mut g = pool.fetch_read(meta)?;
+    let mut page = parse_root(&g, meta)?;
     for _ in 0..MAX_DEPTH {
-        let g = pool.fetch_read(page)?;
+        // The child first, then the parent goes (the assignment drops it).
+        g = pool.fetch_read(page)?;
         node::validate(&g)?;
         match node::kind(&g)? {
-            NodeKind::Leaf => return Ok(page),
+            NodeKind::Leaf => return Ok(g),
             NodeKind::Internal => {
                 page = match lower {
                     Bound::Unbounded => child_at_pos(&g, 0)?,
@@ -1720,6 +1746,34 @@ fn seek_leaf(pool: &BufferPool, meta: PageId, lower: &Bound<Vec<u8>>) -> Result<
         }
     }
     Err(too_deep())
+}
+
+/// The leaf after leaf `g` in the chain, validated and S-latched before
+/// `g` is released (left before right), or `None` (and `g` released) if
+/// `g` is the last leaf.
+fn next_leaf<'p>(pool: &'p BufferPool, g: PageReadGuard<'p>) -> Result<Option<PageReadGuard<'p>>> {
+    let page = node::aux(&g);
+    if page == PageId::HEADER {
+        return Ok(None);
+    }
+    let next = pool.fetch_read(page)?;
+    drop(g);
+    node::validate(&next)?;
+    if node::kind(&next)? != NodeKind::Leaf {
+        return Err(Error::Corrupt(format!(
+            "leaf chain reaches non-leaf page {page:?}"
+        )));
+    }
+    Ok(Some(next))
+}
+
+/// `bound` with its key borrowed.
+fn as_slices(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    bound.as_ref().map(Vec::as_slice)
+}
+
+fn cycle() -> Error {
+    Error::Corrupt("cycle in the B+tree leaf chain".to_string())
 }
 
 /// The position (0 = `aux`, `i + 1` = `child_at(i)`) of the child of
@@ -2867,6 +2921,110 @@ mod tests {
         crate::test_util::assert_page_accounting(&pool, &[&a, &b]);
         // A still works.
         a.insert(None, b"zz", b"1").unwrap();
+    }
+
+    /// Nodes on the path from the root to a leaf (1: the root is a leaf).
+    fn height(t: &BTree) -> usize {
+        let mut page = t.root().unwrap();
+        for h in 1..=MAX_DEPTH {
+            let g = t.pool.fetch_read(page).unwrap();
+            match node::kind(&g).unwrap() {
+                NodeKind::Leaf => return h,
+                NodeKind::Internal => page = child_at_pos(&g, 0).unwrap(),
+            }
+        }
+        panic!("too deep");
+    }
+
+    /// Every read path latch-couples: it latches a child (or the next
+    /// leaf) before releasing the parent (or the previous leaf), so it
+    /// holds two page latches at once on the way down, never more, and
+    /// none once it returns. Counted by the test-only page-latch counter
+    /// in `crate::latch`, on a tree four nodes deep (meta page above).
+    #[test]
+    fn reader_never_holds_two_non_adjacent_latches() {
+        use crate::latch::{page_latches, reset_page_latch_peak};
+        let d = SimDisk::new(17);
+        let pool = sim_pool(&d, 256);
+        let mut t = BTree::create(Arc::clone(&pool), None).unwrap();
+        // Long keys: a small fan-out, so a few thousand rows make 4 levels.
+        let key = |i: u32| format!("{i:06}{}", "k".repeat(900)).into_bytes();
+        let txn = pool.begin();
+        for i in 0..3000 {
+            t.put_version(&txn, &key(i), &big_value(i)).unwrap();
+        }
+        txn.commit().unwrap();
+        assert!(height(&t) >= 4, "height {}", height(&t));
+        let check = |what: &str, f: &dyn Fn(), coupled: bool| {
+            assert_eq!(page_latches().0, 0, "{what}: none held before");
+            reset_page_latch_peak();
+            f();
+            let (held, peak) = page_latches();
+            assert_eq!(held, 0, "{what}: all released on return");
+            assert!(peak <= 2, "{what}: {peak} page latches held at once");
+            if coupled {
+                assert_eq!(peak, 2, "{what}: child latched before parent released");
+            }
+        };
+        let k = key(450);
+        check("get", &|| assert!(t.get(&k).unwrap().is_some()), true);
+        check("latest", &|| assert!(t.latest(&k).unwrap().is_some()), true);
+        let mode = ReadMode::Latest;
+        check(
+            "get_row",
+            &|| assert!(t.get_row(&k, &mode).unwrap().is_some()),
+            true,
+        );
+        let after = || t.key_after(Bound::Included(&k)).unwrap();
+        check(
+            "key_after",
+            &|| assert_eq!(after(), LockKey::Key(key(451))),
+            true,
+        );
+        check(
+            "range",
+            &|| assert_eq!(t.iter().unwrap().count(), 3000),
+            true,
+        );
+        let rows = || t.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest);
+        check("rows", &|| assert_eq!(rows().unwrap().count(), 3000), true);
+        let latest = || t.latest_range(Bound::Unbounded, Bound::Unbounded);
+        check(
+            "latest_range",
+            &|| assert_eq!(latest().unwrap().count(), 3000),
+            true,
+        );
+        check("check_invariants", &|| t.check_invariants().unwrap(), false);
+        // A leaf with nothing after the bound is crossed to the next one
+        // coupled too (left before right).
+        let last = {
+            let mut page = t.root().unwrap();
+            loop {
+                let g = pool.fetch_read(page).unwrap();
+                match node::kind(&g).unwrap() {
+                    NodeKind::Leaf => break node::key_at(&g, node::len(&g) - 1).to_vec(),
+                    NodeKind::Internal => page = child_at_pos(&g, 0).unwrap(),
+                }
+            }
+        };
+        let i = std::str::from_utf8(&last[..6])
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let after = || t.key_after(Bound::Included(&last)).unwrap();
+        check(
+            "key_after, next leaf",
+            &|| assert_eq!(after(), LockKey::Key(key(i + 1))),
+            true,
+        );
+        let from = || t.range(Bound::Excluded(&last), Bound::Unbounded).unwrap();
+        check(
+            "range, next leaf",
+            &|| assert_eq!(from().next().unwrap().unwrap().0, key(i + 1)),
+            true,
+        );
+        t.check_invariants().unwrap();
+        assert_eq!(crate::lock::latches_held(), 0);
     }
 
     mod checked_insert {
