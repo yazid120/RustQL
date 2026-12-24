@@ -665,6 +665,17 @@ impl BTree {
                 Some(i) if removal_fits(&g, i, leaf.root) => {
                     let old = node::value_at(&g, i).to_vec();
                     node::remove_at(&mut g, i);
+                    // Checked on the leaf as left, independently of
+                    // `removal_fits`' arithmetic: never a node the
+                    // pessimistic delete would have merged. A threshold bug
+                    // trips this in any test that deletes, concurrent ones
+                    // included; `check_invariants` sees only empty leaves
+                    // (an underfull leaf can be legal there).
+                    debug_assert!(
+                        leaf.root || (node::len(&g) > 0 && node::used_bytes(&g) >= UNDERFULL),
+                        "an optimistic delete left leaf {:?} below the merge threshold",
+                        leaf.page
+                    );
                     Ok(Some(Some(old)))
                 }
                 Some(_) => Ok(None),
@@ -1454,9 +1465,10 @@ impl BTree {
     /// first violation. Checks that keys are strictly sorted in every node,
     /// every key lies within the bounds its parent's separators give it, all
     /// leaves are at the same depth, each leaf's `aux` is its in-order
-    /// successor (0 for the last), and no page is reachable twice. Reads every
-    /// page, holding one guard at a time: not coupled, as the tree latch
-    /// (shared) keeps out every change to the tree's shape.
+    /// successor (0 for the last), no leaf but the root is empty, and no page
+    /// is reachable twice. Reads every page, holding one guard at a time: not
+    /// coupled, as the tree latch (shared) keeps out every change to the
+    /// tree's shape.
     #[doc(hidden)]
     pub fn check_invariants(&self) -> Result<()> {
         self.walk().map(|_| ())
@@ -1539,6 +1551,25 @@ impl BTree {
             }
             match node::kind(&g)? {
                 NodeKind::Leaf => {
+                    // An empty leaf always fits with a sibling, so the
+                    // pessimistic delete that emptied it merged it away; an
+                    // empty non-root leaf means a delete (an optimistic one
+                    // whose `removal_fits` let the last entry go) skipped a
+                    // merge it owed. Only "empty" is checked, not "below
+                    // `UNDERFULL`": an underfull leaf is legal when neither
+                    // sibling pair fits, stays legal when a sibling later
+                    // shrinks by optimistic deletes (nothing re-merges it),
+                    // and a split can leave a small half. Exception not
+                    // covered: a merge skipped on a transient error
+                    // (`PoolExhausted`, I/O; see "Merging is optional")
+                    // can leave an empty leaf too, so a test that empties a
+                    // leaf with the pool exhausted must not call this.
+                    if n == 0 && v.depth > 0 {
+                        return Err(Error::Corrupt(format!(
+                            "non-root leaf {:?} is empty",
+                            v.page
+                        )));
+                    }
                     let depth = *leaf_depth.get_or_insert(v.depth);
                     if depth != v.depth {
                         return Err(Error::Corrupt(format!(
@@ -3071,6 +3102,26 @@ mod tests {
             .map(|i| format!("k{i:02}").into_bytes())
             .collect();
         assert_eq!(remaining(&t), want);
+    }
+
+    /// A non-root leaf left empty (a merge the delete owed and skipped) is
+    /// reported, so a merge-threshold bug in the optimistic delete shows.
+    #[test]
+    fn check_invariants_detects_empty_non_root_leaf() {
+        let (_g, p) = tmp();
+        let t = three_leaf_tree(16, &p);
+        t.check_invariants().unwrap();
+        let b = t.leaf_page(b"k10").unwrap();
+        {
+            let mtr = t.pool.mtr();
+            let mut g = mtr.fetch_write(b).unwrap();
+            while node::len(&g) > 0 {
+                node::remove_at(&mut g, 0);
+            }
+            drop(g);
+            mtr.commit().unwrap();
+        }
+        assert!(matches!(t.check_invariants(), Err(Error::Corrupt(_))));
     }
 
     #[test]
