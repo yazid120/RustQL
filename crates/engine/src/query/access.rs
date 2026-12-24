@@ -968,12 +968,68 @@ mod tests {
         }
     }
 
+    /// Analyzed `w(id PK, v INT, pad VARCHAR(2000), INDEX iv (v))`, ids and `v`
+    /// both `1..=2000`: wide rows, about 4 per leaf, so clustered lookups of a
+    /// wide secondary range cost far more than a table scan.
+    fn wide() -> (TempPath, Database) {
+        let (g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE w (id INT PRIMARY KEY, v INT, pad VARCHAR(2000), INDEX iv (v))")
+            .unwrap();
+        let pad = "x".repeat(2000);
+        for start in (1..=2000i64).step_by(50) {
+            let values: Vec<String> = (start..start + 50)
+                .map(|k| format!("({k}, {k}, '{pad}')"))
+                .collect();
+            db.execute(&format!("INSERT INTO w VALUES {}", values.join(", ")))
+                .unwrap();
+        }
+        db.execute("ANALYZE TABLE w").unwrap();
+        (g, db)
+    }
+
+    /// The estimated cost of the table scan of `w` and of an index scan
+    /// through `index` over `bound < column` (lower) or `column <= bound`.
+    fn wide_costs(db: &Database, index: IndexChoice, lower: bool, bound: i64) -> (f64, f64) {
+        let w = db.shared.lookup("w").unwrap();
+        let est = Estimator::new(&db.shared);
+        let scan = est.estimate(&Plan::TableScan {
+            table: Arc::clone(&w),
+            label: "w".to_string(),
+        });
+        let b = Some(Bound1 {
+            value: int(bound),
+            inclusive: !lower,
+        });
+        let (lo, hi) = if lower { (b, None) } else { (None, b) };
+        let range = est.estimate(&Plan::IndexScan {
+            table: w,
+            label: "w".to_string(),
+            index,
+            single_row: false,
+            eq: Vec::new(),
+            lower: lo,
+            upper: hi,
+        });
+        (scan.cost, range.cost)
+    }
+
     #[test]
-    fn wide_range_scans() {
-        let (_g, mut db) = skewed(true);
-        let p = base_scan(&db, "SELECT * FROM t WHERE id > 1000");
-        assert!(matches!(p, Plan::TableScan { .. }), "{p:?}");
-        let p = base_scan(&db, "SELECT * FROM t WHERE id <= 200");
+    fn wide_primary_range_still_ranges() {
+        // A clustered range never costs more than the table scan.
+        let (_g, mut db) = wide();
+        let p = base_scan(&db, "SELECT id FROM w WHERE id > 100");
+        assert_eq!(
+            scan(&p),
+            (
+                IndexChoice::Primary,
+                false,
+                vec![],
+                Some((int(100), false)),
+                None
+            )
+        );
+        let p = base_scan(&db, "SELECT id FROM w WHERE id <= 20");
         assert_eq!(
             scan(&p),
             (
@@ -981,18 +1037,40 @@ mod tests {
                 false,
                 vec![],
                 None,
-                Some((int(200), true))
+                Some((int(20), true))
             )
         );
-        // Same rows whichever path.
         assert_eq!(
-            count(&mut db, "SELECT COUNT(*) FROM t WHERE id > 1000"),
-            19_000
+            count(&mut db, "SELECT COUNT(*) FROM w WHERE id > 100"),
+            1900
         );
+        assert_eq!(count(&mut db, "SELECT COUNT(*) FROM w WHERE id <= 20"), 20);
+    }
+
+    #[test]
+    fn wide_secondary_range_loses() {
+        let (_g, mut db) = wide();
+        // 95% of the rows: the clustered lookups make the index lose by over 2x.
+        let (scan_cost, range_cost) = wide_costs(&db, IndexChoice::Secondary(0), true, 100);
+        assert!(range_cost >= 2.0 * scan_cost, "{range_cost} vs {scan_cost}");
+        let p = base_scan(&db, "SELECT id FROM w WHERE v > 100");
+        assert!(matches!(p, Plan::TableScan { .. }), "{p:?}");
+        // 1%: the index wins by far more than 2x.
+        let (scan_cost, range_cost) = wide_costs(&db, IndexChoice::Secondary(0), false, 20);
+        assert!(2.0 * range_cost <= scan_cost, "{range_cost} vs {scan_cost}");
+        let p = base_scan(&db, "SELECT id FROM w WHERE v <= 20");
         assert_eq!(
-            count(&mut db, "SELECT COUNT(*) FROM t WHERE id <= 200"),
-            200
+            scan(&p),
+            (
+                IndexChoice::Secondary(0),
+                false,
+                vec![],
+                None,
+                Some((int(20), true))
+            )
         );
+        assert_eq!(count(&mut db, "SELECT COUNT(*) FROM w WHERE v > 100"), 1900);
+        assert_eq!(count(&mut db, "SELECT COUNT(*) FROM w WHERE v <= 20"), 20);
     }
 
     #[test]
