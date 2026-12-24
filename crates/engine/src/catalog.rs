@@ -11,6 +11,16 @@ use crate::value::Value;
 
 const FORMAT_VERSION: u8 = 2;
 
+/// The reserved catalog key under which the statistics tree's meta page
+/// id is stored (u64 LE). Table names cannot contain NUL, so no table can
+/// have it; every reserved key starts with NUL (see `is_reserved`).
+pub(crate) const STATS_KEY: &str = "\0stats";
+
+/// Whether a catalog key is reserved (not a table's).
+fn is_reserved(key: &[u8]) -> bool {
+    key.first() == Some(&0)
+}
+
 const FLAG_NULLABLE: u8 = 1;
 const FLAG_AUTO_INC: u8 = 2;
 const FLAG_DEFAULT: u8 = 4;
@@ -322,27 +332,51 @@ impl Catalog {
         Ok(())
     }
 
+    /// The value of the reserved key `key` (see `STATS_KEY`), if present.
+    pub(crate) fn get_reserved(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        debug_assert!(is_reserved(key.as_bytes()));
+        Ok(self.tree.get(key.as_bytes())?)
+    }
+
+    /// Stores `value` under the reserved key `key`.
+    pub(crate) fn put_reserved(
+        &mut self,
+        txn: Option<&Txn>,
+        key: &str,
+        value: &[u8],
+    ) -> Result<()> {
+        debug_assert!(is_reserved(key.as_bytes()));
+        self.tree.insert(txn, key.as_bytes(), value)?;
+        Ok(())
+    }
+
     pub fn remove(&mut self, txn: Option<&Txn>, name: &str) -> Result<()> {
         self.tree
             .delete(txn, name.to_ascii_lowercase().as_bytes())?;
         Ok(())
     }
 
-    /// Every table definition, in name order.
+    /// Every table definition, in name order (reserved records skipped).
     pub fn tables(&self) -> Result<Vec<TableDef>> {
         let mut defs = Vec::new();
         for entry in self.tree.iter()? {
-            let (_, bytes) = entry?;
+            let (key, bytes) = entry?;
+            if is_reserved(&key) {
+                continue;
+            }
             defs.push(TableDef::decode(&bytes)?);
         }
         Ok(defs)
     }
 
-    /// Lowercased table names in sorted order.
+    /// Lowercased table names in sorted order (reserved records skipped).
     pub fn list(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in self.tree.iter()? {
             let (key, _) = entry?;
+            if is_reserved(&key) {
+                continue;
+            }
             names.push(String::from_utf8(key).map_err(|_| corrupt("table name is not UTF-8"))?);
         }
         Ok(names)

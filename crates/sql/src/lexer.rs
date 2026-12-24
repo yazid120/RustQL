@@ -146,8 +146,10 @@ impl Lexer<'_> {
                     out.push('`');
                 }
                 Some('`') => return Ok(Tok::QuotedIdent(out)),
+                // MySQL refuses U+0000 in identifiers (the catalog relies
+                // on it: its reserved keys start with NUL).
+                Some('\0') | None => return Err(self.error_at(start, line, col)),
                 Some(c) => out.push(c),
-                None => return Err(self.error_at(start, line, col)),
             }
         }
     }
@@ -333,6 +335,17 @@ mod tests {
                 Tok::Punct(";"),
                 Tok::Eof
             ]
+        );
+    }
+
+    #[test]
+    fn nul_in_identifier_errors() {
+        // Unquoted words cannot hold NUL, and backticks may not either.
+        assert!(tokenize("SELECT `a\0b`").is_err());
+        assert!(tokenize("SELECT a\0b").is_err());
+        assert_eq!(
+            toks("`a\u{1}`"),
+            vec![Tok::QuotedIdent("a\u{1}".into()), Tok::Eof]
         );
     }
 

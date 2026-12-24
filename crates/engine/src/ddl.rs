@@ -1,4 +1,5 @@
-//! DDL statements: CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE.
+//! DDL statements: CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE;
+//! also ANALYZE TABLE.
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use crate::index::{
     entry_key, has_null, index_values, unique_conflict, unique_violation, validate_index,
 };
 use crate::session::Exec;
+use crate::stats::analyze;
 use crate::types::{coerce, type_name};
 use crate::value::Value;
 
@@ -279,6 +281,9 @@ impl Exec<'_> {
         }
         let r = self.catalog().put(self.st.txn.as_ref(), def);
         self.forget_def(&def.name);
+        // Statistics left by a dropped table of this name (a crash right
+        // after the DROP's commit keeps them) are not this table's.
+        self.forget_stats(&def.name);
         match r {
             Err(Error::Storage(rustql_storage::Error::EntryTooLarge { .. })) => {
                 Err(row_too_large())
@@ -425,12 +430,44 @@ impl Exec<'_> {
             // the catalog (values handed out since their last persist may
             // then be handed out again: no row holds them).
             self.forget_counters(def.tree_meta);
+            // Its statistics go once the DROP commits.
+            self.st.forget_at_commit.push(def.name.clone());
             self.drop_tree_at_commit(def.tree_meta);
             for idx in &def.indexes {
                 self.drop_tree_at_commit(idx.tree_meta);
             }
         }
         Ok(QueryResult::Affected { rows: 0 })
+    }
+
+    /// `ANALYZE TABLE t[, ...]`: recomputes and stores each table's
+    /// statistics; one result row per table (`OK`), or two for a missing
+    /// one (the error, then `Operation failed`), as MySQL reports them. Runs
+    /// outside any transaction, under the schema lock shared.
+    pub(crate) fn analyze_tables(&mut self, tables: &[String]) -> Result<QueryResult> {
+        let text = |s: &str| Value::Text(s.to_string());
+        let mut rows = Vec::new();
+        for t in tables {
+            let full = format!("{}.{t}", self.name);
+            let row =
+                |kind: &str, msg: &str| vec![text(&full), text("analyze"), text(kind), text(msg)];
+            match self.table_def(t)? {
+                Some(def) => {
+                    let stats = analyze(self.shared, &def)?;
+                    self.save_stats(&def.name, stats)?;
+                    rows.push(row("status", "OK"));
+                }
+                None => {
+                    rows.push(row("Error", &format!("Table '{full}' doesn't exist")));
+                    rows.push(row("status", "Operation failed"));
+                }
+            }
+        }
+        let columns = ["Table", "Op", "Msg_type", "Msg_text"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        Ok(QueryResult::Rows { columns, rows })
     }
 
     pub(crate) fn show_tables(&self) -> Result<QueryResult> {

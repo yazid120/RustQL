@@ -19,6 +19,11 @@
 //! tree latch.
 //! The table-definition cache's lock (`Shared::table_def`) comes right
 //! after the catalog mutex, and nothing is taken while it is held.
+//! The statistics mutex (`Shared::stats`, the statistics tree and its
+//! cache) takes the catalog mutex's place in that order but is never held
+//! with it: it is taken with neither the catalog mutex nor any tree latch
+//! held, and only the statistics tree's latches and the storage latches
+//! below them are taken under it.
 //!
 //! The purge mutex is waited for only with no tree latch, mtr or catalog
 //! guard held, and its holder never waits for a row lock (purge's row-lock

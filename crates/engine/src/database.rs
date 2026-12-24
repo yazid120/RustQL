@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use rustql_storage::{BufferPool, FileIo, PageId, StorageOptions};
 
-use crate::catalog::{Catalog, TableDef};
+use crate::catalog::{Catalog, STATS_KEY, TableDef};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
 use crate::locks::SchemaLock;
 use crate::session::{Exec, Session, SessionState};
+use crate::stats::TableStats;
+use crate::stats::store::StatsStore;
 use crate::value::Value;
 
 /// The default lock-wait timeout (`innodb_lock_wait_timeout`'s default).
@@ -74,6 +76,11 @@ pub(crate) struct Shared {
     /// Each table's AUTO_INCREMENT and hidden row-id counters, by table
     /// tree (see `Counters`); nothing else is taken while it is held.
     counters: Mutex<HashMap<PageId, Counters>>,
+    /// The statistics tree and a cache of what was read from it, by
+    /// lowercased table name (`None`: the table has no statistics). Taken
+    /// with neither the catalog mutex nor any tree latch held (lock order:
+    /// where the catalog mutex is, never together with it).
+    stats: Mutex<StatsState>,
     /// Test only: how many times the catalog mutex was taken.
     #[cfg(test)]
     pub(crate) catalog_locks: AtomicU64,
@@ -99,6 +106,12 @@ pub(crate) struct Shared {
 pub(crate) struct Counters {
     pub(crate) auto_inc: u64,
     pub(crate) row_id: u64,
+}
+
+/// The statistics store and its cache (see `Shared::stats`).
+struct StatsState {
+    store: StatsStore,
+    cache: HashMap<String, Option<Arc<TableStats>>>,
 }
 
 /// The error every statement gets once the database is broken.
@@ -223,6 +236,64 @@ impl Shared {
             .remove(&meta);
     }
 
+    fn stats_state(&self) -> MutexGuard<'_, StatsState> {
+        self.stats.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Table `name`'s statistics (cached), or `None` if it has none or they
+    /// cannot be read: statistics are advisory, so a read error only means
+    /// "no statistics".
+    #[allow(dead_code)] // The optimizer (a later task) reads it.
+    pub(crate) fn table_stats(&self, name: &str) -> Option<Arc<TableStats>> {
+        let key = name.to_ascii_lowercase();
+        let mut st = self.stats_state();
+        if let Some(cached) = st.cache.get(&key) {
+            return cached.clone();
+        }
+        let stats = st.store.get(&key).ok()?.map(Arc::new);
+        st.cache.insert(key, stats.clone());
+        stats
+    }
+
+    /// Stores `stats` as table `name`'s statistics (redo-only: never
+    /// rolled back) and caches them.
+    pub(crate) fn save_stats(&self, name: &str, stats: TableStats) -> Result<()> {
+        let key = name.to_ascii_lowercase();
+        let mut st = self.stats_state();
+        // Whatever happens, what is cached must not outlive the write.
+        st.cache.remove(&key);
+        st.store.put(&key, &stats)?;
+        st.cache.insert(key, Some(Arc::new(stats)));
+        Ok(())
+    }
+
+    /// Deletes table `name`'s statistics (DROP TABLE, once committed; CREATE
+    /// TABLE). Errors are ignored (an error reporting the log poisoned
+    /// breaks the database, as any does): stale statistics are only
+    /// advisory.
+    pub(crate) fn forget_stats(&self, name: &str) {
+        let key = name.to_ascii_lowercase();
+        let mut st = self.stats_state();
+        match st.store.remove(&key) {
+            Ok(()) => {
+                st.cache.insert(key, None);
+            }
+            Err(e) => {
+                st.cache.remove(&key);
+                if matches!(e, Error::Storage(rustql_storage::Error::WalPoisoned)) {
+                    self.set_broken();
+                }
+            }
+        }
+    }
+
+    /// Test only: makes the statistics store fail after `writes` more
+    /// tree writes (`None`: never).
+    #[cfg(test)]
+    pub(crate) fn fail_stats_after(&self, writes: Option<usize>) {
+        self.stats_state().store.fail_after_writes = writes;
+    }
+
     pub(crate) fn next_session_id(&self) -> u64 {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }
@@ -273,19 +344,42 @@ impl Database {
 
     fn with_pool(pool: Arc<BufferPool>, name: String) -> Result<Database> {
         let root = pool.root_pointer();
-        let catalog = if root == 0 {
-            // Outside a transaction: these mtrs are redo-only and the log
-            // keeps them in order, so recovery never sees the root pointer
-            // without the catalog it names. (In a transaction, a crash before
-            // the commit would undo the catalog's creation but redo the root
-            // pointer.) The checkpoint makes the new catalog durable at once.
+        // Outside a transaction: these mtrs are redo-only and the log keeps
+        // them in order, so recovery never sees the root pointer without
+        // the catalog it names, nor the catalog's statistics record without
+        // the tree it names. (In a transaction, a crash before the commit
+        // would undo the catalog's creation but redo the root pointer.) The
+        // checkpoint makes what was created durable at once.
+        let mut created = false;
+        let mut catalog = if root == 0 {
             let catalog = Catalog::create(Arc::clone(&pool))?;
             pool.set_root_pointer(catalog.meta_page().0)?;
-            pool.checkpoint()?;
+            created = true;
             catalog
         } else {
             Catalog::open(Arc::clone(&pool), rustql_storage::PageId(root))?
         };
+        // A database made before statistics existed has no statistics tree:
+        // it gets one now.
+        let store = match catalog.get_reserved(STATS_KEY)? {
+            Some(bytes) => {
+                let meta = <[u8; 8]>::try_from(bytes.as_slice()).map_err(|_| {
+                    Error::Storage(rustql_storage::Error::Corrupt(
+                        "catalog: bad statistics record".to_string(),
+                    ))
+                })?;
+                StatsStore::open(Arc::clone(&pool), PageId(u64::from_le_bytes(meta)))?
+            }
+            None => {
+                let store = StatsStore::create(Arc::clone(&pool))?;
+                catalog.put_reserved(None, STATS_KEY, &store.meta_page().0.to_le_bytes())?;
+                created = true;
+                store
+            }
+        };
+        if created {
+            pool.checkpoint()?;
+        }
         let shared = Shared {
             pool,
             catalog: Mutex::new(catalog),
@@ -296,6 +390,10 @@ impl Database {
             lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
             next_session: AtomicU64::new(1),
             counters: Mutex::new(HashMap::new()),
+            stats: Mutex::new(StatsState {
+                store,
+                cache: HashMap::new(),
+            }),
             #[cfg(test)]
             catalog_locks: AtomicU64::new(0),
             #[cfg(test)]

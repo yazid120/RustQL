@@ -1198,9 +1198,12 @@ fn serializable_refused_1235() {
 fn analyze_statements_refused_1235_until_executed() {
     let (_g, db) = setup();
     let mut a = db.session();
+    // The plain form runs (see `stats`); its histogram forms do not yet.
+    run(&mut a, "ANALYZE TABLE t");
     for (sql, what) in [
         ("EXPLAIN ANALYZE SELECT 1", "EXPLAIN ANALYZE"),
-        ("ANALYZE TABLE t", "ANALYZE TABLE"),
+        ("ANALYZE TABLE t UPDATE HISTOGRAM ON v", "UPDATE HISTOGRAM"),
+        ("ANALYZE TABLE t DROP HISTOGRAM ON v", "DROP HISTOGRAM"),
     ] {
         assert_eq!(
             err(&mut a, sql),

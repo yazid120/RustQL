@@ -1139,3 +1139,87 @@ fn v1_file_refused_by_database() {
     // The file is left as it was.
     assert_eq!(std::fs::read(&p).unwrap(), hdr);
 }
+
+/// Review Focus 4: a crash anywhere in an `ANALYZE TABLE` leaves the
+/// statistics it replaces or the ones it writes, never a mix, and the
+/// table intact. The table's statistics span two chunks of the statistics
+/// tree (36 indexes with long names), so a `put` makes several redo-only
+/// mtrs. Its writes only reach the log buffer, so the statement does no
+/// file I/O an injected I/O failure could strike: instead the store fails
+/// after `k` tree writes, for each `k`, the log is then made durable (as a
+/// later commit would) and power is lost, so recovery sees the log end at
+/// each mtr boundary inside the `put`; until an `ANALYZE` makes every write.
+#[test]
+fn crash_during_analyze() {
+    const ROWS: i64 = 600;
+    let disk = SimDisk::new(42);
+    let mut db = open_sim(&disk, 32);
+    let indexes: Vec<String> = (0..36)
+        .map(|i| {
+            format!("INDEX index_with_a_rather_long_name_to_fill_the_statistics_{i:02} (a, b)")
+        })
+        .collect();
+    run(
+        &mut db,
+        &format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, {})",
+            indexes.join(", ")
+        ),
+    );
+    let insert = |db: &mut Database, from: i64, to: i64| {
+        let values: Vec<String> = (from..to)
+            .map(|i| format!("({i}, {}, {})", i % 7, i % 13))
+            .collect();
+        run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+    };
+    insert(&mut db, 0, ROWS / 2);
+    run(&mut db, "ANALYZE TABLE t");
+    let first = db.shared.table_stats("t").expect("first statistics");
+    insert(&mut db, ROWS / 2, ROWS);
+    db.close().unwrap();
+
+    let mut seen = (false, false);
+    for k in 0.. {
+        assert!(k < 100, "ANALYZE never finished");
+        let mut db = open_sim(&disk, 32);
+        // Each round starts from the first statistics.
+        db.shared.save_stats("t", (*first).clone()).unwrap();
+        db.shared.fail_stats_after(Some(k));
+        let finished = match db.execute("ANALYZE TABLE t") {
+            Ok(_) => true,
+            Err(e) if e.code() == 1105 => false,
+            Err(e) => panic!("fail after {k} writes: {e}"),
+        };
+        let wal = db.shared.pool.wal();
+        wal.flush_to(wal.end_lsn()).unwrap();
+        power_loss(&disk, db);
+        let mut db = open_sim(&disk, 32);
+        let got = db
+            .shared
+            .table_stats("t")
+            .expect("statistics after the crash");
+        assert_eq!(
+            q(&mut db, "SELECT COUNT(*) FROM t"),
+            vec![vec![Value::Int(ROWS)]],
+            "fail after {k} writes"
+        );
+        check_indexes(&db, "t").unwrap_or_else(|e| panic!("fail after {k} writes: {e}"));
+        if got == first {
+            seen.0 = true;
+        } else {
+            // Not the first: the second, complete and correct.
+            let def = db.shared.table_def("t").unwrap().unwrap();
+            let second = crate::stats::analyze(&db.shared, &def).unwrap();
+            assert_eq!(*got, second, "fail after {k} writes");
+            assert_eq!(got.rows, ROWS as u64);
+            seen.1 = true;
+        }
+        db.close().unwrap();
+        if finished {
+            // Every write made and durable: the second statistics.
+            assert_ne!(got, first);
+            break;
+        }
+    }
+    assert_eq!(seen, (true, true));
+}

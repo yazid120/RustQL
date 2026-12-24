@@ -63,6 +63,53 @@ pub fn encode_key(values: &[Value]) -> Vec<u8> {
     out
 }
 
+/// The byte offset just past the column that starts at `at` in an
+/// `encode_key` key; `Err` (corrupt) if the column is cut short or its tag
+/// is unknown.
+pub(crate) fn key_column_end(key: &[u8], at: usize) -> Result<usize> {
+    let truncated = || corrupt("key is truncated");
+    let fixed = |n: usize| {
+        let end = at + 1 + n;
+        if end <= key.len() {
+            Ok(end)
+        } else {
+            Err(truncated())
+        }
+    };
+    match key.get(at) {
+        None => Err(truncated()),
+        Some(&TAG_NULL) => Ok(at + 1),
+        Some(&(TAG_INT | TAG_DOUBLE | TAG_DATE | TAG_DATETIME)) => fixed(8),
+        Some(&TAG_TEXT) => {
+            // Bytes up to the 0x00 0x00 terminator; 0x00 0xFF is an escaped NUL.
+            let mut i = at + 1;
+            loop {
+                match (key.get(i), key.get(i + 1)) {
+                    (Some(0), Some(0)) => return Ok(i + 2),
+                    (Some(0), Some(0xFF)) => i += 2,
+                    (Some(0), Some(_)) => return Err(corrupt("bad text key escape")),
+                    (Some(_), _) => i += 1,
+                    (None, _) => return Err(truncated()),
+                }
+            }
+        }
+        Some(_) => Err(corrupt("unknown key tag")),
+    }
+}
+
+/// The byte offset just past each column of an `encode_key` key, in
+/// order: `key[ends[i - 1]..ends[i]]` is column `i`'s encoding. `Err` if
+/// the key does not split exactly into columns.
+pub fn key_column_ends(key: &[u8]) -> Result<Vec<usize>> {
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while at < key.len() {
+        at = key_column_end(key, at)?;
+        ends.push(at);
+    }
+    Ok(ends)
+}
+
 /// The hidden row id key of a table without a primary key: 6 bytes big-endian.
 pub fn row_id_key(id: u64) -> Vec<u8> {
     let b = id.to_be_bytes();
@@ -232,6 +279,35 @@ mod tests {
     fn null_key_sorts_first_without_panic() {
         assert_eq!(key(Value::Null), [0x00]);
         assert!(key(Value::Null) < key(Value::Int(i64::MIN)));
+    }
+
+    #[test]
+    fn key_column_ends_roundtrip() {
+        let values = [
+            Value::Int(-3),
+            Value::Text("a\0b".into()),
+            Value::Null,
+            Value::Double(2.5),
+            Value::Date(19000),
+        ];
+        let key = encode_key(&values);
+        let ends = key_column_ends(&key).unwrap();
+        assert_eq!(ends.len(), values.len());
+        let mut start = 0;
+        for (v, &end) in values.iter().zip(&ends) {
+            assert_eq!(key[start..end], encode_key(std::slice::from_ref(v)));
+            start = end;
+        }
+        assert_eq!(start, key.len());
+        assert_eq!(key_column_ends(&[]).unwrap(), Vec::<usize>::new());
+        // Every cut short of a column boundary is an error.
+        for cut in 1..key.len() {
+            if !ends.contains(&cut) {
+                assert!(key_column_ends(&key[..cut]).is_err(), "cut {cut}");
+            }
+        }
+        assert!(key_column_ends(&[0x09]).is_err());
+        assert!(key_column_ends(&[TAG_TEXT, b'a', 0x00, 0x01]).is_err());
     }
 
     #[test]

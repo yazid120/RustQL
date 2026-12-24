@@ -4,7 +4,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use rustql_sql::{IsolationLevel, IsolationScope, Statement, parse, parse_first};
+use rustql_sql::{HistogramOp, IsolationLevel, IsolationScope, Statement, parse, parse_first};
 use rustql_storage::{ReadMode, ReadView, Txn};
 
 use crate::coltype::{ColumnType, types_from_rows};
@@ -71,6 +71,9 @@ pub(crate) struct SessionState {
     pub(crate) wait_timeout: u64,
     /// `@@innodb_lock_wait_timeout`: how long this session waits for a lock.
     pub(crate) lock_wait_timeout: Duration,
+    /// Tables the open transaction dropped: their statistics are deleted
+    /// once it commits (where their trees are freed), kept if it rolls back.
+    pub(crate) forget_at_commit: Vec<String>,
 }
 
 impl SessionState {
@@ -93,6 +96,7 @@ impl SessionState {
             stmt_types: Vec::new(),
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
             lock_wait_timeout,
+            forget_at_commit: Vec::new(),
         }
     }
 }
@@ -238,6 +242,10 @@ enum Kind {
     Read,
     /// INSERT, UPDATE, DELETE.
     Write,
+    /// `ANALYZE TABLE`: commits any open transaction, as DDL does, then
+    /// runs outside any transaction (its statistics writes are redo-only),
+    /// holding the schema lock shared: it changes no definition.
+    Analyze,
 }
 
 /// ERROR 1235 for a statement that parses but is not executed yet.
@@ -274,12 +282,12 @@ fn kind(stmt: &Statement) -> Kind {
         | Statement::DropIndex { .. } => Kind::Ddl,
         Statement::Select(_)
         | Statement::Explain { .. }
-        | Statement::Analyze(_)
         | Statement::ShowTables
         | Statement::ShowDatabases
         | Statement::Describe(_)
         | Statement::ShowIndex(_) => Kind::Read,
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
+        Statement::Analyze(_) => Kind::Analyze,
     }
 }
 
@@ -437,6 +445,9 @@ impl<'a> Exec<'a> {
     ///   exclusive, purges the whole history (no other transaction or read
     ///   view can be open then), and runs in its own transaction: committed
     ///   on success, rolled back on error. The lock is released at its end.
+    /// - `ANALYZE TABLE` commits an open transaction, then runs outside any
+    ///   transaction (its statistics writes are redo-only) holding the
+    ///   schema lock shared, released at its end.
     /// - Any other statement first takes the schema lock shared, unless its
     ///   transaction holds it already; it is kept until the transaction
     ///   ends. A wait for it that times out (ERROR 1205) fails the
@@ -516,6 +527,12 @@ impl<'a> Exec<'a> {
                 self.release_locks();
                 r
             }
+            Kind::Analyze => {
+                self.commit_open()?;
+                let r = self.lock_for().and_then(|()| self.dispatch(stmt));
+                self.release_locks();
+                r
+            }
             Kind::Read | Kind::Write => self.run_dml(|x| x.run(stmt)),
         }
     }
@@ -536,6 +553,7 @@ impl<'a> Exec<'a> {
             self.begin_txn();
         }
         let sp = self.txn()?.savepoint();
+        let forgets = self.st.forget_at_commit.len();
         let r = work(self);
         match &r {
             Ok(_) => {}
@@ -545,6 +563,7 @@ impl<'a> Exec<'a> {
                 let _ = self.rollback_open();
             }
             Err(_) => {
+                self.st.forget_at_commit.truncate(forgets);
                 if let Some(txn) = &self.st.txn {
                     let undone = txn.rollback_to(sp);
                     let _ = self.ended(undone);
@@ -660,9 +679,20 @@ impl<'a> Exec<'a> {
             Some(txn) => txn.rollback(),
             None => Ok(()),
         };
+        self.settle_forgets(commit && r.is_ok());
         self.st.purge_due |= commit && r.is_ok();
         self.release_locks();
         self.ended(r)
+    }
+
+    /// As the open transaction ends: deletes the statistics of the tables
+    /// it dropped if it `committed`, else keeps them.
+    fn settle_forgets(&mut self, committed: bool) {
+        for name in std::mem::take(&mut self.st.forget_at_commit) {
+            if committed {
+                self.shared.forget_stats(&name);
+            }
+        }
     }
 
     /// Opens a transaction at the next transaction's isolation level (the
@@ -739,6 +769,7 @@ impl<'a> Exec<'a> {
                 let _ = txn.rollback();
             }
         }
+        self.settle_forgets(false);
         self.release_locks();
     }
 
@@ -755,12 +786,14 @@ impl<'a> Exec<'a> {
         match r {
             Ok(r) => {
                 let committed = txn.commit();
+                self.settle_forgets(committed.is_ok());
                 self.st.purge_due |= committed.is_ok();
                 self.ended(committed)?;
                 Ok(r)
             }
             Err(e) => {
                 let undone = txn.rollback();
+                self.settle_forgets(false);
                 let _ = self.ended(undone);
                 Err(e)
             }
@@ -809,7 +842,11 @@ impl<'a> Exec<'a> {
                 select,
             } => self.explain(select),
             Statement::Explain { analyze: true, .. } => Err(unsupported("EXPLAIN ANALYZE")),
-            Statement::Analyze(_) => Err(unsupported("ANALYZE TABLE")),
+            Statement::Analyze(a) => match &a.histogram {
+                None => self.analyze_tables(&a.tables),
+                Some(HistogramOp::Update { .. }) => Err(unsupported("UPDATE HISTOGRAM")),
+                Some(HistogramOp::Drop { .. }) => Err(unsupported("DROP HISTOGRAM")),
+            },
             Statement::Update(upd) => self.update(upd),
             Statement::Delete(del) => self.delete(del),
             // Handled by `run_in_txn`.
