@@ -299,7 +299,7 @@ mod tests {
     }
 
     fn three_tables(db: &mut Database) {
-        db.execute("CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT)")
+        db.execute("CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT, INDEX ia (a))")
             .unwrap();
         db.execute("CREATE TABLE t2 (id INT PRIMARY KEY, x INT, y INT)")
             .unwrap();
@@ -317,28 +317,46 @@ mod tests {
     #[test]
     fn reorder_keeps_results_and_columns() {
         let [(_ga, mut analyzed), (_gu, mut plain)] = pair(&["t1", "t2", "t3"], three_tables);
+        // Each query with whether the statistics change its join order. Where
+        // `t2` is filtered to one row it drives, `t1` reached through `ia`:
+        // the `SELECT *` queries (comma, ON and LEFT JOIN) come out in another
+        // order than their headers, which must still follow FROM order.
         let queries = [
-            "SELECT t1.id, t2.x, t3.w FROM t1 JOIN t2 ON t1.a = t2.id \
-             JOIN t3 ON t2.y = t3.id WHERE t3.z < 5",
-            "SELECT * FROM t1, t2, t3 WHERE t1.a = t2.id AND t3.id = t2.y AND t1.b < 10",
-            "SELECT * FROM t1 JOIN t2 ON t1.a = t2.id JOIN t3 ON t3.id = t1.b",
-            "SELECT t3.z, COUNT(*), SUM(t1.b) FROM t1 JOIN t3 ON t1.b = t3.id \
-             JOIN t2 ON t2.id = t1.a GROUP BY t3.z",
-            "SELECT * FROM t1 JOIN t2 ON t1.a = t2.id \
-             LEFT JOIN t3 ON t3.id = t2.y AND t3.z = 1 WHERE t1.id < 700",
+            (
+                "SELECT t1.id, t2.x, t3.w FROM t1 JOIN t2 ON t1.a = t2.id \
+                 JOIN t3 ON t2.y = t3.id WHERE t3.z < 5",
+                false,
+            ),
+            (
+                "SELECT * FROM t1, t2, t3 WHERE t1.a = t2.id AND t3.id = t2.y AND t2.x = 4",
+                true,
+            ),
+            (
+                "SELECT * FROM t1 JOIN t2 ON t1.a = t2.id JOIN t3 ON t3.id = t1.b \
+                 WHERE t2.x = 4",
+                true,
+            ),
+            (
+                "SELECT t3.z, COUNT(*), SUM(t1.b) FROM t1 JOIN t3 ON t1.b = t3.id \
+                 JOIN t2 ON t2.id = t1.a GROUP BY t3.z",
+                false,
+            ),
+            (
+                "SELECT * FROM t1 JOIN t2 ON t1.a = t2.id \
+                 LEFT JOIN t3 ON t3.id = t2.y AND t3.z = 1 WHERE t2.x = 4",
+                true,
+            ),
         ];
-        let mut reordered = 0;
-        for sql in queries {
+        for (sql, reorders) in queries {
             let (a, p) = (plan_of(&analyzed, sql), plan_of(&plain, sql));
-            if leaves(&a) != leaves(&p) {
-                reordered += 1;
-            }
+            assert_eq!(leaves(&a) != leaves(&p), reorders, "{sql}: {a:?}");
             let want = result(&mut plain, sql);
             assert!(!want.1.is_empty(), "{sql}");
+            if sql.starts_with("SELECT *") {
+                assert_eq!(want.0, ["id", "a", "b", "id", "x", "y", "id", "z", "w"]);
+            }
             assert_eq!(result(&mut analyzed, sql), want, "{sql}");
         }
-        // The statistics change the join order of at least one query.
-        assert!(reordered > 0);
     }
 
     #[test]
