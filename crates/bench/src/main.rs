@@ -1,5 +1,8 @@
 //! `rustql-bench`: transactions per second of a few autocommit workloads at
-//! 1, 2, 4, 8 ... threads, printed as a Markdown table.
+//! 1, 2, 4, 8 ... threads, printed as a Markdown table; `rustql-bench compare
+//! ...` compares engines on the same data and queries (see `compare`).
+
+mod compare;
 
 use rustql_engine::{Database, FlushPolicy, Session, StorageOptions};
 use std::path::PathBuf;
@@ -344,6 +347,9 @@ fn run_cell(a: &Args, w: Workload, threads: usize, dir: &std::path::Path, frames
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("compare") {
+        std::process::exit(compare::main(&argv[1..]));
+    }
     let a = match parse_args(&argv) {
         Ok(a) => a,
         Err(e) => {
