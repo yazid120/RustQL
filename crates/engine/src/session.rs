@@ -852,7 +852,10 @@ impl<'a> Exec<'a> {
                 analyze: false,
                 select,
             } => self.explain(select),
-            Statement::Explain { analyze: true, .. } => Err(unsupported("EXPLAIN ANALYZE")),
+            Statement::Explain {
+                analyze: true,
+                select,
+            } => self.explain_analyze(select),
             Statement::Analyze(a) => match &a.histogram {
                 None => self.analyze_tables(&a.tables),
                 Some(op) => self.analyze_histogram(&a.tables, op),

@@ -1194,17 +1194,39 @@ fn serializable_refused_1235() {
     }
 }
 
+/// The `rows=` and `loops=` of the table scan line of `EXPLAIN ANALYZE
+/// <sql>` (the last line).
+fn scan_actual(s: &mut Session<'_>, sql: &str) -> String {
+    let lines = query(s, &format!("EXPLAIN ANALYZE {sql}"));
+    let last = lines.last().and_then(|r| r.first()).map(|v| v.to_string());
+    let last = last.unwrap_or_default();
+    assert!(last.contains("-> Table scan on t"), "{last}");
+    let actual = &last[last.find(" (actual time=").expect(&last)..];
+    let counts = &actual[actual.find(" rows=").expect(&last) + 1..];
+    counts.trim_end_matches(')').to_string()
+}
+
 #[test]
-fn explain_analyze_refused_1235_until_executed() {
+fn explain_analyze_reads_like_its_select() {
     let (_g, db) = setup();
     let mut a = db.session();
-    // ANALYZE TABLE and its histogram forms run (see `stats`).
-    run(&mut a, "ANALYZE TABLE t");
-    run(&mut a, "ANALYZE TABLE t UPDATE HISTOGRAM ON v");
-    run(&mut a, "ANALYZE TABLE t DROP HISTOGRAM ON v");
+    let mut b = db.session();
+    run(&mut a, "BEGIN");
+    run(&mut a, "INSERT INTO t VALUES (1, 10), (2, 20)");
+    // The transaction sees its own rows; another session's consistent read
+    // does not, and does not wait for them.
+    assert_eq!(scan_actual(&mut a, "SELECT * FROM t"), "rows=2 loops=1");
+    assert_eq!(scan_actual(&mut b, "SELECT * FROM t"), "rows=0 loops=1");
+    // A locking read locks as its SELECT would: a's insert locks hold it off.
     assert_eq!(
-        err(&mut a, "EXPLAIN ANALYZE SELECT 1"),
-        "ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN ANALYZE'"
+        err(&mut b, "EXPLAIN ANALYZE SELECT * FROM t FOR UPDATE NOWAIT"),
+        err(&mut b, "SELECT * FROM t FOR UPDATE NOWAIT"),
+    );
+    run(&mut a, "COMMIT");
+    assert_eq!(scan_actual(&mut b, "SELECT * FROM t"), "rows=2 loops=1");
+    assert_eq!(
+        scan_actual(&mut b, "SELECT * FROM t FOR UPDATE NOWAIT"),
+        "rows=2 loops=1"
     );
 }
 

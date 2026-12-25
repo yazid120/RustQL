@@ -1,12 +1,16 @@
-//! `EXPLAIN`: prints a plan as an indented tree, one line per node.
+//! `EXPLAIN`: prints a plan as an indented tree, one line per node; `EXPLAIN
+//! ANALYZE` runs it and adds what each line measured.
+
+use std::cell::Cell;
 
 use rustql_sql::{Expr, JoinKind, Literal, Select};
 
 use crate::catalog::TableDef;
 use crate::database::QueryResult;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::query::aggregate::map_expr;
 use crate::query::cost::{Estimate, Estimator, PlanEstimates};
+use crate::query::exec::{Actual, Line, NodeCounts};
 use crate::query::plan::{Bound1, IndexChoice, Plan, plan_select};
 use crate::session::Exec;
 use crate::value::Value;
@@ -24,31 +28,102 @@ impl Exec<'_> {
         let planned = plan_select(&est, &sel)?;
         Ok(QueryResult::Rows {
             columns: vec!["EXPLAIN".to_string()],
-            rows: explain_lines(&planned.plan, &est)
-                .into_iter()
-                .map(|l| vec![Value::Text(l)])
-                .collect(),
+            rows: text_rows(explain_lines(&planned.plan, &est)),
         })
     }
+
+    /// `EXPLAIN ANALYZE`: runs the `SELECT` to the end under its read rules
+    /// (see `run_read`; its rows are discarded), measuring each plan line,
+    /// then prints the `EXPLAIN` lines each followed by what was measured
+    /// (`actual_text`).
+    pub(crate) fn explain_analyze(&mut self, sel: &Select) -> Result<QueryResult> {
+        let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
+        let est = Estimator::new(self.shared);
+        let planned = plan_select(&est, &sel)?;
+        let counts = NodeCounts::new();
+        self.run_read(&sel, &planned.plan, Some(&counts), |_| {})?;
+        Ok(QueryResult::Rows {
+            columns: vec!["EXPLAIN".to_string()],
+            rows: text_rows(explain_analyze_lines(&planned.plan, &est, &counts)?),
+        })
+    }
+}
+
+/// One text row per line.
+fn text_rows(lines: Vec<String>) -> Vec<Vec<Value>> {
+    lines.into_iter().map(|l| vec![Value::Text(l)]).collect()
 }
 
 /// The lines of the plan tree, four spaces of indent per depth, each node's
 /// line ending in its estimate (`estimate_text`).
 pub(crate) fn explain_lines(plan: &Plan, est: &Estimator) -> Vec<String> {
     let mut out = Vec::new();
-    let w = Walk {
-        est,
-        nodes: est.estimate_tree(plan),
-    };
-    w.walk(plan, 0, &mut out);
+    Walk::new(plan, est, None).walk(plan, 0, &mut out);
     out
 }
 
+/// `explain_lines`, each line with an estimate followed by what `counts`
+/// measured on it (`actual_text`). The walk takes the slots in its print
+/// order and checks each is its own line's; a mismatch is an error, never a
+/// measurement printed on the wrong line.
+pub(crate) fn explain_analyze_lines(
+    plan: &Plan,
+    est: &Estimator,
+    counts: &NodeCounts,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let w = Walk::new(
+        plan,
+        est,
+        Some(Measured {
+            counts,
+            next: Cell::new(0),
+            in_step: Cell::new(true),
+        }),
+    );
+    w.walk(plan, 0, &mut out);
+    match &w.measured {
+        Some(m) if m.in_step.get() && m.next.get() == counts.len() => Ok(out),
+        _ => Err(Error::sql(
+            1105,
+            "Unknown error: EXPLAIN ANALYZE measurements out of step with the plan",
+        )),
+    }
+}
+
 /// What the walk over one plan tree prints estimates from: each node's
-/// estimate, computed once for the whole tree.
+/// estimate, computed once for the whole tree; for `EXPLAIN ANALYZE`, also
+/// what was measured.
 struct Walk<'e, 'p> {
     est: &'e Estimator<'e>,
     nodes: PlanEstimates<'p>,
+    measured: Option<Measured<'e>>,
+}
+
+/// `EXPLAIN ANALYZE`'s measurements, taken slot by slot as the walk prints.
+struct Measured<'c> {
+    counts: &'c NodeCounts,
+    /// The next slot to take.
+    next: Cell<usize>,
+    /// Every slot taken so far measured the line it was taken for.
+    in_step: Cell<bool>,
+}
+
+/// ` (actual time=<first>..<last> rows=<rows> loops=<loops>)`, as MySQL
+/// prints measurements: times in milliseconds with three decimals, rows per
+/// loop rounded; ` (never executed)` for a line that never started.
+fn actual_text(a: Actual) -> String {
+    if a.loops == 0 {
+        return " (never executed)".to_string();
+    }
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    let rows = a.rows as f64 / a.loops as f64;
+    format!(
+        " (actual time={:.3}..{:.3} rows={rows:.0} loops={})",
+        ms(a.first),
+        ms(a.last),
+        a.loops
+    )
 }
 
 /// The expressions of the `Project` that produces `plan`'s rows, if any.
@@ -252,13 +327,44 @@ fn estimate_text(e: Estimate) -> String {
     format!("  (cost={:.2} rows={rows})", e.cost)
 }
 
-impl Walk<'_, '_> {
+impl<'e, 'p> Walk<'e, 'p> {
+    fn new(plan: &'p Plan, est: &'e Estimator<'e>, measured: Option<Measured<'e>>) -> Self {
+        Walk {
+            est,
+            nodes: est.estimate_tree(plan),
+            measured,
+        }
+    }
+
+    /// For `EXPLAIN ANALYZE`, the measurement suffix of `line` of `node`:
+    /// takes the next slot, which must be that line's. Empty for `EXPLAIN`.
+    fn actual(&self, node: &Plan, line: Line) -> String {
+        let Some(m) = &self.measured else {
+            return String::new();
+        };
+        let i = m.next.get();
+        m.next.set(i + 1);
+        match m.counts.actual(i, node, line) {
+            Some(a) => actual_text(a),
+            None => {
+                m.in_step.set(false);
+                String::new()
+            }
+        }
+    }
+
     fn walk(&self, plan: &Plan, depth: usize, out: &mut Vec<String>) {
         let est = self.est;
         let pad = "    ".repeat(depth);
         let estimate = self.nodes.get(plan).unwrap_or_else(|| est.estimate(plan));
-        // The line of the node `plan`, with its estimate.
-        let line = |text: String| format!("{pad}-> {text}{}", estimate_text(estimate));
+        // The line of the node `plan`, with its estimate (and measurement).
+        let line = |text: String| {
+            format!(
+                "{pad}-> {text}{}{}",
+                estimate_text(estimate),
+                self.actual(plan, Line::Node)
+            )
+        };
         match plan {
             Plan::Project { input, .. } => self.walk(input, depth, out),
             Plan::SingleRow => out.push(format!("{pad}-> Rows fetched before execution")),
@@ -314,13 +420,18 @@ impl Walk<'_, '_> {
                         rows: lookup.rows * est.selectivity(f, &[(label, table)]),
                         cost: lookup.cost,
                     };
-                    out.push(format!("{inner}-> Filter: {f}{}", estimate_text(filtered)));
+                    out.push(format!(
+                        "{inner}-> Filter: {f}{}{}",
+                        estimate_text(filtered),
+                        self.actual(plan, Line::LookupFilter)
+                    ));
                     inner.push_str("    ");
                 }
                 out.push(format!(
-                    "{inner}-> {}{}",
+                    "{inner}-> {}{}{}",
                     index_join_text(table, label, *index, keys),
-                    estimate_text(lookup)
+                    estimate_text(lookup),
+                    self.actual(plan, Line::Lookup)
                 ));
             }
             Plan::HashJoin {
@@ -398,8 +509,10 @@ impl Walk<'_, '_> {
 mod tests {
     use super::*;
     use crate::database::Database;
+    use crate::query::exec::build_counted;
     use crate::test_util::tmp;
     use rustql_sql::{Statement, parse};
+    use rustql_storage::ReadMode;
 
     fn lines(db: &Database, sql: &str) -> Vec<String> {
         let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
@@ -407,6 +520,236 @@ mod tests {
         };
         let est = Estimator::new(&db.shared);
         explain_lines(&plan_select(&est, &sel).unwrap().plan, &est)
+    }
+
+    /// The text lines of `sql`'s result (an EXPLAIN's).
+    fn text_rows(db: &mut Database, sql: &str) -> Vec<String> {
+        match db.execute(sql).unwrap().pop() {
+            Some(QueryResult::Rows { columns, rows }) => {
+                assert_eq!(columns, ["EXPLAIN"], "{sql}");
+                rows.into_iter().flatten().map(|v| v.to_string()).collect()
+            }
+            other => panic!("{sql}: expected rows, got {other:?}"),
+        }
+    }
+
+    /// `line` with each `actual time=<a>..<b>` masked to `actual time=T..T`,
+    /// checking both times are milliseconds with three decimals.
+    fn mask_times(line: &str) -> String {
+        const KEY: &str = "actual time=";
+        let Some(at) = line.find(KEY) else {
+            return line.to_string();
+        };
+        let (head, rest) = line.split_at(at + KEY.len());
+        let end = rest.find(' ').unwrap_or(rest.len());
+        let (times, tail) = rest.split_at(end);
+        let parts: Vec<&str> = times.split("..").collect();
+        assert_eq!(parts.len(), 2, "{line}");
+        for t in parts {
+            let (whole, frac) = t.split_once('.').unwrap_or_else(|| panic!("{line}"));
+            assert!(
+                !whole.is_empty()
+                    && whole.bytes().all(|b| b.is_ascii_digit())
+                    && frac.len() == 3
+                    && frac.bytes().all(|b| b.is_ascii_digit()),
+                "{line}"
+            );
+        }
+        format!("{head}T..T{tail}")
+    }
+
+    /// `EXPLAIN ANALYZE <sql>`'s lines, times masked; each must be the
+    /// `EXPLAIN <sql>` line it measures followed by the suffix in `actual`.
+    fn analyze(db: &mut Database, sql: &str, actual: &[&str]) {
+        let plain = text_rows(db, &format!("EXPLAIN {sql}"));
+        let got: Vec<String> = text_rows(db, &format!("EXPLAIN ANALYZE {sql}"))
+            .iter()
+            .map(|l| mask_times(l))
+            .collect();
+        let want: Vec<String> = plain
+            .iter()
+            .zip(actual)
+            .map(|(l, a)| format!("{l}{a}"))
+            .collect();
+        assert_eq!(plain.len(), actual.len(), "{sql}: {plain:#?}");
+        assert_eq!(got, want, "{sql}");
+    }
+
+    const ONE: &str = " (actual time=T..T rows=1 loops=1)";
+
+    #[test]
+    fn explain_analyze_counts() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT); \
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+        )
+        .unwrap();
+        assert_eq!(
+            text_rows(&mut db, "EXPLAIN SELECT * FROM t WHERE a > 1"),
+            [
+                "-> Filter: (t.a > 1)  (cost=110.00 rows=333)",
+                "    -> Table scan on t  (cost=110.00 rows=1000)",
+            ]
+        );
+        analyze(
+            &mut db,
+            "SELECT * FROM t WHERE a > 1",
+            &[
+                " (actual time=T..T rows=2 loops=1)",
+                " (actual time=T..T rows=3 loops=1)",
+            ],
+        );
+        // A node never pulled from was never executed.
+        analyze(
+            &mut db,
+            "SELECT * FROM t LIMIT 0",
+            &[" (actual time=T..T rows=0 loops=1)", " (never executed)"],
+        );
+        // Sort and aggregate count what they return.
+        analyze(
+            &mut db,
+            "SELECT a FROM t ORDER BY a DESC LIMIT 2",
+            &[
+                " (actual time=T..T rows=2 loops=1)",
+                " (actual time=T..T rows=2 loops=1)",
+                " (actual time=T..T rows=3 loops=1)",
+            ],
+        );
+        analyze(
+            &mut db,
+            "SELECT COUNT(*) FROM t",
+            &[ONE, " (actual time=T..T rows=3 loops=1)"],
+        );
+        // No row source: the line has no measurement.
+        assert_eq!(
+            text_rows(&mut db, "EXPLAIN ANALYZE SELECT 1"),
+            ["-> Rows fetched before execution"]
+        );
+    }
+
+    #[test]
+    fn explain_analyze_index_join_loops() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE u (id INT PRIMARY KEY, k INT); \
+             CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT, INDEX iu (uid))",
+        )
+        .unwrap();
+        let sql = "SELECT u.id, o.id FROM u LEFT JOIN o ON o.uid = u.id AND o.total > 3";
+        assert_eq!(
+            text_rows(&mut db, &format!("EXPLAIN {sql}")),
+            [
+                "-> Nested loop left join  (cost=14110.00 rows=3333)",
+                "    -> Table scan on u  (cost=110.00 rows=1000)",
+                "    -> Filter: (o.total > 3)  (cost=14.00 rows=3)",
+                "        -> Index lookup on o using iu (o.uid = u.id)  (cost=14.00 rows=10)",
+            ]
+        );
+        // An empty left input: the lookups never run.
+        analyze(
+            &mut db,
+            sql,
+            &[
+                " (actual time=T..T rows=0 loops=1)",
+                " (actual time=T..T rows=0 loops=1)",
+                " (never executed)",
+                " (never executed)",
+            ],
+        );
+        db.execute(
+            "INSERT INTO u VALUES (1, 0), (2, 0), (3, 0); \
+             INSERT INTO o VALUES (10, 1, 7), (11, 1, 2), (12, 1, 9), (13, 2, 8), \
+             (14, 2, 1), (15, 3, 1)",
+        )
+        .unwrap();
+        // One lookup per left row (loops=3), rows per lookup: 6 found / 3,
+        // 3 kept / 3. The join returns 10, 12, 13 and u 3 NULL-extended.
+        analyze(
+            &mut db,
+            sql,
+            &[
+                " (actual time=T..T rows=4 loops=1)",
+                " (actual time=T..T rows=3 loops=1)",
+                " (actual time=T..T rows=1 loops=3)",
+                " (actual time=T..T rows=2 loops=3)",
+            ],
+        );
+    }
+
+    #[test]
+    fn explain_analyze_out_of_step_is_an_error() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT)")
+            .unwrap();
+        let plan = |sql: &str| {
+            let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
+                panic!("expected select");
+            };
+            plan_select(&Estimator::new(&db.shared), &sel).unwrap().plan
+        };
+        let (filtered, scan) = (plan("SELECT * FROM t WHERE a > 1"), plan("SELECT * FROM t"));
+        let est = Estimator::new(&db.shared);
+        let out_of_step = "ERROR 1105: Unknown error: EXPLAIN ANALYZE measurements out of step \
+                           with the plan";
+        // Slots registered (never run) by building `plans` into one counts.
+        let counted = |plans: &[&Plan]| {
+            let counts = NodeCounts::new();
+            for p in plans {
+                build_counted(p, &db.shared, &ReadMode::Latest, None, &counts).unwrap();
+            }
+            counts
+        };
+        // No slots, another plan's slots, and slots left over.
+        for (plan, counts) in [
+            (&scan, NodeCounts::new()),
+            (&scan, counted(&[&filtered])),
+            (&filtered, counted(&[&filtered, &filtered])),
+        ] {
+            assert_eq!(
+                explain_analyze_lines(plan, &est, &counts)
+                    .unwrap_err()
+                    .to_string(),
+                out_of_step
+            );
+        }
+        // Its own slots: lines never started were never executed.
+        assert_eq!(
+            explain_analyze_lines(&filtered, &est, &counted(&[&filtered])).unwrap(),
+            [
+                "-> Filter: (t.a > 1)  (cost=110.00 rows=333) (never executed)",
+                "    -> Table scan on t  (cost=110.00 rows=1000) (never executed)",
+            ]
+        );
+    }
+
+    #[test]
+    fn explain_analyze_hash_line_unmeasured() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE u (id INT PRIMARY KEY, k INT); \
+             CREATE TABLE o (id INT PRIMARY KEY, total INT); \
+             INSERT INTO u VALUES (1, 5), (2, 6); \
+             INSERT INTO o VALUES (1, 5), (2, 5), (3, 7)",
+        )
+        .unwrap();
+        let lines = text_rows(
+            &mut db,
+            "EXPLAIN ANALYZE SELECT * FROM u JOIN o ON o.total = u.k",
+        );
+        assert!(lines[0].contains("hash join"), "{lines:#?}");
+        assert!(lines[0].ends_with(" rows=2 loops=1)"), "{lines:#?}");
+        for l in &lines {
+            assert_eq!(
+                l.trim_start() == "-> Hash",
+                !l.contains(" (actual time="),
+                "{lines:#?}"
+            );
+        }
     }
 
     #[test]
