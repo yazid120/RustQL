@@ -56,7 +56,7 @@ EXPLAIN SELECT u.name FROM u LEFT JOIN o ON o.uid = u.id
 query
 EXPLAIN SELECT u.name FROM u LEFT JOIN o ON o.uid = u.id AND u.id > 5
 ----
--> Left hash join (u.id = o.uid), extra conditions: (u.id > 5)  (cost=570.00 rows=333)
+-> Left hash join (u.id = o.uid), extra conditions: (u.id > 5)  (cost=570.00 rows=1000)
     -> Table scan on u  (cost=110.00 rows=1000)
     -> Hash
         -> Table scan on o  (cost=110.00 rows=1000)

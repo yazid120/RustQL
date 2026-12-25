@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rustql_sql::{BinaryOp, Expr, UnaryOp};
+use rustql_sql::{BinaryOp, Expr, JoinKind, UnaryOp};
 
 use crate::catalog::TableDef;
 use crate::database::Shared;
@@ -360,6 +360,37 @@ impl<'a> Estimator<'a> {
     }
 
     fn node(&self, plan: &Plan, nodes: &mut HashMap<*const Plan, Estimate>) -> Estimate {
+        let e = self.node_estimate(plan, nodes);
+        // Every left row survives a left join, null-extended if unmatched.
+        match plan {
+            Plan::NestedLoopJoin {
+                left,
+                kind: JoinKind::Left,
+                ..
+            }
+            | Plan::HashJoin {
+                left,
+                kind: JoinKind::Left,
+                ..
+            }
+            | Plan::IndexNestedLoopJoin {
+                left,
+                kind: JoinKind::Left,
+                ..
+            } => {
+                let l = nodes
+                    .get(&std::ptr::from_ref(&**left))
+                    .map_or(0.0, |l| l.rows);
+                Estimate {
+                    rows: e.rows.max(l),
+                    cost: e.cost,
+                }
+            }
+            _ => e,
+        }
+    }
+
+    fn node_estimate(&self, plan: &Plan, nodes: &mut HashMap<*const Plan, Estimate>) -> Estimate {
         match plan {
             Plan::SingleRow => Estimate {
                 rows: 1.0,
@@ -1115,6 +1146,29 @@ mod tests {
         let est = Estimator::new(&db.shared);
         assert_eq!(est.column_ndv(&t, 1), 50.0);
         assert_eq!(est.selectivity(&cond("b = 7"), &[("t", &*t)]), 1.0 / 50.0);
+    }
+
+    #[test]
+    fn left_join_rows_at_least_left() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        table(&mut db);
+        fill(&mut db, 100, 10);
+        db.execute("ANALYZE TABLE t").unwrap();
+        let est = Estimator::new(&db.shared);
+        // Every left row survives a left join, whatever the join's
+        // selectivity (hash join, nested loop, index lookup).
+        for sql in [
+            "SELECT * FROM t LEFT JOIN t u ON u.c = t.c AND u.b = 1",
+            "SELECT * FROM t LEFT JOIN t u ON u.c < t.c AND u.b = 1 AND u.c = 99",
+            "SELECT * FROM t LEFT JOIN t u ON u.a = t.b AND u.c = 99",
+        ] {
+            let rows = est.estimate(&plan_of(&db, sql)).rows;
+            assert!(rows >= 100.0, "{sql}: {rows}");
+        }
+        // An inner join may estimate fewer.
+        let sql = "SELECT * FROM t JOIN t u ON u.a = t.b AND u.c = 99";
+        assert!(est.estimate(&plan_of(&db, sql)).rows < 100.0, "{sql}");
     }
 
     #[test]
