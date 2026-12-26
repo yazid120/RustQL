@@ -150,8 +150,10 @@ impl Search<'_, '_> {
 #[cfg(test)]
 mod tests {
     use crate::database::{Database, QueryResult};
+    use crate::eval::WHERE_CLAUSE;
+    use crate::query::bind::qualify;
     use crate::query::cost::Estimator;
-    use crate::query::plan::{Plan, plan_select};
+    use crate::query::plan::{JoinGraph, Plan, plan_select};
     use crate::test_util::{TempPath, tmp};
     use rustql_sql::{Statement, parse};
 
@@ -359,6 +361,24 @@ mod tests {
         }
     }
 
+    /// The estimated cost of `sql`'s join tree in each of `orders` (`FROM`
+    /// positions), whether the search may pick that order or not.
+    fn order_costs(db: &Database, sql: &str, orders: &[&[usize]]) -> Vec<f64> {
+        let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
+            panic!("expected select");
+        };
+        let est = Estimator::new(&db.shared);
+        let from = db.shared.bind_from(&sel.from).unwrap();
+        let cond = sel
+            .selection
+            .map(|e| qualify(&e, &from.scope, WHERE_CLAUSE).unwrap());
+        let graph = JoinGraph::new(from, cond).unwrap();
+        orders
+            .iter()
+            .map(|o| est.estimate(&graph.plan(&est, o).unwrap()).cost)
+            .collect()
+    }
+
     #[test]
     fn left_join_is_a_barrier() {
         let build = |db: &mut Database| {
@@ -373,15 +393,138 @@ mod tests {
             fill(db, "c", 10, |k| format!("{k}, {}, {}", k, k % 2));
         };
         let [(_ga, mut analyzed), (_gu, mut plain)] = pair(&["a", "b", "c"], build);
+        // `c` joins on `b`'s null-extended rows: it stays after `b`.
         let sql = "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.id = b.aid \
                    JOIN c ON c.x = b.y WHERE c.tag = 1";
-        // A tiny, filtered `c` would go first, but it joins on `b`'s
-        // null-extended rows: it stays after `b`.
         let tree = join_tree(plan_of(&analyzed, sql));
         assert_eq!(leaves(&tree), ["a", "b", "c"], "{tree:?}");
         let want = result(&mut plain, sql);
         assert!(!want.1.is_empty());
         assert_eq!(result(&mut analyzed, sql), want);
+        // Here `c` joins `a` only, and starting from the few filtered `c`
+        // rows (each `a` reached by primary key) is strictly cheaper than any
+        // order with `c` after `b`: only the barrier keeps it there.
+        let sql = "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.id = b.aid \
+                   JOIN c ON c.x = a.id WHERE c.tag = 1";
+        let costs = order_costs(&analyzed, sql, &[&[0, 1, 2], &[2, 0, 1], &[0, 2, 1]]);
+        let kept = costs[0];
+        let moved = costs[1].min(costs[2]);
+        assert!(
+            moved * 2.0 < kept,
+            "barrier-breaking orders not cheaper: {costs:?}"
+        );
+        let tree = join_tree(plan_of(&analyzed, sql));
+        assert_eq!(leaves(&tree), ["a", "b", "c"], "{tree:?}");
+        let want = result(&mut plain, sql);
+        assert!(!want.1.is_empty());
+        assert_eq!(result(&mut analyzed, sql), want);
+    }
+
+    /// Five tables around a left join: `a JOIN b LEFT JOIN c JOIN d JOIN e`.
+    fn around_left(db: &mut Database) {
+        db.execute("CREATE TABLE a (id INT PRIMARY KEY, bid INT, y INT, INDEX ib (bid))")
+            .unwrap();
+        db.execute("CREATE TABLE b (id INT PRIMARY KEY, w INT, tag INT)")
+            .unwrap();
+        db.execute("CREATE TABLE c (id INT PRIMARY KEY, x INT, z INT)")
+            .unwrap();
+        db.execute("CREATE TABLE d (id INT PRIMARY KEY, aid INT, v INT)")
+            .unwrap();
+        db.execute("CREATE TABLE e (id INT PRIMARY KEY, tag INT)")
+            .unwrap();
+        fill(db, "a", 2000, |k| {
+            format!("{k}, {}, {}", k % 100 + 1, k % 30)
+        });
+        fill(db, "b", 100, |k| {
+            format!("{k}, {}, {}", (k - 1) % 5, k % 10)
+        });
+        // `x` covers only 0..19 of `a.y`'s 0..29: many `a` rows find no `c`.
+        fill(db, "c", 40, |k| format!("{k}, {}, {}", k % 20, k % 5));
+        fill(db, "d", 6000, |k| {
+            format!("{k}, {}, {}", k % 2000 + 1, k % 7)
+        });
+        fill(db, "e", 2000, |k| format!("{k}, {}", k % 100));
+    }
+
+    const AROUND_HEADERS: [&str; 14] = [
+        "id", "bid", "y", "id", "w", "tag", "id", "x", "z", "id", "aid", "v", "id", "tag",
+    ];
+
+    /// The position of each label in `order`.
+    fn pos(order: &[String], label: &str) -> usize {
+        order.iter().position(|l| l == label).unwrap()
+    }
+
+    #[test]
+    fn segment_after_left_join_reorders() {
+        let [(_ga, mut analyzed), (_gu, mut plain)] = pair(&["a", "b", "c", "d", "e"], around_left);
+        // The segment after the left join (`d`, `e`) is reordered: the few
+        // filtered `e` rows join first, before `d` fans each row out. WHERE
+        // conditions on the null-extended `c` (IS NULL keeps exactly the
+        // unmatched rows; a value test drops them) must filter above the
+        // left join, whatever the order.
+        let base = "SELECT * FROM a JOIN b ON a.bid = b.id \
+                    LEFT JOIN c ON c.x = a.y AND c.z = b.w \
+                    JOIN d ON d.aid = a.id JOIN e ON e.id = a.id WHERE e.tag = 1";
+        let queries = [
+            base.to_string(),
+            format!("{base} AND c.id IS NULL"),
+            format!("{base} AND c.z >= 1"),
+            format!("{base} AND (c.id IS NULL OR d.v = 2)"),
+        ];
+        for sql in &queries {
+            let tree = join_tree(plan_of(&analyzed, sql));
+            let order = leaves(&tree);
+            assert_eq!(
+                leaves(&join_tree(plan_of(&plain, sql))),
+                ["a", "b", "c", "d", "e"]
+            );
+            assert!(pos(&order, "e") < pos(&order, "d"), "{sql}: {order:?}");
+            for t in ["a", "b", "d", "e"] {
+                if t == "a" || t == "b" {
+                    assert!(pos(&order, t) < pos(&order, "c"), "{sql}: {order:?}");
+                } else {
+                    assert!(pos(&order, t) > pos(&order, "c"), "{sql}: {order:?}");
+                }
+            }
+            let want = result(&mut plain, sql);
+            assert!(!want.1.is_empty(), "{sql}");
+            assert_eq!(want.0, AROUND_HEADERS);
+            assert_eq!(result(&mut analyzed, sql), want, "{sql}");
+        }
+        // Both kinds of `c` row are there: null-extended and matched.
+        let nulls = result(&mut plain, &queries[1]).1.len();
+        let matched = result(&mut plain, &queries[2]).1.len();
+        assert!(nulls > 0 && matched > 0, "{nulls} {matched}");
+    }
+
+    #[test]
+    fn left_join_on_reordered_segment() {
+        let [(_ga, mut analyzed), (_gu, mut plain)] = pair(&["a", "b", "c", "d", "e"], around_left);
+        // The segment before the left join is reordered (the few filtered `b`
+        // rows drive, `a` reached through `ib`); the left join's ON uses
+        // both of its tables, and the WHERE tests `c`'s null-extended rows.
+        let base = "SELECT * FROM a JOIN b ON a.bid = b.id JOIN e ON e.id = a.id \
+                    JOIN d ON d.aid = a.id \
+                    LEFT JOIN c ON c.x = a.y AND c.z = b.w WHERE b.tag = 1";
+        let queries = [
+            base.to_string(),
+            format!("{base} AND c.id IS NULL"),
+            format!("{base} AND c.x > 3"),
+        ];
+        for sql in &queries {
+            let tree = join_tree(plan_of(&analyzed, sql));
+            let order = leaves(&tree);
+            assert_eq!(
+                leaves(&join_tree(plan_of(&plain, sql))),
+                ["a", "b", "e", "d", "c"]
+            );
+            assert_eq!(order[0], "b", "{sql}: {order:?}");
+            assert_eq!(order[4], "c", "{sql}: {order:?}");
+            let want = result(&mut plain, sql);
+            assert!(!want.1.is_empty(), "{sql}");
+            assert_eq!(result(&mut analyzed, sql), want, "{sql}");
+        }
     }
 
     /// `n` tables `t1..=tn` of `(id PK, nxt INT, v INT)`, sizes varying.
