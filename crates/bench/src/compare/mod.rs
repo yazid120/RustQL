@@ -169,11 +169,11 @@ fn run_script(c: &mut wire::Client, path: &Path) -> Result<usize, String> {
 fn run_analyze_script(c: &mut wire::Client, path: &Path) -> Result<usize, String> {
     let stmts = statements(&read(path)?);
     for s in &stmts {
-        if let QueryOutcome::Rows { columns, rows } = must(c, s)? {
-            if let Some(msg) = analyze_error(&columns, &rows) {
-                let head: String = s.chars().take(120).collect();
-                return Err(format!("ANALYZE reported an error: {msg}\n  in: {head}"));
-            }
+        if let QueryOutcome::Rows { columns, rows } = must(c, s)?
+            && let Some(msg) = analyze_error(&columns, &rows)
+        {
+            let head: String = s.chars().take(120).collect();
+            return Err(format!("ANALYZE reported an error: {msg}\n  in: {head}"));
         }
     }
     Ok(stmts.len())
