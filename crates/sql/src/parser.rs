@@ -240,8 +240,12 @@ impl Parser<'_> {
         if self.accept_kw("SELECT") {
             self.select().map(Statement::Select)
         } else if self.accept_kw("EXPLAIN") {
+            let analyze = self.accept_kw("ANALYZE");
             self.expect_kw("SELECT")?;
-            self.select().map(Statement::Explain)
+            self.select()
+                .map(|select| Statement::Explain { analyze, select })
+        } else if self.accept_kw("ANALYZE") {
+            self.analyze().map(Statement::Analyze)
         } else if self.accept_kw("INSERT") {
             self.insert().map(Statement::Insert)
         } else if self.accept_kw("UPDATE") {
@@ -276,6 +280,51 @@ impl Parser<'_> {
         } else {
             Err(self.err())
         }
+    }
+
+    /// `ANALYZE [NO_WRITE_TO_BINLOG | LOCAL] TABLE t[, ...] [histogram op]`, after
+    /// `ANALYZE`. The binlog modifier is accepted and ignored.
+    fn analyze(&mut self) -> Result<Analyze, ParseError> {
+        if !self.accept_kw("NO_WRITE_TO_BINLOG") {
+            self.accept_kw("LOCAL");
+        }
+        self.expect_kw("TABLE")?;
+        let mut tables = vec![self.ident()?];
+        while self.accept_punct(",") {
+            tables.push(self.ident()?);
+        }
+        let histogram = if self.is_kw("UPDATE") || self.is_kw("DROP") {
+            let update = self.is_kw("UPDATE");
+            if tables.len() != 1 {
+                return Err(self.err());
+            }
+            self.advance();
+            self.expect_kw("HISTOGRAM")?;
+            self.expect_kw("ON")?;
+            let mut columns = vec![self.ident()?];
+            while self.accept_punct(",") {
+                columns.push(self.ident()?);
+            }
+            Some(if update {
+                let buckets = if self.accept_kw("WITH") {
+                    let n = match self.peek() {
+                        Tok::Number(n) => n.parse::<u64>().map_err(|_| self.err())?,
+                        _ => return Err(self.err()),
+                    };
+                    self.advance();
+                    self.expect_kw("BUCKETS")?;
+                    Some(n)
+                } else {
+                    None
+                };
+                HistogramOp::Update { columns, buckets }
+            } else {
+                HistogramOp::Drop { columns }
+            })
+        } else {
+            None
+        };
+        Ok(Analyze { tables, histogram })
     }
 
     /// `SET ...` after `SET`: `NAMES`, `CHARACTER SET` / `CHARSET`,
@@ -1575,9 +1624,90 @@ mod tests {
     fn explain_select() {
         assert!(matches!(
             parse("EXPLAIN SELECT 1").unwrap().remove(0),
-            Statement::Explain(_)
+            Statement::Explain { analyze: false, .. }
+        ));
+        assert!(matches!(
+            parse("EXPLAIN ANALYZE SELECT 1").unwrap().remove(0),
+            Statement::Explain { analyze: true, .. }
         ));
         assert!(parse("EXPLAIN DELETE FROM t").is_err());
+    }
+
+    fn analyze_of(sql: &str) -> Analyze {
+        match parse(sql).unwrap().remove(0) {
+            Statement::Analyze(a) => a,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn analyze_forms() {
+        let a = analyze_of("ANALYZE TABLE t");
+        assert_eq!((a.tables, a.histogram), (vec!["t".to_string()], None));
+        assert_eq!(analyze_of("ANALYZE TABLE a, b").tables, ["a", "b"]);
+        assert_eq!(analyze_of("ANALYZE LOCAL TABLE t").tables, ["t"]);
+        assert_eq!(
+            analyze_of("analyze no_write_to_binlog table t").tables,
+            ["t"]
+        );
+        assert_eq!(
+            analyze_of("ANALYZE TABLE t UPDATE HISTOGRAM ON c1, c2 WITH 16 BUCKETS").histogram,
+            Some(HistogramOp::Update {
+                columns: vec!["c1".into(), "c2".into()],
+                buckets: Some(16)
+            })
+        );
+        assert_eq!(
+            analyze_of("ANALYZE TABLE t UPDATE HISTOGRAM ON c").histogram,
+            Some(HistogramOp::Update {
+                columns: vec!["c".into()],
+                buckets: None
+            })
+        );
+        assert_eq!(
+            analyze_of("ANALYZE TABLE t DROP HISTOGRAM ON c").histogram,
+            Some(HistogramOp::Drop {
+                columns: vec!["c".into()]
+            })
+        );
+        for bad in [
+            "ANALYZE TABLE a, b DROP HISTOGRAM ON c",
+            "ANALYZE TABLE a, b UPDATE HISTOGRAM ON c",
+            "ANALYZE TABLE t UPDATE HISTOGRAM ON c WITH x BUCKETS",
+            "ANALYZE TABLE t UPDATE HISTOGRAM ON c WITH 4",
+            "ANALYZE TABLE t UPDATE HISTOGRAM",
+            "ANALYZE t",
+            "ANALYZE TABLE",
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(
+                e.message
+                    .starts_with("You have an error in your SQL syntax"),
+                "{bad}: {}",
+                e.message
+            );
+        }
+    }
+
+    #[test]
+    fn analyze_display_round_trips() {
+        for sql in [
+            "ANALYZE TABLE `t`",
+            "ANALYZE TABLE `a`, `b`",
+            "ANALYZE TABLE `t` UPDATE HISTOGRAM ON `c1`, `c2` WITH 16 BUCKETS",
+            "ANALYZE TABLE `t` UPDATE HISTOGRAM ON `c`",
+            "ANALYZE TABLE `t` DROP HISTOGRAM ON `c`",
+        ] {
+            let a = analyze_of(sql);
+            assert_eq!(a.to_string(), sql);
+            assert_eq!(analyze_of(&a.to_string()), a);
+        }
+    }
+
+    #[test]
+    fn analyze_words_stay_identifiers() {
+        parse("CREATE TABLE t (analyze INT, histogram INT, buckets INT)").unwrap();
+        parse("SELECT analyze, histogram, buckets FROM t").unwrap();
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod mvcc_tests;
 mod query;
 mod rowlock;
 mod session;
+mod stats;
 mod sysvars;
 #[cfg(test)]
 mod test_util;

@@ -125,7 +125,7 @@ SELECT * FROM t WHERE id >= 2 FOR UPDATE NOWAIT
 query
 EXPLAIN SELECT * FROM t WHERE id = 1 FOR UPDATE
 ----
--> Single-row index lookup on t using PRIMARY (t.id = 1)
+-> Single-row index lookup on t using PRIMARY (t.id = 1)  (cost=2.10 rows=1)
 
 statement error ERROR 1235
 SELECT * FROM t FOR UPDATE OF t

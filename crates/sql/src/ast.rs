@@ -296,6 +296,26 @@ pub enum IsolationScope {
     Next,
 }
 
+/// `ANALYZE [NO_WRITE_TO_BINLOG | LOCAL] TABLE t[, ...] [<histogram op>]`.
+/// A histogram op takes exactly one table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Analyze {
+    pub tables: Vec<String>,
+    pub histogram: Option<HistogramOp>,
+}
+
+/// `UPDATE HISTOGRAM ON c[, ...] [WITH n BUCKETS]` or `DROP HISTOGRAM ON c[, ...]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistogramOp {
+    Update {
+        columns: Vec<String>,
+        buckets: Option<u64>,
+    },
+    Drop {
+        columns: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTable),
@@ -305,7 +325,13 @@ pub enum Statement {
     },
     Insert(Insert),
     Select(Select),
-    Explain(Select),
+    /// `EXPLAIN [ANALYZE] SELECT ...`.
+    Explain {
+        analyze: bool,
+        select: Select,
+    },
+    /// `ANALYZE TABLE ...`, including the histogram forms.
+    Analyze(Analyze),
     Update(Update),
     Delete(Delete),
     ShowTables,

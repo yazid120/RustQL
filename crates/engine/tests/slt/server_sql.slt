@@ -256,4 +256,4 @@ SELECT VERSION(1)
 query
 EXPLAIN SELECT id FROM t WHERE id = LAST_INSERT_ID()
 ----
--> Single-row index lookup on t using PRIMARY (t.id = 11)
+-> Single-row index lookup on t using PRIMARY (t.id = 11)  (cost=2.10 rows=1)

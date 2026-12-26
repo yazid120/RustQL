@@ -9,10 +9,12 @@
 //! directly over such a scan reports each row it rejects (`reject_last`),
 //! which READ COMMITTED unlocks at once.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::ops::Bound;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rustql_sql::{DataType, Expr, JoinKind};
 use rustql_storage::{BTree, ReadMode};
@@ -58,6 +60,55 @@ pub(crate) fn build<'a>(
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
 ) -> Result<Op<'a>> {
+    build_with(plan, db, mode, lock, None)
+}
+
+/// `build` for `EXPLAIN ANALYZE`: the same operators, each node that has an
+/// `EXPLAIN` line wrapped in a `Counted` that measures it into `counts`
+/// (an index nested-loop join measures its lookup lines itself). Slots are
+/// registered in the pre-order `explain_lines` prints lines in.
+pub(crate) fn build_counted<'a>(
+    plan: &Plan,
+    db: &'a Shared,
+    mode: &ReadMode,
+    lock: Option<&'a RowLocking<'a>>,
+    counts: &'a NodeCounts,
+) -> Result<Op<'a>> {
+    build_with(plan, db, mode, lock, Some(counts))
+}
+
+/// `build`, measuring into `counts` when given (`build_counted`). Without
+/// `counts` the operators are exactly the uncounted ones.
+fn build_with<'a>(
+    plan: &Plan,
+    db: &'a Shared,
+    mode: &ReadMode,
+    lock: Option<&'a RowLocking<'a>>,
+    counts: Option<&'a NodeCounts>,
+) -> Result<Op<'a>> {
+    let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
+    let Some(counts) = counts.filter(|_| measured) else {
+        return build_node(plan, db, mode, lock, counts);
+    };
+    // Registered before the children: pre-order.
+    let slot = counts.register(plan, Line::Node);
+    Ok(Box::new(Counted {
+        input: build_node(plan, db, mode, lock, Some(counts))?,
+        counts,
+        slot,
+        state: CountedState::Idle,
+    }))
+}
+
+/// The operator of `plan` itself; its inputs come from `build_with`.
+fn build_node<'a>(
+    plan: &Plan,
+    db: &'a Shared,
+    mode: &ReadMode,
+    lock: Option<&'a RowLocking<'a>>,
+    counts: Option<&'a NodeCounts>,
+) -> Result<Op<'a>> {
+    let build = |input: &Plan| build_with(input, db, mode, lock, counts);
     if let Some(lock) = lock {
         let scan = match plan {
             Plan::TableScan { table, .. } => Some((table, Access::Full)),
@@ -139,8 +190,17 @@ pub(crate) fn build<'a>(
                 // finds nothing, see `lookup`).
                 eq_unique: keys.len() == columns.len() && index.unique(table),
             });
+            let left_op = build(left)?;
+            // The lookup lines follow the left input's in pre-order.
+            let measured = counts.map(|counts| LookupCounts {
+                counts,
+                filter: right_filter
+                    .as_ref()
+                    .map(|_| counts.register(plan, Line::LookupFilter)),
+                lookup: counts.register(plan, Line::Lookup),
+            });
             Box::new(IndexNestedLoopJoin {
-                left: build(left, db, mode, lock)?,
+                left: left_op,
                 reader: IndexReader::open(db, table, *index, mode)?,
                 keys: keys.clone(),
                 key_types,
@@ -154,10 +214,11 @@ pub(crate) fn build<'a>(
                 found: Vec::new(),
                 current: None,
                 locked,
+                measured,
             })
         }
         Plan::Filter { input, cond } => Box::new(Filter {
-            input: build(input, db, mode, lock)?,
+            input: build(input)?,
             cond: cond.clone(),
             scope: input.scope(),
         }),
@@ -167,8 +228,8 @@ pub(crate) fn build<'a>(
             kind,
             cond,
         } => Box::new(NestedLoopJoin {
-            left: build(left, db, mode, lock)?,
-            right: Some(build(right, db, mode, lock)?),
+            left: build(left)?,
+            right: Some(build(right)?),
             right_rows: Vec::new(),
             left_join: *kind == JoinKind::Left,
             cond: cond.clone(),
@@ -183,8 +244,8 @@ pub(crate) fn build<'a>(
             keys,
             residual,
         } => Box::new(HashJoin {
-            left: build(left, db, mode, lock)?,
-            right: Some(build(right, db, mode, lock)?),
+            left: build(left)?,
+            right: Some(build(right)?),
             table: HashMap::new(),
             left_join: *kind == JoinKind::Left,
             left_keys: keys.iter().map(|(l, _)| l.clone()).collect(),
@@ -197,23 +258,23 @@ pub(crate) fn build<'a>(
             current: None,
         }),
         Plan::Project { input, exprs } => Box::new(Project {
-            input: build(input, db, mode, lock)?,
+            input: build(input)?,
             exprs: exprs.clone(),
             scope: input.scope(),
         }),
         Plan::Aggregate { input, group, aggs } => Box::new(Aggregate {
-            input: Some(build(input, db, mode, lock)?),
+            input: Some(build(input)?),
             group: group.clone(),
             aggs: aggs.clone(),
             scope: input.scope(),
             groups: BTreeMap::new().into_iter(),
         }),
         Plan::Distinct { input } => Box::new(Distinct {
-            input: build(input, db, mode, lock)?,
+            input: build(input)?,
             seen: HashSet::new(),
         }),
         Plan::Sort { input, keys } => Box::new(Sort {
-            input: Some(build(input, db, mode, lock)?),
+            input: Some(build(input)?),
             keys: keys.clone(),
             scope: input.scope(),
             sorted: Vec::new().into_iter(),
@@ -223,12 +284,163 @@ pub(crate) fn build<'a>(
             count,
             offset,
         } => Box::new(Limit {
-            input: build(input, db, mode, lock)?,
+            input: build(input)?,
             count: *count,
             offset: *offset,
             emitted: 0,
         }),
     })
+}
+
+/// Which `EXPLAIN` line of a plan node a `NodeCounts` slot measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Line {
+    /// The node's own line.
+    Node,
+    /// An index nested-loop join's `Filter:` line over its lookup.
+    LookupFilter,
+    /// An index nested-loop join's index lookup line.
+    Lookup,
+}
+
+/// What `EXPLAIN ANALYZE` measured on one line: the rows returned over all
+/// loops, the loops (starts of the operator), and for the last loop the
+/// time from its start to its first row and to its last row (or its end).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Actual {
+    pub rows: u64,
+    pub loops: u64,
+    pub first: Duration,
+    pub last: Duration,
+}
+
+/// One measured line, keyed by the plan node (by address: the plan the
+/// operators were built from outlives the counts' use) and its `Line`.
+struct Slot {
+    node: *const Plan,
+    line: Line,
+    actual: Actual,
+    /// The start of the current loop.
+    started: Option<Instant>,
+    /// The current loop has returned a row (or ended).
+    first_seen: bool,
+}
+
+impl Slot {
+    /// Time since the current loop started.
+    fn elapsed(&self) -> Duration {
+        self.started.map(|s| s.elapsed()).unwrap_or_default()
+    }
+}
+
+/// The measurements of one `EXPLAIN ANALYZE` run, one slot per measured
+/// line in the pre-order `explain_lines` prints (`build_counted` registers
+/// them in that order).
+#[derive(Default)]
+pub(crate) struct NodeCounts {
+    slots: RefCell<Vec<Slot>>,
+}
+
+impl NodeCounts {
+    pub(crate) fn new() -> NodeCounts {
+        NodeCounts::default()
+    }
+
+    /// The number of slots.
+    pub(crate) fn len(&self) -> usize {
+        self.slots.borrow().len()
+    }
+
+    /// Adds the slot of `line` of `node`; returns its index.
+    fn register(&self, node: &Plan, line: Line) -> usize {
+        let mut slots = self.slots.borrow_mut();
+        slots.push(Slot {
+            node: std::ptr::from_ref(node),
+            line,
+            actual: Actual::default(),
+            started: None,
+            first_seen: false,
+        });
+        slots.len() - 1
+    }
+
+    /// Runs `f` on slot `i`.
+    fn with(&self, i: usize, f: impl FnOnce(&mut Slot)) {
+        if let Some(s) = self.slots.borrow_mut().get_mut(i) {
+            f(s);
+        }
+    }
+
+    /// Slot `i` starts a loop.
+    fn begin(&self, i: usize) {
+        self.with(i, |s| {
+            s.actual.loops += 1;
+            s.started = Some(Instant::now());
+            s.first_seen = false;
+            s.actual.first = Duration::ZERO;
+            s.actual.last = Duration::ZERO;
+        });
+    }
+
+    /// Slot `i`'s current loop returns `rows` rows at once (none: it ends).
+    fn end_batch(&self, i: usize, rows: u64) {
+        self.with(i, |s| {
+            let t = s.elapsed();
+            s.actual.rows += rows;
+            if !s.first_seen {
+                s.first_seen = true;
+                s.actual.first = t;
+            }
+            s.actual.last = t;
+        });
+    }
+
+    /// Slot `i`'s measurement, if it is `line` of `node`; `None` when the
+    /// slot measures another line (the caller's walk is out of step).
+    pub(crate) fn actual(&self, i: usize, node: &Plan, line: Line) -> Option<Actual> {
+        let slots = self.slots.borrow();
+        let s = slots.get(i)?;
+        (std::ptr::eq(s.node, node) && s.line == line).then_some(s.actual)
+    }
+}
+
+/// Where a `Counted` is: not started, running its one loop, or done.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountedState {
+    Idle,
+    Running,
+    Done,
+}
+
+/// Passes its input's rows through, measuring them into one slot. Every
+/// operator is started once (inputs that are read again are read into
+/// memory), so a counted node runs at most one loop.
+struct Counted<'a> {
+    input: Op<'a>,
+    counts: &'a NodeCounts,
+    slot: usize,
+    state: CountedState,
+}
+
+impl Operator for Counted<'_> {
+    fn next(&mut self) -> Result<Option<Row>> {
+        if self.state == CountedState::Idle {
+            self.state = CountedState::Running;
+            self.counts.begin(self.slot);
+        }
+        let row = self.input.next()?;
+        if self.state == CountedState::Running {
+            self.counts.end_batch(self.slot, u64::from(row.is_some()));
+            if row.is_none() {
+                self.state = CountedState::Done;
+            }
+        }
+        Ok(row)
+    }
+
+    fn reject_last(&mut self) -> Result<()> {
+        self.input.reject_last()
+    }
 }
 
 /// `left` followed by `right`.
@@ -601,6 +813,35 @@ struct IndexNestedLoopJoin<'a> {
     current: Option<Probe>,
     /// A locking read's: the lookups lock what they scan.
     locked: Option<LockedLookup<'a>>,
+    /// `EXPLAIN ANALYZE`'s: where the lookups are measured.
+    measured: Option<LookupCounts<'a>>,
+}
+
+/// The `NodeCounts` slots of an index nested-loop join's lookup lines: one
+/// loop per lookup. `lookup` counts the rows the index finds, `filter` (the
+/// line of `right_filter`, if any) those that pass it. A lookup hands its
+/// rows over at once, so their first and last row times are the same.
+struct LookupCounts<'a> {
+    counts: &'a NodeCounts,
+    filter: Option<usize>,
+    lookup: usize,
+}
+
+impl LookupCounts<'_> {
+    fn begin(&self) {
+        self.counts.begin(self.lookup);
+        if let Some(f) = self.filter {
+            self.counts.begin(f);
+        }
+    }
+
+    /// The lookup found `found` rows, `kept` of which pass the filter.
+    fn end(&self, found: u64, kept: u64) {
+        self.counts.end_batch(self.lookup, found);
+        if let Some(f) = self.filter {
+            self.counts.end_batch(f, kept);
+        }
+    }
 }
 
 /// How an index nested-loop join of a locking read looks rows up: a
@@ -614,38 +855,42 @@ struct LockedLookup<'a> {
 }
 
 impl IndexNestedLoopJoin<'_> {
-    /// The right rows for `left` that pass `right_filter`. A key that is NULL or does
-    /// not convert exactly to its column type finds nothing.
-    fn lookup(&self, left: &[Value]) -> Result<Vec<Row>> {
+    /// The right rows for `left` that pass `right_filter`, and how many rows the
+    /// index found before the filter. A key that is NULL or does not convert
+    /// exactly to its column type finds nothing.
+    fn lookup(&self, left: &[Value]) -> Result<(Vec<Row>, u64)> {
         let mut values = Vec::with_capacity(self.keys.len());
         for (e, ty) in self.keys.iter().zip(&self.key_types) {
             match exact(&eval(e, &self.left_scope, left)?, ty) {
-                Some(Value::Null) | None => return Ok(Vec::new()),
+                Some(Value::Null) | None => return Ok((Vec::new(), 0)),
                 Some(v) => values.push(v),
             }
         }
         let mut rows = Vec::new();
+        let mut found = 0;
         if let Some(l) = &self.locked {
             let access = index_access(l.index, l.eq_unique, &values, None, None);
             let mut cursor = LockingCursor::open(l.db, &l.table, &access)?;
             while let Some((_, row)) = cursor.next(l.lock)? {
+                found += 1;
                 if passes(self.right_filter.as_ref(), &self.right_scope, &row)? {
                     rows.push(row);
                 } else {
                     cursor.reject_last(l.lock)?;
                 }
             }
-            return Ok(rows);
+            return Ok((rows, found));
         }
         for entry in self.reader.range(&key_range(&values, None, None))? {
             let Some(row) = self.reader.row(entry)? else {
                 continue;
             };
+            found += 1;
             if passes(self.right_filter.as_ref(), &self.right_scope, &row)? {
                 rows.push(row);
             }
         }
-        Ok(rows)
+        Ok((rows, found))
     }
 }
 
@@ -656,7 +901,14 @@ impl Operator for IndexNestedLoopJoin<'_> {
                 match self.left.next()? {
                     None => return Ok(None),
                     Some(row) => {
-                        self.found = self.lookup(&row)?;
+                        if let Some(m) = &self.measured {
+                            m.begin();
+                        }
+                        let (rows, found) = self.lookup(&row)?;
+                        if let Some(m) = &self.measured {
+                            m.end(found, rows.len() as u64);
+                        }
+                        self.found = rows;
                         self.current = Some(Probe {
                             row,
                             pos: 0,
@@ -1248,10 +1500,10 @@ mod tests {
         assert_eq!(
             plan,
             [
-                "-> Nested loop left join (o.id <> ((u.id * 3) - 1))",
-                "    -> Table scan on u",
-                "    -> Filter: (o.total > 3)",
-                "        -> Index lookup on o using iu (o.uid = u.k)",
+                "-> Nested loop left join (o.id <> ((u.id * 3) - 1))  (cost=14110.00 rows=3000)",
+                "    -> Table scan on u  (cost=110.00 rows=1000)",
+                "    -> Filter: (o.total > 3)  (cost=14.00 rows=3)",
+                "        -> Index lookup on o using iu (o.uid = u.k)  (cost=14.00 rows=10)",
             ]
         );
         let n = Value::Null;

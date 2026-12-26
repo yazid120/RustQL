@@ -66,14 +66,17 @@ impl Drop for TempDb {
     }
 }
 
-/// Opens `path` without syncing the log at each commit: the suite would
-/// otherwise fsync after every statement.
+/// Opens `path` without syncing the log at each commit (the suite would
+/// otherwise fsync after every statement) and with automatic statistics
+/// recalculation off, so plans change only through `ANALYZE TABLE`.
 fn open_nosync(path: &Path) -> rustql_engine::Result<Database> {
     let opts = StorageOptions {
         flush: FlushPolicy::NoSync,
         ..StorageOptions::default()
     };
-    Database::open_with(path, opts)
+    let db = Database::open_with(path, opts)?;
+    db.set_stats_auto_recalc(false);
+    Ok(db)
 }
 
 #[derive(Debug)]

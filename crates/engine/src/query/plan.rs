@@ -10,9 +10,11 @@ use crate::coltype::{ColumnType, expr_type};
 use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
-use crate::query::access::{choose_access, join_lookup};
+use crate::query::access::{JoinLookup, choose_access, join_lookup};
 use crate::query::aggregate::{contains_aggregate, map_expr};
 use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
+use crate::query::cost::{Estimator, scope_tables};
+use crate::query::join_order::order_tables;
 use crate::value::Value;
 
 /// The index an `IndexScan` reads.
@@ -345,13 +347,19 @@ fn column_label(e: &Expr) -> Option<&str> {
     }
 }
 
-/// If `e` is `l = r` with plain same-class columns, one from the left input (tables
-/// `0..=j`) and one from the right input (table `j + 1`), the `(left, right)` key.
-fn hash_key(e: &Expr, j: usize, tables: &[BoundTable]) -> Option<(Expr, Expr)> {
+/// If `e` is `l = r` with plain same-class columns, one from the left input (the
+/// tables `in_left` marks, by `FROM` position) and one from the right input (table
+/// `right`), the `(left, right)` key.
+fn hash_key(
+    e: &Expr,
+    in_left: &[bool],
+    right: usize,
+    tables: &[BoundTable],
+) -> Option<(Expr, Expr)> {
     let Expr::Binary {
         op: BinaryOp::Eq,
-        left,
-        right,
+        left: a,
+        right: b,
     } = e
     else {
         return None;
@@ -360,16 +368,17 @@ fn hash_key(e: &Expr, j: usize, tables: &[BoundTable]) -> Option<(Expr, Expr)> {
         let label = column_label(c)?;
         tables.iter().position(|t| t.label == label)
     };
-    let (li, ri) = (index(left)?, index(right)?);
-    let (l, r) = if li <= j && ri == j + 1 {
-        (left, right)
-    } else if ri <= j && li == j + 1 {
-        (right, left)
+    let is_left = |i: usize| in_left.get(i).copied().unwrap_or(false);
+    let (ai, bi) = (index(a)?, index(b)?);
+    let (l, r) = if is_left(ai) && bi == right {
+        (a, b)
+    } else if is_left(bi) && ai == right {
+        (b, a)
     } else {
         return None;
     };
     let same = match (column_class(l, tables), column_class(r, tables)) {
-        (Some(a), Some(b)) => a == b,
+        (Some(x), Some(y)) => x == y,
         _ => false,
     };
     same.then(|| ((**l).clone(), (**r).clone()))
@@ -393,7 +402,7 @@ fn and_all(conjuncts: Vec<Expr>) -> Option<Expr> {
 }
 
 /// Wraps `input` in one `Filter` holding all `conds`, or returns it unchanged.
-fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
+pub(crate) fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
     match and_all(conds) {
         Some(cond) => Plan::Filter {
             input: Box::new(input),
@@ -405,18 +414,29 @@ fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
 
 /// The scan of table `t` with its pushed conjuncts: the chosen access path under a
 /// `Filter` of the conjuncts it does not enforce.
-fn access(t: &BoundTable, conds: Vec<Expr>) -> Plan {
-    let (scan, rest) = choose_access(t, conds);
+fn access(est: &Estimator, t: &BoundTable, conds: Vec<Expr>) -> Plan {
+    let (scan, rest) = choose_access(est, t, conds);
     filtered(scan, rest)
 }
 
+/// Whether `cost` is cheaper than `best` by more than a relative 1e-9 (so equal
+/// costs computed in a different order count as ties).
+pub(crate) fn cheaper(cost: f64, best: f64) -> bool {
+    cost < best - best.abs() * 1e-9
+}
+
 /// The join of `left` with table `t` (`pushed` being `t`'s own conjuncts), given the
-/// join's conjuncts each with its hash key, if any. An index nested-loop join when
-/// hash keys cover a leading prefix of an index of `t`, unless `t`'s own conjuncts
-/// already give it a single-row lookup; else 3a's choice over `t`'s access path: a
-/// hash join when there are hash keys, else a nested-loop join. Only keys whose two
-/// columns share a type family (`lookup_key`) can drive the lookup.
+/// join's conjuncts each with its hash key, if any.
+///
+/// The candidates: an index nested-loop join when hash keys cover a leading prefix of
+/// an index of `t` (only keys whose two columns share a type family, `lookup_key`,
+/// can drive the lookup), and 3a's choice over `t`'s access path: a hash join when
+/// there are hash keys, else a nested-loop join. Without statistics on any table of
+/// the join, the rule: the index nested-loop join unless `t`'s own conjuncts already
+/// give it a single-row lookup. With statistics, the cheaper estimate; ties keep the
+/// rule's choice.
 fn join_plan(
+    est: &Estimator,
     left: Plan,
     t: &BoundTable,
     tables: &[BoundTable],
@@ -424,7 +444,8 @@ fn join_plan(
     kind: JoinKind,
     classified: Vec<(Expr, Option<(Expr, Expr)>)>,
 ) -> Plan {
-    let (scan, rest) = choose_access(t, pushed.clone());
+    let costed = est.has_stats(&t.def) || scope_tables(&left).iter().any(|(_, d)| est.has_stats(d));
+    let (scan, rest) = choose_access(est, t, pushed.clone());
     let single = matches!(
         scan,
         Plan::IndexScan {
@@ -439,33 +460,72 @@ fn join_plan(
             _ => None,
         })
         .collect();
-    if let (false, Some(lookup)) = (single, join_lookup(t, &rights)) {
-        // `lookup.keys` index `classified`, one per leading index column.
-        let keys = lookup
-            .keys
-            .iter()
-            .filter_map(|&i| match classified.get(i) {
-                Some((_, Some((l, _)))) => Some(l.clone()),
-                _ => None,
-            })
-            .collect();
-        let cond = classified
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, (c, _))| (!lookup.keys.contains(&i)).then_some(c))
-            .collect();
-        return Plan::IndexNestedLoopJoin {
-            left: Box::new(left),
-            table: t.def.clone(),
-            label: t.label.clone(),
-            index: lookup.index,
-            keys,
-            right_filter: and_all(pushed),
-            kind,
-            cond: and_all(cond),
+    let Some(lookup) = join_lookup(t, &rights) else {
+        return scan_join(left, filtered(scan, rest), kind, classified);
+    };
+    if !costed {
+        return if single {
+            scan_join(left, filtered(scan, rest), kind, classified)
+        } else {
+            index_join(left, t, &lookup, pushed, kind, classified)
         };
     }
-    let (left, right) = (Box::new(left), Box::new(filtered(scan, rest)));
+    let by_index = index_join(left.clone(), t, &lookup, pushed, kind, classified.clone());
+    let by_scan = scan_join(left, filtered(scan, rest), kind, classified);
+    let (index_cost, scan_cost) = (est.estimate(&by_index).cost, est.estimate(&by_scan).cost);
+    let index_wins = if single {
+        cheaper(index_cost, scan_cost)
+    } else {
+        !cheaper(scan_cost, index_cost)
+    };
+    if index_wins { by_index } else { by_scan }
+}
+
+/// The index nested-loop join of `left` with `t` through `lookup`: the conjuncts
+/// `lookup` uses are its keys, the others its condition.
+fn index_join(
+    left: Plan,
+    t: &BoundTable,
+    lookup: &JoinLookup,
+    pushed: Vec<Expr>,
+    kind: JoinKind,
+    classified: Vec<(Expr, Option<(Expr, Expr)>)>,
+) -> Plan {
+    // `lookup.keys` index `classified`, one per leading index column.
+    let keys = lookup
+        .keys
+        .iter()
+        .filter_map(|&i| match classified.get(i) {
+            Some((_, Some((l, _)))) => Some(l.clone()),
+            _ => None,
+        })
+        .collect();
+    let cond = classified
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (c, _))| (!lookup.keys.contains(&i)).then_some(c))
+        .collect();
+    Plan::IndexNestedLoopJoin {
+        left: Box::new(left),
+        table: t.def.clone(),
+        label: t.label.clone(),
+        index: lookup.index,
+        keys,
+        right_filter: and_all(pushed),
+        kind,
+        cond: and_all(cond),
+    }
+}
+
+/// The join of `left` with `right` (the right table's access path): a hash join on
+/// the hash keys, the other conjuncts its residual; a nested-loop join without keys.
+fn scan_join(
+    left: Plan,
+    right: Plan,
+    kind: JoinKind,
+    classified: Vec<(Expr, Option<(Expr, Expr)>)>,
+) -> Plan {
+    let (left, right) = (Box::new(left), Box::new(right));
     let mut keys = Vec::new();
     let mut residual = Vec::new();
     for (c, k) in classified {
@@ -492,116 +552,198 @@ fn join_plan(
     }
 }
 
-/// Builds the join and filter tree for `FROM` and an already-qualified `WHERE`.
+/// The tables of a `FROM` and its conjuncts, apart from any join order: what a
+/// left-deep plan is built from, in `FROM` order or another (`order_tables`).
 ///
-/// Left-deep in `FROM` order. `WHERE` conjuncts and inner/cross `ON` conjuncts are
-/// pooled: one-table conjuncts go onto that table's scan (unless it is the right side of
-/// a left join), constant ones on top, the rest to the lowest join that sees all their
-/// tables (above it, as a `Filter`, when that join is a left join). A left join keeps
-/// its own `ON` conjuncts, except right-table-only ones, which go onto the right input.
-pub(crate) fn plan_from(from: BoundFrom, selection: Option<Expr>) -> Result<Plan> {
-    let BoundFrom { tables, joins, .. } = from;
-    if tables.len() != joins.len() + 1 && !(tables.is_empty() && joins.is_empty()) {
-        return Err(invariant("join count does not match table count"));
-    }
-    let n = tables.len();
-    // Conjuncts pushed onto each table's scan.
-    let mut on_scan: Vec<Vec<Expr>> = vec![Vec::new(); n];
-    // Conjuncts attached to each join (its condition or hash keys + residual).
-    let mut on_join: Vec<Vec<Expr>> = vec![Vec::new(); joins.len()];
-    // Conjuncts in a `Filter` directly above each join.
-    let mut above_join: Vec<Vec<Expr>> = vec![Vec::new(); joins.len()];
-    let mut top: Vec<Expr> = Vec::new();
+/// `WHERE` conjuncts and inner/cross `ON` conjuncts are pooled; a left join keeps its
+/// own `ON` conjuncts. Placement, for an order: a pooled conjunct goes where the last
+/// of its tables joins: onto that table's scan when it uses that table alone (unless
+/// it is the right side of a left join, or the first table), else onto that join
+/// (above it, as a `Filter`, when that join is a left join); constant ones on top. A
+/// left join's right-table-only `ON` conjuncts go onto the right input, the rest stay
+/// its condition. Every conjunct is placed exactly once, whatever the order.
+pub(crate) struct JoinGraph {
+    /// `FROM` order.
+    tables: Vec<BoundTable>,
+    /// `left[i]`: `tables[i]` is the right table of a left join.
+    left: Vec<bool>,
+    /// Pooled conjuncts, each with the `FROM` positions of the tables it uses
+    /// (none: a constant one).
+    pool: Vec<(Expr, Vec<usize>)>,
+    /// `left_on[i]`: the `ON` conjuncts of `tables[i]`'s left join, each marked
+    /// when it uses that table alone.
+    left_on: Vec<Vec<(Expr, bool)>>,
+}
 
-    let index_of = |label: &str| tables.iter().position(|t| t.label == label);
-
-    let mut pool: Vec<Expr> = selection.map(split_and).unwrap_or_default();
-    let mut join_kinds: Vec<JoinKind> = Vec::with_capacity(joins.len());
-    for (j, join) in joins.into_iter().enumerate() {
-        let on = join.on.map(split_and).unwrap_or_default();
-        if join.kind == JoinKind::Left {
+impl JoinGraph {
+    /// Splits `from` and an already-qualified `WHERE` into tables and conjuncts.
+    pub(crate) fn new(from: BoundFrom, selection: Option<Expr>) -> Result<JoinGraph> {
+        let BoundFrom { tables, joins, .. } = from;
+        if tables.len() != joins.len() + 1 && !(tables.is_empty() && joins.is_empty()) {
+            return Err(invariant("join count does not match table count"));
+        }
+        let n = tables.len();
+        let index_of = |label: &str| tables.iter().position(|t| t.label == label);
+        let mut left = vec![false; n];
+        let mut left_on: Vec<Vec<(Expr, bool)>> = vec![Vec::new(); n];
+        let mut pooled: Vec<Expr> = selection.map(split_and).unwrap_or_default();
+        for (j, join) in joins.into_iter().enumerate() {
+            let on = join.on.map(split_and).unwrap_or_default();
+            if join.kind != JoinKind::Left {
+                pooled.extend(on);
+                continue;
+            }
+            let t = j + 1;
+            *left
+                .get_mut(t)
+                .ok_or_else(|| invariant("left join slot missing"))? = true;
             for c in on {
-                let labels = tables_of(&c);
-                let indexes = labels
+                let indexes = tables_of(&c)
                     .iter()
-                    .map(|l| index_of(l).filter(|&i| i <= j + 1))
+                    .map(|l| index_of(l).filter(|&i| i <= t))
                     .collect::<Option<Vec<usize>>>()
                     .ok_or_else(|| invariant("ON uses a table it cannot see"))?;
-                let right_only = indexes == [j + 1];
-                let slot = if right_only {
-                    on_scan.get_mut(j + 1)
-                } else {
-                    on_join.get_mut(j)
-                };
-                slot.ok_or_else(|| invariant("left join slot missing"))?
-                    .push(c);
+                let right_only = indexes == [t];
+                left_on
+                    .get_mut(t)
+                    .ok_or_else(|| invariant("left join slot missing"))?
+                    .push((c, right_only));
             }
-        } else {
-            pool.extend(on);
         }
-        join_kinds.push(if join.kind == JoinKind::Left {
-            JoinKind::Left
-        } else {
-            JoinKind::Inner
-        });
-    }
-
-    let is_left = |j: usize| join_kinds.get(j) == Some(&JoinKind::Left);
-    for c in pool {
-        let labels = tables_of(&c);
-        let indexes = labels
-            .iter()
-            .map(|l| index_of(l))
-            .collect::<Option<Vec<usize>>>()
-            .ok_or_else(|| invariant("condition uses a table outside FROM"))?;
-        let Some(k) = indexes.into_iter().max() else {
-            top.push(c);
-            continue;
-        };
-        let single = labels.len() == 1;
-        if k == 0 || (single && !is_left(k - 1)) {
-            on_scan
-                .get_mut(k)
-                .ok_or_else(|| invariant("scan slot missing"))?
-                .push(c);
-            continue;
-        }
-        // Lowest join that sees every table of the conjunct attaches table `k`.
-        let j = k - 1;
-        let slot = if is_left(j) {
-            above_join.get_mut(j)
-        } else {
-            on_join.get_mut(j)
-        };
-        slot.ok_or_else(|| invariant("join slot missing"))?.push(c);
-    }
-
-    let mut inputs = tables.iter().zip(on_scan);
-    let mut plan = match inputs.next() {
-        Some((t, conds)) => access(t, conds),
-        None => Plan::SingleRow,
-    };
-    for (j, ((kind, conds), above)) in join_kinds
-        .into_iter()
-        .zip(on_join)
-        .zip(above_join)
-        .enumerate()
-    {
-        let (t, pushed) = inputs
-            .next()
-            .ok_or_else(|| invariant("join without a right table"))?;
-        // Each conjunct with its hash key, if it is one.
-        let classified: Vec<(Expr, Option<(Expr, Expr)>)> = conds
+        let pool = pooled
             .into_iter()
             .map(|c| {
-                let k = hash_key(&c, j, &tables);
+                let indexes = tables_of(&c)
+                    .iter()
+                    .map(|l| index_of(l))
+                    .collect::<Option<Vec<usize>>>()
+                    .ok_or_else(|| invariant("condition uses a table outside FROM"))?;
+                Ok((c, indexes))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(JoinGraph {
+            tables,
+            left,
+            pool,
+            left_on,
+        })
+    }
+
+    /// The number of tables.
+    pub(crate) fn len(&self) -> usize {
+        self.tables.len()
+    }
+
+    /// Whether `tables[i]` is the right table of a left join.
+    pub(crate) fn is_left(&self, i: usize) -> bool {
+        self.left.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether any table has statistics.
+    pub(crate) fn has_stats(&self, est: &Estimator) -> bool {
+        self.tables.iter().any(|t| est.has_stats(&t.def))
+    }
+
+    /// Joins table `t` onto `left`, the plan of the tables `in_prefix` marks (by
+    /// `FROM` position), placing the conjuncts whose last table is `t`; with no
+    /// `left`, the access path of `t` alone. Constant conjuncts are left out.
+    pub(crate) fn extend(
+        &self,
+        est: &Estimator,
+        left: Option<Plan>,
+        in_prefix: &[bool],
+        t: usize,
+    ) -> Result<Plan> {
+        let table = self
+            .tables
+            .get(t)
+            .ok_or_else(|| invariant("join of a table outside FROM"))?;
+        let is_left = self.is_left(t);
+        if is_left && left.is_none() {
+            return Err(invariant("left join without a left input"));
+        }
+        let seen = |i: usize| i == t || in_prefix.get(i).copied().unwrap_or(false);
+        // Conjuncts onto `t`'s scan, of the join, and in a `Filter` above it.
+        let (mut scan, mut join, mut above) = (Vec::new(), Vec::new(), Vec::new());
+        for (c, right_only) in self.left_on.get(t).into_iter().flatten() {
+            if *right_only {
+                scan.push(c.clone());
+            } else {
+                join.push(c.clone());
+            }
+        }
+        for (c, uses) in &self.pool {
+            if !uses.contains(&t) || !uses.iter().all(|&i| seen(i)) {
+                continue;
+            }
+            let slot = if left.is_none() || (uses.len() == 1 && !is_left) {
+                &mut scan
+            } else if is_left {
+                &mut above
+            } else {
+                &mut join
+            };
+            slot.push(c.clone());
+        }
+        let Some(left) = left else {
+            return Ok(access(est, table, scan));
+        };
+        // Each conjunct with its hash key, if it is one.
+        let classified = join
+            .into_iter()
+            .map(|c| {
+                let k = hash_key(&c, in_prefix, t, &self.tables);
                 (c, k)
             })
             .collect();
-        let join = join_plan(plan, t, &tables, pushed, kind, classified);
-        plan = filtered(join, above);
+        let kind = if is_left {
+            JoinKind::Left
+        } else {
+            JoinKind::Inner
+        };
+        let plan = join_plan(est, left, table, &self.tables, scan, kind, classified);
+        Ok(filtered(plan, above))
     }
-    Ok(filtered(plan, top))
+
+    /// The left-deep plan joining the tables in `order` (a permutation of the
+    /// `FROM` positions), every conjunct placed, the constant ones on top.
+    pub(crate) fn plan(&self, est: &Estimator, order: &[usize]) -> Result<Plan> {
+        let mut in_prefix = vec![false; self.len()];
+        if order.len() != self.len() {
+            return Err(invariant("join order is no permutation"));
+        }
+        let mut plan = None;
+        for &t in order {
+            if in_prefix.get(t) != Some(&false) {
+                return Err(invariant("join order is no permutation"));
+            }
+            plan = Some(self.extend(est, plan, &in_prefix, t)?);
+            if let Some(seen) = in_prefix.get_mut(t) {
+                *seen = true;
+            }
+        }
+        let top = self
+            .pool
+            .iter()
+            .filter(|(_, uses)| uses.is_empty())
+            .map(|(c, _)| c.clone())
+            .collect();
+        Ok(filtered(plan.unwrap_or(Plan::SingleRow), top))
+    }
+}
+
+/// Builds the join and filter tree for `FROM` and an already-qualified `WHERE`.
+///
+/// Left-deep, in the order `order_tables` picks: `FROM` order when no table has
+/// statistics. Conjuncts are placed as `JoinGraph` describes; each table's access
+/// path is chosen by `choose_access` and each join's method by `join_plan`, through
+/// `est`. The output columns of a reordered plan come in another order, but every
+/// expression above it names its columns by table label, so results and headers do
+/// not change.
+pub(crate) fn plan_from(est: &Estimator, from: BoundFrom, selection: Option<Expr>) -> Result<Plan> {
+    let graph = JoinGraph::new(from, selection)?;
+    let order = order_tables(est, &graph)?;
+    graph.plan(est, &order)
 }
 
 /// A planned `SELECT`: the plan, the column headers, how many leading columns of each
@@ -952,8 +1094,10 @@ fn group_outputs(
 /// the join tree, then `Aggregate`? → `Filter` (HAVING)? → `Project` → `Distinct`? →
 /// `Sort`? → `Limit`?. Sort keys refer to project outputs; `ORDER BY` expressions not in
 /// the select list are hidden outputs after it. Without grouping or aggregates, `HAVING`
-/// is a `Filter` directly below `Project`.
-pub(crate) fn plan_select(db: &Shared, sel: &Select) -> Result<Planned> {
+/// is a `Filter` directly below `Project`. Statistics are read through `est`
+/// (one per statement), so the plan agrees with `EXPLAIN`'s estimates.
+pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
+    let db = est.db();
     let from = db.bind_from(&sel.from)?;
     let outputs = select_outputs(&sel.items, &from)?;
     let selection = sel
@@ -1019,13 +1163,13 @@ pub(crate) fn plan_select(db: &Shared, sel: &Select) -> Result<Planned> {
             having.as_ref(),
         )?;
         let input = Plan::Aggregate {
-            input: Box::new(plan_from(from, selection)?),
+            input: Box::new(plan_from(est, from, selection)?),
             group,
             aggs: g.aggs,
         };
         (input, g.having, g.exprs)
     } else {
-        (plan_from(from, selection)?, having, exprs)
+        (plan_from(est, from, selection)?, having, exprs)
     };
     let input = match having {
         Some(cond) => Plan::Filter {
@@ -1099,7 +1243,7 @@ mod tests {
         let cond = sel
             .selection
             .map(|e| qualify(&e, &from.scope, "where clause").unwrap());
-        plan_from(from, cond).unwrap()
+        plan_from(&Estimator::new(db), from, cond).unwrap()
     }
 
     fn opt(e: &Option<Expr>) -> String {
@@ -1448,7 +1592,9 @@ mod tests {
             .bind_from(&select("SELECT 1 FROM u, o").from)
             .unwrap();
         from.joins.clear();
-        let err = plan_from(from, None).unwrap_err().to_string();
+        let err = plan_from(&Estimator::new(&db.shared), from, None)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.starts_with("ERROR 1105: Unknown error: planner invariant"),
             "{err}"
@@ -1461,7 +1607,7 @@ mod tests {
             table: Some("zz".to_string()),
             name: "x".to_string(),
         };
-        assert!(plan_from(from, Some(stray)).is_err());
+        assert!(plan_from(&Estimator::new(&db.shared), from, Some(stray)).is_err());
     }
 
     #[test]
@@ -1509,14 +1655,18 @@ mod tests {
     fn no_from_is_single_row() {
         let (_g, db) = setup();
         let none = db.shared.bind_from(&[]).unwrap();
-        assert_eq!(plan_from(none, None).unwrap(), Plan::SingleRow);
+        let est = Estimator::new(&db.shared);
+        assert_eq!(plan_from(&est, none, None).unwrap(), Plan::SingleRow);
         let none = db.shared.bind_from(&[]).unwrap();
         let cond = select("SELECT 1 FROM u WHERE 1 = 1").selection;
-        assert_eq!(render(&plan_from(none, cond).unwrap()), "F[(1 = 1)](R)");
+        assert_eq!(
+            render(&plan_from(&est, none, cond).unwrap()),
+            "F[(1 = 1)](R)"
+        );
     }
 
     fn planned(db: &Shared, sql: &str) -> Result<Planned> {
-        plan_select(db, &select(sql))
+        plan_select(&Estimator::new(db), &select(sql))
     }
 
     /// The sort keys of a planned select (as `output DESC?` text) and its project exprs.

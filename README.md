@@ -16,6 +16,8 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
   - [x] 5c: B+tree latch coupling, concurrent mtrs, disk I/O outside the buffer pool mutex, WAL group commit (throughput only, no SQL-visible change). See [Concurrency inside the storage engine](#concurrency-inside-the-storage-engine) and [Benchmark](#benchmark).
 - [x] Milestone 6: MySQL wire protocol.
 - [ ] Milestone 7: Advanced (cost-based optimizer, vectorized execution, benchmarks).
+  - [x] 7a: cost-based optimizer: persistent sampled statistics, `ANALYZE TABLE`, histograms, index dives, cost-based access paths, join order and join methods, `EXPLAIN` estimates, `EXPLAIN ANALYZE`, and a benchmark against the rule-based baseline, MySQL and SQLite. See [Cost-based optimizer](#cost-based-optimizer).
+  - [ ] 7b: vectorized (column-batch) execution.
 
 ## Storage architecture
 
@@ -40,7 +42,7 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 - **Lock waits and deadlocks.** A lock wait longer than `innodb_lock_wait_timeout` seconds (default 50; `SET [SESSION] innodb_lock_wait_timeout = N`, or `Database::set_lock_wait_timeout`) fails with `ERROR 1205 (HY000): Lock wait timeout exceeded; try restarting transaction`: only the statement is undone, and the transaction stays open with its earlier work and locks. A wait that would close a cycle of waiting transactions is a deadlock: it fails at once, for the cycle member that has done the least work (undo records plus locks held; the requester only on a tie), with `ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction`, and the victim's whole transaction is rolled back. With `NOWAIT`, a locking read fails with ERROR 3572 instead of waiting. See [Watching locks and deadlocks](#watching-locks-and-deadlocks).
 - **AUTO_INCREMENT.** AUTO_INCREMENT values and hidden row ids are handed out outside transactions, as in MySQL: concurrent inserts get distinct values, and a value is not reused after its transaction rolls back. Values taken only by statements that failed before writing any row can be handed out again after a clean restart or a rolled-back `DROP TABLE`; no row ever holds such a value.
 - **Purge.** Old row versions, delete-marked records and stale index entries are reclaimed by purge once no read view can need them: in small steps after commits, fully at open and before DDL, and on demand with `Database::purge`. Purge runs alongside writers and leaves a row another transaction holds locked for a later round.
-- **File format v4.** MVCC changed the record and undo-log formats (v3), and 5c moved each undo log's end into the log's own first page (v4). Files from earlier versions are refused at open (`database file format 3 is from an older RustQL; recreate it`) and must be recreated: there is no upgrade path. A `demo.db` made before 5c is one of them.
+- **File format v5.** MVCC changed the record and undo-log formats (v3), 5c moved each undo log's end into the log's own first page (v4), and 7a added the statistics record to the catalog (v5). A v4 file opens and is upgraded to v5 in place; v1-v3 files are refused at open (`database file format 3 is from an older RustQL; recreate it`) and must be recreated. A `demo.db` made before 5c is one of them.
 
 ## Concurrency inside the storage engine
 
@@ -142,7 +144,7 @@ What the numbers say:
 - **AUTO_INCREMENT persistence**: an `INSERT` that advances an AUTO_INCREMENT counter or the hidden row id writes the catalog under the global catalog mutex. The benchmark tables use explicit primary keys, so it does not measure this.
 - **The WAL append mutex and the lock-system mutex**, both global and short, and the page latches, which sleep on a condition variable instead of spinning, so a contended hand-off costs a context switch.
 
-The data file format is now **v4**: files written before 5c are refused at open and must be recreated.
+5c made the data file format **v4**: files written before 5c are refused at open and must be recreated. (7a moved to v5 and upgrades v4 files; see [Cost-based optimizer](#cost-based-optimizer).)
 
 ## Using the SQL shell
 
@@ -196,22 +198,24 @@ rustql> SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS spent FROM u JOIN o O
 2 rows in set (0.00 sec)
 
 rustql> EXPLAIN SELECT u.name, COUNT(*) AS orders, SUM(o.total) AS spent FROM u JOIN o ON o.uid = u.id WHERE o.total > 40 GROUP BY u.name ORDER BY spent DESC LIMIT 2;
-+----------------------------------------------------+
-| EXPLAIN                                            |
-+----------------------------------------------------+
-| -> Limit: 2 row(s)                                 |
-|     -> Sort: sum(o.total) DESC                     |
-|         -> Group aggregate: count(*), sum(o.total) |
-|             -> Inner hash join (u.id = o.uid)      |
-|                 -> Table scan on u                 |
-|                 -> Hash                            |
-|                     -> Filter: (o.total > 40)      |
-|                         -> Table scan on o         |
-+----------------------------------------------------+
++----------------------------------------------------------------------------+
+| EXPLAIN                                                                    |
++----------------------------------------------------------------------------+
+| -> Limit: 2 row(s)  (cost=469.89 rows=2)                                   |
+|     -> Sort: sum(o.total) DESC  (cost=469.89 rows=100)                     |
+|         -> Group aggregate: count(*), sum(o.total)  (cost=436.67 rows=100) |
+|             -> Inner hash join (u.id = o.uid)  (cost=403.33 rows=333)      |
+|                 -> Table scan on u  (cost=110.00 rows=1000)                |
+|                 -> Hash                                                    |
+|                     -> Filter: (o.total > 40)  (cost=110.00 rows=333)      |
+|                         -> Table scan on o  (cost=110.00 rows=1000)        |
++----------------------------------------------------------------------------+
 8 rows in set (0.00 sec)
 ```
 
-Secondary indexes: `CREATE [UNIQUE] INDEX name ON t (col, ...)`, `DROP INDEX name ON t`, `SHOW INDEX FROM t`, and inline `INDEX`/`KEY`/`UNIQUE` clauses in `CREATE TABLE`. Indexes are maintained by `INSERT`/`UPDATE`/`DELETE`, a `UNIQUE` index rejects duplicates with `ERROR 1062` (NULLs never conflict), and the planner uses them (and the primary key) for equality lookups, range scans and nested-loop joins; results never depend on which indexes exist.
+Each line ends with the optimizer's estimate, as MySQL prints it: `cost` in MySQL's cost units and `rows` the rows the line is expected to produce. These tables were never analyzed, so the estimates are defaults (1000 rows per table); see [Cost-based optimizer](#cost-based-optimizer).
+
+Secondary indexes: `CREATE [UNIQUE] INDEX name ON t (col, ...)`, `DROP INDEX name ON t`, `SHOW INDEX FROM t`, and inline `INDEX`/`KEY`/`UNIQUE` clauses in `CREATE TABLE`. Indexes are maintained by `INSERT`/`UPDATE`/`DELETE`, a `UNIQUE` index rejects duplicates with `ERROR 1062` (NULLs never conflict), and the planner uses them (and the primary key) for equality lookups, range scans and index nested-loop joins when its cost model finds them cheaper than a scan; results never depend on which indexes exist.
 
 ```
 rustql> CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(30), age INT);
@@ -237,11 +241,11 @@ rustql> SHOW INDEX FROM users;
 3 rows in set (0.00 sec)
 
 rustql> EXPLAIN SELECT * FROM users WHERE age = 25;
-+---------------------------------------------------------+
-| EXPLAIN                                                 |
-+---------------------------------------------------------+
-| -> Index lookup on users using idx_age (users.age = 25) |
-+---------------------------------------------------------+
++-------------------------------------------------------------------------------+
+| EXPLAIN                                                                       |
++-------------------------------------------------------------------------------+
+| -> Index lookup on users using idx_age (users.age = 25)  (cost=14.00 rows=10) |
++-------------------------------------------------------------------------------+
 1 row in set (0.00 sec)
 
 rustql> INSERT INTO users VALUES (4, 'a@x.com', 50);
@@ -249,6 +253,131 @@ ERROR 1062: Duplicate entry 'a@x.com' for key 'uq_email'
 ```
 
 Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, subqueries, `UNION`, and functions other than the five aggregates. Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
+
+## Cost-based optimizer
+
+Since milestone 7a the planner chooses plans by estimated cost, the MySQL 8.0 / InnoDB way. Before that it used fixed rules: the first usable index, joins in `FROM` order.
+
+**Statistics.** `ANALYZE TABLE t [, t2 ...]` gathers persistent statistics, InnoDB-style:
+
+- What it gathers:
+  - per table: the estimated row count and the clustered index's leaf pages;
+  - per index: `n_diff` for each key prefix (distinct values of its first 1..k columns) and its leaf pages.
+- It samples 20 leaf pages per index (InnoDB's `innodb_stats_persistent_sample_pages`), or every leaf of an index with 20 or fewer. The sample is deterministic, so plans are reproducible.
+- The result set is MySQL's: `Table | Op | Msg_type | Msg_text`.
+- Statistics live in the database file and survive restarts.
+- They are written outside user transactions, so they are never rolled back.
+- `DROP TABLE` removes a table's statistics, and `CREATE INDEX` / `DROP INDEX` refresh them.
+- They are advisory: missing or unreadable statistics make the planner fall back to default estimates, never to an error. On a table that was never analyzed, the defaults give the same plans the rules used to.
+
+**Automatic recalculation.** `innodb_stats_auto_recalc` is ON by default:
+
+- When a table's statements have changed more than `max(1000, rows / 10)` rows since its last analyze, a background thread re-analyzes it, as InnoDB does.
+- After a bulk load the planner therefore gets real statistics without an explicit `ANALYZE`.
+- `SET GLOBAL innodb_stats_auto_recalc = OFF` (or `0`) turns it off, and `SELECT @@innodb_stats_auto_recalc` reads it.
+- The change counters are in memory and reset on restart.
+
+**Histograms**, MySQL 8 style, on demand:
+
+- `ANALYZE TABLE t UPDATE HISTOGRAM ON c1[, c2 ...] [WITH n BUCKETS]`, with 100 buckets by default and at most 1024.
+- `ANALYZE TABLE t DROP HISTOGRAM ON c1[, ...]`.
+- Built from a full scan. A singleton histogram when the distinct values fit in the buckets, else equi-height, with the NULL fraction recorded. String values are truncated to 42 characters.
+- They estimate predicates that no index can, such as a range on an unindexed column.
+- Like MySQL's, they are not refreshed automatically.
+
+**Cost model.**
+
+- Rows:
+  - an equality on a whole unique key finds 1 row;
+  - an equality on an index prefix finds rows / `n_diff`;
+  - a range on an indexed column is estimated by **index dives**: the tree is descended to both bounds and the rows between them estimated, like InnoDB's `records_in_range`;
+  - other predicates use a histogram when there is one, else MySQL's fixed guesses (equality 10%, range 1/3, `BETWEEN` 1/9, ...).
+- Cost is pages read × IO cost plus rows evaluated × row cost, plus a clustered lookup per row for secondary-index access. The constants are MySQL 8.0's defaults (`io_block_read_cost` 1.0, `memory_block_read_cost` 0.25, `row_evaluate_cost` 0.1, `key_compare_cost` 0.05).
+- Each table's access path is the cheapest of table scan, primary or secondary range scan, and equality lookup. This applies to `SELECT` and to how `UPDATE` / `DELETE` find rows.
+
+**Join order and join methods.**
+
+- Inner joins are reordered into the cheapest left-deep order: an exhaustive search with branch-and-bound for up to 7 tables, greedy beyond that.
+- Each `LEFT JOIN` is a barrier: tables never move across it.
+- Each join step is costed as an index nested-loop, a hash join (the smaller estimate is the build side) or, for non-equality conditions, a nested loop.
+- A plan change never changes a result: `SELECT *` keeps `FROM` column order whatever the join order, and only the row order of a query without `ORDER BY` may differ.
+
+**`EXPLAIN` and `EXPLAIN ANALYZE`.** Every `EXPLAIN` line ends with MySQL's `(cost=X rows=Y)` estimate. `EXPLAIN ANALYZE` runs the query and adds what really happened per line, `(actual time=first..last rows=R loops=L)` (MySQL 8.0.18's format), so estimates can be checked against reality:
+
+```
+rustql> ANALYZE TABLE u, o;
++-------+---------+----------+----------+
+| Table | Op      | Msg_type | Msg_text |
++-------+---------+----------+----------+
+| a.u   | analyze | status   | OK       |
+| a.o   | analyze | status   | OK       |
++-------+---------+----------+----------+
+2 rows in set (0.00 sec)
+
+rustql> ANALYZE TABLE o UPDATE HISTOGRAM ON total WITH 10 BUCKETS;
++-------+-----------+----------+--------------------------------------------------+
+| Table | Op        | Msg_type | Msg_text                                         |
++-------+-----------+----------+--------------------------------------------------+
+| a.o   | histogram | status   | Histogram statistics created for column 'total'. |
++-------+-----------+----------+--------------------------------------------------+
+1 row in set (0.00 sec)
+
+rustql> EXPLAIN ANALYZE SELECT u.name, SUM(o.total) FROM u JOIN o ON o.uid = u.id WHERE o.total > 100 GROUP BY u.name;
++------------------------------------------------------------------------------------------------------+
+| EXPLAIN                                                                                              |
++------------------------------------------------------------------------------------------------------+
+| -> Group aggregate: sum(o.total)  (cost=4.15 rows=1) (actual time=0.017..0.018 rows=2 loops=1)       |
+|     -> Inner hash join (u.id = o.uid)  (cost=3.85 rows=3) (actual time=0.010..0.014 rows=3 loops=1)  |
+|         -> Table scan on u  (cost=1.30 rows=3) (actual time=0.001..0.006 rows=3 loops=1)             |
+|         -> Hash                                                                                      |
+|             -> Filter: (o.total > 100)  (cost=1.50 rows=3) (actual time=0.005..0.007 rows=3 loops=1) |
+|                 -> Table scan on o  (cost=1.50 rows=5) (actual time=0.003..0.007 rows=5 loops=1)     |
++------------------------------------------------------------------------------------------------------+
+6 rows in set (0.00 sec)
+```
+
+(The tables are `u` and `o` from the `EXPLAIN` example above, in a database file `a.db`.)
+
+Not part of 7a: covering-index scans, using index order to skip a sort, bushy join trees, reordering across outer joins, optimizer hints and `optimizer_switch`, and `SHOW INDEX` cardinality.
+
+**Known limitations.** A `Filter`'s row estimate does not use index dives: a condition on an indexed column with no histogram is estimated from `1 / n_diff` of its index (`=`) or from the default selectivity (1/3 for a range), even when the planner dove that range to choose the access path. Access-path choices use the dive and are unaffected, but `EXPLAIN` row counts on such a `Filter` can be far off (benchmark Q2: 5,000 estimated, 89,970 actual; Q4: 33,331 vs 98,302), and an estimate like this feeds join order and join-method choices when the filtered table is joined. Sampled `n_diff` can also overcount distinct values on low-cardinality, skewed columns, which makes the `1 / n_diff` estimate worse (Q2).
+
+**File format v5.** The statistics record makes the data file format v5. A v4 file (5c) opens and is upgraded to v5 in place at its first open. The upgrade is one-way: RustQL builds from before 7a refuse a v5 file.
+
+### Comparison benchmark
+
+`rustql-bench compare` generates a fixed-seed dataset (10,000 customers, 1,000 products, 100,000 orders, 300,000 order lines) and seven queries, each built to exercise one optimizer decision. It runs them over the MySQL protocol against RustQL before 7a (`68959e5`, rules), RustQL 7a (costs) and MySQL 8.0.30, and in-process against SQLite. It reports each query's time only if every engine returned the same rows (row count plus an order-independent checksum).
+
+```sh
+rustql-bench compare emit --scale 1 --out DATA
+rustql-bench compare run --engine NAME --addr HOST:PORT --user U [--password P] [--db NAME] \
+    --dir DATA [--load] [--analyze FILE] --repeat 5 --out NAME.tsv
+python3 crates/bench/compare_sqlite.py DATA --repeat 5 --out sqlite.tsv
+rustql-bench compare report baseline.tsv 7a.tsv mysql.tsv sqlite.tsv
+```
+
+Median ms of 5 runs at scale 1. The machine is a 4-core laptop. RustQL and SQLite ran in WSL2. MySQL ran natively on Windows, reached from WSL over the Windows host address, so its round trips cross that network hop. SQLite ran in-process with no protocol at all. All four engines returned identical results. Full method, plans and per-query notes: [`docs/benchmarks/7a-compare.md`](docs/benchmarks/7a-compare.md).
+
+| query | decision exercised | baseline | 7a | MySQL | SQLite |
+|---|---|---:|---:|---:|---:|
+| Q1 | join written in a bad order | 899.3 | 12.0 | 5.0 | 2.3 |
+| Q2 | index on a 90% predicate | 127.7 | 34.5 | 188.0 | 8.6 |
+| Q3 | narrow range | 0.7 | 0.7 | 0.8 | 0.05 |
+| Q4 | 98% range | 199.1 | 37.4 | 46.9 | 50.3 |
+| Q5 | 4-table star join | 404.6 | 47.5 | 29.9 | 19.5 |
+| Q6 | GROUP BY over a full join | 222.3 | 67.1 | 246.0 | 64.3 |
+| Q7 | histogram on an unindexed column | 143.6 | 8.2 | 4.7 | 0.6 |
+
+What the numbers say:
+
+- 7a beats the rule-based baseline on every query except Q3, where both run the same plan: 3.3x to 75x.
+  - Join order: Q1, Q5 and Q7 start from the selective table instead of scanning the largest one.
+  - Scan over index: Q2 and Q4 scan the table instead of using an index on most of it.
+  - Hash join over index nested-loop: Q6.
+- SQLite is faster than 7a on six of the seven queries; Q4 is the exception.
+- MySQL is faster on Q1, Q5 and Q7. On Q1 and Q7 it runs the same plan as 7a, so that gap is execution speed, not plan choice.
+- 7a is faster than MySQL on Q2 and Q6, where MySQL chose the index lookup or the nested loop, and on Q4, where both scan.
+- These are single runs, and only large differences are meaningful.
 
 ## Transactions and crash safety
 

@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(pool.root_pointer(), 0);
         let h = page(&pool, PageId::HEADER);
         assert_eq!(&h[0..8], b"RUSTQL\0\x01");
-        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 5);
         assert_eq!(u64::from_le_bytes(h[36..44].try_into().unwrap()), 1);
         assert_eq!(u64::from_le_bytes(h[44..52].try_into().unwrap()), 1);
         assert_eq!(pool.trx_sys(), PageId(1));

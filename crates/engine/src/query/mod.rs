@@ -3,8 +3,10 @@
 pub(crate) mod access;
 pub(crate) mod aggregate;
 pub(crate) mod bind;
+pub(crate) mod cost;
 pub(crate) mod exec;
 pub(crate) mod explain;
+pub(crate) mod join_order;
 pub(crate) mod keys;
 pub(crate) mod plan;
 
@@ -14,8 +16,9 @@ use rustql_storage::ReadMode;
 use crate::coltype::fill_from_rows;
 use crate::database::QueryResult;
 use crate::error::Result;
-use crate::query::exec::build;
-use crate::query::plan::{Planned, plan_select};
+use crate::query::cost::Estimator;
+use crate::query::exec::{NodeCounts, Row, build, build_counted};
+use crate::query::plan::{Plan, Planned, plan_select};
 use crate::rowlock::lock_mode;
 use crate::session::Exec;
 use crate::sysvars::rewrite_session_exprs;
@@ -35,7 +38,31 @@ impl Exec<'_> {
             headers,
             visible,
             mut types,
-        } = plan_select(self, &sel)?;
+        } = plan_select(&Estimator::new(self.shared), &sel)?;
+        let mut rows = Vec::new();
+        self.run_read(&sel, &plan, None, |mut row| {
+            row.truncate(visible);
+            rows.push(row);
+        })?;
+        fill_from_rows(&mut types, &rows);
+        self.st.stmt_types = types;
+        Ok(QueryResult::Rows {
+            columns: headers,
+            rows,
+        })
+    }
+
+    /// Runs `plan` (of `sel`) to the end under `sel`'s read rules, handing
+    /// each row to `sink`: a consistent read through the transaction's read
+    /// view, or for a locking read a current read that locks what it scans.
+    /// With `counts`, measures each plan line into it (`build_counted`).
+    pub(crate) fn run_read(
+        &mut self,
+        sel: &Select,
+        plan: &Plan,
+        counts: Option<&NodeCounts>,
+        mut sink: impl FnMut(Row),
+    ) -> Result<()> {
         let mode = match sel.lock {
             Some(_) => ReadMode::Latest,
             None => self.read_mode(),
@@ -44,19 +71,14 @@ impl Exec<'_> {
             Some(l) => Some(self.row_locking(lock_mode(l.mode), l.wait)?),
             None => None,
         };
-        let mut top = build(&plan, self.shared, &mode, lock.as_ref())?;
-        let mut rows = Vec::new();
-        while let Some(mut row) = top.next()? {
-            row.truncate(visible);
-            rows.push(row);
+        let mut top = match counts {
+            Some(counts) => build_counted(plan, self.shared, &mode, lock.as_ref(), counts)?,
+            None => build(plan, self.shared, &mode, lock.as_ref())?,
+        };
+        while let Some(row) = top.next()? {
+            sink(row);
         }
-        drop(top);
-        fill_from_rows(&mut types, &rows);
-        self.st.stmt_types = types;
-        Ok(QueryResult::Rows {
-            columns: headers,
-            rows,
-        })
+        Ok(())
     }
 }
 

@@ -11,100 +11,100 @@ CREATE TABLE o (id INT PRIMARY KEY, uid INT, total INT)
 query
 EXPLAIN SELECT u.name, o.total FROM o JOIN u ON o.uid = u.id WHERE o.total > 100 ORDER BY u.name, o.total DESC LIMIT 10
 ----
--> Limit: 10 row(s)
-    -> Sort: u.name, o.total DESC
-        -> Nested loop inner join
-            -> Filter: (o.total > 100)
-                -> Table scan on o
-            -> Single-row index lookup on u using PRIMARY (u.id = o.uid)
+-> Limit: 10 row(s)  (cost=1283.01 rows=10)
+    -> Sort: u.name, o.total DESC  (cost=1283.01 rows=333)
+        -> Nested loop inner join  (cost=1143.33 rows=333)
+            -> Filter: (o.total > 100)  (cost=110.00 rows=333)
+                -> Table scan on o  (cost=110.00 rows=1000)
+            -> Single-row index lookup on u using PRIMARY (u.id = o.uid)  (cost=3.10 rows=1)
 
 # Joining on `o.uid`, which has no index: a hash join, its build side filtered.
 
 query
 EXPLAIN SELECT u.name, o.total FROM u JOIN o ON o.uid = u.id WHERE o.total > 100 ORDER BY u.name, o.total DESC LIMIT 10
 ----
--> Limit: 10 row(s)
-    -> Sort: u.name, o.total DESC
-        -> Inner hash join (u.id = o.uid)
-            -> Table scan on u
+-> Limit: 10 row(s)  (cost=543.01 rows=10)
+    -> Sort: u.name, o.total DESC  (cost=543.01 rows=333)
+        -> Inner hash join (u.id = o.uid)  (cost=403.33 rows=333)
+            -> Table scan on u  (cost=110.00 rows=1000)
             -> Hash
-                -> Filter: (o.total > 100)
-                    -> Table scan on o
+                -> Filter: (o.total > 100)  (cost=110.00 rows=333)
+                    -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT u.name FROM u JOIN o ON o.uid < u.id
 ----
--> Nested loop inner join (o.uid < u.id)
-    -> Table scan on u
-    -> Table scan on o
+-> Nested loop inner join (o.uid < u.id)  (cost=110110.00 rows=333333)
+    -> Table scan on u  (cost=110.00 rows=1000)
+    -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT u.name FROM u CROSS JOIN o
 ----
--> Nested loop inner join
-    -> Table scan on u
-    -> Table scan on o
+-> Nested loop inner join  (cost=110110.00 rows=1000000)
+    -> Table scan on u  (cost=110.00 rows=1000)
+    -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT u.name FROM u LEFT JOIN o ON o.uid = u.id
 ----
--> Left hash join (u.id = o.uid)
-    -> Table scan on u
+-> Left hash join (u.id = o.uid)  (cost=570.00 rows=1000)
+    -> Table scan on u  (cost=110.00 rows=1000)
     -> Hash
-        -> Table scan on o
+        -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT u.name FROM u LEFT JOIN o ON o.uid = u.id AND u.id > 5
 ----
--> Left hash join (u.id = o.uid), extra conditions: (u.id > 5)
-    -> Table scan on u
+-> Left hash join (u.id = o.uid), extra conditions: (u.id > 5)  (cost=570.00 rows=1000)
+    -> Table scan on u  (cost=110.00 rows=1000)
     -> Hash
-        -> Table scan on o
+        -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT o.uid, COUNT(*) FROM o GROUP BY o.uid
 ----
--> Group aggregate: count(*)
-    -> Table scan on o
+-> Group aggregate: count(*)  (cost=210.00 rows=100)
+    -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT o.uid FROM o GROUP BY o.uid
 ----
--> Group (no aggregates)
-    -> Table scan on o
+-> Group (no aggregates)  (cost=210.00 rows=100)
+    -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT u.id FROM u JOIN o ON o.uid < u.id AND o.total > u.id
 ----
--> Nested loop inner join ((o.uid < u.id) and (o.total > u.id))
-    -> Table scan on u
-    -> Table scan on o
+-> Nested loop inner join ((o.uid < u.id) and (o.total > u.id))  (cost=110110.00 rows=111111)
+    -> Table scan on u  (cost=110.00 rows=1000)
+    -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT SUM(o.total) FROM o
 ----
--> Aggregate: sum(o.total)
-    -> Table scan on o
+-> Aggregate: sum(o.total)  (cost=210.00 rows=1)
+    -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT o.uid FROM o GROUP BY o.uid HAVING SUM(o.total) > 5 ORDER BY COUNT(*) DESC
 ----
--> Sort: count(*) DESC
-    -> Filter: (sum(o.total) > 5)
-        -> Group aggregate: sum(o.total), count(*)
-            -> Table scan on o
+-> Sort: count(*) DESC  (cost=218.43 rows=33)
+    -> Filter: (sum(o.total) > 5)  (cost=210.00 rows=33)
+        -> Group aggregate: sum(o.total), count(*)  (cost=210.00 rows=100)
+            -> Table scan on o  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT DISTINCT name FROM u
 ----
--> Remove duplicates
-    -> Table scan on u
+-> Remove duplicates  (cost=210.00 rows=100)
+    -> Table scan on u  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT id FROM u LIMIT 2 OFFSET 1
 ----
--> Limit/Offset: 2/1 row(s)
-    -> Table scan on u
+-> Limit/Offset: 2/1 row(s)  (cost=110.00 rows=2)
+    -> Table scan on u  (cost=110.00 rows=1000)
 
 query
 EXPLAIN SELECT 1

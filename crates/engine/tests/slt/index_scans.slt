@@ -30,7 +30,7 @@ SELECT id, a FROM n WHERE id = 3
 query
 EXPLAIN SELECT id, a FROM t WHERE id = 3
 ----
--> Single-row index lookup on t using PRIMARY (t.id = 3)
+-> Single-row index lookup on t using PRIMARY (t.id = 3)  (cost=2.10 rows=1)
 
 # A missing key finds nothing.
 
@@ -51,8 +51,8 @@ SELECT id FROM t WHERE id = 2.5
 query
 EXPLAIN SELECT id FROM t WHERE id = 2.5
 ----
--> Filter: (t.id = 2.5)
-    -> Table scan on t
+-> Filter: (t.id = 2.5)  (cost=110.00 rows=100)
+    -> Table scan on t  (cost=110.00 rows=1000)
 
 # Single-row lookup on a UNIQUE index: 'a' finds only 'a', not 'ab' or 'az'.
 
@@ -69,7 +69,7 @@ SELECT id, name FROM n WHERE name = 'a'
 query
 EXPLAIN SELECT id FROM t WHERE name = 'a'
 ----
--> Single-row index lookup on t using un (t.name = 'a')
+-> Single-row index lookup on t using un (t.name = 'a')  (cost=3.10 rows=1)
 
 # IS NULL on a UNIQUE index is a lookup that may find several rows.
 
@@ -88,7 +88,7 @@ SELECT id FROM n WHERE name IS NULL
 query
 EXPLAIN SELECT id FROM t WHERE name IS NULL
 ----
--> Index lookup on t using un (t.name = NULL)
+-> Index lookup on t using un (t.name = NULL)  (cost=4.10 rows=1)
 
 # Non-unique lookup; `ia` and `iad` tie on one equality, creation order picks `ia`.
 
@@ -109,14 +109,14 @@ SELECT id FROM n WHERE a = 10
 query
 EXPLAIN SELECT id FROM t WHERE a = 10
 ----
--> Index lookup on t using ia (t.a = 10)
+-> Index lookup on t using ia (t.a = 10)  (cost=14.00 rows=10)
 
 # 10.0 converts exactly to INT.
 
 query
 EXPLAIN SELECT id FROM t WHERE a = 10.0
 ----
--> Index lookup on t using ia (t.a = 10)
+-> Index lookup on t using ia (t.a = 10)  (cost=14.00 rows=10)
 
 # The longest equality prefix wins.
 
@@ -133,7 +133,7 @@ SELECT id FROM n WHERE d = '2024-01-03' AND a = 10
 query
 EXPLAIN SELECT id FROM t WHERE d = '2024-01-03' AND a = 10
 ----
--> Index lookup on t using iad (t.a = 10, t.d = '2024-01-03')
+-> Index lookup on t using iad (t.a = 10, t.d = '2024-01-03')  (cost=43.00 rows=100)
 
 # On a tie, the index that can also use a range on its next column wins.
 
@@ -150,7 +150,7 @@ SELECT id FROM n WHERE a = 10 AND d > '2024-01-01'
 query
 EXPLAIN SELECT id FROM t WHERE a = 10 AND d > '2024-01-01'
 ----
--> Index range scan on t using iad over (t.a = 10 AND '2024-01-01' < t.d)
+-> Index range scan on t using iad over (t.a = 10 AND '2024-01-01' < t.d)  (cost=6.67 rows=3)
 
 # Text range: 'a' <= name < 'b' holds 'a', 'ab' and 'az' but not 'b'.
 
@@ -171,7 +171,7 @@ az
 query
 EXPLAIN SELECT name FROM t WHERE name >= 'a' AND name < 'b'
 ----
--> Index range scan on t using un over ('a' <= t.name < 'b')
+-> Index range scan on t using un over ('a' <= t.name < 'b')  (cost=69.33 rows=333)
 
 # Primary-key range; other conjuncts stay a filter.
 
@@ -184,7 +184,7 @@ SELECT id FROM t WHERE id > 5
 query
 EXPLAIN SELECT id FROM t WHERE id > 5
 ----
--> Index range scan on t using PRIMARY over (5 < t.id)
+-> Index range scan on t using PRIMARY over (5 < t.id)  (cost=39.33 rows=333)
 
 query
 SELECT id FROM t WHERE a > 1 AND id > 3
@@ -201,8 +201,8 @@ SELECT id FROM n WHERE a > 1 AND id > 3
 query
 EXPLAIN SELECT id FROM t WHERE a > 1 AND id > 3
 ----
--> Filter: (t.a > 1)
-    -> Index range scan on t using PRIMARY over (3 < t.id)
+-> Filter: (t.a > 1)  (cost=39.33 rows=111)
+    -> Index range scan on t using PRIMARY over (3 < t.id)  (cost=39.33 rows=333)
 
 # BETWEEN; rows come in index order.
 
@@ -225,7 +225,7 @@ SELECT id, a FROM n WHERE a BETWEEN 10 AND 20
 query
 EXPLAIN SELECT id FROM t WHERE a BETWEEN 10 AND 20
 ----
--> Index range scan on t using ia over (10 <= t.a <= 20)
+-> Index range scan on t using ia over (10 <= t.a <= 20)  (cost=69.33 rows=333)
 
 # NULL never satisfies a range: row 4 (a NULL) is not in `a < 15`.
 
@@ -248,7 +248,7 @@ SELECT id FROM n WHERE a < 15
 query
 EXPLAIN SELECT id FROM t WHERE a < 15
 ----
--> Index range scan on t using ia over (t.a < 15)
+-> Index range scan on t using ia over (t.a < 15)  (cost=69.33 rows=333)
 
 # Negative literals drive an index.
 
@@ -260,7 +260,7 @@ SELECT id FROM t WHERE a > -10 AND a < 0
 query
 EXPLAIN SELECT id FROM t WHERE a > -10 AND a < 0
 ----
--> Index range scan on t using ia over (-10 < t.a < 0)
+-> Index range scan on t using ia over (-10 < t.a < 0)  (cost=69.33 rows=333)
 
 # A constant that does not convert exactly stays a filter.
 
@@ -285,16 +285,16 @@ SELECT id FROM n WHERE a > 2.5
 query
 EXPLAIN SELECT id FROM t WHERE a > 2.5
 ----
--> Filter: (t.a > 2.5)
-    -> Table scan on t
+-> Filter: (t.a > 2.5)  (cost=110.00 rows=333)
+    -> Table scan on t  (cost=110.00 rows=1000)
 
 # Non-literal constants stay a filter.
 
 query
 EXPLAIN SELECT id FROM t WHERE a = 5 + 5
 ----
--> Filter: (t.a = (5 + 5))
-    -> Table scan on t
+-> Filter: (t.a = (5 + 5))  (cost=110.00 rows=100)
+    -> Table scan on t  (cost=110.00 rows=1000)
 
 # Equality prefix plus a range on a composite primary key.
 
@@ -313,7 +313,7 @@ z
 query
 EXPLAIN SELECT v FROM e WHERE g = 1 AND k >= 2
 ----
--> Index range scan on e using PRIMARY over (e.g = 1 AND 2 <= e.k)
+-> Index range scan on e using PRIMARY over (e.g = 1 AND 2 <= e.k)  (cost=3.33 rows=3)
 
 query
 SELECT v FROM e WHERE g = 1
@@ -325,12 +325,12 @@ z
 query
 EXPLAIN SELECT v FROM e WHERE g = 1
 ----
--> Index lookup on e using PRIMARY (e.g = 1)
+-> Index lookup on e using PRIMARY (e.g = 1)  (cost=4.00 rows=10)
 
 query
 EXPLAIN SELECT v FROM e WHERE k = 2 AND g = 1
 ----
--> Single-row index lookup on e using PRIMARY (e.g = 1, e.k = 2)
+-> Single-row index lookup on e using PRIMARY (e.g = 1, e.k = 2)  (cost=2.10 rows=1)
 
 # Equality prefix plus a range on a secondary index; NULL stays out of both ranges.
 
@@ -349,7 +349,7 @@ SELECT id FROM r WHERE a = 10 AND d > '2024-01-01'
 query
 EXPLAIN SELECT id FROM r WHERE a = 10 AND d > '2024-01-01'
 ----
--> Index range scan on r using iad over (r.a = 10 AND '2024-01-01' < r.d)
+-> Index range scan on r using iad over (r.a = 10 AND '2024-01-01' < r.d)  (cost=6.67 rows=3)
 
 query
 SELECT id FROM r WHERE a = 10 AND d < '2024-02-01'
@@ -360,7 +360,7 @@ SELECT id FROM r WHERE a = 10 AND d < '2024-02-01'
 query
 EXPLAIN SELECT id FROM r WHERE a = 10 AND d < '2024-02-01'
 ----
--> Index range scan on r using iad over (r.a = 10 AND r.d < '2024-02-01')
+-> Index range scan on r using iad over (r.a = 10 AND r.d < '2024-02-01')  (cost=6.67 rows=3)
 
 # DATE and DATETIME indexes: a date finds a DATETIME only at midnight.
 
@@ -379,7 +379,7 @@ SELECT id FROM ev WHERE d = '2024-01-01'
 query
 EXPLAIN SELECT id FROM ev WHERE d = '2024-01-01'
 ----
--> Index lookup on ev using idd (ev.d = '2024-01-01')
+-> Index lookup on ev using idd (ev.d = '2024-01-01')  (cost=14.00 rows=10)
 
 query
 SELECT id FROM ev WHERE dt = '2024-01-01'
@@ -389,7 +389,7 @@ SELECT id FROM ev WHERE dt = '2024-01-01'
 query
 EXPLAIN SELECT id FROM ev WHERE dt = '2024-01-01'
 ----
--> Index lookup on ev using idt (ev.dt = '2024-01-01 00:00:00')
+-> Index lookup on ev using idt (ev.dt = '2024-01-01 00:00:00')  (cost=14.00 rows=10)
 
 query
 SELECT id FROM ev WHERE dt >= '2024-01-01' AND dt < '2024-01-02'
@@ -400,7 +400,7 @@ SELECT id FROM ev WHERE dt >= '2024-01-01' AND dt < '2024-01-02'
 query
 EXPLAIN SELECT id FROM ev WHERE dt >= '2024-01-01' AND dt < '2024-01-02'
 ----
--> Index range scan on ev using idt over ('2024-01-01 00:00:00' <= ev.dt < '2024-01-02 00:00:00')
+-> Index range scan on ev using idt over ('2024-01-01 00:00:00' <= ev.dt < '2024-01-02 00:00:00')  (cost=69.33 rows=333)
 
 # A time of day is not a DATE: no index, and no row matches.
 
@@ -411,8 +411,8 @@ SELECT id FROM ev WHERE d = '2024-01-01 10:30:00'
 query
 EXPLAIN SELECT id FROM ev WHERE d = '2024-01-01 10:30:00'
 ----
--> Filter: (ev.d = '2024-01-01 10:30:00')
-    -> Table scan on ev
+-> Filter: (ev.d = '2024-01-01 10:30:00')  (cost=110.00 rows=100)
+    -> Table scan on ev  (cost=110.00 rows=1000)
 
 # A table without a primary key reads its secondary index; rows in index order.
 
@@ -431,7 +431,7 @@ SELECT x FROM hx WHERE x = 1
 query
 EXPLAIN SELECT x FROM hx WHERE x = 1
 ----
--> Index lookup on hx using ix (hx.x = 1)
+-> Index lookup on hx using ix (hx.x = 1)  (cost=14.00 rows=10)
 
 query
 SELECT x FROM hx WHERE x > 1
@@ -451,10 +451,10 @@ SELECT t.id, n.id FROM t JOIN n ON n.a = t.a WHERE t.id = 3
 query
 EXPLAIN SELECT t.id, n.id FROM t JOIN n ON n.a = t.a WHERE t.id = 3
 ----
--> Inner hash join (t.a = n.a)
-    -> Single-row index lookup on t using PRIMARY (t.id = 3)
+-> Inner hash join (t.a = n.a)  (cost=362.20 rows=10)
+    -> Single-row index lookup on t using PRIMARY (t.id = 3)  (cost=2.10 rows=1)
     -> Hash
-        -> Table scan on n
+        -> Table scan on n  (cost=110.00 rows=1000)
 
 # Index nested-loop joins: the right table is looked up through an index per left
 # row. Every result equals the hash join on `n`, the unindexed copy of `t`.
@@ -486,17 +486,17 @@ SELECT p.pid, n.id FROM p JOIN n ON n.a = p.a
 query
 EXPLAIN SELECT p.pid, t.id FROM p JOIN t ON t.a = p.a
 ----
--> Nested loop inner join
-    -> Table scan on p
-    -> Index lookup on t using ia (t.a = p.a)
+-> Nested loop inner join  (cost=14110.00 rows=10000)
+    -> Table scan on p  (cost=110.00 rows=1000)
+    -> Index lookup on t using ia (t.a = p.a)  (cost=14.00 rows=10)
 
 query
 EXPLAIN SELECT p.pid, n.id FROM p JOIN n ON n.a = p.a
 ----
--> Inner hash join (p.a = n.a)
-    -> Table scan on p
+-> Inner hash join (p.a = n.a)  (cost=570.00 rows=10000)
+    -> Table scan on p  (cost=110.00 rows=1000)
     -> Hash
-        -> Table scan on n
+        -> Table scan on n  (cost=110.00 rows=1000)
 
 # Left join: a NULL key or a key without rows gives a NULL-filled row.
 
@@ -525,9 +525,9 @@ SELECT p.pid, n.id FROM p LEFT JOIN n ON n.a = p.a
 query
 EXPLAIN SELECT p.pid, t.id FROM p LEFT JOIN t ON t.a = p.a
 ----
--> Nested loop left join
-    -> Table scan on p
-    -> Index lookup on t using ia (t.a = p.a)
+-> Nested loop left join  (cost=14110.00 rows=10000)
+    -> Table scan on p  (cost=110.00 rows=1000)
+    -> Index lookup on t using ia (t.a = p.a)  (cost=14.00 rows=10)
 
 # Primary key and UNIQUE index: single-row lookups.
 
@@ -543,9 +543,9 @@ SELECT p.pid, t.name FROM p JOIN t ON t.id = p.pid
 query
 EXPLAIN SELECT p.pid, t.name FROM p JOIN t ON t.id = p.pid
 ----
--> Nested loop inner join
-    -> Table scan on p
-    -> Single-row index lookup on t using PRIMARY (t.id = p.pid)
+-> Nested loop inner join  (cost=3210.00 rows=1000)
+    -> Table scan on p  (cost=110.00 rows=1000)
+    -> Single-row index lookup on t using PRIMARY (t.id = p.pid)  (cost=3.10 rows=1)
 
 query rowsort
 SELECT p.pid, t.id FROM p JOIN t ON t.name = p.nm
@@ -564,9 +564,9 @@ SELECT p.pid, n.id FROM p JOIN n ON n.name = p.nm
 query
 EXPLAIN SELECT p.pid, t.id FROM p JOIN t ON t.name = p.nm
 ----
--> Nested loop inner join
-    -> Table scan on p
-    -> Single-row index lookup on t using un (t.name = p.nm)
+-> Nested loop inner join  (cost=4210.00 rows=1000)
+    -> Table scan on p  (cost=110.00 rows=1000)
+    -> Single-row index lookup on t using un (t.name = p.nm)  (cost=4.10 rows=1)
 
 # A right-table filter applies to the found rows; other join conjuncts are the
 # join condition.
@@ -584,10 +584,10 @@ SELECT p.pid, n.id FROM p JOIN n ON n.a = p.a AND n.id > p.pid WHERE n.d >= '202
 query
 EXPLAIN SELECT p.pid, t.id FROM p JOIN t ON t.a = p.a AND t.id > p.pid WHERE t.d >= '2024-01-02'
 ----
--> Nested loop inner join (t.id > p.pid)
-    -> Table scan on p
-    -> Filter: (t.d >= '2024-01-02')
-        -> Index lookup on t using ia (t.a = p.a)
+-> Nested loop inner join (t.id > p.pid)  (cost=14110.00 rows=1111)
+    -> Table scan on p  (cost=110.00 rows=1000)
+    -> Filter: (t.d >= '2024-01-02')  (cost=14.00 rows=3)
+        -> Index lookup on t using ia (t.a = p.a)  (cost=14.00 rows=10)
 
 query rowsort
 SELECT p.pid, t.id FROM p LEFT JOIN t ON t.a = p.a AND t.d >= '2024-01-02' AND t.id > p.pid
@@ -610,10 +610,10 @@ SELECT p.pid, n.id FROM p LEFT JOIN n ON n.a = p.a AND n.d >= '2024-01-02' AND n
 query
 EXPLAIN SELECT p.pid, t.id FROM p LEFT JOIN t ON t.a = p.a AND t.d >= '2024-01-02' AND t.id > p.pid
 ----
--> Nested loop left join (t.id > p.pid)
-    -> Table scan on p
-    -> Filter: (t.d >= '2024-01-02')
-        -> Index lookup on t using ia (t.a = p.a)
+-> Nested loop left join (t.id > p.pid)  (cost=14110.00 rows=1111)
+    -> Table scan on p  (cost=110.00 rows=1000)
+    -> Filter: (t.d >= '2024-01-02')  (cost=14.00 rows=3)
+        -> Index lookup on t using ia (t.a = p.a)  (cost=14.00 rows=10)
 
 # A DOUBLE key on an INT index is no lookup key (integral values beyond 2^53
 # could be missed), so the join stays a hash join: 2.5 finds nothing, 10.0 finds
@@ -645,10 +645,10 @@ SELECT p.pid, t.id FROM p LEFT JOIN t ON t.a = p.x WHERE p.pid = 1
 query
 EXPLAIN SELECT p.pid, t.id FROM p JOIN t ON t.a = p.x
 ----
--> Inner hash join (p.x = t.a)
-    -> Table scan on p
+-> Inner hash join (p.x = t.a)  (cost=570.00 rows=10000)
+    -> Table scan on p  (cost=110.00 rows=1000)
     -> Hash
-        -> Table scan on t
+        -> Table scan on t  (cost=110.00 rows=1000)
 
 # A BIGINT left value probes the INT index; one outside the INT range finds
 # nothing, and the left join NULL-fills.
@@ -680,9 +680,9 @@ SELECT bg.id, n.id FROM bg LEFT JOIN n ON n.a = bg.v
 query
 EXPLAIN SELECT bg.id, t.id FROM bg LEFT JOIN t ON t.a = bg.v
 ----
--> Nested loop left join
-    -> Table scan on bg
-    -> Index lookup on t using ia (t.a = bg.v)
+-> Nested loop left join  (cost=14110.00 rows=10000)
+    -> Table scan on bg  (cost=110.00 rows=1000)
+    -> Index lookup on t using ia (t.a = bg.v)  (cost=14.00 rows=10)
 
 # When the right table's own conjuncts already give a single-row lookup, the join
 # keeps its hash method over that lookup.
@@ -695,10 +695,10 @@ SELECT p.pid, t.id FROM p JOIN t ON t.a = p.a WHERE t.id = 3
 query
 EXPLAIN SELECT p.pid, t.id FROM p JOIN t ON t.a = p.a WHERE t.id = 3
 ----
--> Inner hash join (p.a = t.a)
-    -> Table scan on p
+-> Inner hash join (p.a = t.a)  (cost=212.35 rows=10)
+    -> Table scan on p  (cost=110.00 rows=1000)
     -> Hash
-        -> Single-row index lookup on t using PRIMARY (t.id = 3)
+        -> Single-row index lookup on t using PRIMARY (t.id = 3)  (cost=2.10 rows=1)
 
 # An inverted range finds nothing.
 

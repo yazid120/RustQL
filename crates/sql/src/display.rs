@@ -1,7 +1,8 @@
 //! Canonical text of an expression, as printed by `EXPLAIN`.
 
 use crate::ast::{
-    AggFunc, BinaryOp, Expr, Literal, LockClause, LockStrength, LockWaitPolicy, UnaryOp, VarScope,
+    AggFunc, Analyze, BinaryOp, Expr, HistogramOp, Literal, LockClause, LockStrength,
+    LockWaitPolicy, UnaryOp, VarScope,
 };
 use std::fmt::{self, Display, Formatter};
 
@@ -150,6 +151,38 @@ impl Display for Expr {
                 write!(f, "{name}(")?;
                 write_list(f, args)?;
                 f.write_str(")")
+            }
+        }
+    }
+}
+
+fn write_idents(f: &mut Formatter<'_>, names: &[String]) -> fmt::Result {
+    for (i, n) in names.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "`{}`", n.replace('`', "``"))?;
+    }
+    Ok(())
+}
+
+impl Display for Analyze {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("ANALYZE TABLE ")?;
+        write_idents(f, &self.tables)?;
+        match &self.histogram {
+            None => Ok(()),
+            Some(HistogramOp::Update { columns, buckets }) => {
+                f.write_str(" UPDATE HISTOGRAM ON ")?;
+                write_idents(f, columns)?;
+                match buckets {
+                    Some(n) => write!(f, " WITH {n} BUCKETS"),
+                    None => Ok(()),
+                }
+            }
+            Some(HistogramOp::Drop { columns }) => {
+                f.write_str(" DROP HISTOGRAM ON ")?;
+                write_idents(f, columns)
             }
         }
     }

@@ -1,9 +1,10 @@
-//! DDL statements: CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE.
+//! DDL statements: CREATE TABLE, DROP TABLE, SHOW TABLES and DESCRIBE;
+//! also ANALYZE TABLE.
 
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rustql_sql::{CreateIndex, CreateTable, DataType, Expr, Literal, UnaryOp};
+use rustql_sql::{CreateIndex, CreateTable, DataType, Expr, HistogramOp, Literal, UnaryOp};
 use rustql_storage::{BTree, PageId, ReadMode};
 
 use crate::catalog::{Column, IndexDef, TableDef};
@@ -15,6 +16,8 @@ use crate::index::{
     entry_key, has_null, index_values, unique_conflict, unique_violation, validate_index,
 };
 use crate::session::Exec;
+use crate::stats::histogram::{DEFAULT_BUCKETS, Histogram, MAX_BUCKETS};
+use crate::stats::{TableStats, analyze};
 use crate::types::{coerce, type_name};
 use crate::value::Value;
 
@@ -279,6 +282,9 @@ impl Exec<'_> {
         }
         let r = self.catalog().put(self.st.txn.as_ref(), def);
         self.forget_def(&def.name);
+        // Statistics left by a dropped table of this name (a crash right
+        // after the DROP's commit keeps them) are not this table's.
+        self.forget_stats(&def.name);
         match r {
             Err(Error::Storage(rustql_storage::Error::EntryTooLarge { .. })) => {
                 Err(row_too_large())
@@ -425,12 +431,200 @@ impl Exec<'_> {
             // the catalog (values handed out since their last persist may
             // then be handed out again: no row holds them).
             self.forget_counters(def.tree_meta);
+            // Its statistics go once the DROP commits.
+            self.st.forget_at_commit.push(def.name.clone());
             self.drop_tree_at_commit(def.tree_meta);
             for idx in &def.indexes {
                 self.drop_tree_at_commit(idx.tree_meta);
             }
         }
         Ok(QueryResult::Affected { rows: 0 })
+    }
+
+    /// `ANALYZE TABLE t[, ...]`: recomputes and stores each table's
+    /// statistics; one result row per table (`OK`), or two for a missing
+    /// one (the error, then `Operation failed`), as MySQL reports them. Runs
+    /// outside any transaction, under the schema lock shared.
+    pub(crate) fn analyze_tables(&mut self, tables: &[String]) -> Result<QueryResult> {
+        let text = |s: &str| Value::Text(s.to_string());
+        let mut rows = Vec::new();
+        for t in tables {
+            let full = format!("{}.{t}", self.name);
+            let row =
+                |kind: &str, msg: &str| vec![text(&full), text("analyze"), text(kind), text(msg)];
+            match self.table_def(t)? {
+                Some(def) => {
+                    // The histograms are kept: they only change on request.
+                    let stats = analyze(self.shared, &def)?;
+                    self.save_analyzed(&def.name, stats)?;
+                    rows.push(row("status", "OK"));
+                }
+                None => {
+                    rows.push(row("Error", &format!("Table '{full}' doesn't exist")));
+                    rows.push(row("status", "Operation failed"));
+                }
+            }
+        }
+        let columns = ["Table", "Op", "Msg_type", "Msg_text"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        Ok(QueryResult::Rows { columns, rows })
+    }
+
+    /// `ANALYZE TABLE t UPDATE HISTOGRAM ON c[, ...] [WITH n BUCKETS]` and
+    /// `DROP HISTOGRAM ON c[, ...]`: one result row per column, in order,
+    /// each column's problem (an unknown column, one a unique index covers,
+    /// bad bucket count) reported on its own row without stopping the
+    /// others. The columns are read in full through a consistent read of a
+    /// transaction of its own; the table's other statistics are kept, or
+    /// made by an `analyze` if it has none.
+    pub(crate) fn analyze_histogram(
+        &mut self,
+        tables: &[String],
+        op: &HistogramOp,
+    ) -> Result<QueryResult> {
+        let text = |s: &str| Value::Text(s.to_string());
+        let mut rows = Vec::new();
+        for t in tables {
+            let full = format!("{}.{t}", self.name);
+            let row =
+                |kind: &str, msg: &str| vec![text(&full), text("histogram"), text(kind), text(msg)];
+            let Some(def) = self.table_def(t)? else {
+                rows.push(vec![
+                    text(&full),
+                    text("histogram"),
+                    text("Error"),
+                    text(&format!("Table '{full}' doesn't exist")),
+                ]);
+                rows.push(row("status", "Operation failed"));
+                continue;
+            };
+            let (columns, buckets) = match op {
+                HistogramOp::Update { columns, buckets } => (columns, *buckets),
+                HistogramOp::Drop { columns } => (columns, None),
+            };
+            let update = matches!(op, HistogramOp::Update { .. });
+            let buckets = match buckets {
+                None => Ok(DEFAULT_BUCKETS),
+                Some(n) => usize::try_from(n)
+                    .ok()
+                    .filter(|n| (1..=MAX_BUCKETS).contains(n))
+                    .ok_or(()),
+            };
+            // The column's position, or the row that refuses it.
+            let mut targets: Vec<Option<usize>> = Vec::new();
+            for c in columns {
+                let found = def
+                    .columns
+                    .iter()
+                    .position(|x| x.name.eq_ignore_ascii_case(c));
+                let refusal = match found {
+                    None => Some(format!("The column '{c}' does not exist.")),
+                    Some(_) if update && buckets.is_err() => {
+                        Some("The number of buckets must be between 1 and 1024.".to_string())
+                    }
+                    Some(i)
+                        if update
+                            && (def.primary_key == [i]
+                                || def.indexes.iter().any(|x| x.unique && x.columns == [i])) =>
+                    {
+                        Some(format!(
+                            "The column '{c}' is covered by a single-part unique index."
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                match refusal {
+                    Some(msg) => {
+                        rows.push(row("Error", &msg));
+                        targets.push(None);
+                    }
+                    None => {
+                        rows.push(row(
+                            "status",
+                            &format!(
+                                "Histogram statistics {} for column '{c}'.",
+                                if update { "created" } else { "removed" }
+                            ),
+                        ));
+                        targets.push(found);
+                    }
+                }
+            }
+            let chosen: Vec<usize> = targets.into_iter().flatten().collect();
+            if chosen.is_empty() {
+                continue;
+            }
+            // The statistics are changed under the statistics mutex, from
+            // what is stored then: a background recalculation saving
+            // meanwhile is neither lost nor undone.
+            if !update {
+                self.update_stats(&def.name, |current| {
+                    let mut stats = current?.clone();
+                    let before = stats.histograms.len();
+                    stats.histograms.retain(|(n, _)| {
+                        !chosen
+                            .iter()
+                            .any(|&i| def.columns[i].name.eq_ignore_ascii_case(n))
+                    });
+                    (stats.histograms.len() != before).then_some(stats)
+                })?;
+                continue;
+            }
+            // A table without statistics gets them too. (They can't be
+            // forgotten meanwhile: that takes the schema lock exclusive.)
+            let fresh = match self.table_stats(&def.name) {
+                Some(_) => None,
+                None => Some(analyze(self.shared, &def)?),
+            };
+            let analyzed = fresh.is_some();
+            let buckets = buckets.unwrap_or(DEFAULT_BUCKETS);
+            let built = self.read_histograms(&def, &chosen, buckets)?;
+            self.update_stats(&def.name, |current| {
+                let mut stats = current.cloned().or(fresh)?;
+                for (i, h) in chosen.into_iter().zip(built) {
+                    set_histogram(&mut stats, &def.columns[i].name, h);
+                }
+                Some(stats)
+            })?;
+            if analyzed {
+                self.recalc.reset(&def.name.to_ascii_lowercase());
+            }
+        }
+        let columns = ["Table", "Op", "Msg_type", "Msg_text"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        Ok(QueryResult::Rows { columns, rows })
+    }
+
+    /// The histograms of columns `chosen` (positions in `def`), from a full
+    /// consistent read of the table.
+    fn read_histograms(
+        &mut self,
+        def: &TableDef,
+        chosen: &[usize],
+        buckets: usize,
+    ) -> Result<Vec<Histogram>> {
+        let mut columns: Vec<Vec<Value>> = vec![Vec::new(); chosen.len()];
+        self.in_own_txn(|x| {
+            let table = x.tree(def)?;
+            let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+            let mode = x.read_mode();
+            for entry in table.rows(Bound::Unbounded, Bound::Unbounded, mode)? {
+                let (_, bytes) = entry?;
+                let mut row = decode_row(&bytes, &types)?;
+                for (out, &i) in columns.iter_mut().zip(chosen) {
+                    out.push(std::mem::replace(&mut row[i], Value::Null));
+                }
+            }
+            Ok(QueryResult::Affected { rows: 0 })
+        })?;
+        Ok(columns
+            .into_iter()
+            .map(|values| Histogram::build(values, buckets))
+            .collect())
     }
 
     pub(crate) fn show_tables(&self) -> Result<QueryResult> {
@@ -484,5 +678,14 @@ impl Exec<'_> {
             .map(|s| s.to_string())
             .collect();
         Ok(QueryResult::Rows { columns, rows })
+    }
+}
+
+/// Sets the histogram of `column` in `stats`: replaces its current one in
+/// place, else appends it.
+fn set_histogram(stats: &mut TableStats, column: &str, h: Histogram) {
+    match stats.histograms.iter_mut().find(|(n, _)| n == column) {
+        Some(slot) => slot.1 = h,
+        None => stats.histograms.push((column.to_string(), h)),
     }
 }

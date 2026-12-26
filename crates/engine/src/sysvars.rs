@@ -46,7 +46,13 @@ pub(crate) struct SessionCtx<'a> {
     pub(crate) last_insert_id: u64,
     pub(crate) wait_timeout: u64,
     pub(crate) lock_wait_timeout: u64,
+    /// `@@innodb_stats_auto_recalc` (global only).
+    pub(crate) stats_auto_recalc: bool,
 }
+
+/// The variables only `SET GLOBAL` sets (any other `SET GLOBAL` is refused
+/// with ERROR 1227).
+const GLOBAL_ONLY: [&str; 1] = ["innodb_stats_auto_recalc"];
 
 fn text(s: &str) -> Value {
     Value::Text(s.to_string())
@@ -102,6 +108,7 @@ fn read_var(scope: VarScope, name: &str, ctx: &SessionCtx<'_>) -> Option<Value> 
         } else {
             DEFAULT_LOCK_WAIT_TIMEOUT_SECS
         }),
+        "innodb_stats_auto_recalc" => Value::Int(i64::from(ctx.stats_auto_recalc)),
         "interactive_timeout" => int(DEFAULT_WAIT_TIMEOUT),
         "net_write_timeout" => Value::Int(60),
         "auto_increment_increment" => Value::Int(1),
@@ -253,6 +260,7 @@ enum SetAction {
     Isolation(IsolationLevel),
     WaitTimeout(u64),
     LockWaitTimeout(u64),
+    StatsAutoRecalc(bool),
     /// A known variable the server accepts and ignores.
     Ignore,
 }
@@ -264,27 +272,27 @@ fn cannot_set(name: &str, v: &Value) -> Error {
     )
 }
 
-/// Validates the value of a session variable assignment.
+/// The value of a boolean variable: 0, 1, ON, OFF, TRUE or FALSE (any
+/// case), else ERROR 1231.
+fn bool_value(name: &str, v: &Value) -> Result<bool> {
+    match v {
+        Value::Int(0) => Ok(false),
+        Value::Int(1) => Ok(true),
+        Value::Text(s) if s.eq_ignore_ascii_case("ON") || s.eq_ignore_ascii_case("TRUE") => {
+            Ok(true)
+        }
+        Value::Text(s) if s.eq_ignore_ascii_case("OFF") || s.eq_ignore_ascii_case("FALSE") => {
+            Ok(false)
+        }
+        _ => Err(cannot_set(name, v)),
+    }
+}
+
+/// Validates the value of a variable assignment.
 fn set_action(name: &str, v: &Value) -> Result<SetAction> {
     match name {
-        "autocommit" => {
-            let on = match v {
-                Value::Int(0) => false,
-                Value::Int(1) => true,
-                Value::Text(s)
-                    if s.eq_ignore_ascii_case("ON") || s.eq_ignore_ascii_case("TRUE") =>
-                {
-                    true
-                }
-                Value::Text(s)
-                    if s.eq_ignore_ascii_case("OFF") || s.eq_ignore_ascii_case("FALSE") =>
-                {
-                    false
-                }
-                _ => return Err(cannot_set(name, v)),
-            };
-            Ok(SetAction::Autocommit(on))
-        }
+        "autocommit" => Ok(SetAction::Autocommit(bool_value(name, v)?)),
+        "innodb_stats_auto_recalc" => Ok(SetAction::StatsAutoRecalc(bool_value(name, v)?)),
         "transaction_isolation" | "tx_isolation" => {
             let level = match v {
                 Value::Text(s) => [
@@ -326,14 +334,17 @@ impl Exec<'_> {
             last_insert_id: self.st.last_insert_id,
             wait_timeout: self.st.wait_timeout,
             lock_wait_timeout: self.st.lock_wait_timeout.as_secs(),
+            stats_auto_recalc: self.shared.recalc.auto(),
         }
     }
 
-    /// `SET [SESSION] name = value, ...`: every assignment is validated
-    /// before any is applied, so a failed statement changes nothing. ERROR
-    /// 1193 for an unknown variable, 1227 for a global one, 1231 for a bad
-    /// value. Values are constant expressions (no columns); a bare word as
-    /// the whole value is the string of its text.
+    /// `SET [SESSION|GLOBAL] name = value, ...`: every assignment is
+    /// validated before any is applied, so a failed statement changes
+    /// nothing. ERROR 1193 for an unknown variable, 1227 for `SET GLOBAL`
+    /// of a session variable, 1229 for `SET [SESSION]` of a global-only
+    /// one (`GLOBAL_ONLY`), 1231 for a bad value. Values are constant
+    /// expressions (no columns); a bare word as the whole value is the
+    /// string of its text.
     pub(crate) fn set_variables(&mut self, list: &[SetAssignment]) -> Result<()> {
         let mut actions = Vec::with_capacity(list.len());
         {
@@ -342,7 +353,17 @@ impl Exec<'_> {
                 if read_var(VarScope::Session, &a.name, &ctx).is_none() {
                     return Err(unknown_variable(&a.name));
                 }
-                if a.scope == VarScope::Global {
+                let global_only = GLOBAL_ONLY.contains(&a.name.as_str());
+                if global_only && a.scope == VarScope::Session {
+                    return Err(Error::sql(
+                        1229,
+                        format!(
+                            "Variable '{}' is a GLOBAL variable and should be set with SET GLOBAL",
+                            a.name
+                        ),
+                    ));
+                }
+                if !global_only && a.scope == VarScope::Global {
                     return Err(Error::sql(
                         1227,
                         "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
@@ -367,6 +388,7 @@ impl Exec<'_> {
                 SetAction::LockWaitTimeout(n) => {
                     self.st.lock_wait_timeout = Duration::from_secs(n);
                 }
+                SetAction::StatsAutoRecalc(on) => self.shared.recalc.set_auto(on),
                 SetAction::Ignore => {}
             }
         }

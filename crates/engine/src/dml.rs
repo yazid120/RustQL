@@ -33,6 +33,7 @@ use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
 use crate::index::{add_entries, has_null, index_values, leave_entries, unique_violation};
 use crate::locking_scan::{ScanStep, locking_scan};
 use crate::query::access::choose_table_access;
+use crate::query::cost::Estimator;
 use crate::session::Exec;
 use crate::types::coerce;
 use crate::value::Value;
@@ -175,7 +176,7 @@ impl Exec<'_> {
         scope: &Scope,
         selection: Option<&Expr>,
     ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
-        let access = choose_table_access(def, selection);
+        let access = choose_table_access(&Estimator::new(self.shared), def, selection);
         let mut out = Vec::new();
         locking_scan(
             self,
@@ -382,9 +383,9 @@ impl Exec<'_> {
             self.st.stmt_insert_id = id;
             self.st.last_insert_id = id;
         }
-        Ok(QueryResult::Affected {
-            rows: prepared.len() as u64,
-        })
+        let rows = prepared.len() as u64;
+        self.note_changes(&def, rows);
+        Ok(QueryResult::Affected { rows })
     }
 
     /// Inserts `row` (encoded `bytes`) under `key` of `tree`, `def`'s table,
@@ -562,9 +563,9 @@ impl Exec<'_> {
             let same_key = new_key == old_key;
             leave_entries(self, &def, old, old_key, same_key.then_some(new.as_slice()))?;
         }
-        Ok(QueryResult::Affected {
-            rows: changes.len() as u64,
-        })
+        let rows = changes.len() as u64;
+        self.note_changes(&def, rows);
+        Ok(QueryResult::Affected { rows })
     }
 
     pub(crate) fn delete(&mut self, del: &Delete) -> Result<QueryResult> {
@@ -580,9 +581,9 @@ impl Exec<'_> {
             delete_mark(&mut tree, txn, key)?;
             leave_entries(self, &def, row, key, None)?;
         }
-        Ok(QueryResult::Affected {
-            rows: doomed.len() as u64,
-        })
+        let rows = doomed.len() as u64;
+        self.note_changes(&def, rows);
+        Ok(QueryResult::Affected { rows })
     }
 }
 

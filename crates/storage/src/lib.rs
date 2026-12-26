@@ -19,7 +19,7 @@ mod btree;
 #[cfg(test)]
 pub(crate) mod test_util;
 
-pub use btree::{BTree, LatestIter, RangeIter, RowIter, TryInsert, UniqueCheck};
+pub use btree::{BTree, LatestIter, LeafSample, RangeIter, RowIter, TryInsert, UniqueCheck};
 pub use buffer::{BufferPool, MIN_CAPACITY, PageReadGuard, StorageOptions, TreeLatch};
 pub use crc::crc32;
 pub use disk::DiskManager;

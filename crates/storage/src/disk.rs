@@ -7,7 +7,11 @@ use crate::page::{PAGE_SIZE, PageBuf, PageId};
 /// Header page layout (page 0), all integers little-endian. The header is an
 /// ordinary page cached by the buffer pool; these offsets are shared with it.
 pub(crate) const MAGIC: [u8; 8] = *b"RUSTQL\0\x01";
-pub(crate) const FORMAT_VERSION: u32 = 4;
+pub(crate) const FORMAT_VERSION: u32 = 5;
+/// The previous format, still opened: `BufferPool::open*` rewrites its
+/// header version to `FORMAT_VERSION` (v5 only adds the statistics catalog
+/// record, which v4 readers would take for a corrupt table).
+pub(crate) const FORMAT_V4: u32 = 4;
 pub(crate) const HDR_VERSION: usize = 8;
 pub(crate) const HDR_PAGE_COUNT: usize = 12;
 pub(crate) const HDR_FREE_HEAD: usize = 20;
@@ -105,9 +109,10 @@ fn assert_no_pool_mutex() {
     );
 }
 
-/// Checks only the magic and format version in the first bytes of the file
-/// (sector 0 survives a torn write). An all-zero start (header never
-/// written) passes: recovery or bootstrap fills it in.
+/// Checks only the magic and format version (`FORMAT_VERSION` or
+/// `FORMAT_V4`) in the first bytes of the file (sector 0 survives a torn
+/// write). An all-zero start (header never written) passes: recovery or
+/// bootstrap fills it in.
 fn check_format(head: &[u8; HDR_LEN]) -> Result<()> {
     if head[..12].iter().all(|&b| b == 0) {
         return Ok(());
@@ -116,7 +121,7 @@ fn check_format(head: &[u8; HDR_LEN]) -> Result<()> {
         return Err(Error::Corrupt("bad magic".to_string()));
     }
     match read_u32(head, HDR_VERSION) {
-        FORMAT_VERSION => Ok(()),
+        FORMAT_VERSION | FORMAT_V4 => Ok(()),
         v @ 1..=3 => Err(Error::OldFormat(v)),
         v => Err(Error::Corrupt(format!("unsupported format version {v}"))),
     }
