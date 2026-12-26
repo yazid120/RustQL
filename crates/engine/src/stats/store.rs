@@ -130,6 +130,12 @@ impl StatsStore {
             .transpose()
     }
 
+    /// Test only: how many chunks `table`'s live statistics record spans.
+    #[cfg(test)]
+    pub(crate) fn chunk_count(&self, table: &str) -> Result<Option<u16>> {
+        Ok(self.head(table)?.map(|h| h.chunks))
+    }
+
     /// `table`'s statistics, if it has any.
     pub fn get(&self, table: &str) -> Result<Option<TableStats>> {
         let Some(head) = self.head(table)? else {

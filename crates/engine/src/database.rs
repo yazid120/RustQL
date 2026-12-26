@@ -335,6 +335,12 @@ impl Shared {
         self.stats_state().store.fail_after_writes = writes;
     }
 
+    /// Test only: how many chunks table `name`'s stored statistics span.
+    #[cfg(test)]
+    pub(crate) fn stats_chunks(&self, name: &str) -> Option<u16> {
+        self.stats_state().store.chunk_count(name).unwrap()
+    }
+
     pub(crate) fn next_session_id(&self) -> u64 {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }

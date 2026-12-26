@@ -1175,6 +1175,10 @@ fn crash_during_analyze() {
     insert(&mut db, 0, ROWS / 2);
     run(&mut db, "ANALYZE TABLE t");
     let first = db.shared.table_stats("t").expect("first statistics");
+    // The record spans several chunks, so a put is several mtrs and the
+    // crash points below fall between them.
+    let chunks = db.shared.stats_chunks("t").expect("stored statistics");
+    assert!(chunks >= 2, "statistics in {chunks} chunk(s)");
     insert(&mut db, ROWS / 2, ROWS);
     db.close().unwrap();
 
@@ -1214,10 +1218,15 @@ fn crash_during_analyze() {
             assert_eq!(got.rows, ROWS as u64);
             seen.1 = true;
         }
+        if finished {
+            // Every write made and durable: the second statistics, also
+            // in several chunks.
+            assert_ne!(got, first);
+            let chunks = db.shared.stats_chunks("t").expect("stored statistics");
+            assert!(chunks >= 2, "statistics in {chunks} chunk(s)");
+        }
         db.close().unwrap();
         if finished {
-            // Every write made and durable: the second statistics.
-            assert_ne!(got, first);
             break;
         }
     }
