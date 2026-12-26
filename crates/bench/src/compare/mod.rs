@@ -3,7 +3,8 @@
 //! - `emit --scale N --out DIR` writes the schema, data, analyze scripts and queries.
 //! - `run --engine NAME --addr HOST:PORT --user U [--password P] [--db NAME]
 //!   --dir DIR [--load] [--analyze FILE] --repeat R --out FILE.tsv` loads
-//!   and/or times the queries over the MySQL protocol.
+//!   and/or times the queries over the MySQL protocol; an ANALYZE result
+//!   row with `Msg_type` `Error` fails the run.
 //! - `report FILE.tsv...` prints Markdown and fails if results differ.
 
 mod datagen;
@@ -162,6 +163,40 @@ fn run_script(c: &mut wire::Client, path: &Path) -> Result<usize, String> {
     Ok(stmts.len())
 }
 
+/// Runs every ANALYZE statement of `path`, failing on the first error:
+/// an ERR packet, or a result row whose `Msg_type` is `Error` (any case),
+/// which is how MySQL and RustQL report a failed table or histogram.
+fn run_analyze_script(c: &mut wire::Client, path: &Path) -> Result<usize, String> {
+    let stmts = statements(&read(path)?);
+    for s in &stmts {
+        if let QueryOutcome::Rows { columns, rows } = must(c, s)? {
+            if let Some(msg) = analyze_error(&columns, &rows) {
+                let head: String = s.chars().take(120).collect();
+                return Err(format!("ANALYZE reported an error: {msg}\n  in: {head}"));
+            }
+        }
+    }
+    Ok(stmts.len())
+}
+
+/// The `Msg_text` of the first ANALYZE result row whose `Msg_type` is
+/// `Error`, if any.
+fn analyze_error(columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
+    let col = |name: &str| columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+    let ty = col("Msg_type")?;
+    let text = col("Msg_text");
+    rows.iter()
+        .find(|r| {
+            r.get(ty)
+                .and_then(Option::as_deref)
+                .is_some_and(|t| t.eq_ignore_ascii_case("error"))
+        })
+        .map(|r| {
+            text.and_then(|i| r.get(i).cloned().flatten())
+                .unwrap_or_default()
+        })
+}
+
 /// A plan's lines (one per result row, or newline-separated in one cell)
 /// joined by ` | `. The last column holds the plan text (SQLite's `detail`).
 fn plan_text(rows: &[Vec<Option<String>>]) -> String {
@@ -234,7 +269,7 @@ pub fn run(a: &RunArgs) -> Result<Vec<Line>, String> {
     }
     if let Some(file) = &a.analyze {
         let start = Instant::now();
-        let n = run_script(&mut c, file)?;
+        let n = run_analyze_script(&mut c, file)?;
         eprintln!(
             "{}: analyzed ({n} statements, {:.1} s)",
             a.engine,
@@ -482,6 +517,59 @@ mod tests {
         let tsv = std::fs::read_to_string(&out).unwrap();
         assert_eq!(tsv.lines().count(), 7);
         assert_eq!(report::parse_tsv(&tsv).unwrap(), lines);
+    }
+
+    #[test]
+    fn analyze_error_rows_fail_the_run() {
+        // ANALYZE reports a failure as a result row with Msg_type `Error`
+        // (MySQL and RustQL alike), not as an ERR packet: `run --analyze`
+        // must still fail, naming the statement and the message.
+        let data = TempDir::new("analyze-err");
+        let served = TempDir::new("analyze-err-db");
+        emit(0.01, &data.0).unwrap();
+        let addr = start_server(&served.0);
+        let mut c = wire::connect(&addr, "root", "").unwrap();
+        must(
+            &mut c,
+            "CREATE TABLE customers (id INT PRIMARY KEY, segment INT)",
+        )
+        .unwrap();
+        let args = |analyze: PathBuf| RunArgs {
+            engine: "rustql".to_string(),
+            addr: addr.clone(),
+            user: "root".to_string(),
+            password: String::new(),
+            db: None,
+            dir: data.0.clone(),
+            load: false,
+            analyze: Some(analyze),
+            repeat: 1,
+            out: data.0.join("out.tsv"),
+        };
+        let cases = [
+            (
+                "ANALYZE TABLE customers UPDATE HISTOGRAM ON nope WITH 10 BUCKETS",
+                "The column 'nope' does not exist.",
+            ),
+            ("ANALYZE TABLE no_such_table", "doesn't exist"),
+        ];
+        for (i, (stmt, msg)) in cases.into_iter().enumerate() {
+            let file = data.0.join(format!("analyze-bad-{i}.sql"));
+            std::fs::write(&file, format!("ANALYZE TABLE customers;\n{stmt};\n")).unwrap();
+            let err = run(&args(file)).unwrap_err();
+            assert!(err.contains(stmt), "{err}");
+            assert!(err.contains(msg), "{err}");
+        }
+        // Status rows alone pass the analyze step (the run then fails on
+        // the queries, whose tables were never loaded).
+        let file = data.0.join("analyze-ok.sql");
+        std::fs::write(
+            &file,
+            "ANALYZE TABLE customers;\nANALYZE TABLE customers UPDATE HISTOGRAM ON segment;\n",
+        )
+        .unwrap();
+        let err = run(&args(file)).unwrap_err();
+        assert!(!err.contains("ANALYZE"), "{err}");
     }
 
     #[test]
