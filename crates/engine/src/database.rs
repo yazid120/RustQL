@@ -444,9 +444,14 @@ impl Database {
         // After recovery: nothing is open, so every log goes.
         shared.purge_all()?;
         let shared = Arc::new(shared);
-        let stats_thread = Some(recalc::spawn(Arc::clone(&shared))?);
+        // Ids are taken here, in order, not on the statistics thread: the
+        // default session is always connection 1 (as before the thread
+        // existed), the thread's schema-lock owner 2.
+        let default_id = shared.next_session_id();
+        let stats_owner = shared.next_session_id();
+        let stats_thread = Some(recalc::spawn(Arc::clone(&shared), stats_owner)?);
         let default_synced = shared.lock_wait_timeout();
-        let default = SessionState::new(shared.next_session_id(), default_synced);
+        let default = SessionState::new(default_id, default_synced);
         Ok(Database {
             shared,
             stats_thread,
@@ -588,6 +593,25 @@ mod tests {
 
     fn err(db: &mut Database, sql: &str) -> String {
         db.execute(sql).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn default_session_connection_id_is_deterministic() {
+        // As before the statistics thread existed: the default session is
+        // connection 1 on every open, whatever the thread does. The thread's
+        // own id (2) is taken before `open` returns, so the first session
+        // opened is always 3.
+        let (_g, p) = tmp();
+        for _ in 0..50 {
+            let mut db = Database::open(&p).unwrap();
+            let first = db.session().id();
+            assert_eq!(first, 3);
+            assert_eq!(
+                rows(db.execute("SELECT CONNECTION_ID()").unwrap()),
+                vec![vec![Value::Int(1)]]
+            );
+            db.close().unwrap();
+        }
     }
 
     #[test]

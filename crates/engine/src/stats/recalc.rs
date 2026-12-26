@@ -9,7 +9,9 @@
 //! lock shared, looks the table up again (gone: skipped), analyzes it and
 //! saves the result keeping the histograms stored at that moment
 //! (`Shared::save_analyzed`). Every error is swallowed: statistics are
-//! advisory. `Database::close` and its `Drop` stop it (`stop`) and join it:
+//! advisory, and a panic is contained: the schema lock and the queue entry
+//! are released on unwind and the thread keeps serving. `Database::close`
+//! and its `Drop` stop it (`stop`) and join it:
 //! a table in progress is finished first, the rest of the queue dropped.
 //!
 //! Lock order: the recalc mutex is a leaf; nothing is taken while it is
@@ -17,6 +19,7 @@
 //! statistics mutex only to save (never across the scan).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -53,6 +56,10 @@ pub(crate) struct Recalc {
     cv: Condvar,
     /// `@@innodb_stats_auto_recalc`.
     auto: AtomicBool,
+    /// Test only: the next table the thread analyzes panics once it holds
+    /// the schema lock.
+    #[cfg(test)]
+    pub(crate) panic_next: AtomicBool,
 }
 
 impl Recalc {
@@ -63,6 +70,8 @@ impl Recalc {
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
             auto: AtomicBool::new(!cfg!(test)),
+            #[cfg(test)]
+            panic_next: AtomicBool::new(false),
         }
     }
 
@@ -179,11 +188,13 @@ impl Shared {
     }
 }
 
-/// Starts the statistics thread of `shared`.
-pub(crate) fn spawn(shared: Arc<Shared>) -> Result<JoinHandle<()>> {
+/// Starts the statistics thread of `shared`; it takes the schema lock as
+/// session `owner` (allocated by the caller, so session ids stay
+/// deterministic whatever the thread's start-up timing).
+pub(crate) fn spawn(shared: Arc<Shared>, owner: u64) -> Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("rustql-stats".to_string())
-        .spawn(move || run(&shared))
+        .spawn(move || run(&shared, owner))
         .map_err(|e| {
             crate::error::Error::sql(
                 1105,
@@ -192,11 +203,35 @@ pub(crate) fn spawn(shared: Arc<Shared>) -> Result<JoinHandle<()>> {
         })
 }
 
-fn run(shared: &Shared) {
-    let owner = shared.next_session_id();
+/// Marks a queued name done when dropped, so a panic while analyzing it
+/// still clears the queue bookkeeping (`stats_idle`, a later re-queue).
+struct Done<'a>(&'a Recalc, &'a str);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.done(self.1);
+    }
+}
+
+/// The schema lock held shared by `owner`, released when dropped, also
+/// while unwinding from a panic (as `Exec::on_worker` releases a session's
+/// locks): a panicking analyze never leaves DDL locked out.
+struct SharedHold<'a>(&'a Shared, u64);
+
+impl Drop for SharedHold<'_> {
+    fn drop(&mut self) {
+        self.0.schema.unlock_shared(self.1);
+    }
+}
+
+fn run(shared: &Shared, owner: u64) {
     while let Some(name) = shared.recalc.next() {
-        recalc_table(shared, owner, &name);
-        shared.recalc.done(&name);
+        let _done = Done(&shared.recalc, &name);
+        // Statistics are advisory: a panic in one table's analyze (printed
+        // by the panic hook) is contained, and the thread keeps serving.
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            recalc_table(shared, owner, &name);
+        }));
     }
 }
 
@@ -211,12 +246,17 @@ fn recalc_table(shared: &Shared, owner: u64, name: &str) {
     {
         return;
     }
+    let _hold = SharedHold(shared, owner);
+    #[cfg(test)]
+    if shared.recalc.panic_next.swap(false, Ordering::SeqCst) {
+        panic!("injected statistics thread panic");
+    }
     shared.refresh_stats(name, false);
-    shared.schema.unlock_shared(owner);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::SeqCst;
     use std::time::Duration;
 
     use crate::database::{Database, QueryResult};
@@ -430,6 +470,34 @@ mod tests {
         db.shared.save_analyzed("t", scanned).unwrap();
         assert!(db.shared.table_stats("t").unwrap().histograms.is_empty());
         db.close().unwrap();
+    }
+
+    #[test]
+    fn stats_thread_panic_releases_schema_lock() {
+        // A panic while the thread holds the schema lock shared releases it
+        // (DDL still runs), clears the queue bookkeeping (the thread goes
+        // idle, close returns) and leaves the thread serving.
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.set_lock_wait_timeout(Duration::from_secs(1));
+        create(&mut db, "t");
+        db.shared.recalc.panic_next.store(true, SeqCst);
+        db.set_stats_auto_recalc(true);
+        insert(&mut db, "t", 0, 1500);
+        wait_for("the injected panic", || {
+            !db.shared.recalc.panic_next.load(SeqCst)
+        });
+        db.execute("CREATE TABLE u (a INT PRIMARY KEY)").unwrap();
+        wait_for("the stats thread drains", || db.shared.stats_idle());
+        assert_eq!(rows_of(&db, "t"), None);
+        // The thread still works.
+        create(&mut db, "v");
+        insert(&mut db, "v", 0, 1500);
+        wait_for("background recalc of v", || rows_of(&db, "v") == Some(1500));
+        std::thread::scope(|s| {
+            let closer = s.spawn(move || db.close());
+            join_in_time(closer).unwrap();
+        });
     }
 
     #[test]
