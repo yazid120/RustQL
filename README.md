@@ -340,6 +340,8 @@ rustql> EXPLAIN ANALYZE SELECT u.name, SUM(o.total) FROM u JOIN o ON o.uid = u.i
 
 Not part of 7a: covering-index scans, using index order to skip a sort, bushy join trees, reordering across outer joins, optimizer hints and `optimizer_switch`, and `SHOW INDEX` cardinality.
 
+**Known limitations.** A `Filter`'s row estimate does not use index dives: a condition on an indexed column with no histogram is estimated from `1 / n_diff` of its index (`=`) or from the default selectivity (1/3 for a range), even when the planner dove that range to choose the access path. Access-path choices use the dive and are unaffected, but `EXPLAIN` row counts on such a `Filter` can be far off (benchmark Q2: 5,000 estimated, 89,970 actual; Q4: 33,331 vs 98,302), and an estimate like this feeds join order and join-method choices when the filtered table is joined. Sampled `n_diff` can also overcount distinct values on low-cardinality, skewed columns, which makes the `1 / n_diff` estimate worse (Q2).
+
 **File format v5.** The statistics record makes the data file format v5. A v4 file (5c) opens and is upgraded to v5 in place at its first open. The upgrade is one-way: RustQL builds from before 7a refuse a v5 file.
 
 ### Comparison benchmark

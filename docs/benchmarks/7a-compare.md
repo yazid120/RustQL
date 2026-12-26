@@ -107,7 +107,8 @@ Load times, for information only (not part of the comparison):
   commit synced.
 - MySQL 9.0 s.
 - SQLite 1.4 s, in one transaction.
-- 7a's background statistics recalculation did not make its load slower than the baseline's.
+- 7a's load, with background statistics recalculation, was not slower than the baseline's in
+  this run.
 
 ## Plans
 
@@ -235,9 +236,10 @@ customers`.
     the protocol. That part is about 0.6 ms per query, judging by Q3, and it does not explain
     the gaps on the larger queries.
 - **MySQL is faster than 7a on Q1 (2.4x), Q5 (1.6x) and Q7 (1.8x).** On Q1 and Q7 it chose the
-  same plan, so the difference is in execution: MySQL's covering index lookups and its more
-  mature executor and storage engine. That holds even though MySQL pays the WSL→Windows hop on
-  every round trip.
+  same plan, so the difference is in execution, not plan choice. The captured plans show one
+  concrete difference: MySQL reads `orders` (and on Q1 `order_items`) through covering index
+  lookups, where 7a fetches each clustered row. How much of the gap that explains was not
+  measured. MySQL is faster here even though it pays the WSL→Windows hop on every round trip.
 - **7a is faster than MySQL on Q2, Q4 and Q6.** On Q2 and Q6 this is a plan difference, not
   raw speed: MySQL chose the index for a 90% predicate and an index nested-loop over all
   orders, where 7a chose a scan and a hash join. On Q4 both scan.
@@ -246,6 +248,7 @@ customers`.
 
 As captured by `rustql-bench compare run`: `EXPLAIN` for RustQL, `EXPLAIN FORMAT=TREE` for
 MySQL, and `EXPLAIN QUERY PLAN` for SQLite.
+
 ### baseline
 
 Q1
