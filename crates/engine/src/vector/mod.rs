@@ -2,4 +2,5 @@
 //! operators.
 
 pub(crate) mod batch;
+pub(crate) mod expr;
 pub(crate) mod scan;
