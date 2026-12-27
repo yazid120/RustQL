@@ -1,8 +1,8 @@
-//! The seven comparison queries and the `queries.sql` file that carries them.
+//! The ten comparison queries and the `queries.sql` file that carries them.
 
 /// (id, name, SQL). Every query selects only integers and strings, so all
 /// engines render the same text.
-pub const QUERIES: [(&str, &str, &str); 7] = [
+pub const QUERIES: [(&str, &str, &str); 10] = [
     (
         "Q1",
         "bad-order",
@@ -43,6 +43,24 @@ pub const QUERIES: [(&str, &str, &str); 7] = [
         "histogram-driven",
         "SELECT COUNT(*) FROM orders o JOIN customers c ON o.customer_id = c.id \
          WHERE c.created >= '2024-12-01'",
+    ),
+    (
+        "Q8",
+        "vector-filter",
+        "SELECT COUNT(*), SUM(qty * 3 + line) FROM order_items \
+         WHERE qty >= 4 AND product_id <> 13 AND line <= 2",
+    ),
+    (
+        "Q9",
+        "group-scan",
+        "SELECT status, COUNT(*), SUM(total), MIN(total), MAX(total) FROM orders \
+         WHERE total > 500 GROUP BY status",
+    ),
+    (
+        "Q10",
+        "hash-join-agg",
+        "SELECT p.category, COUNT(*), SUM(oi.qty) FROM order_items oi \
+         JOIN products p ON oi.product_id = p.id GROUP BY p.category",
     ),
 ];
 
@@ -86,7 +104,7 @@ mod tests {
     #[test]
     fn queries_file_round_trips() {
         let parsed = parse_queries(&queries_sql()).unwrap();
-        assert_eq!(parsed.len(), 7);
+        assert_eq!(parsed.len(), 10);
         for ((id, sql), (qid, _, qsql)) in parsed.iter().zip(QUERIES) {
             assert_eq!(id, qid);
             assert_eq!(sql, qsql);
