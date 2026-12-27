@@ -31,6 +31,7 @@ mod sysvars;
 mod test_util;
 pub mod types;
 pub mod value;
+mod vector;
 
 pub use coltype::ColumnType;
 pub use database::{Database, QueryResult};
