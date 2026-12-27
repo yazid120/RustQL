@@ -256,3 +256,131 @@ fn ti_entries(db: &Database) -> usize {
         .unwrap()
         .count()
 }
+
+#[test]
+fn filters_and_projects_same() {
+    let (_g, mut db) = open();
+    for sql in [
+        // Mixed-type comparisons.
+        "SELECT id FROM t WHERE i > d",
+        "SELECT id FROM t WHERE s = 10",
+        "SELECT id FROM t WHERE dt > '2024-01-01'",
+        "SELECT id FROM t WHERE ts < dt",
+        "SELECT id, i > d, s = 10, dt > '2024-01-01', ts < dt FROM t",
+        // Predicates.
+        "SELECT id FROM t WHERE s LIKE '%e%'",
+        "SELECT id FROM t WHERE s NOT LIKE '1%'",
+        "SELECT id FROM t WHERE i IN (1, 3, NULL)",
+        "SELECT id FROM t WHERE d NOT IN (1.25, -15)",
+        "SELECT id FROM t WHERE b BETWEEN 0 AND 20000000",
+        "SELECT id FROM t WHERE dt NOT BETWEEN '2024-03-01' AND '2024-09-01'",
+        "SELECT id FROM t WHERE s IS NULL",
+        "SELECT id FROM t WHERE ts IS NOT NULL",
+        "SELECT s LIKE 'x%', i IN (1, 2), d BETWEEN 0 AND 10, dt IS NULL FROM t",
+        // Numeric strings in arithmetic.
+        "SELECT id, s + 1 FROM t",
+        "SELECT id FROM t WHERE s + 1 > 5",
+        "SELECT id FROM t WHERE NOT (i > 3)",
+        "SELECT NOT (i > 3), -d, b - 1, i * 2 FROM t",
+        // Over an index scan and an empty table.
+        "SELECT id, i + 1 FROM t WHERE i = 3 AND d > 0",
+        "SELECT x + 1 FROM e WHERE x > 0",
+        // A filter that keeps nothing, and one that keeps everything.
+        "SELECT id FROM t WHERE i + 0 < -1",
+        "SELECT id FROM t WHERE id + 0 > 0",
+        // A row operator above: sort, limit, join.
+        "SELECT id, s FROM t WHERE d > 0 ORDER BY s, id LIMIT 5",
+        "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id WHERE t.d > 0",
+    ] {
+        assert_same(&mut db, sql);
+    }
+}
+
+#[test]
+fn errors_same() {
+    let (_g, mut db) = open();
+    for sql in [
+        "SELECT b + 1 FROM t",
+        "SELECT id FROM t WHERE b + 1 > 0",
+        "SELECT id, i + 1, b + 1 FROM t",
+        "SELECT b - 1, b + 1 FROM t",
+        "SELECT id FROM t WHERE i = -999 AND b + 1 > 0",
+        "SELECT zz FROM t",
+        "SELECT id FROM t WHERE zz = 1",
+    ] {
+        assert_same(&mut db, sql);
+    }
+    // The overflow at id 41 is behind the limit, and is never raised.
+    let sql = "SELECT b + 1 FROM t LIMIT 2";
+    assert_same(&mut db, sql);
+    assert_eq!(rows(&mut db, sql).len(), 2);
+    assert!(outcome(&mut db, "SELECT b + 1 FROM t").is_err());
+    assert!(outcome(&mut db, "SELECT id FROM t WHERE b + 1 > 0").is_err());
+    let sql = "SELECT id FROM t WHERE i = -999 AND b + 1 > 0";
+    assert_eq!(rows(&mut db, sql).len(), 0);
+}
+
+#[test]
+fn batch_boundaries() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE w (id INT PRIMARY KEY)").unwrap();
+    let vals: Vec<String> = (1..=1024).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO w VALUES {}", vals.join(", ")))
+        .unwrap();
+    // `id + 0` keeps the filter over a table scan: `id` alone would become
+    // a range scan of PRIMARY, with no Filter line.
+    let explain = "EXPLAIN ANALYZE SELECT id FROM w WHERE id + 0 BETWEEN 1021 AND 1024";
+    for (n, scan_batches) in [(1024, 1), (1025, 2)] {
+        if n == 1025 {
+            db.execute("INSERT INTO w VALUES (1025)").unwrap();
+        }
+        for sql in [
+            "SELECT id FROM w WHERE id > 0",
+            "SELECT id FROM w WHERE id > 1020",
+            "SELECT id FROM w WHERE id < 0",
+            "SELECT id FROM w WHERE id + 0 > 0",
+            "SELECT id FROM w WHERE id + 0 > 1020",
+            "SELECT id FROM w WHERE id + 0 < 0",
+            "SELECT id + 1 FROM w",
+        ] {
+            assert_same(&mut db, sql);
+        }
+        db.execute("SET rustql_batch_size = 1024").unwrap();
+        let got: Vec<String> = lines(&mut db, explain)
+            .iter()
+            .map(|l| mask_times(l))
+            .collect();
+        assert_eq!(got.len(), 2, "{got:#?}");
+        // The second batch of 1025 rows keeps nothing and is skipped.
+        assert!(
+            got[0].contains("Filter:")
+                && got[0].ends_with(" (actual time=T..T rows=4 loops=1 batches=1)"),
+            "{n} rows: {got:#?}"
+        );
+        assert!(
+            got[1].contains("Table scan on w")
+                && got[1].ends_with(&format!(
+                    " (actual time=T..T rows={n} loops=1 batches={scan_batches})"
+                )),
+            "{n} rows: {got:#?}"
+        );
+    }
+}
+
+#[test]
+fn explain_filter_is_batch() {
+    let (_g, mut db) = open();
+    // `i + 0` keeps the filter: `i > 3` alone would become a range scan
+    // of `ti`, with no Filter line.
+    let sql = "EXPLAIN ANALYZE SELECT i + 1 FROM t WHERE i + 0 > 3";
+    let got: Vec<String> = lines(&mut db, sql).iter().map(|l| mask_times(l)).collect();
+    assert_eq!(got.len(), 2, "{got:#?}");
+    assert!(
+        got[0].contains("Filter:") && got[0].contains(" batches=1)"),
+        "{got:#?}"
+    );
+    assert!(got[1].contains("Table scan on t"), "{got:#?}");
+    db.execute("SET rustql_vectorized = OFF").unwrap();
+    let got = lines(&mut db, sql);
+    assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
+}

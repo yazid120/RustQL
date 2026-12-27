@@ -609,8 +609,8 @@ mod tests {
             &mut db,
             "SELECT * FROM t WHERE a > 1",
             &[
-                " (actual time=T..T rows=2 loops=1)",
-                // A batch scan: its rows came in one batch.
+                // A batch filter over a batch scan: each returned one batch.
+                " (actual time=T..T rows=2 loops=1 batches=1)",
                 " (actual time=T..T rows=3 loops=1 batches=1)",
             ],
         );

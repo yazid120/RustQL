@@ -62,7 +62,6 @@ impl Column {
 
     /// A typed column when every non-NULL value has the same variant,
     /// `Values` otherwise. All NULL (or empty) gives `Int` with every row NULL.
-    #[allow(dead_code)] // Compiled expressions (Task 5) build their results with it.
     pub fn from_values(values: Vec<Value>) -> Column {
         let first = values.iter().find(|v| **v != Value::Null);
         let same = |a: &Value, b: &Value| std::mem::discriminant(a) == std::mem::discriminant(b);
@@ -91,7 +90,6 @@ impl Column {
     }
 
     /// The rows at `idx`, in that order.
-    #[allow(dead_code)] // Through `Batch::compact` (batch Filter/Project, Task 6).
     fn gather(&self, idx: &[usize]) -> Column {
         fn pick<T: Clone>(v: &[T], idx: &[usize]) -> Vec<T> {
             idx.iter().map(|&i| v[i].clone()).collect()
@@ -298,7 +296,6 @@ impl Batch {
     }
 
     /// Drop the inactive rows; the result has no selection vector.
-    #[allow(dead_code)] // Batch Filter/Project (Task 6).
     pub fn compact(self) -> Batch {
         let Some(sel) = &self.sel else {
             return self;

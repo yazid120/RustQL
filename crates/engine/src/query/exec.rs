@@ -37,6 +37,8 @@ use crate::query::plan::{IndexChoice, Plan, table_scope};
 use crate::rowlock::RowLocking;
 use crate::value::Value;
 use crate::vector::batch::{BOp, Batch, BatchOperator, BatchesToRows};
+use crate::vector::expr::compile;
+use crate::vector::ops::{BatchFilter, BatchProject};
 use crate::vector::scan::{BatchIndexScan, BatchTableScan};
 
 pub(crate) type Row = Vec<Value>;
@@ -363,10 +365,14 @@ fn open_index_scan(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<(IndexRe
 }
 
 /// Whether `plan` runs as batch operators: a chain of nodes that have one
-/// over a scan. Only scans have one so far; a node that gets one adds
-/// itself here and to `build_batch_node`.
+/// over a scan. A node that gets one adds itself here and to
+/// `build_batch_node`.
 fn batchable(plan: &Plan) -> bool {
-    matches!(plan, Plan::TableScan { .. } | Plan::IndexScan { .. })
+    match plan {
+        Plan::TableScan { .. } | Plan::IndexScan { .. } => true,
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => batchable(input),
+        _ => false,
+    }
 }
 
 /// The batch operators of a `batchable` plan, measuring into `counts` when
@@ -380,28 +386,41 @@ fn build_batch<'a>(
     counts: Option<&'a NodeCounts>,
 ) -> Result<BOp<'a>> {
     let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
-    let Some(counts) = counts.filter(|_| measured) else {
-        return build_batch_node(plan, db, mode, opts);
+    let Some(slot_counts) = counts.filter(|_| measured) else {
+        return build_batch_node(plan, db, mode, opts, counts);
     };
     // Registered before the children: pre-order.
-    let slot = counts.register(plan, Line::Node);
-    counts.count_batches(slot);
+    let slot = slot_counts.register(plan, Line::Node);
+    slot_counts.count_batches(slot);
     Ok(Box::new(CountedBatch {
-        input: build_batch_node(plan, db, mode, opts)?,
-        counts,
+        input: build_batch_node(plan, db, mode, opts, counts)?,
+        counts: slot_counts,
         slot,
         state: CountedState::Idle,
     }))
 }
 
-/// The batch operator of `plan` itself.
+/// The batch operator of `plan` itself; its input comes from `build_batch`.
+/// Expressions are compiled against the scope of the input whose batches
+/// they are evaluated over.
 fn build_batch_node<'a>(
     plan: &Plan,
     db: &'a Shared,
     mode: &ReadMode,
     opts: ExecOptions,
+    counts: Option<&'a NodeCounts>,
 ) -> Result<BOp<'a>> {
+    let build = |input: &Plan| build_batch(input, db, mode, opts, counts);
     Ok(match plan {
+        Plan::Filter { input, cond } => Box::new(BatchFilter::new(
+            build(input)?,
+            compile(cond, &input.scope()),
+        )),
+        Plan::Project { input, exprs } => {
+            let scope = input.scope();
+            let exprs = exprs.iter().map(|e| compile(e, &scope)).collect();
+            Box::new(BatchProject::new(build(input)?, exprs))
+        }
         Plan::TableScan { table, .. } => {
             let (iter, types) = open_table(db, table, mode)?;
             Box::new(BatchTableScan::new(iter, types, opts.batch_size))

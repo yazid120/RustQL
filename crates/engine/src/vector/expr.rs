@@ -7,9 +7,6 @@
 //! one of the left-to-right first sub-expression, as row-at-a-time
 //! evaluation would report it.
 
-// Batch Filter/Project (Task 6) are the first callers outside the tests.
-#![allow(dead_code)]
-
 use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
@@ -221,9 +218,29 @@ impl CExpr {
                 let v = literal_value(l);
                 strict(&[]).apply(len, |_| Ok(v.clone()))
             }
-            CExpr::Column(i) => Evaluated {
-                column: batch.columns[*i].clone(),
-                failed: None,
+            CExpr::Column(i) => match batch.columns.get(*i) {
+                Some(c) => Evaluated {
+                    column: c.clone(),
+                    failed: None,
+                },
+                // Compiled against another scope than the batch's: a bug,
+                // reported rather than a panic.
+                None => Evaluated {
+                    column: Column::from_values(vec![Value::Null; len]),
+                    failed: rows.first().map(|&r| {
+                        (
+                            r,
+                            Error::sql(
+                                1105,
+                                format!(
+                                    "Unknown error: planner invariant broken: column {i} of a \
+                                     {}-column batch",
+                                    batch.columns.len()
+                                ),
+                            ),
+                        )
+                    }),
+                },
             },
             CExpr::Error(e) => Evaluated {
                 column: Column::from_values(vec![Value::Null; len]),
@@ -535,6 +552,23 @@ mod tests {
         ];
         assert_eq!(check_rows("a + 1", &rows, &[1, 4]), None);
         assert_eq!(check_rows("a + 1", &rows, &[0, 2, 4]), Some(2));
+    }
+
+    #[test]
+    fn column_out_of_range_is_an_error() {
+        let batch = Batch::from_rows(&[vec![i(1)], vec![i(2)]], 1);
+        let got = CExpr::Column(3).eval(&batch, &[1]);
+        let (row, e) = got.failed.expect("an error, not a panic");
+        assert_eq!(row, 1);
+        assert_eq!(e.code(), 1105);
+        assert!(
+            e.to_string()
+                .contains("Unknown error: planner invariant broken:"),
+            "{e}"
+        );
+        assert_eq!(got.column.len(), 2);
+        // No active rows: nothing is evaluated, so nothing fails.
+        assert!(CExpr::Column(3).eval(&batch, &[]).failed.is_none());
     }
 
     #[test]
