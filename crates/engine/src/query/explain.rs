@@ -797,7 +797,11 @@ mod tests {
             "EXPLAIN ANALYZE SELECT * FROM u JOIN o ON o.total = u.k",
         );
         assert!(lines[0].contains("hash join"), "{lines:#?}");
-        assert!(lines[0].ends_with(" rows=2 loops=1)"), "{lines:#?}");
+        // A batch hash join (vectorized is the default) counts its batches.
+        assert!(
+            lines[0].ends_with(" rows=2 loops=1 batches=1)"),
+            "{lines:#?}"
+        );
         for l in &lines {
             assert_eq!(
                 l.trim_start() == "-> Hash",

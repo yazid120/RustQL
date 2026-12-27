@@ -38,7 +38,7 @@ use crate::rowlock::RowLocking;
 use crate::value::Value;
 use crate::vector::batch::{BOp, Batch, BatchOperator, BatchesToRows};
 use crate::vector::expr::compile;
-use crate::vector::ops::{BatchAggregate, BatchFilter, BatchProject};
+use crate::vector::ops::{BatchAggregate, BatchFilter, BatchHashJoin, BatchProject};
 use crate::vector::scan::{BatchIndexScan, BatchTableScan};
 
 pub(crate) type Row = Vec<Value>;
@@ -57,7 +57,7 @@ pub(crate) trait Operator {
 }
 
 /// An operator whose rows may borrow the statement's `RowLocking`.
-type Op<'a> = Box<dyn Operator + 'a>;
+pub(crate) type Op<'a> = Box<dyn Operator + 'a>;
 
 /// `@@rustql_batch_size`'s default and largest value.
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 1024;
@@ -373,6 +373,8 @@ fn batchable(plan: &Plan) -> bool {
         Plan::Filter { input, .. }
         | Plan::Project { input, .. }
         | Plan::Aggregate { input, .. } => batchable(input),
+        // The right (build) side is a row input of its own.
+        Plan::HashJoin { left, .. } => batchable(left),
         _ => false,
     }
 }
@@ -440,6 +442,31 @@ fn build_batch_node<'a>(
                 group,
                 aggs.clone(),
                 args,
+                opts.batch_size,
+            ))
+        }
+        Plan::HashJoin {
+            left,
+            right,
+            kind,
+            keys,
+            residual,
+        } => {
+            let left_scope = left.scope();
+            let left_keys = keys.iter().map(|(l, _)| compile(l, &left_scope)).collect();
+            let residual = residual.as_ref().map(|r| compile(r, &plan.scope()));
+            // Left before right: the pre-order the row `HashJoin` registers in.
+            let left_op = build(left)?;
+            let right_op = build_with(right, db, mode, None, counts, opts)?;
+            Box::new(BatchHashJoin::new(
+                left_op,
+                right_op,
+                *kind == JoinKind::Left,
+                left_keys,
+                keys.iter().map(|(_, r)| r.clone()).collect(),
+                right.scope(),
+                residual,
+                right.scope().columns.len(),
                 opts.batch_size,
             ))
         }
@@ -663,7 +690,7 @@ fn joined(left: &[Value], right: &[Value]) -> Row {
 }
 
 /// `left` followed by `width` NULLs: a left-join row without a match.
-fn null_extended(mut left: Row, width: usize) -> Row {
+pub(crate) fn null_extended(mut left: Row, width: usize) -> Row {
     left.resize(left.len() + width, Value::Null);
     left
 }
@@ -952,21 +979,27 @@ fn key_of(exprs: &[Expr], scope: &Scope, row: &[Value]) -> Result<Option<Vec<u8>
     Ok(Some(hash_key(&values)))
 }
 
-impl HashJoin<'_> {
-    fn build_table(&mut self, mut right: Op<'_>) -> Result<()> {
-        while let Some(row) = right.next()? {
-            if let Some(key) = key_of(&self.right_keys, &self.right_scope, &row)? {
-                self.table.entry(key).or_default().push(row);
-            }
+/// Every row of `right` by its key over `keys`, in input order within a
+/// bucket; rows with a NULL key are left out. The build side of a hash join,
+/// row or batch.
+pub(crate) fn hash_table(
+    mut right: Op<'_>,
+    keys: &[Expr],
+    scope: &Scope,
+) -> Result<HashMap<Vec<u8>, Vec<Row>>> {
+    let mut table: HashMap<Vec<u8>, Vec<Row>> = HashMap::new();
+    while let Some(row) = right.next()? {
+        if let Some(key) = key_of(keys, scope, &row)? {
+            table.entry(key).or_default().push(row);
         }
-        Ok(())
     }
+    Ok(table)
 }
 
 impl Operator for HashJoin<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(right) = self.right.take() {
-            self.build_table(right)?;
+            self.table = hash_table(right, &self.right_keys, &self.right_scope)?;
         }
         loop {
             if self.current.is_none() {

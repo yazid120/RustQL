@@ -449,3 +449,69 @@ fn explain_aggregate_is_batch() {
     let got = lines(&mut db, sql);
     assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
 }
+
+/// Hash joins: no index serves `u.tid`, `u.v` or `w.k`, and the planner
+/// builds on the side `hash_join_same` checks with `EXPLAIN`.
+const HASH_JOINS: [&str; 11] = [
+    "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id",
+    "SELECT u.id, w.id FROM u JOIN w ON w.k = u.v",
+    "SELECT u.id, w.id FROM w JOIN u ON w.k = u.v",
+    "SELECT t.id, u.v FROM t LEFT JOIN u ON u.tid = t.id",
+    // NULL probe keys and many matches per probe row.
+    "SELECT t.id, u.id FROM t LEFT JOIN u ON u.tid = t.i",
+    "SELECT t.id, u.id FROM t LEFT JOIN u ON u.tid = t.i AND u.v = t.i",
+    // A residual: unmatched rows are NULL-extended.
+    "SELECT t.id, u.v FROM t LEFT JOIN u ON u.tid = t.id AND u.v > 5",
+    // A residual overflow (at u.v >= 10, from t.id = 8).
+    "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0",
+    "SELECT t.id, u.v FROM t LEFT JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0",
+    "SELECT t.id, e.x FROM t LEFT JOIN e ON e.x = t.id",
+    "SELECT t.i, COUNT(*) FROM t JOIN u ON u.tid = t.id GROUP BY t.i",
+];
+
+/// Adds `w(id, k)`: 40 rows, `k` cycling through 0..6 with some NULLs.
+fn add_w(db: &mut Database) {
+    db.execute("CREATE TABLE w (id INT PRIMARY KEY, k INT)")
+        .unwrap();
+    let vals: Vec<String> = (1..=40i64)
+        .map(|id| format!("({id}, {})", lit((id % 9 != 0).then_some(id % 7))))
+        .collect();
+    db.execute(&format!("INSERT INTO w VALUES {}", vals.join(", ")))
+        .unwrap();
+}
+
+#[test]
+fn hash_join_same() {
+    let (_g, mut db) = open();
+    add_w(&mut db);
+    for sql in HASH_JOINS {
+        let plan = lines(&mut db, &format!("EXPLAIN {sql}")).join("\n");
+        assert!(plan.contains("hash join"), "{sql}:\n{plan}");
+        assert_same(&mut db, sql);
+    }
+    // The overflowing joins fail on both paths.
+    assert!(outcome(&mut db, HASH_JOINS[7]).is_err());
+    assert!(outcome(&mut db, HASH_JOINS[8]).is_err());
+    for sql in [
+        "SELECT t.id, e.x FROM t JOIN e ON e.x = t.id",
+        "SELECT t.id, u.v FROM t LEFT JOIN u ON u.tid = t.id AND u.v > 5 LIMIT 7",
+        // The rows before the overflow, and never the overflow itself.
+        "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0 LIMIT 3",
+    ] {
+        assert_same(&mut db, sql);
+    }
+    let sql = "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0 LIMIT 3";
+    assert_eq!(rows(&mut db, sql).len(), 3);
+}
+
+#[test]
+fn explain_hash_join_is_batch() {
+    let (_g, mut db) = open();
+    let sql = format!("EXPLAIN ANALYZE {}", HASH_JOINS[3]);
+    let got: Vec<String> = lines(&mut db, &sql).iter().map(|l| mask_times(l)).collect();
+    let join = got.iter().find(|l| l.contains("hash join"));
+    assert!(join.is_some_and(|l| l.contains(" batches=")), "{got:#?}");
+    db.execute("SET rustql_vectorized = OFF").unwrap();
+    let got = lines(&mut db, &sql);
+    assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
+}
