@@ -196,8 +196,7 @@ fn explain_analyze_marks_batch_scans() {
 
 #[test]
 fn snapshot_respected() {
-    let (_g, mut db) = open();
-    db.execute("SET rustql_batch_size = 7").unwrap();
+    let (_g, db) = open();
     let mut a = db.session();
     let mut b = db.session();
     run(&mut a, "SET rustql_batch_size = 7");
@@ -221,8 +220,18 @@ fn snapshot_respected() {
 #[test]
 fn stale_secondary_once() {
     let (_g, mut db) = open();
+    assert_eq!(ti_entries(&db), 50);
+    // A second session's read view, open across the UPDATE, keeps purge
+    // from removing the old `ti` entries. The session borrows its own
+    // handle on the shared state, so `db` stays free for `assert_same`.
+    let shared = std::sync::Arc::clone(&db.shared);
+    let mut c = crate::session::Session::new(&shared);
+    run(&mut c, "BEGIN");
+    assert_eq!(query(&mut c, "SELECT * FROM t").len(), 50);
     db.execute("UPDATE t SET i = i + 1000 WHERE id <= 5")
         .unwrap();
+    // The five rows' old entries are still there, now stale.
+    assert_eq!(ti_entries(&db), 55);
     let sql = "SELECT id, i FROM t WHERE i >= 0";
     assert_same(&mut db, sql);
     let got = rows(&mut db, sql);
@@ -233,4 +242,17 @@ fn stale_secondary_once() {
     assert_eq!(Value::Int(got.len() as i64), want[0][0]);
     // ids 11, 22, 33 and 44 have a NULL `i`.
     assert_eq!(got.len(), 46);
+    assert_eq!(ti_entries(&db), 55, "the stale entries outlived the reads");
+    run(&mut c, "COMMIT");
+}
+
+/// Physical entries of index `ti` on `t`, stale ones included.
+fn ti_entries(db: &Database) -> usize {
+    let def = db.shared.lookup("t").unwrap();
+    let idx = def.indexes.iter().find(|i| i.name == "ti").unwrap();
+    crate::index::open_tree(&db.shared, idx)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .count()
 }
