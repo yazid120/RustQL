@@ -8,6 +8,10 @@
 //! version once the lock is granted (see `locking_scan`). A `Filter`
 //! directly over such a scan reports each row it rejects (`reject_last`),
 //! which READ COMMITTED unlocks at once.
+//!
+//! Any other read, with `@@rustql_vectorized` on, runs each subtree that
+//! has batch operators (`batchable`) as column batches (`build_batch`),
+//! turned back into rows where a row operator reads it (`BatchesToRows`).
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -32,6 +36,8 @@ use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::{IndexChoice, Plan, table_scope};
 use crate::rowlock::RowLocking;
 use crate::value::Value;
+use crate::vector::batch::{BOp, Batch, BatchOperator, BatchesToRows};
+use crate::vector::scan::{BatchIndexScan, BatchTableScan};
 
 pub(crate) type Row = Vec<Value>;
 
@@ -66,6 +72,7 @@ pub(crate) struct ExecOptions {
 
 impl ExecOptions {
     /// Row-at-a-time operators only.
+    #[allow(dead_code)] // Only tests build with it so far.
     pub(crate) const ROW: ExecOptions = ExecOptions {
         vectorized: false,
         batch_size: DEFAULT_BATCH_SIZE,
@@ -100,8 +107,17 @@ pub(crate) fn build_counted<'a>(
     build_with(plan, db, mode, lock, Some(counts), opts)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `build_with` has taken the batch path on this thread.
+    static BATCH_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `build`, measuring into `counts` when given (`build_counted`). Without
-/// `counts` the operators are exactly the uncounted ones.
+/// `counts` the operators are exactly the uncounted ones. A batchable plan
+/// of a read that locks nothing, with `opts.vectorized`, is built as batch
+/// operators behind one `BatchesToRows`; otherwise the node is a row
+/// operator, whose inputs are built here in turn.
 fn build_with<'a>(
     plan: &Plan,
     db: &'a Shared,
@@ -110,6 +126,13 @@ fn build_with<'a>(
     counts: Option<&'a NodeCounts>,
     opts: ExecOptions,
 ) -> Result<Op<'a>> {
+    if opts.vectorized && lock.is_none() && batchable(plan) {
+        #[cfg(test)]
+        BATCH_PATHS.with(|n| n.set(n.get() + 1));
+        return Ok(Box::new(BatchesToRows::new(build_batch(
+            plan, db, mode, opts, counts,
+        )?)));
+    }
     let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
     let Some(counts) = counts.filter(|_| measured) else {
         return build_node(plan, db, mode, lock, counts, opts);
@@ -133,12 +156,6 @@ fn build_node<'a>(
     counts: Option<&'a NodeCounts>,
     opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    // Not used by the operators yet; a locking read is always row-at-a-time.
-    let _opts = if lock.is_some() {
-        ExecOptions::ROW
-    } else {
-        opts
-    };
     let build = |input: &Plan| build_with(input, db, mode, lock, counts, opts);
     if let Some(lock) = lock {
         let scan = match plan {
@@ -168,31 +185,13 @@ fn build_node<'a>(
     }
     Ok(match plan {
         Plan::SingleRow => Box::new(SingleRow { done: false }),
-        Plan::TableScan { table, .. } => Box::new(TableScan {
-            iter: db
-                .tree(table)?
-                .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())?,
-            types: table.columns.iter().map(|c| c.ty.clone()).collect(),
-        }),
-        Plan::IndexScan {
-            table,
-            index,
-            eq,
-            lower,
-            upper,
-            ..
-        } => {
-            let values: Vec<Value> = eq.iter().map(|(_, v)| v.clone()).collect();
-            let range = key_range(
-                &values,
-                lower.as_ref().map(|b| (&b.value, b.inclusive)),
-                upper.as_ref().map(|b| (&b.value, b.inclusive)),
-            );
-            let reader = IndexReader::open(db, table, *index, mode)?;
-            Box::new(IndexScan {
-                iter: reader.range(&range)?,
-                reader,
-            })
+        Plan::TableScan { table, .. } => {
+            let (iter, types) = open_table(db, table, mode)?;
+            Box::new(TableScan { iter, types })
+        }
+        Plan::IndexScan { .. } => {
+            let (reader, iter) = open_index_scan(plan, db, mode)?;
+            Box::new(IndexScan { reader, iter })
         }
         Plan::IndexNestedLoopJoin {
             left,
@@ -323,6 +322,103 @@ fn build_node<'a>(
     })
 }
 
+/// A table's rows in key order, as `mode` sees them, and its column types:
+/// what a table scan reads.
+fn open_table(
+    db: &Shared,
+    table: &TableDef,
+    mode: &ReadMode,
+) -> Result<(rustql_storage::RowIter, Vec<DataType>)> {
+    let iter = db
+        .tree(table)?
+        .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())?;
+    Ok((iter, table.columns.iter().map(|c| c.ty.clone()).collect()))
+}
+
+/// The reader and the entries of an `IndexScan` plan's key range.
+fn open_index_scan(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<(IndexReader, Entries)> {
+    let Plan::IndexScan {
+        table,
+        index,
+        eq,
+        lower,
+        upper,
+        ..
+    } = plan
+    else {
+        return Err(Error::sql(
+            1105,
+            "Unknown error: index scan of another plan node",
+        ));
+    };
+    let values: Vec<Value> = eq.iter().map(|(_, v)| v.clone()).collect();
+    let range = key_range(
+        &values,
+        lower.as_ref().map(|b| (&b.value, b.inclusive)),
+        upper.as_ref().map(|b| (&b.value, b.inclusive)),
+    );
+    let reader = IndexReader::open(db, table, *index, mode)?;
+    let iter = reader.range(&range)?;
+    Ok((reader, iter))
+}
+
+/// Whether `plan` runs as batch operators: a chain of nodes that have one
+/// over a scan. Only scans have one so far; a node that gets one adds
+/// itself here and to `build_batch_node`.
+fn batchable(plan: &Plan) -> bool {
+    matches!(plan, Plan::TableScan { .. } | Plan::IndexScan { .. })
+}
+
+/// The batch operators of a `batchable` plan, measuring into `counts` when
+/// given: each node with an `EXPLAIN` line is wrapped in a `CountedBatch`,
+/// its slot registered in the same pre-order `build_with` registers in.
+fn build_batch<'a>(
+    plan: &Plan,
+    db: &'a Shared,
+    mode: &ReadMode,
+    opts: ExecOptions,
+    counts: Option<&'a NodeCounts>,
+) -> Result<BOp<'a>> {
+    let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
+    let Some(counts) = counts.filter(|_| measured) else {
+        return build_batch_node(plan, db, mode, opts);
+    };
+    // Registered before the children: pre-order.
+    let slot = counts.register(plan, Line::Node);
+    counts.count_batches(slot);
+    Ok(Box::new(CountedBatch {
+        input: build_batch_node(plan, db, mode, opts)?,
+        counts,
+        slot,
+        state: CountedState::Idle,
+    }))
+}
+
+/// The batch operator of `plan` itself.
+fn build_batch_node<'a>(
+    plan: &Plan,
+    db: &'a Shared,
+    mode: &ReadMode,
+    opts: ExecOptions,
+) -> Result<BOp<'a>> {
+    Ok(match plan {
+        Plan::TableScan { table, .. } => {
+            let (iter, types) = open_table(db, table, mode)?;
+            Box::new(BatchTableScan::new(iter, types, opts.batch_size))
+        }
+        Plan::IndexScan { .. } => {
+            let (reader, iter) = open_index_scan(plan, db, mode)?;
+            Box::new(BatchIndexScan::new(reader, iter, opts.batch_size))
+        }
+        _ => {
+            return Err(Error::sql(
+                1105,
+                "Unknown error: no batch operator for this plan node",
+            ));
+        }
+    })
+}
+
 /// Which `EXPLAIN` line of a plan node a `NodeCounts` slot measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Line {
@@ -337,12 +433,15 @@ pub(crate) enum Line {
 /// What `EXPLAIN ANALYZE` measured on one line: the rows returned over all
 /// loops, the loops (starts of the operator), and for the last loop the
 /// time from its start to its first row and to its last row (or its end).
+/// A batch operator's line also counts the batches it returned; `batches`
+/// is `None` on a row operator's.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Actual {
     pub rows: u64,
     pub loops: u64,
     pub first: Duration,
     pub last: Duration,
+    pub batches: Option<u64>,
 }
 
 /// One measured line, keyed by the plan node (by address: the plan the
@@ -413,6 +512,17 @@ impl NodeCounts {
         });
     }
 
+    /// Slot `i` measures a batch operator: it counts batches from zero.
+    fn count_batches(&self, i: usize) {
+        self.with(i, |s| s.actual.batches = Some(0));
+    }
+
+    /// Slot `i`'s current loop returns one batch of `rows` active rows.
+    fn end_one_batch(&self, i: usize, rows: u64) {
+        self.end_batch(i, rows);
+        self.with(i, |s| *s.actual.batches.get_or_insert(0) += 1);
+    }
+
     /// Slot `i`'s current loop returns `rows` rows at once (none: it ends).
     fn end_batch(&self, i: usize, rows: u64) {
         self.with(i, |s| {
@@ -471,6 +581,35 @@ impl Operator for Counted<'_> {
 
     fn reject_last(&mut self) -> Result<()> {
         self.input.reject_last()
+    }
+}
+
+/// `Counted` for a batch operator: passes its input's batches through,
+/// measuring their active rows and counting them into one slot.
+struct CountedBatch<'a> {
+    input: BOp<'a>,
+    counts: &'a NodeCounts,
+    slot: usize,
+    state: CountedState,
+}
+
+impl BatchOperator for CountedBatch<'_> {
+    fn next_batch(&mut self) -> Result<Option<Batch>> {
+        if self.state == CountedState::Idle {
+            self.state = CountedState::Running;
+            self.counts.begin(self.slot);
+        }
+        let batch = self.input.next_batch()?;
+        if self.state == CountedState::Running {
+            match &batch {
+                Some(b) => self.counts.end_one_batch(self.slot, b.active() as u64),
+                None => {
+                    self.counts.end_batch(self.slot, 0);
+                    self.state = CountedState::Done;
+                }
+            }
+        }
+        Ok(batch)
     }
 }
 
@@ -1554,6 +1693,70 @@ mod tests {
                 vec![i(5), n],
             ]
         );
+    }
+
+    /// How many times `build_with` took the batch path while `f` ran (on
+    /// this thread: `build` is called here directly, not through a session,
+    /// whose statements run on a worker thread).
+    fn batch_paths(f: impl FnOnce()) -> usize {
+        let before = BATCH_PATHS.with(std::cell::Cell::get);
+        f();
+        BATCH_PATHS.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn locking_read_stays_row() {
+        use crate::query::cost::Estimator;
+        use crate::query::plan::plan_select;
+        use rustql_sql::{LockWaitPolicy, Statement, parse};
+        use rustql_storage::LockMode;
+
+        let (_g, p) = crate::test_util::tmp();
+        let mut db = crate::database::Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT, INDEX ik (k)); \
+             INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+        )
+        .unwrap();
+        let txn = db.shared.pool.begin();
+        let lock = RowLocking {
+            txn: &txn,
+            mode: LockMode::Exclusive,
+            wait: LockWaitPolicy::NoWait,
+            timeout: Duration::from_secs(5),
+            read_committed: false,
+        };
+        let opts = ExecOptions {
+            vectorized: true,
+            batch_size: 2,
+        };
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT * FROM t WHERE k = 20",
+            "SELECT * FROM t WHERE id BETWEEN 1 AND 2",
+        ] {
+            let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
+                panic!("{sql}");
+            };
+            let plan = plan_select(&Estimator::new(&db.shared), &sel).unwrap().plan;
+            let run = |lock: Option<&RowLocking<'_>>| {
+                let mut rows = 0;
+                let paths = batch_paths(|| {
+                    let mut op = build(&plan, &db.shared, &ReadMode::Latest, lock, opts).unwrap();
+                    while op.next().unwrap().is_some() {
+                        rows += 1;
+                    }
+                });
+                (paths, rows)
+            };
+            // The same plan, unlocked, takes the batch path once (its scan).
+            let (paths, rows) = run(None);
+            assert_eq!(paths, 1, "{sql}");
+            let (locked_paths, locked_rows) = run(Some(&lock));
+            assert_eq!(locked_paths, 0, "{sql}");
+            assert_eq!(locked_rows, rows, "{sql}");
+        }
+        txn.rollback().unwrap();
     }
 
     #[test]

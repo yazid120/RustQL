@@ -32,6 +32,8 @@ mod test_util;
 pub mod types;
 pub mod value;
 mod vector;
+#[cfg(test)]
+mod vector_tests;
 
 pub use coltype::ColumnType;
 pub use database::{Database, QueryResult};

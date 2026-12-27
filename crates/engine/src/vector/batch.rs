@@ -62,6 +62,7 @@ impl Column {
 
     /// A typed column when every non-NULL value has the same variant,
     /// `Values` otherwise. All NULL (or empty) gives `Int` with every row NULL.
+    #[allow(dead_code)] // Compiled expressions (Task 5) build their results with it.
     pub fn from_values(values: Vec<Value>) -> Column {
         let first = values.iter().find(|v| **v != Value::Null);
         let same = |a: &Value, b: &Value| std::mem::discriminant(a) == std::mem::discriminant(b);
@@ -90,6 +91,7 @@ impl Column {
     }
 
     /// The rows at `idx`, in that order.
+    #[allow(dead_code)] // Through `Batch::compact` (batch Filter/Project, Task 6).
     fn gather(&self, idx: &[usize]) -> Column {
         fn pick<T: Clone>(v: &[T], idx: &[usize]) -> Vec<T> {
             idx.iter().map(|&i| v[i].clone()).collect()
@@ -284,6 +286,7 @@ impl Batch {
     }
 
     /// The active positions, ascending.
+    #[allow(dead_code)] // Compiled expressions (Task 5) evaluate per active row.
     pub fn rows_iter(&self) -> impl Iterator<Item = usize> + '_ {
         let sel = self.sel.as_deref();
         (0..self.active()).map(move |k| sel.map_or(k, |s| s[k] as usize))
@@ -295,6 +298,7 @@ impl Batch {
     }
 
     /// Drop the inactive rows; the result has no selection vector.
+    #[allow(dead_code)] // Batch Filter/Project (Task 6).
     pub fn compact(self) -> Batch {
         let Some(sel) = &self.sel else {
             return self;
@@ -307,6 +311,7 @@ impl Batch {
         }
     }
 
+    #[allow(dead_code)] // Compiled-expression tests (Task 5).
     pub fn from_rows(rows: &[Row], width: usize) -> Batch {
         let columns = (0..width)
             .map(|c| Column::from_values(rows.iter().map(|r| r[c].clone()).collect()))
