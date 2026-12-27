@@ -699,7 +699,15 @@ mod tests {
         let counted = |plans: &[&Plan]| {
             let counts = NodeCounts::new();
             for p in plans {
-                build_counted(p, &db.shared, &ReadMode::Latest, None, &counts).unwrap();
+                build_counted(
+                    p,
+                    &db.shared,
+                    &ReadMode::Latest,
+                    None,
+                    &counts,
+                    crate::query::exec::ExecOptions::ROW,
+                )
+                .unwrap();
             }
             counts
         };

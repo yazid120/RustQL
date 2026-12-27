@@ -71,9 +71,10 @@ impl Exec<'_> {
             Some(l) => Some(self.row_locking(lock_mode(l.mode), l.wait)?),
             None => None,
         };
+        let opts = self.exec_options();
         let mut top = match counts {
-            Some(counts) => build_counted(plan, self.shared, &mode, lock.as_ref(), counts)?,
-            None => build(plan, self.shared, &mode, lock.as_ref())?,
+            Some(counts) => build_counted(plan, self.shared, &mode, lock.as_ref(), counts, opts)?,
+            None => build(plan, self.shared, &mode, lock.as_ref(), opts)?,
         };
         while let Some(row) = top.next()? {
             sink(row);

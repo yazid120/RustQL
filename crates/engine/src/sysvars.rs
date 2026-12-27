@@ -15,6 +15,7 @@ use crate::database::QueryResult;
 use crate::error::{Error, Result};
 use crate::eval::{Scope, eval};
 use crate::query::aggregate::map_expr;
+use crate::query::exec::{DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE};
 use crate::session::{Exec, check_isolation};
 use crate::value::Value;
 use std::time::Duration;
@@ -48,6 +49,8 @@ pub(crate) struct SessionCtx<'a> {
     pub(crate) lock_wait_timeout: u64,
     /// `@@innodb_stats_auto_recalc` (global only).
     pub(crate) stats_auto_recalc: bool,
+    pub(crate) vectorized: bool,
+    pub(crate) batch_size: usize,
 }
 
 /// The variables only `SET GLOBAL` sets (any other `SET GLOBAL` is refused
@@ -109,6 +112,12 @@ fn read_var(scope: VarScope, name: &str, ctx: &SessionCtx<'_>) -> Option<Value> 
             DEFAULT_LOCK_WAIT_TIMEOUT_SECS
         }),
         "innodb_stats_auto_recalc" => Value::Int(i64::from(ctx.stats_auto_recalc)),
+        "rustql_vectorized" => Value::Int(i64::from(!session || ctx.vectorized)),
+        "rustql_batch_size" => int(if session {
+            ctx.batch_size as u64
+        } else {
+            DEFAULT_BATCH_SIZE as u64
+        }),
         "interactive_timeout" => int(DEFAULT_WAIT_TIMEOUT),
         "net_write_timeout" => Value::Int(60),
         "auto_increment_increment" => Value::Int(1),
@@ -261,6 +270,8 @@ enum SetAction {
     WaitTimeout(u64),
     LockWaitTimeout(u64),
     StatsAutoRecalc(bool),
+    Vectorized(bool),
+    BatchSize(usize),
     /// A known variable the server accepts and ignores.
     Ignore,
 }
@@ -293,6 +304,13 @@ fn set_action(name: &str, v: &Value) -> Result<SetAction> {
     match name {
         "autocommit" => Ok(SetAction::Autocommit(bool_value(name, v)?)),
         "innodb_stats_auto_recalc" => Ok(SetAction::StatsAutoRecalc(bool_value(name, v)?)),
+        "rustql_vectorized" => Ok(SetAction::Vectorized(bool_value(name, v)?)),
+        "rustql_batch_size" => match v {
+            Value::Int(n) if (1..=MAX_BATCH_SIZE as i64).contains(n) => {
+                Ok(SetAction::BatchSize(n.unsigned_abs() as usize))
+            }
+            _ => Err(cannot_set(name, v)),
+        },
         "transaction_isolation" | "tx_isolation" => {
             let level = match v {
                 Value::Text(s) => [
@@ -335,6 +353,8 @@ impl Exec<'_> {
             wait_timeout: self.st.wait_timeout,
             lock_wait_timeout: self.st.lock_wait_timeout.as_secs(),
             stats_auto_recalc: self.shared.recalc.auto(),
+            vectorized: self.st.vectorized,
+            batch_size: self.st.batch_size,
         }
     }
 
@@ -389,6 +409,8 @@ impl Exec<'_> {
                     self.st.lock_wait_timeout = Duration::from_secs(n);
                 }
                 SetAction::StatsAutoRecalc(on) => self.shared.recalc.set_auto(on),
+                SetAction::Vectorized(on) => self.st.vectorized = on,
+                SetAction::BatchSize(n) => self.st.batch_size = n,
                 SetAction::Ignore => {}
             }
         }
@@ -571,6 +593,74 @@ mod tests {
                 rows: vec![vec![Value::Int(7)]],
             }
         );
+    }
+
+    fn val(db: &mut Database, sql: &str) -> Value {
+        match one(db, sql) {
+            QueryResult::Rows { mut rows, .. } => rows.pop().unwrap().pop().unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn err(db: &mut Database, sql: &str) -> String {
+        db.execute(sql).unwrap_err().code().to_string()
+    }
+
+    #[test]
+    fn vectorized_switch_reads_and_sets() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(val(&mut db, "SELECT @@rustql_vectorized"), Value::Int(1));
+        db.execute("SET rustql_vectorized = OFF").unwrap();
+        assert_eq!(val(&mut db, "SELECT @@rustql_vectorized"), Value::Int(0));
+        db.execute("SET rustql_vectorized = 1").unwrap();
+        assert_eq!(val(&mut db, "SELECT @@rustql_vectorized"), Value::Int(1));
+        assert_eq!(err(&mut db, "SET rustql_vectorized = 'maybe'"), "1231");
+        assert_eq!(err(&mut db, "SET GLOBAL rustql_vectorized = OFF"), "1227");
+        db.execute("SET rustql_vectorized = OFF").unwrap();
+        assert_eq!(
+            val(&mut db, "SELECT @@global.rustql_vectorized"),
+            Value::Int(1)
+        );
+    }
+
+    #[test]
+    fn batch_size_reads_sets_and_bounds() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        assert_eq!(val(&mut db, "SELECT @@rustql_batch_size"), Value::Int(1024));
+        db.execute("SET rustql_batch_size = 7").unwrap();
+        assert_eq!(val(&mut db, "SELECT @@rustql_batch_size"), Value::Int(7));
+        assert_eq!(err(&mut db, "SET rustql_batch_size = 0"), "1231");
+        assert_eq!(err(&mut db, "SET rustql_batch_size = 65537"), "1231");
+        db.execute("SET rustql_batch_size = 65536").unwrap();
+        assert_eq!(
+            val(&mut db, "SELECT @@rustql_batch_size"),
+            Value::Int(65536)
+        );
+        db.execute("SET rustql_batch_size = 1").unwrap();
+        assert_eq!(val(&mut db, "SELECT @@rustql_batch_size"), Value::Int(1));
+        assert_eq!(err(&mut db, "SET GLOBAL rustql_batch_size = 2"), "1227");
+    }
+
+    #[test]
+    fn switch_is_per_session() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut a = db.session();
+        let mut b = db.session();
+        a.execute("SET rustql_vectorized = OFF").unwrap();
+        let read = |s: &mut crate::session::Session| match s
+            .execute("SELECT @@rustql_vectorized")
+            .unwrap()
+            .pop()
+            .unwrap()
+        {
+            QueryResult::Rows { mut rows, .. } => rows.pop().unwrap().pop().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(read(&mut a), Value::Int(0));
+        assert_eq!(read(&mut b), Value::Int(1));
     }
 
     #[test]

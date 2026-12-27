@@ -11,6 +11,7 @@ use crate::coltype::{ColumnType, types_from_rows};
 use crate::database::{QueryResult, Shared, broken_error};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
+use crate::query::exec::{DEFAULT_BATCH_SIZE, ExecOptions};
 use crate::sysvars::{DEFAULT_WAIT_TIMEOUT, set_names};
 use std::time::Duration;
 
@@ -71,6 +72,10 @@ pub(crate) struct SessionState {
     pub(crate) wait_timeout: u64,
     /// `@@innodb_lock_wait_timeout`: how long this session waits for a lock.
     pub(crate) lock_wait_timeout: Duration,
+    /// `@@rustql_vectorized`: whether reads run batch-at-a-time operators.
+    pub(crate) vectorized: bool,
+    /// `@@rustql_batch_size`: rows per batch of the vectorized operators.
+    pub(crate) batch_size: usize,
     /// Tables the open transaction dropped: their statistics are deleted
     /// once it commits (where their trees are freed), kept if it rolls back.
     pub(crate) forget_at_commit: Vec<String>,
@@ -96,6 +101,8 @@ impl SessionState {
             stmt_types: Vec::new(),
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
             lock_wait_timeout,
+            vectorized: true,
+            batch_size: DEFAULT_BATCH_SIZE,
             forget_at_commit: Vec::new(),
         }
     }
@@ -308,6 +315,15 @@ impl Deref for Exec<'_> {
 }
 
 impl<'a> Exec<'a> {
+    /// The session's executor settings (`@@rustql_vectorized`,
+    /// `@@rustql_batch_size`).
+    pub(crate) fn exec_options(&self) -> ExecOptions {
+        ExecOptions {
+            vectorized: self.st.vectorized,
+            batch_size: self.st.batch_size,
+        }
+    }
+
     /// The session's lock-wait timeout (`@@innodb_lock_wait_timeout`).
     pub(crate) fn lock_wait_timeout(&self) -> Duration {
         self.st.lock_wait_timeout

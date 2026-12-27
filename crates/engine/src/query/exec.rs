@@ -51,6 +51,27 @@ pub(crate) trait Operator {
 /// An operator whose rows may borrow the statement's `RowLocking`.
 type Op<'a> = Box<dyn Operator + 'a>;
 
+/// `@@rustql_batch_size`'s default and largest value.
+pub(crate) const DEFAULT_BATCH_SIZE: usize = 1024;
+pub(crate) const MAX_BATCH_SIZE: usize = 65536;
+
+/// How the operators of one statement are built (the session's
+/// `@@rustql_vectorized` and `@@rustql_batch_size`). A locking read is
+/// always built with row operators, whatever these say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExecOptions {
+    pub vectorized: bool,
+    pub batch_size: usize,
+}
+
+impl ExecOptions {
+    /// Row-at-a-time operators only.
+    pub(crate) const ROW: ExecOptions = ExecOptions {
+        vectorized: false,
+        batch_size: DEFAULT_BATCH_SIZE,
+    };
+}
+
 /// Turns a plan into a tree of operators that read tables through `mode`,
 /// or, with `lock`, as a locking read: every table read locks what it scans
 /// and reads latest versions (`mode` is then unused).
@@ -59,8 +80,9 @@ pub(crate) fn build<'a>(
     db: &'a Shared,
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
+    opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    build_with(plan, db, mode, lock, None)
+    build_with(plan, db, mode, lock, None, opts)
 }
 
 /// `build` for `EXPLAIN ANALYZE`: the same operators, each node that has an
@@ -73,8 +95,9 @@ pub(crate) fn build_counted<'a>(
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
     counts: &'a NodeCounts,
+    opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    build_with(plan, db, mode, lock, Some(counts))
+    build_with(plan, db, mode, lock, Some(counts), opts)
 }
 
 /// `build`, measuring into `counts` when given (`build_counted`). Without
@@ -85,15 +108,16 @@ fn build_with<'a>(
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
     counts: Option<&'a NodeCounts>,
+    opts: ExecOptions,
 ) -> Result<Op<'a>> {
     let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
     let Some(counts) = counts.filter(|_| measured) else {
-        return build_node(plan, db, mode, lock, counts);
+        return build_node(plan, db, mode, lock, counts, opts);
     };
     // Registered before the children: pre-order.
     let slot = counts.register(plan, Line::Node);
     Ok(Box::new(Counted {
-        input: build_node(plan, db, mode, lock, Some(counts))?,
+        input: build_node(plan, db, mode, lock, Some(counts), opts)?,
         counts,
         slot,
         state: CountedState::Idle,
@@ -107,8 +131,15 @@ fn build_node<'a>(
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
     counts: Option<&'a NodeCounts>,
+    opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    let build = |input: &Plan| build_with(input, db, mode, lock, counts);
+    // Not used by the operators yet; a locking read is always row-at-a-time.
+    let _opts = if lock.is_some() {
+        ExecOptions::ROW
+    } else {
+        opts
+    };
+    let build = |input: &Plan| build_with(input, db, mode, lock, counts, opts);
     if let Some(lock) = lock {
         let scan = match plan {
             Plan::TableScan { table, .. } => Some((table, Access::Full)),
