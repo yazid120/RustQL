@@ -384,3 +384,68 @@ fn explain_filter_is_batch() {
     let got = lines(&mut db, sql);
     assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
 }
+
+#[test]
+fn aggregates_same() {
+    let (_g, mut db) = open();
+    for sql in [
+        "SELECT COUNT(*), COUNT(i), SUM(i), MIN(s), MAX(dt), AVG(d) FROM t",
+        "SELECT i % 3, COUNT(*) FROM t GROUP BY i % 3",
+        "SELECT s, SUM(d) FROM t GROUP BY s",
+        "SELECT COUNT(*) FROM e",
+        "SELECT i, COUNT(*) FROM e GROUP BY i",
+        "SELECT SUM(d) FROM t",
+        "SELECT i, COUNT(*) FROM t GROUP BY i HAVING COUNT(*) > 1 ORDER BY i",
+    ] {
+        assert_same(&mut db, sql);
+    }
+}
+
+#[test]
+fn aggregate_overflow_and_distinct_same() {
+    let (_g, mut db) = open();
+    // The whole of `b` happens to sum within range; from id 41 (BIGINT max)
+    // on, the next positive value overflows.
+    let err = outcome(&mut db, "SELECT SUM(b) FROM t WHERE id + 0 > 40").unwrap_err();
+    assert!(
+        err.starts_with("ERROR 1690: BIGINT value is out of range"),
+        "{err}"
+    );
+    // At id 42 `sum(b)` overflows before the second argument fails.
+    let tie = "SELECT SUM(b), SUM((id - 40) * 5000000000000000000) FROM t WHERE id + 0 > 40";
+    let err = outcome(&mut db, tie).unwrap_err();
+    assert_eq!(
+        err, "ERROR 1690: BIGINT value is out of range in 'sum(t.b)'",
+        "{tie}"
+    );
+    for sql in [
+        "SELECT SUM(b) FROM t",
+        "SELECT SUM(b) FROM t WHERE id + 0 > 40",
+        "SELECT SUM(b) FROM t WHERE id > 40",
+        "SELECT i, SUM(b) FROM t WHERE id + 0 > 40 GROUP BY i",
+        "SELECT COUNT(*), SUM(b), COUNT(*) FROM t WHERE id + 0 > 40",
+        // Argument and group evaluation errors, and at id 42 an accumulator
+        // overflow in an earlier aggregate than an evaluation error.
+        "SELECT SUM(b + 1) FROM t",
+        "SELECT SUM(b), SUM(b + 1) FROM t WHERE id + 0 > 40",
+        "SELECT SUM(b), SUM((id - 40) * 5000000000000000000) FROM t WHERE id + 0 > 40",
+        "SELECT SUM((id - 40) * 5000000000000000000), SUM(b) FROM t WHERE id + 0 > 40",
+        "SELECT b + 1, COUNT(*) FROM t GROUP BY b + 1",
+        "SELECT COUNT(DISTINCT i), SUM(DISTINCT i), COUNT(DISTINCT s) FROM t",
+        "SELECT MIN(b), MAX(b) FROM t",
+    ] {
+        assert_same(&mut db, sql);
+    }
+}
+
+#[test]
+fn explain_aggregate_is_batch() {
+    let (_g, mut db) = open();
+    let sql = "EXPLAIN ANALYZE SELECT i, COUNT(*) FROM t GROUP BY i";
+    let got: Vec<String> = lines(&mut db, sql).iter().map(|l| mask_times(l)).collect();
+    let agg = got.iter().find(|l| l.contains("Group aggregate"));
+    assert!(agg.is_some_and(|l| l.contains(" batches=")), "{got:#?}");
+    db.execute("SET rustql_vectorized = OFF").unwrap();
+    let got = lines(&mut db, sql);
+    assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
+}

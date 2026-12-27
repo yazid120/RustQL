@@ -203,76 +203,152 @@ impl AggState {
         AggState { slots }
     }
 
-    /// Adds one input row (over `scope`) to every accumulator.
+    /// Adds one input row (over `scope`) to every accumulator. Each
+    /// argument is evaluated just before its accumulator takes it, so an
+    /// error is the one the first failing aggregate raises.
     pub(crate) fn update(&mut self, aggs: &[Expr], scope: &Scope, row: &[Value]) -> Result<()> {
-        for (slot, agg) in self.slots.iter_mut().zip(aggs) {
+        for (k, agg) in aggs.iter().enumerate() {
             let Expr::Aggregate { arg, .. } = agg else {
                 return Err(not_an_aggregate(agg));
             };
-            let Some(arg) = arg else {
-                // COUNT(*): every row.
-                if let Acc::Count(n) = &mut slot.acc {
-                    *n = n.saturating_add(1);
-                }
-                continue;
-            };
-            let v = eval(arg, scope, row)?;
-            if v == Value::Null {
-                continue;
-            }
-            if let Some(seen) = &mut slot.seen
-                && !seen.insert(hash_key(std::slice::from_ref(&v)))
-            {
-                continue;
-            }
-            match &mut slot.acc {
-                Acc::Count(n) => *n = n.saturating_add(1),
-                Acc::Sum(sum) => {
-                    if matches!(v, Value::Date(_) | Value::DateTime(_)) {
-                        return Err(incorrect_arguments("sum"));
-                    }
-                    *sum = match (&*sum, numeric(&v)) {
-                        (Sum::Empty, Value::Int(i)) => Sum::Int(i),
-                        (Sum::Int(s), Value::Int(i)) => Sum::Int(
-                            s.checked_add(i)
-                                .ok_or_else(|| out_of_range("BIGINT", agg))?,
-                        ),
-                        (Sum::Double(s), Value::Int(i)) => Sum::Double(s + i as f64),
-                        (Sum::Empty, Value::Double(d)) => Sum::Double(d),
-                        (Sum::Int(s), Value::Double(d)) => Sum::Double(*s as f64 + d),
-                        (Sum::Double(s), Value::Double(d)) => Sum::Double(s + d),
-                        _ => return Err(incorrect_arguments("sum")),
-                    };
-                }
-                Acc::Avg { sum, count } => {
-                    let d = match numeric(&v) {
-                        Value::Int(i) => i as f64,
-                        Value::Double(d) => d,
-                        _ => return Err(incorrect_arguments("avg")),
-                    };
-                    *sum += d;
-                    *count = count.saturating_add(1);
-                }
-                Acc::Min(cur) => {
-                    if cur
-                        .as_ref()
-                        .is_none_or(|c| sort_cmp(&v, c) == Ordering::Less)
-                    {
-                        *cur = Some(v);
-                    }
-                }
-                Acc::Max(cur) => {
-                    if cur
-                        .as_ref()
-                        .is_none_or(|c| sort_cmp(&v, c) == Ordering::Greater)
-                    {
-                        *cur = Some(v);
-                    }
-                }
-                Acc::Invalid => return Err(not_an_aggregate(agg)),
+            match arg {
+                None => self.add_row(k, agg)?,
+                Some(arg) => self.add_value(k, agg, eval(arg, scope, row)?)?,
             }
         }
         Ok(())
+    }
+
+    /// `COUNT(*)` at slot `k` (aggregate `agg`) takes one row; other
+    /// accumulators ignore it, and a slot that is not an aggregate fails.
+    pub(crate) fn add_row(&mut self, k: usize, agg: &Expr) -> Result<()> {
+        match &mut self.slots[k].acc {
+            Acc::Count(n) => *n = n.saturating_add(1),
+            Acc::Invalid => return Err(not_an_aggregate(agg)),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Slot `k` (aggregate `agg`) takes the evaluated argument `v`.
+    pub(crate) fn add_value(&mut self, k: usize, agg: &Expr, v: Value) -> Result<()> {
+        let slot = &mut self.slots[k];
+        if v == Value::Null {
+            return Ok(());
+        }
+        if let Some(seen) = &mut slot.seen
+            && !seen.insert(hash_key(std::slice::from_ref(&v)))
+        {
+            return Ok(());
+        }
+        match &mut slot.acc {
+            Acc::Count(n) => *n = n.saturating_add(1),
+            Acc::Sum(sum) => {
+                if matches!(v, Value::Date(_) | Value::DateTime(_)) {
+                    return Err(incorrect_arguments("sum"));
+                }
+                *sum = match (&*sum, numeric(&v)) {
+                    (Sum::Empty, Value::Int(i)) => Sum::Int(i),
+                    (Sum::Int(s), Value::Int(i)) => Sum::Int(
+                        s.checked_add(i)
+                            .ok_or_else(|| out_of_range("BIGINT", agg))?,
+                    ),
+                    (Sum::Double(s), Value::Int(i)) => Sum::Double(s + i as f64),
+                    (Sum::Empty, Value::Double(d)) => Sum::Double(d),
+                    (Sum::Int(s), Value::Double(d)) => Sum::Double(*s as f64 + d),
+                    (Sum::Double(s), Value::Double(d)) => Sum::Double(s + d),
+                    _ => return Err(incorrect_arguments("sum")),
+                };
+            }
+            Acc::Avg { sum, count } => {
+                let d = match numeric(&v) {
+                    Value::Int(i) => i as f64,
+                    Value::Double(d) => d,
+                    _ => return Err(incorrect_arguments("avg")),
+                };
+                *sum += d;
+                *count = count.saturating_add(1);
+            }
+            Acc::Min(cur) => {
+                if cur
+                    .as_ref()
+                    .is_none_or(|c| sort_cmp(&v, c) == Ordering::Less)
+                {
+                    *cur = Some(v);
+                }
+            }
+            Acc::Max(cur) => {
+                if cur
+                    .as_ref()
+                    .is_none_or(|c| sort_cmp(&v, c) == Ordering::Greater)
+                {
+                    *cur = Some(v);
+                }
+            }
+            Acc::Invalid => return Err(not_an_aggregate(agg)),
+        }
+        Ok(())
+    }
+
+    /// `add_value(k, agg, Value::Int(i))` without the generic dispatch for
+    /// the plain (non-`DISTINCT`) `COUNT`, `SUM` and `AVG`.
+    pub(crate) fn add_int(&mut self, k: usize, agg: &Expr, i: i64) -> Result<()> {
+        let slot = &mut self.slots[k];
+        if slot.seen.is_none() {
+            match &mut slot.acc {
+                Acc::Count(n) => {
+                    *n = n.saturating_add(1);
+                    return Ok(());
+                }
+                Acc::Sum(sum) => {
+                    *sum = match *sum {
+                        Sum::Empty => Sum::Int(i),
+                        Sum::Int(s) => Sum::Int(
+                            s.checked_add(i)
+                                .ok_or_else(|| out_of_range("BIGINT", agg))?,
+                        ),
+                        Sum::Double(s) => Sum::Double(s + i as f64),
+                    };
+                    return Ok(());
+                }
+                Acc::Avg { sum, count } => {
+                    *sum += i as f64;
+                    *count = count.saturating_add(1);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.add_value(k, agg, Value::Int(i))
+    }
+
+    /// `add_value(k, agg, Value::Double(d))` without the generic dispatch for
+    /// the plain (non-`DISTINCT`) `COUNT`, `SUM` and `AVG`.
+    pub(crate) fn add_double(&mut self, k: usize, agg: &Expr, d: f64) -> Result<()> {
+        let slot = &mut self.slots[k];
+        if slot.seen.is_none() {
+            match &mut slot.acc {
+                Acc::Count(n) => {
+                    *n = n.saturating_add(1);
+                    return Ok(());
+                }
+                Acc::Sum(sum) => {
+                    *sum = match *sum {
+                        Sum::Empty => Sum::Double(d),
+                        Sum::Int(s) => Sum::Double(s as f64 + d),
+                        Sum::Double(s) => Sum::Double(s + d),
+                    };
+                    return Ok(());
+                }
+                Acc::Avg { sum, count } => {
+                    *sum += d;
+                    *count = count.saturating_add(1);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.add_value(k, agg, Value::Double(d))
     }
 
     /// The result of every aggregate, in order.

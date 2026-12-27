@@ -581,8 +581,6 @@ mod tests {
         assert_eq!(got, want, "{sql}");
     }
 
-    const ONE: &str = " (actual time=T..T rows=1 loops=1)";
-
     /// A table of three rows, read through `EXPLAIN ANALYZE` below.
     fn three_rows() -> (crate::test_util::TempPath, Database) {
         let (g, p) = tmp();
@@ -633,7 +631,11 @@ mod tests {
         analyze(
             &mut db,
             "SELECT COUNT(*) FROM t",
-            &[ONE, " (actual time=T..T rows=3 loops=1 batches=1)"],
+            &[
+                // A batch aggregate over a batch scan.
+                " (actual time=T..T rows=1 loops=1 batches=1)",
+                " (actual time=T..T rows=3 loops=1 batches=1)",
+            ],
         );
         // No row source: the line has no measurement.
         assert_eq!(

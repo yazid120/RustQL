@@ -38,7 +38,7 @@ use crate::rowlock::RowLocking;
 use crate::value::Value;
 use crate::vector::batch::{BOp, Batch, BatchOperator, BatchesToRows};
 use crate::vector::expr::compile;
-use crate::vector::ops::{BatchFilter, BatchProject};
+use crate::vector::ops::{BatchAggregate, BatchFilter, BatchProject};
 use crate::vector::scan::{BatchIndexScan, BatchTableScan};
 
 pub(crate) type Row = Vec<Value>;
@@ -370,7 +370,9 @@ fn open_index_scan(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<(IndexRe
 fn batchable(plan: &Plan) -> bool {
     match plan {
         Plan::TableScan { .. } | Plan::IndexScan { .. } => true,
-        Plan::Filter { input, .. } | Plan::Project { input, .. } => batchable(input),
+        Plan::Filter { input, .. }
+        | Plan::Project { input, .. }
+        | Plan::Aggregate { input, .. } => batchable(input),
         _ => false,
     }
 }
@@ -420,6 +422,26 @@ fn build_batch_node<'a>(
             let scope = input.scope();
             let exprs = exprs.iter().map(|e| compile(e, &scope)).collect();
             Box::new(BatchProject::new(build(input)?, exprs))
+        }
+        Plan::Aggregate { input, group, aggs } => {
+            let scope = input.scope();
+            let group = group.iter().map(|e| compile(e, &scope)).collect();
+            let args = aggs
+                .iter()
+                .map(|a| match a {
+                    Expr::Aggregate { arg, .. } => arg.as_deref().map(|e| compile(e, &scope)),
+                    // Not an aggregate (a planner bug): `AggState::add_row`
+                    // reports it at the first row, as the row path does.
+                    _ => None,
+                })
+                .collect();
+            Box::new(BatchAggregate::new(
+                build(input)?,
+                group,
+                aggs.clone(),
+                args,
+                opts.batch_size,
+            ))
         }
         Plan::TableScan { table, .. } => {
             let (iter, types) = open_table(db, table, mode)?;

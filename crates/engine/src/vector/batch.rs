@@ -308,7 +308,6 @@ impl Batch {
         }
     }
 
-    #[allow(dead_code)] // Compiled-expression tests (Task 5).
     pub fn from_rows(rows: &[Row], width: usize) -> Batch {
         let columns = (0..width)
             .map(|c| Column::from_values(rows.iter().map(|r| r[c].clone()).collect()))
