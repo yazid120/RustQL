@@ -17,6 +17,13 @@ use crate::eval::{
 };
 use crate::value::Value;
 use crate::vector::batch::{Batch, Column};
+use crate::vector::kernels;
+
+#[cfg(test)]
+thread_local! {
+    /// Set while `eval_generic_only` runs: kernels are bypassed.
+    static GENERIC_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// An expression with its columns resolved to batch positions.
 #[derive(Debug)]
@@ -198,13 +205,38 @@ impl Operands {
 }
 
 impl CExpr {
-    /// Evaluates over the active positions `rows` (ascending) of `batch`.
+    /// Evaluates over the active positions `rows` (ascending) of `batch`:
+    /// through a typed kernel where the node's shape and operand types allow,
+    /// otherwise row by row.
     pub(crate) fn eval(&self, batch: &Batch, rows: &[u32]) -> Evaluated {
-        self.eval_generic(batch, rows)
+        #[cfg(test)]
+        if GENERIC_ONLY.with(std::cell::Cell::get) {
+            return self.eval_generic(batch, rows);
+        }
+        match kernels::eval(self, batch, rows) {
+            Some((ev, _)) => ev,
+            None => self.eval_generic(batch, rows),
+        }
+    }
+
+    /// `eval` with every node, this one and all below it, evaluated row by
+    /// row: the reference the kernels are tested against.
+    #[cfg(test)]
+    pub(crate) fn eval_generic_only(&self, batch: &Batch, rows: &[u32]) -> Evaluated {
+        GENERIC_ONLY.with(|g| g.set(true));
+        let ev = self.eval(batch, rows);
+        GENERIC_ONLY.with(|g| g.set(false));
+        ev
+    }
+
+    /// Whether `eval` computes this node with a typed loop over `batch`.
+    #[cfg(test)]
+    pub(crate) fn uses_kernel(&self, batch: &Batch, rows: &[u32]) -> bool {
+        matches!(kernels::eval(self, batch, rows), Some((_, true)))
     }
 
     /// Row-by-row evaluation through the value-level helpers of `eval`.
-    pub(crate) fn eval_generic(&self, batch: &Batch, rows: &[u32]) -> Evaluated {
+    fn eval_generic(&self, batch: &Batch, rows: &[u32]) -> Evaluated {
         let len = batch.len;
         let strict = |children: &[&CExpr]| {
             let mut ops = Operands::new(rows);

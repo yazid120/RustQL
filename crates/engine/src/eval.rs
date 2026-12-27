@@ -230,11 +230,11 @@ fn date_arith_error() -> Error {
     Error::sql(1210, "Incorrect arguments to date arithmetic")
 }
 
-fn bigint_overflow() -> Error {
+pub(crate) fn bigint_overflow() -> Error {
     Error::sql(1690, "BIGINT value is out of range")
 }
 
-fn double_overflow() -> Error {
+pub(crate) fn double_overflow() -> Error {
     Error::sql(1690, "DOUBLE value is out of range")
 }
 
@@ -333,56 +333,76 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 
 /// SQL pattern matching: `%` any run, `_` one char, `\` escapes. Case-sensitive.
 pub fn like(text: &str, pattern: &str) -> bool {
-    #[derive(PartialEq)]
-    enum Tok {
-        Any,
-        One,
-        Lit(char),
-    }
-    let mut toks = Vec::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        toks.push(match c {
-            '%' => Tok::Any,
-            '_' => Tok::One,
-            '\\' => Tok::Lit(chars.next().unwrap_or('\\')),
-            c => Tok::Lit(c),
-        });
-    }
-    let t: Vec<char> = text.chars().collect();
-    let (mut ti, mut pi) = (0, 0);
-    // Position of the last `%` and the text index it currently absorbs up to.
-    let mut star: Option<(usize, usize)> = None;
-    while ti < t.len() {
-        match toks.get(pi) {
-            Some(Tok::Any) => {
-                star = Some((pi, ti));
-                pi += 1;
-                continue;
-            }
-            Some(Tok::One) => {
-                ti += 1;
-                pi += 1;
-                continue;
-            }
-            Some(Tok::Lit(c)) if t.get(ti) == Some(c) => {
-                ti += 1;
-                pi += 1;
-                continue;
-            }
-            _ => {}
+    LikePattern::new(pattern).matches(text)
+}
+
+#[derive(Debug, PartialEq)]
+enum LikeTok {
+    Any,
+    One,
+    Lit(char),
+}
+
+/// A LIKE pattern parsed once, to match many texts.
+#[derive(Debug)]
+pub(crate) struct LikePattern(Vec<LikeTok>);
+
+impl LikePattern {
+    pub(crate) fn new(pattern: &str) -> LikePattern {
+        let mut toks = Vec::new();
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            toks.push(match c {
+                '%' => LikeTok::Any,
+                '_' => LikeTok::One,
+                '\\' => LikeTok::Lit(chars.next().unwrap_or('\\')),
+                c => LikeTok::Lit(c),
+            });
         }
-        match star {
-            Some((sp, st)) => {
-                pi = sp + 1;
-                ti = st + 1;
-                star = Some((sp, st + 1));
-            }
-            None => return false,
-        }
+        LikePattern(toks)
     }
-    toks.get(pi..)
-        .is_none_or(|rest| rest.iter().all(|k| *k == Tok::Any))
+
+    /// Whether `text` matches. Text positions are byte offsets, always at
+    /// char boundaries, so matching allocates nothing.
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        let toks = &self.0;
+        let char_at = |i: usize| text[i..].chars().next();
+        let char_len = |i: usize| char_at(i).map_or(1, char::len_utf8);
+        let (mut ti, mut pi) = (0, 0);
+        // Position of the last `%` and the text offset it currently absorbs up to.
+        let mut star: Option<(usize, usize)> = None;
+        while ti < text.len() {
+            match toks.get(pi) {
+                Some(LikeTok::Any) => {
+                    star = Some((pi, ti));
+                    pi += 1;
+                    continue;
+                }
+                Some(LikeTok::One) => {
+                    ti += char_len(ti);
+                    pi += 1;
+                    continue;
+                }
+                Some(LikeTok::Lit(c)) if char_at(ti) == Some(*c) => {
+                    ti += c.len_utf8();
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            match star {
+                Some((sp, st)) => {
+                    let st = st + char_len(st);
+                    pi = sp + 1;
+                    ti = st;
+                    star = Some((sp, st));
+                }
+                None => return false,
+            }
+        }
+        toks.get(pi..)
+            .is_none_or(|rest| rest.iter().all(|k| *k == LikeTok::Any))
+    }
 }
 
 fn bool_val(b: bool) -> Value {
@@ -841,6 +861,9 @@ mod tests {
         assert!(!like("hello", "h_lo"));
         assert!(like("50%", "50\\%"));
         assert!(!like("500", "50\\%"));
+        assert!(like("héllo", "h_llo"));
+        assert!(like("日本語x", "%本_x"));
+        assert!(!like("日本語", "%本"));
         assert!(like("", ""));
         assert!(!like("a", ""));
         assert!(like("é", "_"));
