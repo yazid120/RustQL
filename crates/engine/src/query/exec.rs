@@ -521,9 +521,9 @@ impl Operator for SingleRow {
 }
 
 /// Every row of a table in key order, decoded as it is pulled.
-struct TableScan {
-    iter: rustql_storage::RowIter,
-    types: Vec<DataType>,
+pub(crate) struct TableScan {
+    pub(crate) iter: rustql_storage::RowIter,
+    pub(crate) types: Vec<DataType>,
 }
 
 impl Operator for TableScan {
@@ -539,7 +539,7 @@ impl Operator for TableScan {
 }
 
 /// `(key, value)` entries of a tree, in key order.
-type Entries = Box<dyn Iterator<Item = rustql_storage::Result<(Vec<u8>, Vec<u8>)>>>;
+pub(crate) type Entries = Box<dyn Iterator<Item = rustql_storage::Result<(Vec<u8>, Vec<u8>)>>>;
 
 /// Reads a table's rows, as its `ReadMode` sees them, through one of its
 /// indexes. Over the table tree (`secondary` is `None`) entries are rows.
@@ -547,15 +547,15 @@ type Entries = Box<dyn Iterator<Item = rustql_storage::Result<(Vec<u8>, Vec<u8>)
 /// is kept only if it exists for the mode and its values still match the
 /// entry, so stale entries (left behind by updates and deletes until purge)
 /// find nothing and each row comes back at most once.
-struct IndexReader {
-    table: BTree,
-    secondary: Option<(IndexDef, BTree)>,
-    mode: ReadMode,
-    types: Vec<DataType>,
+pub(crate) struct IndexReader {
+    pub(crate) table: BTree,
+    pub(crate) secondary: Option<(IndexDef, BTree)>,
+    pub(crate) mode: ReadMode,
+    pub(crate) types: Vec<DataType>,
 }
 
 impl IndexReader {
-    fn open(
+    pub(crate) fn open(
         db: &Shared,
         table: &TableDef,
         index: IndexChoice,
@@ -579,7 +579,7 @@ impl IndexReader {
     }
 
     /// The entries of a key range, in key order; `row` turns each into its row.
-    fn range(&self, range: &KeyRange) -> Result<Entries> {
+    pub(crate) fn range(&self, range: &KeyRange) -> Result<Entries> {
         let (lower, upper) = (
             range.lower.as_ref().map(Vec::as_slice),
             range.upper.as_ref().map(Vec::as_slice),
@@ -591,7 +591,10 @@ impl IndexReader {
     }
 
     /// The row of one entry of `range`, `None` for a stale entry.
-    fn row(&self, entry: rustql_storage::Result<(Vec<u8>, Vec<u8>)>) -> Result<Option<Row>> {
+    pub(crate) fn row(
+        &self,
+        entry: rustql_storage::Result<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Option<Row>> {
         let (key, value) = entry?;
         match &self.secondary {
             None => Ok(Some(decode_row(&value, &self.types)?)),

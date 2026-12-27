@@ -5,3 +5,4 @@
 #![allow(dead_code)]
 
 pub(crate) mod batch;
+pub(crate) mod scan;

@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
 use crate::value::Value;
+use crate::vector::batch::ColumnBuilder;
 use rustql_sql::DataType;
 
 pub(crate) const TAG_NULL: u8 = 0x00;
@@ -163,40 +164,99 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes a row written by `encode_row`; `types` gives the table's column types.
-pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Vec<Value>> {
+/// One decoded column value, borrowing its text from the row bytes.
+enum Cell<'a> {
+    Null,
+    Int(i64),
+    Double(f64),
+    Text(&'a str),
+    Date(i32),
+    DateTime(i64),
+}
+
+/// Validates a row written by `encode_row` and hands each column's value to
+/// `visit` in order; `types` gives the table's column types. The one reader
+/// behind `decode_row` and `decode_row_into`.
+fn walk<'a>(
+    bytes: &'a [u8],
+    types: &[DataType],
+    mut visit: impl FnMut(usize, Cell<'a>),
+) -> Result<()> {
     let mut r = Reader { bytes };
     let count = usize::from(u16::from_le_bytes(r.array::<2>()?));
     if count != types.len() {
         return Err(corrupt("row column count does not match the table"));
     }
     let bitmap = r.take(count.div_ceil(8))?;
-    let mut out = Vec::with_capacity(count);
     for (i, ty) in types.iter().enumerate() {
         let is_null = bitmap.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1);
         if is_null {
-            out.push(Value::Null);
+            visit(i, Cell::Null);
             continue;
         }
-        out.push(match ty {
-            DataType::TinyInt | DataType::Boolean | DataType::Int | DataType::BigInt => {
-                Value::Int(i64::from_le_bytes(r.array::<8>()?))
-            }
-            DataType::Double => Value::Double(f64::from_le_bytes(r.array::<8>()?)),
-            DataType::Varchar(_) | DataType::Text => {
-                let len = u32::from_le_bytes(r.array::<4>()?) as usize;
-                let s = std::str::from_utf8(r.take(len)?)
-                    .map_err(|_| corrupt("row text is not valid UTF-8"))?;
-                Value::Text(s.to_string())
-            }
-            DataType::Date => Value::Date(i32::from_le_bytes(r.array::<4>()?)),
-            DataType::DateTime => Value::DateTime(i64::from_le_bytes(r.array::<8>()?)),
-        });
+        visit(
+            i,
+            match ty {
+                DataType::TinyInt | DataType::Boolean | DataType::Int | DataType::BigInt => {
+                    Cell::Int(i64::from_le_bytes(r.array::<8>()?))
+                }
+                DataType::Double => Cell::Double(f64::from_le_bytes(r.array::<8>()?)),
+                DataType::Varchar(_) | DataType::Text => {
+                    let len = u32::from_le_bytes(r.array::<4>()?) as usize;
+                    Cell::Text(
+                        std::str::from_utf8(r.take(len)?)
+                            .map_err(|_| corrupt("row text is not valid UTF-8"))?,
+                    )
+                }
+                DataType::Date => Cell::Date(i32::from_le_bytes(r.array::<4>()?)),
+                DataType::DateTime => Cell::DateTime(i64::from_le_bytes(r.array::<8>()?)),
+            },
+        );
     }
     if !r.bytes.is_empty() {
         return Err(corrupt("row has trailing bytes"));
     }
+    Ok(())
+}
+
+/// Decodes a row written by `encode_row`; `types` gives the table's column types.
+pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(types.len());
+    walk(bytes, types, |_, cell| {
+        out.push(match cell {
+            Cell::Null => Value::Null,
+            Cell::Int(x) => Value::Int(x),
+            Cell::Double(x) => Value::Double(x),
+            Cell::Text(s) => Value::Text(s.to_string()),
+            Cell::Date(x) => Value::Date(x),
+            Cell::DateTime(x) => Value::DateTime(x),
+        });
+    })?;
     Ok(out)
+}
+
+/// As `decode_row`, appending column `i`'s value to `out[i]` instead of
+/// building a row. `out` must hold one builder per column. On an error the
+/// builders may hold a partial row, so they must be discarded.
+pub(crate) fn decode_row_into(
+    bytes: &[u8],
+    types: &[DataType],
+    out: &mut [ColumnBuilder],
+) -> Result<()> {
+    if out.len() != types.len() {
+        return Err(corrupt("row builders do not match the table"));
+    }
+    walk(bytes, types, |i, cell| {
+        let Some(b) = out.get_mut(i) else { return };
+        match cell {
+            Cell::Null => b.push_null(),
+            Cell::Int(x) => b.push_int(x),
+            Cell::Double(x) => b.push_double(x),
+            Cell::Text(s) => b.push_text(s.to_string()),
+            Cell::Date(x) => b.push_date(x),
+            Cell::DateTime(x) => b.push_datetime(x),
+        }
+    })
 }
 
 #[cfg(test)]
