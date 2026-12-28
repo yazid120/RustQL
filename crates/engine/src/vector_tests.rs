@@ -321,6 +321,64 @@ fn errors_same() {
 }
 
 #[test]
+fn divide_by_zero_same() {
+    let (_g, mut db) = open();
+    for sql in [
+        "SELECT id, i / 0, d / 0, i DIV 0, i % 0, i MOD 0, b DIV 0, d % 0 FROM t",
+        "SELECT id, i / (i - i), d DIV (i - i), b % (i - i) FROM t",
+        "SELECT id FROM t WHERE i / 0 IS NULL AND b DIV 0 IS NULL",
+    ] {
+        assert_same(&mut db, sql);
+        assert!(outcome(&mut db, sql).is_ok(), "{sql}");
+    }
+    let sql = "SELECT i / 0, i DIV 0, i % 0, d / 0 FROM t WHERE id = 1";
+    assert_eq!(rows(&mut db, sql), vec![vec![Value::Null; 4]]);
+}
+
+#[test]
+fn filter_error_behind_limit_same() {
+    let (_g, mut db) = open();
+    // In id order the first rows with `b + 1 > 0` are ids 25 and 26; the
+    // overflow at id 41 lies behind the limit, and is never raised.
+    let sql = "SELECT id FROM t WHERE b + 1 > 0 LIMIT 2";
+    assert_same(&mut db, sql);
+    assert_eq!(
+        rows(&mut db, sql),
+        vec![vec![Value::Int(25)], vec![Value::Int(26)]]
+    );
+    // Only id 41 passes, after the overflow: an error both ways.
+    let sql = "SELECT id FROM t WHERE b + 1 > 1000000000000 LIMIT 2";
+    assert_same(&mut db, sql);
+    assert!(outcome(&mut db, sql).is_err());
+}
+
+#[test]
+fn or_short_circuit_same() {
+    let (_g, mut db) = open();
+    // At id 41 (`b` = BIGINT max) `i` is 1, so the left side decides the OR
+    // and `b + 1` is never evaluated there.
+    for sql in [
+        "SELECT id FROM t WHERE i IS NOT NULL OR b + 1 > 0",
+        "SELECT id, i IS NOT NULL OR b + 1 > 0 FROM t",
+    ] {
+        assert_same(&mut db, sql);
+        assert!(outcome(&mut db, sql).is_ok(), "{sql}");
+    }
+    // The left side is FALSE at id 41: the right side runs and overflows.
+    for sql in [
+        "SELECT id FROM t WHERE i IS NULL OR b + 1 > 0",
+        "SELECT id, i IS NULL OR b + 1 > 0 FROM t",
+    ] {
+        assert_same(&mut db, sql);
+        let err = outcome(&mut db, sql).unwrap_err();
+        assert!(
+            err.starts_with("ERROR 1690: BIGINT value is out of range"),
+            "{sql}: {err}"
+        );
+    }
+}
+
+#[test]
 fn batch_boundaries() {
     let (_g, mut db) = open();
     db.execute("CREATE TABLE w (id INT PRIMARY KEY)").unwrap();
@@ -398,6 +456,15 @@ fn aggregates_same() {
         "SELECT i, COUNT(*) FROM t GROUP BY i HAVING COUNT(*) > 1 ORDER BY i",
     ] {
         assert_same(&mut db, sql);
+    }
+    // AVG over integer columns (below id 40, away from `b`'s extremes).
+    for sql in [
+        "SELECT AVG(i), AVG(b) FROM t WHERE id + 0 < 40",
+        "SELECT i % 3, AVG(i), AVG(b), COUNT(b) FROM t WHERE id + 0 < 40 GROUP BY i % 3",
+        "SELECT AVG(id) FROM t",
+    ] {
+        assert_same(&mut db, sql);
+        assert!(outcome(&mut db, sql).is_ok(), "{sql}");
     }
 }
 
@@ -502,6 +569,19 @@ fn hash_join_same() {
     }
     let sql = "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0 LIMIT 3";
     assert_eq!(rows(&mut db, sql).len(), 3);
+    // Every column type through the join output, the probe side filtered
+    // (so the slots of one output batch come from several left batches),
+    // and a residual over text that NULL-extends.
+    for sql in [
+        "SELECT t.*, u.* FROM t JOIN u ON u.tid = t.id WHERE t.id % 3 <> 0",
+        "SELECT t.s, t.d, t.dt, t.ts, u.v FROM t LEFT JOIN u ON u.tid = t.id AND t.s > 'a' \
+         WHERE t.id % 4 <> 1",
+        "SELECT t.s, COUNT(*), SUM(u.v) FROM t LEFT JOIN u ON u.tid = t.id AND u.v > 5 GROUP BY t.s",
+    ] {
+        let plan = lines(&mut db, &format!("EXPLAIN {sql}")).join("\n");
+        assert!(plan.contains("hash join"), "{sql}:\n{plan}");
+        assert_same(&mut db, sql);
+    }
 }
 
 #[test]

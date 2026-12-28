@@ -1016,15 +1016,20 @@ mod tests {
         }
     }
 
-    fn value(column: usize, g: &mut Lcg) -> Value {
+    /// A random value for `column`. With `extremes`, about 1.5% of the
+    /// numbers are at the edges of their range, so arithmetic overflows
+    /// early in a batch; without, no operation of the test expressions
+    /// overflows, and every row is compared.
+    fn value(column: usize, g: &mut Lcg, extremes: bool) -> Value {
+        let edge = if extremes { g.below(200) } else { u64::MAX };
         match column {
-            0 | 1 => Value::Int(match g.below(200) {
+            0 | 1 => Value::Int(match edge {
                 0 => i64::MAX,
                 1 => i64::MIN,
                 2 => i64::MAX - 1,
                 _ => g.below(21) as i64 - 10,
             }),
-            2 | 3 => Value::Double(match g.below(200) {
+            2 | 3 => Value::Double(match edge {
                 0 => 1e308,
                 1 => -1e308,
                 2 => 0.0,
@@ -1042,7 +1047,7 @@ mod tests {
     }
 
     /// `n` rows with 10% NULLs in every column.
-    fn batch(seed: u64, n: usize) -> Batch {
+    fn batch(seed: u64, n: usize, extremes: bool) -> Batch {
         let mut g = Lcg(seed);
         let mut columns = vec![Vec::with_capacity(n); NAMES.len()];
         for _ in 0..n {
@@ -1050,7 +1055,7 @@ mod tests {
                 let v = if g.below(10) == 0 {
                     Value::Null
                 } else {
-                    value(c, &mut g)
+                    value(c, &mut g, extremes)
                 };
                 col.push(v);
             }
@@ -1289,7 +1294,7 @@ mod tests {
     #[test]
     fn kernel_matches_generic() {
         let all = |b: &Batch| (0..b.len as u32).collect::<Vec<u32>>();
-        let dense = batch(1, 2_000);
+        let dense = batch(1, 2_000, true);
         for sql in MUST_USE_KERNEL {
             let ce = compile(&expr_of(sql), &scope());
             assert!(ce.uses_kernel(&dense, &all(&dense)), "{sql}: no kernel");
@@ -1298,8 +1303,10 @@ mod tests {
             let ce = compile(&expr_of(sql), &scope());
             assert!(!ce.uses_kernel(&dense, &all(&dense)), "{sql}: a kernel");
         }
-        for seed in [1, 2, 3] {
-            let mut b = batch(seed, 2_000);
+        // Seeds 1-3 with extremes, 4-5 without (the typed arithmetic loops
+        // compared over every row).
+        for (seed, extremes) in [(1, true), (2, true), (3, true), (4, false), (5, false)] {
+            let mut b = batch(seed, 2_000, extremes);
             let every = all(&b);
             let some = some_rows(seed, b.len);
             for sql in TASK5.iter().chain(TYPED) {
@@ -1308,6 +1315,15 @@ mod tests {
                 b.sel = Some(some.clone());
                 assert_kernel_same(sql, &b, &some);
                 assert_kernel_same(sql, &b, &[]);
+            }
+            if !extremes {
+                // Nothing to cut the comparison short.
+                b.sel = None;
+                for sql in ["a + b", "a - b", "a * b", "c * d", "(a + b) - (a * b)"] {
+                    let ce = compile(&expr_of(sql), &scope());
+                    assert!(ce.uses_kernel(&b, &every), "{sql}: no kernel");
+                    assert!(ce.eval(&b, &every).failed.is_none(), "{sql}: failed");
+                }
             }
         }
     }
