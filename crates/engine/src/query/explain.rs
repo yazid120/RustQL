@@ -111,17 +111,23 @@ struct Measured<'c> {
 
 /// ` (actual time=<first>..<last> rows=<rows> loops=<loops>)`, as MySQL
 /// prints measurements: times in milliseconds with three decimals, rows per
-/// loop rounded; ` (never executed)` for a line that never started.
+/// loop rounded; ` (never executed)` for a line that never started. A batch
+/// operator's line ends in ` batches=<batches>`, per loop rounded too.
 fn actual_text(a: Actual) -> String {
     if a.loops == 0 {
         return " (never executed)".to_string();
     }
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-    let rows = a.rows as f64 / a.loops as f64;
+    let per_loop = |n: u64| n as f64 / a.loops as f64;
+    let batches = a
+        .batches
+        .map(|b| format!(" batches={:.0}", per_loop(b)))
+        .unwrap_or_default();
     format!(
-        " (actual time={:.3}..{:.3} rows={rows:.0} loops={})",
+        " (actual time={:.3}..{:.3} rows={:.0} loops={}{batches})",
         ms(a.first),
         ms(a.last),
+        per_loop(a.rows),
         a.loops
     )
 }
@@ -575,17 +581,21 @@ mod tests {
         assert_eq!(got, want, "{sql}");
     }
 
-    const ONE: &str = " (actual time=T..T rows=1 loops=1)";
-
-    #[test]
-    fn explain_analyze_counts() {
-        let (_g, p) = tmp();
+    /// A table of three rows, read through `EXPLAIN ANALYZE` below.
+    fn three_rows() -> (crate::test_util::TempPath, Database) {
+        let (g, p) = tmp();
         let mut db = Database::open(&p).unwrap();
         db.execute(
             "CREATE TABLE t (id INT PRIMARY KEY, a INT); \
              INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
         )
         .unwrap();
+        (g, db)
+    }
+
+    #[test]
+    fn explain_analyze_counts() {
+        let (_g, mut db) = three_rows();
         assert_eq!(
             text_rows(&mut db, "EXPLAIN SELECT * FROM t WHERE a > 1"),
             [
@@ -597,8 +607,9 @@ mod tests {
             &mut db,
             "SELECT * FROM t WHERE a > 1",
             &[
-                " (actual time=T..T rows=2 loops=1)",
-                " (actual time=T..T rows=3 loops=1)",
+                // A batch filter over a batch scan: each returned one batch.
+                " (actual time=T..T rows=2 loops=1 batches=1)",
+                " (actual time=T..T rows=3 loops=1 batches=1)",
             ],
         );
         // A node never pulled from was never executed.
@@ -614,18 +625,54 @@ mod tests {
             &[
                 " (actual time=T..T rows=2 loops=1)",
                 " (actual time=T..T rows=2 loops=1)",
-                " (actual time=T..T rows=3 loops=1)",
+                " (actual time=T..T rows=3 loops=1 batches=1)",
             ],
         );
         analyze(
             &mut db,
             "SELECT COUNT(*) FROM t",
-            &[ONE, " (actual time=T..T rows=3 loops=1)"],
+            &[
+                // A batch aggregate over a batch scan.
+                " (actual time=T..T rows=1 loops=1 batches=1)",
+                " (actual time=T..T rows=3 loops=1 batches=1)",
+            ],
         );
         // No row source: the line has no measurement.
         assert_eq!(
             text_rows(&mut db, "EXPLAIN ANALYZE SELECT 1"),
             ["-> Rows fetched before execution"]
+        );
+    }
+
+    #[test]
+    fn explain_analyze_row_path_format_unchanged() {
+        let (_g, mut db) = three_rows();
+        db.execute("SET rustql_vectorized = OFF").unwrap();
+        // Byte for byte the format before batch operators: no `batches=`.
+        let got: Vec<String> = text_rows(&mut db, "EXPLAIN ANALYZE SELECT * FROM t WHERE a > 1")
+            .iter()
+            .map(|l| mask_times(l))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "-> Filter: (t.a > 1)  (cost=110.00 rows=333) (actual time=T..T rows=2 loops=1)",
+                "    -> Table scan on t  (cost=110.00 rows=1000) (actual time=T..T rows=3 loops=1)",
+            ]
+        );
+        analyze(
+            &mut db,
+            "SELECT a FROM t ORDER BY a DESC LIMIT 2",
+            &[
+                " (actual time=T..T rows=2 loops=1)",
+                " (actual time=T..T rows=2 loops=1)",
+                " (actual time=T..T rows=3 loops=1)",
+            ],
+        );
+        analyze(
+            &mut db,
+            "SELECT * FROM t LIMIT 0",
+            &[" (actual time=T..T rows=0 loops=1)", " (never executed)"],
         );
     }
 
@@ -654,7 +701,7 @@ mod tests {
             sql,
             &[
                 " (actual time=T..T rows=0 loops=1)",
-                " (actual time=T..T rows=0 loops=1)",
+                " (actual time=T..T rows=0 loops=1 batches=0)",
                 " (never executed)",
                 " (never executed)",
             ],
@@ -672,7 +719,7 @@ mod tests {
             sql,
             &[
                 " (actual time=T..T rows=4 loops=1)",
-                " (actual time=T..T rows=3 loops=1)",
+                " (actual time=T..T rows=3 loops=1 batches=1)",
                 " (actual time=T..T rows=1 loops=3)",
                 " (actual time=T..T rows=2 loops=3)",
             ],
@@ -699,7 +746,15 @@ mod tests {
         let counted = |plans: &[&Plan]| {
             let counts = NodeCounts::new();
             for p in plans {
-                build_counted(p, &db.shared, &ReadMode::Latest, None, &counts).unwrap();
+                build_counted(
+                    p,
+                    &db.shared,
+                    &ReadMode::Latest,
+                    None,
+                    &counts,
+                    crate::query::exec::ExecOptions::ROW,
+                )
+                .unwrap();
             }
             counts
         };
@@ -742,7 +797,11 @@ mod tests {
             "EXPLAIN ANALYZE SELECT * FROM u JOIN o ON o.total = u.k",
         );
         assert!(lines[0].contains("hash join"), "{lines:#?}");
-        assert!(lines[0].ends_with(" rows=2 loops=1)"), "{lines:#?}");
+        // A batch hash join (vectorized is the default) counts its batches.
+        assert!(
+            lines[0].ends_with(" rows=2 loops=1 batches=1)"),
+            "{lines:#?}"
+        );
         for l in &lines {
             assert_eq!(
                 l.trim_start() == "-> Hash",

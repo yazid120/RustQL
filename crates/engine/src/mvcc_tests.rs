@@ -1215,15 +1215,25 @@ fn explain_analyze_reads_like_its_select() {
     run(&mut a, "INSERT INTO t VALUES (1, 10), (2, 20)");
     // The transaction sees its own rows; another session's consistent read
     // does not, and does not wait for them.
-    assert_eq!(scan_actual(&mut a, "SELECT * FROM t"), "rows=2 loops=1");
-    assert_eq!(scan_actual(&mut b, "SELECT * FROM t"), "rows=0 loops=1");
+    assert_eq!(
+        scan_actual(&mut a, "SELECT * FROM t"),
+        "rows=2 loops=1 batches=1"
+    );
+    assert_eq!(
+        scan_actual(&mut b, "SELECT * FROM t"),
+        "rows=0 loops=1 batches=0"
+    );
     // A locking read locks as its SELECT would: a's insert locks hold it off.
     assert_eq!(
         err(&mut b, "EXPLAIN ANALYZE SELECT * FROM t FOR UPDATE NOWAIT"),
         err(&mut b, "SELECT * FROM t FOR UPDATE NOWAIT"),
     );
     run(&mut a, "COMMIT");
-    assert_eq!(scan_actual(&mut b, "SELECT * FROM t"), "rows=2 loops=1");
+    assert_eq!(
+        scan_actual(&mut b, "SELECT * FROM t"),
+        "rows=2 loops=1 batches=1"
+    );
+    // A locking read scans row by row.
     assert_eq!(
         scan_actual(&mut b, "SELECT * FROM t FOR UPDATE NOWAIT"),
         "rows=2 loops=1"

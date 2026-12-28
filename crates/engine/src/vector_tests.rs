@@ -1,0 +1,597 @@
+//! Vectorized execution against the row executor: the differential harness
+//! (`assert_same`) and its fixture, `EXPLAIN ANALYZE`'s `batches=`, and the
+//! read rules batch scans must keep (snapshots, stale secondary entries).
+
+use std::collections::HashSet;
+
+use crate::database::{Database, QueryResult};
+use crate::test_util::{query, run, tmp};
+use crate::value::Value;
+
+/// The batch sizes `assert_same` runs the vectorized path with.
+const SIZES: [usize; 4] = [1, 3, 7, 1024];
+
+/// `sql`'s results, or its error's text.
+fn outcome(db: &mut Database, sql: &str) -> Result<Vec<QueryResult>, String> {
+    db.execute(sql).map_err(|e| e.to_string())
+}
+
+/// Runs `sql` with `rustql_vectorized = OFF`, then ON at each batch size in
+/// `SIZES`; every vectorized run must give the row run's results, or the
+/// same error. Leaves the session at ON with a batch size of 1024.
+pub(crate) fn assert_same(db: &mut Database, sql: &str) {
+    db.execute("SET rustql_vectorized = OFF").unwrap();
+    let want = outcome(db, sql);
+    db.execute("SET rustql_vectorized = ON").unwrap();
+    for size in SIZES {
+        db.execute(&format!("SET rustql_batch_size = {size}"))
+            .unwrap();
+        let got = outcome(db, sql);
+        assert_eq!(got, want, "{sql} (batch size {size})");
+    }
+    db.execute("SET rustql_batch_size = 1024").unwrap();
+}
+
+/// A SQL literal for `v`, `NULL` when absent.
+fn lit<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(|| "NULL".to_string(), |v| v.to_string())
+}
+
+/// A quoted SQL literal for `v`, `NULL` when absent.
+fn quoted(v: Option<String>) -> String {
+    v.map_or_else(|| "NULL".to_string(), |v| format!("'{v}'"))
+}
+
+/// The tables the harness runs over, all deterministic:
+/// - `t(id, i, b, d, s, dt, ts)`: 50 rows, NULLs in every non-key column,
+///   numeric-looking strings in `s`, and `b`'s extremes at ids 41 and 45
+///   (never among the first rows, so an overflow can sit behind a LIMIT);
+///   index `ti` on `t(i)`;
+/// - `u(id, tid, v)`: 30 rows, some `tid` NULL or matching no `t.id`;
+/// - `e(id, x)`: empty.
+pub(crate) fn fixture(db: &mut Database) {
+    db.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, i INT, b BIGINT, d DOUBLE, s VARCHAR(20), \
+         dt DATE, ts DATETIME, INDEX ti (i)); \
+         CREATE TABLE u (id INT PRIMARY KEY, tid INT, v INT); \
+         CREATE TABLE e (id INT PRIMARY KEY, x INT)",
+    )
+    .unwrap();
+    const STRINGS: [&str; 8] = ["10", "1e2", "abc", "", "x", "Zed", "007", "-3.5"];
+    let t_rows: Vec<String> = (1..=50i64)
+        .map(|id| {
+            let i = (id % 11 != 0).then_some((id * 7) % 13);
+            let b = match id {
+                41 => Some(i64::MAX),
+                45 => Some(i64::MIN),
+                _ => (id % 9 != 0).then_some(id * 1_000_003 - 25_000_000),
+            };
+            let d = (id % 8 != 0).then_some(id as f64 * 1.25 - 20.0);
+            let s = (id % 7 != 0).then(|| STRINGS[id as usize % STRINGS.len()].to_string());
+            let dt = (id % 10 != 0).then(|| format!("2024-{:02}-{:02}", id % 12 + 1, id % 28 + 1));
+            let ts = (id % 6 != 0).then(|| {
+                format!(
+                    "2024-01-{:02} {:02}:{:02}:{:02}",
+                    id % 28 + 1,
+                    id % 24,
+                    (id * 7) % 60,
+                    (id * 13) % 60
+                )
+            });
+            format!(
+                "({id}, {}, {}, {}, {}, {}, {})",
+                lit(i),
+                lit(b),
+                lit(d),
+                quoted(s),
+                quoted(dt),
+                quoted(ts)
+            )
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO t VALUES {}", t_rows.join(", ")))
+        .unwrap();
+    let u_rows: Vec<String> = (1..=30i64)
+        .map(|id| {
+            // Up to 60: ids past 50 match no row of t.
+            let tid = (id % 5 != 0).then_some(id * 2);
+            format!("({id}, {}, {})", lit(tid), (id * 3) % 17)
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO u VALUES {}", u_rows.join(", ")))
+        .unwrap();
+}
+
+fn open() -> (crate::test_util::TempPath, Database) {
+    let (g, p) = tmp();
+    let mut db = Database::open(&p).unwrap();
+    fixture(&mut db);
+    (g, db)
+}
+
+/// The text lines of `sql`'s last result.
+fn lines(db: &mut Database, sql: &str) -> Vec<String> {
+    match db.execute(sql).unwrap().pop() {
+        Some(QueryResult::Rows { rows, .. }) => {
+            rows.into_iter().flatten().map(|v| v.to_string()).collect()
+        }
+        other => panic!("{sql}: expected rows, got {other:?}"),
+    }
+}
+
+/// `line` with its `actual time=<a>..<b>` masked to `actual time=T..T`.
+fn mask_times(line: &str) -> String {
+    const KEY: &str = "actual time=";
+    let Some(at) = line.find(KEY) else {
+        return line.to_string();
+    };
+    let (head, rest) = line.split_at(at + KEY.len());
+    let tail = &rest[rest.find(' ').unwrap_or(rest.len())..];
+    format!("{head}T..T{tail}")
+}
+
+/// The rows of `sql`'s last result.
+fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    match db.execute(sql).unwrap().pop() {
+        Some(QueryResult::Rows { rows, .. }) => rows,
+        other => panic!("{sql}: expected rows, got {other:?}"),
+    }
+}
+
+#[test]
+fn scans_same() {
+    let (_g, mut db) = open();
+    // The access paths the plans below are meant to exercise.
+    let plan = |db: &mut Database, sql: &str| lines(db, &format!("EXPLAIN {sql}")).join("\n");
+    assert!(
+        plan(&mut db, "SELECT * FROM t WHERE id BETWEEN 5 AND 9").contains("Index range scan on t"),
+        "{}",
+        plan(&mut db, "SELECT * FROM t WHERE id BETWEEN 5 AND 9")
+    );
+    assert!(
+        plan(&mut db, "SELECT * FROM t WHERE i = 3").contains("using ti"),
+        "{}",
+        plan(&mut db, "SELECT * FROM t WHERE i = 3")
+    );
+    assert_eq!(rows(&mut db, "SELECT * FROM t").len(), 50);
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT * FROM t WHERE id BETWEEN 5 AND 9",
+        "SELECT * FROM t WHERE i = 3",
+        "SELECT * FROM e",
+        "SELECT * FROM t ORDER BY s LIMIT 4",
+        "SELECT * FROM t LIMIT 3",
+        "SELECT * FROM u",
+    ] {
+        assert_same(&mut db, sql);
+    }
+}
+
+#[test]
+fn explain_analyze_marks_batch_scans() {
+    let (_g, mut db) = open();
+    let scan = |db: &mut Database| {
+        let got = lines(db, "EXPLAIN ANALYZE SELECT * FROM t");
+        assert_eq!(got.len(), 1, "{got:#?}");
+        mask_times(&got[0])
+    };
+    let line = scan(&mut db);
+    assert!(
+        line.ends_with(" (actual time=T..T rows=50 loops=1 batches=1)"),
+        "{line}"
+    );
+    db.execute("SET rustql_batch_size = 3").unwrap();
+    let line = scan(&mut db);
+    assert!(
+        line.ends_with(" (actual time=T..T rows=50 loops=1 batches=17)"),
+        "{line}"
+    );
+    db.execute("SET rustql_vectorized = OFF").unwrap();
+    let line = scan(&mut db);
+    assert!(
+        line.ends_with(" (actual time=T..T rows=50 loops=1)") && !line.contains("batches="),
+        "{line}"
+    );
+}
+
+#[test]
+fn snapshot_respected() {
+    let (_g, db) = open();
+    let mut a = db.session();
+    let mut b = db.session();
+    run(&mut a, "SET rustql_batch_size = 7");
+    run(&mut a, "BEGIN");
+    assert_eq!(query(&mut a, "SELECT * FROM t").len(), 50);
+    run(
+        &mut b,
+        "INSERT INTO t VALUES (51, 1, 1, 1.0, 'new', NULL, NULL)",
+    );
+    // Autocommit: b's insert is committed; a's read view predates it.
+    assert_eq!(query(&mut a, "SELECT * FROM t").len(), 50);
+    assert_eq!(query(&mut a, "SELECT * FROM t WHERE i = 1").len(), {
+        let mut c = db.session();
+        run(&mut c, "SET rustql_vectorized = OFF");
+        query(&mut c, "SELECT * FROM t WHERE i = 1").len() - 1
+    });
+    run(&mut a, "COMMIT");
+    assert_eq!(query(&mut a, "SELECT * FROM t").len(), 51);
+}
+
+#[test]
+fn stale_secondary_once() {
+    let (_g, mut db) = open();
+    assert_eq!(ti_entries(&db), 50);
+    // A second session's read view, open across the UPDATE, keeps purge
+    // from removing the old `ti` entries. The session borrows its own
+    // handle on the shared state, so `db` stays free for `assert_same`.
+    let shared = std::sync::Arc::clone(&db.shared);
+    let mut c = crate::session::Session::new(&shared);
+    run(&mut c, "BEGIN");
+    assert_eq!(query(&mut c, "SELECT * FROM t").len(), 50);
+    db.execute("UPDATE t SET i = i + 1000 WHERE id <= 5")
+        .unwrap();
+    // The five rows' old entries are still there, now stale.
+    assert_eq!(ti_entries(&db), 55);
+    let sql = "SELECT id, i FROM t WHERE i >= 0";
+    assert_same(&mut db, sql);
+    let got = rows(&mut db, sql);
+    let ids: HashSet<String> = got.iter().map(|r| r[0].to_string()).collect();
+    // Every row with a non-NULL `i`, each exactly once.
+    let want = rows(&mut db, "SELECT COUNT(*) FROM t WHERE i IS NOT NULL");
+    assert_eq!(ids.len(), got.len(), "{got:?}");
+    assert_eq!(Value::Int(got.len() as i64), want[0][0]);
+    // ids 11, 22, 33 and 44 have a NULL `i`.
+    assert_eq!(got.len(), 46);
+    assert_eq!(ti_entries(&db), 55, "the stale entries outlived the reads");
+    run(&mut c, "COMMIT");
+}
+
+/// Physical entries of index `ti` on `t`, stale ones included.
+fn ti_entries(db: &Database) -> usize {
+    let def = db.shared.lookup("t").unwrap();
+    let idx = def.indexes.iter().find(|i| i.name == "ti").unwrap();
+    crate::index::open_tree(&db.shared, idx)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .count()
+}
+
+#[test]
+fn filters_and_projects_same() {
+    let (_g, mut db) = open();
+    for sql in [
+        // Mixed-type comparisons.
+        "SELECT id FROM t WHERE i > d",
+        "SELECT id FROM t WHERE s = 10",
+        "SELECT id FROM t WHERE dt > '2024-01-01'",
+        "SELECT id FROM t WHERE ts < dt",
+        "SELECT id, i > d, s = 10, dt > '2024-01-01', ts < dt FROM t",
+        // Predicates.
+        "SELECT id FROM t WHERE s LIKE '%e%'",
+        "SELECT id FROM t WHERE s NOT LIKE '1%'",
+        "SELECT id FROM t WHERE i IN (1, 3, NULL)",
+        "SELECT id FROM t WHERE d NOT IN (1.25, -15)",
+        "SELECT id FROM t WHERE b BETWEEN 0 AND 20000000",
+        "SELECT id FROM t WHERE dt NOT BETWEEN '2024-03-01' AND '2024-09-01'",
+        "SELECT id FROM t WHERE s IS NULL",
+        "SELECT id FROM t WHERE ts IS NOT NULL",
+        "SELECT s LIKE 'x%', i IN (1, 2), d BETWEEN 0 AND 10, dt IS NULL FROM t",
+        // Numeric strings in arithmetic.
+        "SELECT id, s + 1 FROM t",
+        "SELECT id FROM t WHERE s + 1 > 5",
+        "SELECT id FROM t WHERE NOT (i > 3)",
+        "SELECT NOT (i > 3), -d, b - 1, i * 2 FROM t",
+        // Over an index scan and an empty table.
+        "SELECT id, i + 1 FROM t WHERE i = 3 AND d > 0",
+        "SELECT x + 1 FROM e WHERE x > 0",
+        // A filter that keeps nothing, and one that keeps everything.
+        "SELECT id FROM t WHERE i + 0 < -1",
+        "SELECT id FROM t WHERE id + 0 > 0",
+        // A row operator above: sort, limit, join.
+        "SELECT id, s FROM t WHERE d > 0 ORDER BY s, id LIMIT 5",
+        "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id WHERE t.d > 0",
+    ] {
+        assert_same(&mut db, sql);
+    }
+}
+
+#[test]
+fn errors_same() {
+    let (_g, mut db) = open();
+    for sql in [
+        "SELECT b + 1 FROM t",
+        "SELECT id FROM t WHERE b + 1 > 0",
+        "SELECT id, i + 1, b + 1 FROM t",
+        "SELECT b - 1, b + 1 FROM t",
+        "SELECT id FROM t WHERE i = -999 AND b + 1 > 0",
+        "SELECT zz FROM t",
+        "SELECT id FROM t WHERE zz = 1",
+    ] {
+        assert_same(&mut db, sql);
+    }
+    // The overflow at id 41 is behind the limit, and is never raised.
+    let sql = "SELECT b + 1 FROM t LIMIT 2";
+    assert_same(&mut db, sql);
+    assert_eq!(rows(&mut db, sql).len(), 2);
+    assert!(outcome(&mut db, "SELECT b + 1 FROM t").is_err());
+    assert!(outcome(&mut db, "SELECT id FROM t WHERE b + 1 > 0").is_err());
+    let sql = "SELECT id FROM t WHERE i = -999 AND b + 1 > 0";
+    assert_eq!(rows(&mut db, sql).len(), 0);
+}
+
+#[test]
+fn divide_by_zero_same() {
+    let (_g, mut db) = open();
+    for sql in [
+        "SELECT id, i / 0, d / 0, i DIV 0, i % 0, i MOD 0, b DIV 0, d % 0 FROM t",
+        "SELECT id, i / (i - i), d DIV (i - i), b % (i - i) FROM t",
+        "SELECT id FROM t WHERE i / 0 IS NULL AND b DIV 0 IS NULL",
+    ] {
+        assert_same(&mut db, sql);
+        assert!(outcome(&mut db, sql).is_ok(), "{sql}");
+    }
+    let sql = "SELECT i / 0, i DIV 0, i % 0, d / 0 FROM t WHERE id = 1";
+    assert_eq!(rows(&mut db, sql), vec![vec![Value::Null; 4]]);
+}
+
+#[test]
+fn filter_error_behind_limit_same() {
+    let (_g, mut db) = open();
+    // In id order the first rows with `b + 1 > 0` are ids 25 and 26; the
+    // overflow at id 41 lies behind the limit, and is never raised.
+    let sql = "SELECT id FROM t WHERE b + 1 > 0 LIMIT 2";
+    assert_same(&mut db, sql);
+    assert_eq!(
+        rows(&mut db, sql),
+        vec![vec![Value::Int(25)], vec![Value::Int(26)]]
+    );
+    // Only id 41 passes, after the overflow: an error both ways.
+    let sql = "SELECT id FROM t WHERE b + 1 > 1000000000000 LIMIT 2";
+    assert_same(&mut db, sql);
+    assert!(outcome(&mut db, sql).is_err());
+}
+
+#[test]
+fn or_short_circuit_same() {
+    let (_g, mut db) = open();
+    // At id 41 (`b` = BIGINT max) `i` is 1, so the left side decides the OR
+    // and `b + 1` is never evaluated there.
+    for sql in [
+        "SELECT id FROM t WHERE i IS NOT NULL OR b + 1 > 0",
+        "SELECT id, i IS NOT NULL OR b + 1 > 0 FROM t",
+    ] {
+        assert_same(&mut db, sql);
+        assert!(outcome(&mut db, sql).is_ok(), "{sql}");
+    }
+    // The left side is FALSE at id 41: the right side runs and overflows.
+    for sql in [
+        "SELECT id FROM t WHERE i IS NULL OR b + 1 > 0",
+        "SELECT id, i IS NULL OR b + 1 > 0 FROM t",
+    ] {
+        assert_same(&mut db, sql);
+        let err = outcome(&mut db, sql).unwrap_err();
+        assert!(
+            err.starts_with("ERROR 1690: BIGINT value is out of range"),
+            "{sql}: {err}"
+        );
+    }
+}
+
+#[test]
+fn batch_boundaries() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE w (id INT PRIMARY KEY)").unwrap();
+    let vals: Vec<String> = (1..=1024).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO w VALUES {}", vals.join(", ")))
+        .unwrap();
+    // `id + 0` keeps the filter over a table scan: `id` alone would become
+    // a range scan of PRIMARY, with no Filter line.
+    let explain = "EXPLAIN ANALYZE SELECT id FROM w WHERE id + 0 BETWEEN 1021 AND 1024";
+    for (n, scan_batches) in [(1024, 1), (1025, 2)] {
+        if n == 1025 {
+            db.execute("INSERT INTO w VALUES (1025)").unwrap();
+        }
+        for sql in [
+            "SELECT id FROM w WHERE id > 0",
+            "SELECT id FROM w WHERE id > 1020",
+            "SELECT id FROM w WHERE id < 0",
+            "SELECT id FROM w WHERE id + 0 > 0",
+            "SELECT id FROM w WHERE id + 0 > 1020",
+            "SELECT id FROM w WHERE id + 0 < 0",
+            "SELECT id + 1 FROM w",
+        ] {
+            assert_same(&mut db, sql);
+        }
+        db.execute("SET rustql_batch_size = 1024").unwrap();
+        let got: Vec<String> = lines(&mut db, explain)
+            .iter()
+            .map(|l| mask_times(l))
+            .collect();
+        assert_eq!(got.len(), 2, "{got:#?}");
+        // The second batch of 1025 rows keeps nothing and is skipped.
+        assert!(
+            got[0].contains("Filter:")
+                && got[0].ends_with(" (actual time=T..T rows=4 loops=1 batches=1)"),
+            "{n} rows: {got:#?}"
+        );
+        assert!(
+            got[1].contains("Table scan on w")
+                && got[1].ends_with(&format!(
+                    " (actual time=T..T rows={n} loops=1 batches={scan_batches})"
+                )),
+            "{n} rows: {got:#?}"
+        );
+    }
+}
+
+#[test]
+fn explain_filter_is_batch() {
+    let (_g, mut db) = open();
+    // `i + 0` keeps the filter: `i > 3` alone would become a range scan
+    // of `ti`, with no Filter line.
+    let sql = "EXPLAIN ANALYZE SELECT i + 1 FROM t WHERE i + 0 > 3";
+    let got: Vec<String> = lines(&mut db, sql).iter().map(|l| mask_times(l)).collect();
+    assert_eq!(got.len(), 2, "{got:#?}");
+    assert!(
+        got[0].contains("Filter:") && got[0].contains(" batches=1)"),
+        "{got:#?}"
+    );
+    assert!(got[1].contains("Table scan on t"), "{got:#?}");
+    db.execute("SET rustql_vectorized = OFF").unwrap();
+    let got = lines(&mut db, sql);
+    assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
+}
+
+#[test]
+fn aggregates_same() {
+    let (_g, mut db) = open();
+    for sql in [
+        "SELECT COUNT(*), COUNT(i), SUM(i), MIN(s), MAX(dt), AVG(d) FROM t",
+        "SELECT i % 3, COUNT(*) FROM t GROUP BY i % 3",
+        "SELECT s, SUM(d) FROM t GROUP BY s",
+        "SELECT COUNT(*) FROM e",
+        "SELECT i, COUNT(*) FROM e GROUP BY i",
+        "SELECT SUM(d) FROM t",
+        "SELECT i, COUNT(*) FROM t GROUP BY i HAVING COUNT(*) > 1 ORDER BY i",
+    ] {
+        assert_same(&mut db, sql);
+    }
+    // AVG over integer columns (below id 40, away from `b`'s extremes).
+    for sql in [
+        "SELECT AVG(i), AVG(b) FROM t WHERE id + 0 < 40",
+        "SELECT i % 3, AVG(i), AVG(b), COUNT(b) FROM t WHERE id + 0 < 40 GROUP BY i % 3",
+        "SELECT AVG(id) FROM t",
+    ] {
+        assert_same(&mut db, sql);
+        assert!(outcome(&mut db, sql).is_ok(), "{sql}");
+    }
+}
+
+#[test]
+fn aggregate_overflow_and_distinct_same() {
+    let (_g, mut db) = open();
+    // The whole of `b` happens to sum within range; from id 41 (BIGINT max)
+    // on, the next positive value overflows.
+    let err = outcome(&mut db, "SELECT SUM(b) FROM t WHERE id + 0 > 40").unwrap_err();
+    assert!(
+        err.starts_with("ERROR 1690: BIGINT value is out of range"),
+        "{err}"
+    );
+    // At id 42 `sum(b)` overflows before the second argument fails.
+    let tie = "SELECT SUM(b), SUM((id - 40) * 5000000000000000000) FROM t WHERE id + 0 > 40";
+    let err = outcome(&mut db, tie).unwrap_err();
+    assert_eq!(
+        err, "ERROR 1690: BIGINT value is out of range in 'sum(t.b)'",
+        "{tie}"
+    );
+    for sql in [
+        "SELECT SUM(b) FROM t",
+        "SELECT SUM(b) FROM t WHERE id + 0 > 40",
+        "SELECT SUM(b) FROM t WHERE id > 40",
+        "SELECT i, SUM(b) FROM t WHERE id + 0 > 40 GROUP BY i",
+        "SELECT COUNT(*), SUM(b), COUNT(*) FROM t WHERE id + 0 > 40",
+        // Argument and group evaluation errors, and at id 42 an accumulator
+        // overflow in an earlier aggregate than an evaluation error.
+        "SELECT SUM(b + 1) FROM t",
+        "SELECT SUM(b), SUM(b + 1) FROM t WHERE id + 0 > 40",
+        "SELECT SUM(b), SUM((id - 40) * 5000000000000000000) FROM t WHERE id + 0 > 40",
+        "SELECT SUM((id - 40) * 5000000000000000000), SUM(b) FROM t WHERE id + 0 > 40",
+        "SELECT b + 1, COUNT(*) FROM t GROUP BY b + 1",
+        "SELECT COUNT(DISTINCT i), SUM(DISTINCT i), COUNT(DISTINCT s) FROM t",
+        "SELECT MIN(b), MAX(b) FROM t",
+    ] {
+        assert_same(&mut db, sql);
+    }
+}
+
+#[test]
+fn explain_aggregate_is_batch() {
+    let (_g, mut db) = open();
+    let sql = "EXPLAIN ANALYZE SELECT i, COUNT(*) FROM t GROUP BY i";
+    let got: Vec<String> = lines(&mut db, sql).iter().map(|l| mask_times(l)).collect();
+    let agg = got.iter().find(|l| l.contains("Group aggregate"));
+    assert!(agg.is_some_and(|l| l.contains(" batches=")), "{got:#?}");
+    db.execute("SET rustql_vectorized = OFF").unwrap();
+    let got = lines(&mut db, sql);
+    assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
+}
+
+/// Hash joins: no index serves `u.tid`, `u.v` or `w.k`, and the planner
+/// builds on the side `hash_join_same` checks with `EXPLAIN`.
+const HASH_JOINS: [&str; 11] = [
+    "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id",
+    "SELECT u.id, w.id FROM u JOIN w ON w.k = u.v",
+    "SELECT u.id, w.id FROM w JOIN u ON w.k = u.v",
+    "SELECT t.id, u.v FROM t LEFT JOIN u ON u.tid = t.id",
+    // NULL probe keys and many matches per probe row.
+    "SELECT t.id, u.id FROM t LEFT JOIN u ON u.tid = t.i",
+    "SELECT t.id, u.id FROM t LEFT JOIN u ON u.tid = t.i AND u.v = t.i",
+    // A residual: unmatched rows are NULL-extended.
+    "SELECT t.id, u.v FROM t LEFT JOIN u ON u.tid = t.id AND u.v > 5",
+    // A residual overflow (at u.v >= 10, from t.id = 8).
+    "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0",
+    "SELECT t.id, u.v FROM t LEFT JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0",
+    "SELECT t.id, e.x FROM t LEFT JOIN e ON e.x = t.id",
+    "SELECT t.i, COUNT(*) FROM t JOIN u ON u.tid = t.id GROUP BY t.i",
+];
+
+/// Adds `w(id, k)`: 40 rows, `k` cycling through 0..6 with some NULLs.
+fn add_w(db: &mut Database) {
+    db.execute("CREATE TABLE w (id INT PRIMARY KEY, k INT)")
+        .unwrap();
+    let vals: Vec<String> = (1..=40i64)
+        .map(|id| format!("({id}, {})", lit((id % 9 != 0).then_some(id % 7))))
+        .collect();
+    db.execute(&format!("INSERT INTO w VALUES {}", vals.join(", ")))
+        .unwrap();
+}
+
+#[test]
+fn hash_join_same() {
+    let (_g, mut db) = open();
+    add_w(&mut db);
+    for sql in HASH_JOINS {
+        let plan = lines(&mut db, &format!("EXPLAIN {sql}")).join("\n");
+        assert!(plan.contains("hash join"), "{sql}:\n{plan}");
+        assert_same(&mut db, sql);
+    }
+    // The overflowing joins fail on both paths.
+    assert!(outcome(&mut db, HASH_JOINS[7]).is_err());
+    assert!(outcome(&mut db, HASH_JOINS[8]).is_err());
+    for sql in [
+        "SELECT t.id, e.x FROM t JOIN e ON e.x = t.id",
+        "SELECT t.id, u.v FROM t LEFT JOIN u ON u.tid = t.id AND u.v > 5 LIMIT 7",
+        // The rows before the overflow, and never the overflow itself.
+        "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0 LIMIT 3",
+    ] {
+        assert_same(&mut db, sql);
+    }
+    let sql = "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id AND t.id + u.v * 1000000000000000000 > 0 LIMIT 3";
+    assert_eq!(rows(&mut db, sql).len(), 3);
+    // Every column type through the join output, the probe side filtered
+    // (so the slots of one output batch come from several left batches),
+    // and a residual over text that NULL-extends.
+    for sql in [
+        "SELECT t.*, u.* FROM t JOIN u ON u.tid = t.id WHERE t.id % 3 <> 0",
+        "SELECT t.s, t.d, t.dt, t.ts, u.v FROM t LEFT JOIN u ON u.tid = t.id AND t.s > 'a' \
+         WHERE t.id % 4 <> 1",
+        "SELECT t.s, COUNT(*), SUM(u.v) FROM t LEFT JOIN u ON u.tid = t.id AND u.v > 5 GROUP BY t.s",
+    ] {
+        let plan = lines(&mut db, &format!("EXPLAIN {sql}")).join("\n");
+        assert!(plan.contains("hash join"), "{sql}:\n{plan}");
+        assert_same(&mut db, sql);
+    }
+}
+
+#[test]
+fn explain_hash_join_is_batch() {
+    let (_g, mut db) = open();
+    let sql = format!("EXPLAIN ANALYZE {}", HASH_JOINS[3]);
+    let got: Vec<String> = lines(&mut db, &sql).iter().map(|l| mask_times(l)).collect();
+    let join = got.iter().find(|l| l.contains("hash join"));
+    assert!(join.is_some_and(|l| l.contains(" batches=")), "{got:#?}");
+    db.execute("SET rustql_vectorized = OFF").unwrap();
+    let got = lines(&mut db, &sql);
+    assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
+}

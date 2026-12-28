@@ -2171,6 +2171,37 @@ impl Iterator for RangeIter {
     }
 }
 
+impl RangeIter {
+    /// Hands up to `max` entries to `f`, in key order, refilling as `next`
+    /// does, and returns how many it handed over. 0 means the end (or
+    /// `max == 0`). A storage error is returned once, as `next` yields it,
+    /// after which the iterator ends. An error from `f` is returned as is;
+    /// the entry it failed on is consumed.
+    pub fn next_batch<E: From<Error>>(
+        &mut self,
+        max: usize,
+        mut f: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<usize, E> {
+        let mut n = 0;
+        while n < max {
+            if let Some((key, value)) = self.buf.pop_front() {
+                f(&key, &value)?;
+                n += 1;
+                continue;
+            }
+            if self.done {
+                break;
+            }
+            if let Err(e) = self.refill() {
+                self.done = true;
+                self.buf.clear();
+                return Err(e.into());
+            }
+        }
+        Ok(n)
+    }
+}
+
 impl std::iter::FusedIterator for RangeIter {}
 
 /// Iterator returned by `BTree::rows`: `(key, row bytes)` of the rows its
@@ -2185,6 +2216,17 @@ impl Iterator for RowIter {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next()
+    }
+}
+
+impl RowIter {
+    /// As `RangeIter::next_batch`, over the rows the `ReadMode` sees.
+    pub fn next_batch<E: From<Error>>(
+        &mut self,
+        max: usize,
+        f: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<usize, E> {
+        self.inner.next_batch(max, f)
     }
 }
 
@@ -2834,6 +2876,39 @@ mod tests {
             keys(t.range(x("k97"), Bound::Unbounded).unwrap()),
             names(98..100)
         );
+    }
+
+    #[test]
+    fn next_batch_matches_next() {
+        let (_g, p) = tmp();
+        let mut t = tree(&p, 16);
+        for i in 0..1000u32 {
+            t.insert(None, format!("k{i:04}").as_bytes(), &[i as u8; 40])
+                .unwrap();
+        }
+        let want: Vec<(Vec<u8>, Vec<u8>)> = t
+            .range(Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(want.len(), 1000);
+        let mut it = t.range(Bound::Unbounded, Bound::Unbounded).unwrap();
+        let mut got = Vec::new();
+        loop {
+            let n = it
+                .next_batch::<Error>(7, |k, v| {
+                    got.push((k.to_vec(), v.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(n <= 7);
+        }
+        assert_eq!(got, want);
+        let n = it.next_batch::<Error>(7, |_, _| Ok(())).unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! - `emit --scale N --out DIR` writes the schema, data, analyze scripts and queries.
 //! - `run --engine NAME --addr HOST:PORT --user U [--password P] [--db NAME]
-//!   --dir DIR [--load] [--analyze FILE] --repeat R --out FILE.tsv` loads
+//!   [--init SQL]... --dir DIR [--load] [--analyze FILE] --repeat R --out FILE.tsv` loads
 //!   and/or times the queries over the MySQL protocol; an ANALYZE result
 //!   row with `Msg_type` `Error` fails the run.
 //! - `report FILE.tsv...` prints Markdown and fails if results differ.
@@ -20,7 +20,7 @@ use wire::QueryOutcome;
 
 const USAGE: &str = "usage: rustql-bench compare emit --scale N --out DIR\n\
     \x20      rustql-bench compare run --engine NAME --addr HOST:PORT --user U [--password P] \
-    [--db NAME] --dir DIR [--load] [--analyze FILE] --repeat R --out FILE.tsv\n\
+    [--db NAME] [--init SQL]... --dir DIR [--load] [--analyze FILE] --repeat R --out FILE.tsv\n\
     \x20      rustql-bench compare report FILE.tsv...";
 
 /// A text result set: NULL is `None`.
@@ -80,6 +80,8 @@ pub struct RunArgs {
     pub password: String,
     /// A database to `USE` first (MySQL needs one; RustQL serves one).
     pub db: Option<String>,
+    /// Statements sent once after connecting and `USE`, before load/analyze/timing.
+    pub init: Vec<String>,
     pub dir: PathBuf,
     pub load: bool,
     pub analyze: Option<PathBuf>,
@@ -95,6 +97,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         user: String::new(),
         password: String::new(),
         db: None,
+        init: Vec::new(),
         dir: PathBuf::new(),
         load: false,
         analyze: None,
@@ -115,6 +118,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--user" => user = Some(v),
             "--password" => a.password = v,
             "--db" => a.db = Some(v),
+            "--init" => a.init.push(v),
             "--dir" => dir = Some(PathBuf::from(v)),
             "--analyze" => a.analyze = Some(PathBuf::from(v)),
             "--repeat" => {
@@ -256,6 +260,9 @@ pub fn run(a: &RunArgs) -> Result<Vec<Line>, String> {
         .map_err(|e| format!("connect {}: {e}", a.addr))?;
     if let Some(db) = &a.db {
         must(&mut c, &format!("USE `{db}`"))?;
+    }
+    for stmt in &a.init {
+        must(&mut c, stmt)?;
     }
     if a.load {
         let start = Instant::now();
@@ -501,6 +508,7 @@ mod tests {
             user: "root".to_string(),
             password: String::new(),
             db: None,
+            init: Vec::new(),
             dir: data.0.clone(),
             load: true,
             analyze: Some(data.0.join("analyze-rustql.sql")),
@@ -508,15 +516,30 @@ mod tests {
             out: out.clone(),
         };
         let lines = run(&a).unwrap();
-        assert_eq!(lines.len(), 7);
+        assert_eq!(lines.len(), 10);
         for l in &lines {
             assert!(l.rows > 0, "{} returned no rows", l.query);
             assert!(!l.plan.is_empty(), "{} has no plan", l.query);
             assert!(!l.plan.contains('\t') && !l.plan.contains('\n'));
         }
         let tsv = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(tsv.lines().count(), 7);
+        assert_eq!(tsv.lines().count(), 10);
         assert_eq!(report::parse_tsv(&tsv).unwrap(), lines);
+
+        // Row-at-a-time execution gives the same checksums.
+        let row_run = RunArgs {
+            init: vec!["SET rustql_vectorized = OFF".to_string()],
+            load: false,
+            out: data.0.join("rustql-row.tsv"),
+            ..a
+        };
+        let row_lines = run(&row_run).unwrap();
+        let sums = |ls: &[Line]| -> Vec<(String, String)> {
+            ls.iter()
+                .map(|l| (l.query.clone(), l.checksum.clone()))
+                .collect()
+        };
+        assert_eq!(sums(&row_lines), sums(&lines));
     }
 
     #[test]
@@ -540,6 +563,7 @@ mod tests {
             user: "root".to_string(),
             password: String::new(),
             db: None,
+            init: Vec::new(),
             dir: data.0.clone(),
             load: false,
             analyze: Some(analyze),
@@ -583,8 +607,25 @@ mod tests {
         assert_eq!(a.engine, "mysql");
         assert_eq!(a.password, "p");
         assert!(a.load);
+        assert!(a.init.is_empty());
         assert_eq!(a.analyze, Some(PathBuf::from("d/a.sql")));
         assert_eq!(a.repeat, 3);
         assert!(parse_run_args(&argv[..4]).is_err());
+
+        let mut with_init = argv.clone();
+        for stmt in ["SET a = 1", "SET b = 2"] {
+            with_init.push("--init".to_string());
+            with_init.push(stmt.to_string());
+        }
+        let a = parse_run_args(&with_init).unwrap();
+        assert_eq!(a.init, ["SET a = 1", "SET b = 2"]);
+    }
+
+    #[test]
+    fn queries_cover_q8_to_q10() {
+        assert_eq!(queries::QUERIES.len(), 10);
+        for (i, (id, _, _)) in queries::QUERIES.iter().enumerate() {
+            assert_eq!(*id, format!("Q{}", i + 1));
+        }
     }
 }

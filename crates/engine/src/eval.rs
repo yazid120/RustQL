@@ -101,11 +101,11 @@ fn ambiguous_column(name: &str, clause: &str) -> Error {
     Error::sql(1052, format!("Column '{name}' in {clause} is ambiguous"))
 }
 
-fn group_function_misuse() -> Error {
+pub(crate) fn group_function_misuse() -> Error {
     Error::sql(1111, "Invalid use of group function")
 }
 
-fn no_such_function(name: &str) -> Error {
+pub(crate) fn no_such_function(name: &str) -> Error {
     Error::sql(1305, format!("FUNCTION {name} does not exist"))
 }
 
@@ -230,11 +230,11 @@ fn date_arith_error() -> Error {
     Error::sql(1210, "Incorrect arguments to date arithmetic")
 }
 
-fn bigint_overflow() -> Error {
+pub(crate) fn bigint_overflow() -> Error {
     Error::sql(1690, "BIGINT value is out of range")
 }
 
-fn double_overflow() -> Error {
+pub(crate) fn double_overflow() -> Error {
     Error::sql(1690, "DOUBLE value is out of range")
 }
 
@@ -333,56 +333,76 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 
 /// SQL pattern matching: `%` any run, `_` one char, `\` escapes. Case-sensitive.
 pub fn like(text: &str, pattern: &str) -> bool {
-    #[derive(PartialEq)]
-    enum Tok {
-        Any,
-        One,
-        Lit(char),
-    }
-    let mut toks = Vec::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        toks.push(match c {
-            '%' => Tok::Any,
-            '_' => Tok::One,
-            '\\' => Tok::Lit(chars.next().unwrap_or('\\')),
-            c => Tok::Lit(c),
-        });
-    }
-    let t: Vec<char> = text.chars().collect();
-    let (mut ti, mut pi) = (0, 0);
-    // Position of the last `%` and the text index it currently absorbs up to.
-    let mut star: Option<(usize, usize)> = None;
-    while ti < t.len() {
-        match toks.get(pi) {
-            Some(Tok::Any) => {
-                star = Some((pi, ti));
-                pi += 1;
-                continue;
-            }
-            Some(Tok::One) => {
-                ti += 1;
-                pi += 1;
-                continue;
-            }
-            Some(Tok::Lit(c)) if t.get(ti) == Some(c) => {
-                ti += 1;
-                pi += 1;
-                continue;
-            }
-            _ => {}
+    LikePattern::new(pattern).matches(text)
+}
+
+#[derive(Debug, PartialEq)]
+enum LikeTok {
+    Any,
+    One,
+    Lit(char),
+}
+
+/// A LIKE pattern parsed once, to match many texts.
+#[derive(Debug)]
+pub(crate) struct LikePattern(Vec<LikeTok>);
+
+impl LikePattern {
+    pub(crate) fn new(pattern: &str) -> LikePattern {
+        let mut toks = Vec::new();
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            toks.push(match c {
+                '%' => LikeTok::Any,
+                '_' => LikeTok::One,
+                '\\' => LikeTok::Lit(chars.next().unwrap_or('\\')),
+                c => LikeTok::Lit(c),
+            });
         }
-        match star {
-            Some((sp, st)) => {
-                pi = sp + 1;
-                ti = st + 1;
-                star = Some((sp, st + 1));
-            }
-            None => return false,
-        }
+        LikePattern(toks)
     }
-    toks.get(pi..)
-        .is_none_or(|rest| rest.iter().all(|k| *k == Tok::Any))
+
+    /// Whether `text` matches. Text positions are byte offsets, always at
+    /// char boundaries, so matching allocates nothing.
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        let toks = &self.0;
+        let char_at = |i: usize| text[i..].chars().next();
+        let char_len = |i: usize| char_at(i).map_or(1, char::len_utf8);
+        let (mut ti, mut pi) = (0, 0);
+        // Position of the last `%` and the text offset it currently absorbs up to.
+        let mut star: Option<(usize, usize)> = None;
+        while ti < text.len() {
+            match toks.get(pi) {
+                Some(LikeTok::Any) => {
+                    star = Some((pi, ti));
+                    pi += 1;
+                    continue;
+                }
+                Some(LikeTok::One) => {
+                    ti += char_len(ti);
+                    pi += 1;
+                    continue;
+                }
+                Some(LikeTok::Lit(c)) if char_at(ti) == Some(*c) => {
+                    ti += c.len_utf8();
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            match star {
+                Some((sp, st)) => {
+                    let st = st + char_len(st);
+                    pi = sp + 1;
+                    ti = st;
+                    star = Some((sp, st));
+                }
+                None => return false,
+            }
+        }
+        toks.get(pi..)
+            .is_none_or(|rest| rest.iter().all(|k| *k == LikeTok::Any))
+    }
 }
 
 fn bool_val(b: bool) -> Value {
@@ -502,58 +522,58 @@ fn not3(v: &Value) -> Value {
     }
 }
 
-fn eval_binary(
-    op: &BinaryOp,
-    left: &Expr,
-    right: &Expr,
-    scope: &Scope,
-    row: &[Value],
-) -> Result<Value> {
-    match op {
-        BinaryOp::And => {
-            let l = eval(left, scope, row)?;
-            if !is_null(&l) && !is_true(&l) {
-                return Ok(bool_val(false));
-            }
-            let r = eval(right, scope, row)?;
-            return Ok(and3(&l, &r));
-        }
-        BinaryOp::Or => {
-            let l = eval(left, scope, row)?;
-            if is_true(&l) {
-                return Ok(bool_val(true));
-            }
-            let r = eval(right, scope, row)?;
-            if is_true(&r) {
-                return Ok(bool_val(true));
-            }
-            return Ok(if is_null(&l) || is_null(&r) {
-                Value::Null
-            } else {
-                bool_val(false)
-            });
-        }
-        _ => {}
+/// Whether `l`, the left side of AND, decides the result (it is FALSE), so
+/// the right side is not evaluated.
+pub(crate) fn decides_and(l: &Value) -> bool {
+    !is_null(l) && !is_true(l)
+}
+
+/// Whether `l`, the left side of OR, decides the result (it is TRUE), so the
+/// right side is not evaluated.
+pub(crate) fn decides_or(l: &Value) -> bool {
+    is_true(l)
+}
+
+/// `l AND r` over evaluated operands.
+pub(crate) fn and_values(l: &Value, r: &Value) -> Value {
+    and3(l, r)
+}
+
+/// `l OR r` over evaluated operands (three-valued).
+pub(crate) fn or_values(l: &Value, r: &Value) -> Value {
+    if is_true(l) || is_true(r) {
+        bool_val(true)
+    } else if is_null(l) || is_null(r) {
+        Value::Null
+    } else {
+        bool_val(false)
     }
-    let l = eval(left, scope, row)?;
-    let r = eval(right, scope, row)?;
+}
+
+/// A binary operator over evaluated operands. AND and OR are given here for
+/// completeness; their short-circuit lives with the caller (`decides_and`,
+/// `decides_or`).
+pub(crate) fn binary_values(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
     Ok(match op {
-        BinaryOp::Eq => cmp_value(&l, &r, |o| o == Ordering::Equal),
-        BinaryOp::NotEq => cmp_value(&l, &r, |o| o != Ordering::Equal),
-        BinaryOp::Lt => cmp_value(&l, &r, |o| o == Ordering::Less),
-        BinaryOp::LtEq => cmp_value(&l, &r, |o| o != Ordering::Greater),
-        BinaryOp::Gt => cmp_value(&l, &r, |o| o == Ordering::Greater),
-        BinaryOp::GtEq => cmp_value(&l, &r, |o| o != Ordering::Less),
-        BinaryOp::NullSafeEq => match (&l, &r) {
+        BinaryOp::And => and_values(l, r),
+        BinaryOp::Or => or_values(l, r),
+        BinaryOp::Eq => cmp_value(l, r, |o| o == Ordering::Equal),
+        BinaryOp::NotEq => cmp_value(l, r, |o| o != Ordering::Equal),
+        BinaryOp::Lt => cmp_value(l, r, |o| o == Ordering::Less),
+        BinaryOp::LtEq => cmp_value(l, r, |o| o != Ordering::Greater),
+        BinaryOp::Gt => cmp_value(l, r, |o| o == Ordering::Greater),
+        BinaryOp::GtEq => cmp_value(l, r, |o| o != Ordering::Less),
+        BinaryOp::NullSafeEq => match (l, r) {
             (Value::Null, Value::Null) => bool_val(true),
             (Value::Null, _) | (_, Value::Null) => bool_val(false),
-            _ => bool_val(compare(&l, &r) == Some(Ordering::Equal)),
+            _ => bool_val(compare(l, r) == Some(Ordering::Equal)),
         },
-        _ => return arithmetic(op, &l, &r),
+        _ => return arithmetic(op, l, r),
     })
 }
 
-fn eval_unary(op: &UnaryOp, v: Value) -> Result<Value> {
+/// A unary operator over an evaluated operand.
+pub(crate) fn unary_value(op: &UnaryOp, v: Value) -> Result<Value> {
     match op {
         UnaryOp::Not => Ok(not3(&v)),
         UnaryOp::Plus => Ok(v),
@@ -565,83 +585,121 @@ fn eval_unary(op: &UnaryOp, v: Value) -> Result<Value> {
     }
 }
 
+/// `v IS [NOT] {TRUE | FALSE}`.
+pub(crate) fn is_bool_value(v: &Value, value: bool, negated: bool) -> Value {
+    let hit = !is_null(v) && is_true(v) == value;
+    bool_val(hit != negated)
+}
+
+/// `v [NOT] LIKE p`.
+pub(crate) fn like_values(v: &Value, p: &Value, negated: bool) -> Value {
+    if is_null(v) || is_null(p) {
+        return Value::Null;
+    }
+    let hit = like(&v.to_string(), &p.to_string());
+    bool_val(hit != negated)
+}
+
+/// `v [NOT] IN (items)`.
+pub(crate) fn in_values(v: &Value, items: &[Value], negated: bool) -> Value {
+    if is_null(v) {
+        return Value::Null;
+    }
+    let mut saw_null = false;
+    for item in items {
+        match compare(v, item) {
+            Some(Ordering::Equal) => return bool_val(!negated),
+            Some(_) => {}
+            None => saw_null = true,
+        }
+    }
+    if saw_null {
+        Value::Null
+    } else {
+        bool_val(negated)
+    }
+}
+
+/// `v [NOT] BETWEEN lo AND hi`.
+pub(crate) fn between_values(v: &Value, lo: &Value, hi: &Value, negated: bool) -> Value {
+    let ge = cmp_value(v, lo, |o| o != Ordering::Less);
+    let le = cmp_value(v, hi, |o| o != Ordering::Greater);
+    let res = and3(&ge, &le);
+    if negated { not3(&res) } else { res }
+}
+
+/// The value of a literal.
+pub(crate) fn literal_value(l: &Literal) -> Value {
+    match l {
+        Literal::Null => Value::Null,
+        Literal::Int(i) => Value::Int(*i),
+        Literal::Double(d) => Value::Double(*d),
+        Literal::Str(s) => Value::Text(s.clone()),
+        Literal::Bool(b) => bool_val(*b),
+    }
+}
+
+/// The error a system variable reference raises when evaluated.
+pub(crate) fn sysvar_unsupported() -> Error {
+    // Placeholder until system variables are evaluated.
+    Error::sql(
+        1235,
+        "This version of RustQL doesn't yet support 'system variables'",
+    )
+}
+
+/// The position of a column, or the error evaluating it raises when it does
+/// not resolve uniquely.
+pub(crate) fn column_position(scope: &Scope, table: Option<&str>, name: &str) -> Result<usize> {
+    match scope.lookup(table, name) {
+        Lookup::Found(i) => Ok(i),
+        Lookup::Missing => Err(unknown_column(table, name, "field list")),
+        Lookup::Ambiguous => Err(ambiguous_column(name, "field list")),
+    }
+}
+
 /// Evaluates `expr` against one row.
 pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
+    let ev = |e: &Expr| eval(e, scope, row);
     match expr {
-        Expr::Literal(l) => Ok(match l {
-            Literal::Null => Value::Null,
-            Literal::Int(i) => Value::Int(*i),
-            Literal::Double(d) => Value::Double(*d),
-            Literal::Str(s) => Value::Text(s.clone()),
-            Literal::Bool(b) => bool_val(*b),
-        }),
-        // Placeholder until system variables are evaluated.
-        Expr::SysVar { .. } => Err(Error::sql(
-            1235,
-            "This version of RustQL doesn't yet support 'system variables'",
-        )),
-        Expr::Column { table, name } => match scope.lookup(table.as_deref(), name) {
-            Lookup::Found(i) => row
-                .get(i)
+        Expr::Literal(l) => Ok(literal_value(l)),
+        Expr::Column { table, name } => {
+            let i = column_position(scope, table.as_deref(), name)?;
+            row.get(i)
                 .cloned()
-                .ok_or_else(|| unknown_column(table.as_deref(), name, "field list")),
-            Lookup::Missing => Err(unknown_column(table.as_deref(), name, "field list")),
-            Lookup::Ambiguous => Err(ambiguous_column(name, "field list")),
-        },
-        Expr::Unary { op, expr } => eval_unary(op, eval(expr, scope, row)?),
-        Expr::Binary { op, left, right } => eval_binary(op, left, right, scope, row),
-        Expr::IsNull { expr, negated } => {
-            let null = is_null(&eval(expr, scope, row)?);
-            Ok(bool_val(null != *negated))
+                .ok_or_else(|| unknown_column(table.as_deref(), name, "field list"))
         }
+        Expr::Unary { op, expr } => unary_value(op, ev(expr)?),
+        Expr::Binary { op, left, right } => {
+            let l = ev(left)?;
+            match op {
+                BinaryOp::And if decides_and(&l) => Ok(bool_val(false)),
+                BinaryOp::Or if decides_or(&l) => Ok(bool_val(true)),
+                _ => binary_values(op, &l, &ev(right)?),
+            }
+        }
+        Expr::IsNull { expr, negated } => Ok(bool_val(is_null(&ev(expr)?) != *negated)),
         Expr::IsBool {
             expr,
             value,
             negated,
-        } => {
-            let v = eval(expr, scope, row)?;
-            let hit = !is_null(&v) && is_true(&v) == *value;
-            Ok(bool_val(hit != *negated))
-        }
+        } => Ok(is_bool_value(&ev(expr)?, *value, *negated)),
         Expr::Like {
             expr,
             pattern,
             negated,
         } => {
-            let v = eval(expr, scope, row)?;
-            let p = eval(pattern, scope, row)?;
-            if is_null(&v) || is_null(&p) {
-                return Ok(Value::Null);
-            }
-            let hit = like(&v.to_string(), &p.to_string());
-            Ok(bool_val(hit != *negated))
+            let v = ev(expr)?;
+            Ok(like_values(&v, &ev(pattern)?, *negated))
         }
         Expr::InList {
             expr,
             list,
             negated,
         } => {
-            let v = eval(expr, scope, row)?;
-            let mut items = Vec::with_capacity(list.len());
-            for e in list {
-                items.push(eval(e, scope, row)?);
-            }
-            if is_null(&v) {
-                return Ok(Value::Null);
-            }
-            let mut saw_null = false;
-            for item in &items {
-                match compare(&v, item) {
-                    Some(Ordering::Equal) => return Ok(bool_val(!*negated)),
-                    Some(_) => {}
-                    None => saw_null = true,
-                }
-            }
-            Ok(if saw_null {
-                Value::Null
-            } else {
-                bool_val(*negated)
-            })
+            let v = ev(expr)?;
+            let items = list.iter().map(ev).collect::<Result<Vec<_>>>()?;
+            Ok(in_values(&v, &items, *negated))
         }
         Expr::Between {
             expr,
@@ -649,14 +707,11 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
             high,
             negated,
         } => {
-            let v = eval(expr, scope, row)?;
-            let lo = eval(low, scope, row)?;
-            let hi = eval(high, scope, row)?;
-            let ge = cmp_value(&v, &lo, |o| o != Ordering::Less);
-            let le = cmp_value(&v, &hi, |o| o != Ordering::Greater);
-            let res = and3(&ge, &le);
-            Ok(if *negated { not3(&res) } else { res })
+            let v = ev(expr)?;
+            let lo = ev(low)?;
+            Ok(between_values(&v, &lo, &ev(high)?, *negated))
         }
+        Expr::SysVar { .. } => Err(sysvar_unsupported()),
         Expr::Aggregate { .. } => Err(group_function_misuse()),
         Expr::Function { name, .. } => Err(no_such_function(name)),
     }
@@ -806,6 +861,9 @@ mod tests {
         assert!(!like("hello", "h_lo"));
         assert!(like("50%", "50\\%"));
         assert!(!like("500", "50\\%"));
+        assert!(like("héllo", "h_llo"));
+        assert!(like("日本語x", "%本_x"));
+        assert!(!like("日本語", "%本"));
         assert!(like("", ""));
         assert!(!like("a", ""));
         assert!(like("é", "_"));

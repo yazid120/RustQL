@@ -8,6 +8,10 @@
 //! version once the lock is granted (see `locking_scan`). A `Filter`
 //! directly over such a scan reports each row it rejects (`reject_last`),
 //! which READ COMMITTED unlocks at once.
+//!
+//! Any other read, with `@@rustql_vectorized` on, runs each subtree that
+//! has batch operators (`batchable`) as column batches (`build_batch`),
+//! turned back into rows where a row operator reads it (`BatchesToRows`).
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -32,6 +36,10 @@ use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::{IndexChoice, Plan, table_scope};
 use crate::rowlock::RowLocking;
 use crate::value::Value;
+use crate::vector::batch::{BOp, Batch, BatchOperator, BatchesToRows};
+use crate::vector::expr::compile;
+use crate::vector::ops::{BatchAggregate, BatchFilter, BatchHashJoin, BatchProject};
+use crate::vector::scan::{BatchIndexScan, BatchTableScan};
 
 pub(crate) type Row = Vec<Value>;
 
@@ -49,7 +57,29 @@ pub(crate) trait Operator {
 }
 
 /// An operator whose rows may borrow the statement's `RowLocking`.
-type Op<'a> = Box<dyn Operator + 'a>;
+pub(crate) type Op<'a> = Box<dyn Operator + 'a>;
+
+/// `@@rustql_batch_size`'s default and largest value.
+pub(crate) const DEFAULT_BATCH_SIZE: usize = 1024;
+pub(crate) const MAX_BATCH_SIZE: usize = 65536;
+
+/// How the operators of one statement are built (the session's
+/// `@@rustql_vectorized` and `@@rustql_batch_size`). A locking read is
+/// always built with row operators, whatever these say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExecOptions {
+    pub vectorized: bool,
+    pub batch_size: usize,
+}
+
+impl ExecOptions {
+    /// Row-at-a-time operators only.
+    #[allow(dead_code)] // Only tests build with it so far.
+    pub(crate) const ROW: ExecOptions = ExecOptions {
+        vectorized: false,
+        batch_size: DEFAULT_BATCH_SIZE,
+    };
+}
 
 /// Turns a plan into a tree of operators that read tables through `mode`,
 /// or, with `lock`, as a locking read: every table read locks what it scans
@@ -59,8 +89,9 @@ pub(crate) fn build<'a>(
     db: &'a Shared,
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
+    opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    build_with(plan, db, mode, lock, None)
+    build_with(plan, db, mode, lock, None, opts)
 }
 
 /// `build` for `EXPLAIN ANALYZE`: the same operators, each node that has an
@@ -73,27 +104,45 @@ pub(crate) fn build_counted<'a>(
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
     counts: &'a NodeCounts,
+    opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    build_with(plan, db, mode, lock, Some(counts))
+    build_with(plan, db, mode, lock, Some(counts), opts)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times `build_with` has taken the batch path on this thread.
+    static BATCH_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `build`, measuring into `counts` when given (`build_counted`). Without
-/// `counts` the operators are exactly the uncounted ones.
+/// `counts` the operators are exactly the uncounted ones. A batchable plan
+/// of a read that locks nothing, with `opts.vectorized`, is built as batch
+/// operators behind one `BatchesToRows`; otherwise the node is a row
+/// operator, whose inputs are built here in turn.
 fn build_with<'a>(
     plan: &Plan,
     db: &'a Shared,
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
     counts: Option<&'a NodeCounts>,
+    opts: ExecOptions,
 ) -> Result<Op<'a>> {
+    if opts.vectorized && lock.is_none() && batchable(plan) {
+        #[cfg(test)]
+        BATCH_PATHS.with(|n| n.set(n.get() + 1));
+        return Ok(Box::new(BatchesToRows::new(build_batch(
+            plan, db, mode, opts, counts,
+        )?)));
+    }
     let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
     let Some(counts) = counts.filter(|_| measured) else {
-        return build_node(plan, db, mode, lock, counts);
+        return build_node(plan, db, mode, lock, counts, opts);
     };
     // Registered before the children: pre-order.
     let slot = counts.register(plan, Line::Node);
     Ok(Box::new(Counted {
-        input: build_node(plan, db, mode, lock, Some(counts))?,
+        input: build_node(plan, db, mode, lock, Some(counts), opts)?,
         counts,
         slot,
         state: CountedState::Idle,
@@ -107,8 +156,9 @@ fn build_node<'a>(
     mode: &ReadMode,
     lock: Option<&'a RowLocking<'a>>,
     counts: Option<&'a NodeCounts>,
+    opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    let build = |input: &Plan| build_with(input, db, mode, lock, counts);
+    let build = |input: &Plan| build_with(input, db, mode, lock, counts, opts);
     if let Some(lock) = lock {
         let scan = match plan {
             Plan::TableScan { table, .. } => Some((table, Access::Full)),
@@ -137,31 +187,13 @@ fn build_node<'a>(
     }
     Ok(match plan {
         Plan::SingleRow => Box::new(SingleRow { done: false }),
-        Plan::TableScan { table, .. } => Box::new(TableScan {
-            iter: db
-                .tree(table)?
-                .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())?,
-            types: table.columns.iter().map(|c| c.ty.clone()).collect(),
-        }),
-        Plan::IndexScan {
-            table,
-            index,
-            eq,
-            lower,
-            upper,
-            ..
-        } => {
-            let values: Vec<Value> = eq.iter().map(|(_, v)| v.clone()).collect();
-            let range = key_range(
-                &values,
-                lower.as_ref().map(|b| (&b.value, b.inclusive)),
-                upper.as_ref().map(|b| (&b.value, b.inclusive)),
-            );
-            let reader = IndexReader::open(db, table, *index, mode)?;
-            Box::new(IndexScan {
-                iter: reader.range(&range)?,
-                reader,
-            })
+        Plan::TableScan { table, .. } => {
+            let (iter, types) = open_table(db, table, mode)?;
+            Box::new(TableScan { iter, types })
+        }
+        Plan::IndexScan { .. } => {
+            let (reader, iter) = open_index_scan(plan, db, mode)?;
+            Box::new(IndexScan { reader, iter })
         }
         Plan::IndexNestedLoopJoin {
             left,
@@ -292,6 +324,169 @@ fn build_node<'a>(
     })
 }
 
+/// A table's rows in key order, as `mode` sees them, and its column types:
+/// what a table scan reads.
+fn open_table(
+    db: &Shared,
+    table: &TableDef,
+    mode: &ReadMode,
+) -> Result<(rustql_storage::RowIter, Vec<DataType>)> {
+    let iter = db
+        .tree(table)?
+        .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())?;
+    Ok((iter, table.columns.iter().map(|c| c.ty.clone()).collect()))
+}
+
+/// The reader and the entries of an `IndexScan` plan's key range.
+fn open_index_scan(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<(IndexReader, Entries)> {
+    let Plan::IndexScan {
+        table,
+        index,
+        eq,
+        lower,
+        upper,
+        ..
+    } = plan
+    else {
+        return Err(Error::sql(
+            1105,
+            "Unknown error: index scan of another plan node",
+        ));
+    };
+    let values: Vec<Value> = eq.iter().map(|(_, v)| v.clone()).collect();
+    let range = key_range(
+        &values,
+        lower.as_ref().map(|b| (&b.value, b.inclusive)),
+        upper.as_ref().map(|b| (&b.value, b.inclusive)),
+    );
+    let reader = IndexReader::open(db, table, *index, mode)?;
+    let iter = reader.range(&range)?;
+    Ok((reader, iter))
+}
+
+/// Whether `plan` runs as batch operators: a chain of nodes that have one
+/// over a scan. A node that gets one adds itself here and to
+/// `build_batch_node`.
+fn batchable(plan: &Plan) -> bool {
+    match plan {
+        Plan::TableScan { .. } | Plan::IndexScan { .. } => true,
+        Plan::Filter { input, .. }
+        | Plan::Project { input, .. }
+        | Plan::Aggregate { input, .. } => batchable(input),
+        // The right (build) side is a row input of its own.
+        Plan::HashJoin { left, .. } => batchable(left),
+        _ => false,
+    }
+}
+
+/// The batch operators of a `batchable` plan, measuring into `counts` when
+/// given: each node with an `EXPLAIN` line is wrapped in a `CountedBatch`,
+/// its slot registered in the same pre-order `build_with` registers in.
+fn build_batch<'a>(
+    plan: &Plan,
+    db: &'a Shared,
+    mode: &ReadMode,
+    opts: ExecOptions,
+    counts: Option<&'a NodeCounts>,
+) -> Result<BOp<'a>> {
+    let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
+    let Some(slot_counts) = counts.filter(|_| measured) else {
+        return build_batch_node(plan, db, mode, opts, counts);
+    };
+    // Registered before the children: pre-order.
+    let slot = slot_counts.register(plan, Line::Node);
+    slot_counts.count_batches(slot);
+    Ok(Box::new(CountedBatch {
+        input: build_batch_node(plan, db, mode, opts, counts)?,
+        counts: slot_counts,
+        slot,
+        state: CountedState::Idle,
+    }))
+}
+
+/// The batch operator of `plan` itself; its input comes from `build_batch`.
+/// Expressions are compiled against the scope of the input whose batches
+/// they are evaluated over.
+fn build_batch_node<'a>(
+    plan: &Plan,
+    db: &'a Shared,
+    mode: &ReadMode,
+    opts: ExecOptions,
+    counts: Option<&'a NodeCounts>,
+) -> Result<BOp<'a>> {
+    let build = |input: &Plan| build_batch(input, db, mode, opts, counts);
+    Ok(match plan {
+        Plan::Filter { input, cond } => Box::new(BatchFilter::new(
+            build(input)?,
+            compile(cond, &input.scope()),
+        )),
+        Plan::Project { input, exprs } => {
+            let scope = input.scope();
+            let exprs = exprs.iter().map(|e| compile(e, &scope)).collect();
+            Box::new(BatchProject::new(build(input)?, exprs))
+        }
+        Plan::Aggregate { input, group, aggs } => {
+            let scope = input.scope();
+            let group = group.iter().map(|e| compile(e, &scope)).collect();
+            let args = aggs
+                .iter()
+                .map(|a| match a {
+                    Expr::Aggregate { arg, .. } => arg.as_deref().map(|e| compile(e, &scope)),
+                    // Not an aggregate (a planner bug): `AggState::add_row`
+                    // reports it at the first row, as the row path does.
+                    _ => None,
+                })
+                .collect();
+            Box::new(BatchAggregate::new(
+                build(input)?,
+                group,
+                aggs.clone(),
+                args,
+                opts.batch_size,
+            ))
+        }
+        Plan::HashJoin {
+            left,
+            right,
+            kind,
+            keys,
+            residual,
+        } => {
+            let left_scope = left.scope();
+            let left_keys = keys.iter().map(|(l, _)| compile(l, &left_scope)).collect();
+            let residual = residual.as_ref().map(|r| compile(r, &plan.scope()));
+            // Left before right: the pre-order the row `HashJoin` registers in.
+            let left_op = build(left)?;
+            let right_op = build_with(right, db, mode, None, counts, opts)?;
+            Box::new(BatchHashJoin::new(
+                left_op,
+                right_op,
+                *kind == JoinKind::Left,
+                left_keys,
+                keys.iter().map(|(_, r)| r.clone()).collect(),
+                right.scope(),
+                residual,
+                right.scope().columns.len(),
+                opts.batch_size,
+            ))
+        }
+        Plan::TableScan { table, .. } => {
+            let (iter, types) = open_table(db, table, mode)?;
+            Box::new(BatchTableScan::new(iter, types, opts.batch_size))
+        }
+        Plan::IndexScan { .. } => {
+            let (reader, iter) = open_index_scan(plan, db, mode)?;
+            Box::new(BatchIndexScan::new(reader, iter, opts.batch_size))
+        }
+        _ => {
+            return Err(Error::sql(
+                1105,
+                "Unknown error: no batch operator for this plan node",
+            ));
+        }
+    })
+}
+
 /// Which `EXPLAIN` line of a plan node a `NodeCounts` slot measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Line {
@@ -306,12 +501,15 @@ pub(crate) enum Line {
 /// What `EXPLAIN ANALYZE` measured on one line: the rows returned over all
 /// loops, the loops (starts of the operator), and for the last loop the
 /// time from its start to its first row and to its last row (or its end).
+/// A batch operator's line also counts the batches it returned; `batches`
+/// is `None` on a row operator's.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Actual {
     pub rows: u64,
     pub loops: u64,
     pub first: Duration,
     pub last: Duration,
+    pub batches: Option<u64>,
 }
 
 /// One measured line, keyed by the plan node (by address: the plan the
@@ -382,6 +580,17 @@ impl NodeCounts {
         });
     }
 
+    /// Slot `i` measures a batch operator: it counts batches from zero.
+    fn count_batches(&self, i: usize) {
+        self.with(i, |s| s.actual.batches = Some(0));
+    }
+
+    /// Slot `i`'s current loop returns one batch of `rows` active rows.
+    fn end_one_batch(&self, i: usize, rows: u64) {
+        self.end_batch(i, rows);
+        self.with(i, |s| *s.actual.batches.get_or_insert(0) += 1);
+    }
+
     /// Slot `i`'s current loop returns `rows` rows at once (none: it ends).
     fn end_batch(&self, i: usize, rows: u64) {
         self.with(i, |s| {
@@ -443,6 +652,35 @@ impl Operator for Counted<'_> {
     }
 }
 
+/// `Counted` for a batch operator: passes its input's batches through,
+/// measuring their active rows and counting them into one slot.
+struct CountedBatch<'a> {
+    input: BOp<'a>,
+    counts: &'a NodeCounts,
+    slot: usize,
+    state: CountedState,
+}
+
+impl BatchOperator for CountedBatch<'_> {
+    fn next_batch(&mut self) -> Result<Option<Batch>> {
+        if self.state == CountedState::Idle {
+            self.state = CountedState::Running;
+            self.counts.begin(self.slot);
+        }
+        let batch = self.input.next_batch()?;
+        if self.state == CountedState::Running {
+            match &batch {
+                Some(b) => self.counts.end_one_batch(self.slot, b.active() as u64),
+                None => {
+                    self.counts.end_batch(self.slot, 0);
+                    self.state = CountedState::Done;
+                }
+            }
+        }
+        Ok(batch)
+    }
+}
+
 /// `left` followed by `right`.
 fn joined(left: &[Value], right: &[Value]) -> Row {
     let mut row = Vec::with_capacity(left.len() + right.len());
@@ -452,7 +690,7 @@ fn joined(left: &[Value], right: &[Value]) -> Row {
 }
 
 /// `left` followed by `width` NULLs: a left-join row without a match.
-fn null_extended(mut left: Row, width: usize) -> Row {
+pub(crate) fn null_extended(mut left: Row, width: usize) -> Row {
     left.resize(left.len() + width, Value::Null);
     left
 }
@@ -490,9 +728,9 @@ impl Operator for SingleRow {
 }
 
 /// Every row of a table in key order, decoded as it is pulled.
-struct TableScan {
-    iter: rustql_storage::RowIter,
-    types: Vec<DataType>,
+pub(crate) struct TableScan {
+    pub(crate) iter: rustql_storage::RowIter,
+    pub(crate) types: Vec<DataType>,
 }
 
 impl Operator for TableScan {
@@ -508,7 +746,7 @@ impl Operator for TableScan {
 }
 
 /// `(key, value)` entries of a tree, in key order.
-type Entries = Box<dyn Iterator<Item = rustql_storage::Result<(Vec<u8>, Vec<u8>)>>>;
+pub(crate) type Entries = Box<dyn Iterator<Item = rustql_storage::Result<(Vec<u8>, Vec<u8>)>>>;
 
 /// Reads a table's rows, as its `ReadMode` sees them, through one of its
 /// indexes. Over the table tree (`secondary` is `None`) entries are rows.
@@ -516,15 +754,15 @@ type Entries = Box<dyn Iterator<Item = rustql_storage::Result<(Vec<u8>, Vec<u8>)
 /// is kept only if it exists for the mode and its values still match the
 /// entry, so stale entries (left behind by updates and deletes until purge)
 /// find nothing and each row comes back at most once.
-struct IndexReader {
-    table: BTree,
-    secondary: Option<(IndexDef, BTree)>,
-    mode: ReadMode,
-    types: Vec<DataType>,
+pub(crate) struct IndexReader {
+    pub(crate) table: BTree,
+    pub(crate) secondary: Option<(IndexDef, BTree)>,
+    pub(crate) mode: ReadMode,
+    pub(crate) types: Vec<DataType>,
 }
 
 impl IndexReader {
-    fn open(
+    pub(crate) fn open(
         db: &Shared,
         table: &TableDef,
         index: IndexChoice,
@@ -548,7 +786,7 @@ impl IndexReader {
     }
 
     /// The entries of a key range, in key order; `row` turns each into its row.
-    fn range(&self, range: &KeyRange) -> Result<Entries> {
+    pub(crate) fn range(&self, range: &KeyRange) -> Result<Entries> {
         let (lower, upper) = (
             range.lower.as_ref().map(Vec::as_slice),
             range.upper.as_ref().map(Vec::as_slice),
@@ -560,7 +798,10 @@ impl IndexReader {
     }
 
     /// The row of one entry of `range`, `None` for a stale entry.
-    fn row(&self, entry: rustql_storage::Result<(Vec<u8>, Vec<u8>)>) -> Result<Option<Row>> {
+    pub(crate) fn row(
+        &self,
+        entry: rustql_storage::Result<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Option<Row>> {
         let (key, value) = entry?;
         match &self.secondary {
             None => Ok(Some(decode_row(&value, &self.types)?)),
@@ -738,21 +979,27 @@ fn key_of(exprs: &[Expr], scope: &Scope, row: &[Value]) -> Result<Option<Vec<u8>
     Ok(Some(hash_key(&values)))
 }
 
-impl HashJoin<'_> {
-    fn build_table(&mut self, mut right: Op<'_>) -> Result<()> {
-        while let Some(row) = right.next()? {
-            if let Some(key) = key_of(&self.right_keys, &self.right_scope, &row)? {
-                self.table.entry(key).or_default().push(row);
-            }
+/// Every row of `right` by its key over `keys`, in input order within a
+/// bucket; rows with a NULL key are left out. The build side of a hash join,
+/// row or batch.
+pub(crate) fn hash_table(
+    mut right: Op<'_>,
+    keys: &[Expr],
+    scope: &Scope,
+) -> Result<HashMap<Vec<u8>, Vec<Row>>> {
+    let mut table: HashMap<Vec<u8>, Vec<Row>> = HashMap::new();
+    while let Some(row) = right.next()? {
+        if let Some(key) = key_of(keys, scope, &row)? {
+            table.entry(key).or_default().push(row);
         }
-        Ok(())
     }
+    Ok(table)
 }
 
 impl Operator for HashJoin<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(right) = self.right.take() {
-            self.build_table(right)?;
+            self.table = hash_table(right, &self.right_keys, &self.right_scope)?;
         }
         loop {
             if self.current.is_none() {
@@ -1520,6 +1767,70 @@ mod tests {
                 vec![i(5), n],
             ]
         );
+    }
+
+    /// How many times `build_with` took the batch path while `f` ran (on
+    /// this thread: `build` is called here directly, not through a session,
+    /// whose statements run on a worker thread).
+    fn batch_paths(f: impl FnOnce()) -> usize {
+        let before = BATCH_PATHS.with(std::cell::Cell::get);
+        f();
+        BATCH_PATHS.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn locking_read_stays_row() {
+        use crate::query::cost::Estimator;
+        use crate::query::plan::plan_select;
+        use rustql_sql::{LockWaitPolicy, Statement, parse};
+        use rustql_storage::LockMode;
+
+        let (_g, p) = crate::test_util::tmp();
+        let mut db = crate::database::Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT, INDEX ik (k)); \
+             INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+        )
+        .unwrap();
+        let txn = db.shared.pool.begin();
+        let lock = RowLocking {
+            txn: &txn,
+            mode: LockMode::Exclusive,
+            wait: LockWaitPolicy::NoWait,
+            timeout: Duration::from_secs(5),
+            read_committed: false,
+        };
+        let opts = ExecOptions {
+            vectorized: true,
+            batch_size: 2,
+        };
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT * FROM t WHERE k = 20",
+            "SELECT * FROM t WHERE id BETWEEN 1 AND 2",
+        ] {
+            let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
+                panic!("{sql}");
+            };
+            let plan = plan_select(&Estimator::new(&db.shared), &sel).unwrap().plan;
+            let run = |lock: Option<&RowLocking<'_>>| {
+                let mut rows = 0;
+                let paths = batch_paths(|| {
+                    let mut op = build(&plan, &db.shared, &ReadMode::Latest, lock, opts).unwrap();
+                    while op.next().unwrap().is_some() {
+                        rows += 1;
+                    }
+                });
+                (paths, rows)
+            };
+            // The same plan, unlocked, takes the batch path once (its scan).
+            let (paths, rows) = run(None);
+            assert_eq!(paths, 1, "{sql}");
+            let (locked_paths, locked_rows) = run(Some(&lock));
+            assert_eq!(locked_paths, 0, "{sql}");
+            assert_eq!(locked_rows, rows, "{sql}");
+        }
+        txn.rollback().unwrap();
     }
 
     #[test]
