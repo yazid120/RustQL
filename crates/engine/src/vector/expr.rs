@@ -7,6 +7,8 @@
 //! one of the left-to-right first sub-expression, as row-at-a-time
 //! evaluation would report it.
 
+use std::borrow::Cow;
+
 use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
@@ -155,15 +157,15 @@ fn copy_error(e: &Error) -> Error {
 
 /// Children evaluated left to right, each only on the rows before the
 /// earliest failure so far.
-struct Operands {
-    columns: Vec<Column>,
+struct Operands<'b> {
+    columns: Vec<Cow<'b, Column>>,
     /// The rows every child was evaluated on without failing.
     rows: Vec<u32>,
     failed: Option<(u32, Error)>,
 }
 
-impl Operands {
-    fn new(rows: &[u32]) -> Operands {
+impl<'b> Operands<'b> {
+    fn new(rows: &[u32]) -> Operands<'b> {
         Operands {
             columns: Vec::new(),
             rows: rows.to_vec(),
@@ -171,13 +173,13 @@ impl Operands {
         }
     }
 
-    fn push(&mut self, child: &CExpr, batch: &Batch) {
-        let ev = child.eval(batch, &self.rows);
-        if let Some((f, e)) = ev.failed {
+    fn push(&mut self, child: &CExpr, batch: &'b Batch) {
+        let (column, failed) = child.eval_cow(batch, &self.rows);
+        if let Some((f, e)) = failed {
             self.rows.retain(|&r| r < f);
             self.failed = Some((f, e));
         }
-        self.columns.push(ev.column);
+        self.columns.push(column);
     }
 
     /// Applies `f` to each surviving row's operand values, stopping at the
@@ -216,6 +218,23 @@ impl CExpr {
         match kernels::eval(self, batch, rows) {
             Some((ev, _)) => ev,
             None => self.eval_generic(batch, rows),
+        }
+    }
+
+    /// `eval`, but a bare batch column is borrowed rather than copied.
+    pub(crate) fn eval_cow<'b>(
+        &self,
+        batch: &'b Batch,
+        rows: &[u32],
+    ) -> (Cow<'b, Column>, Option<(u32, Error)>) {
+        match self {
+            CExpr::Column(i) if *i < batch.columns.len() => {
+                (Cow::Borrowed(&batch.columns[*i]), None)
+            }
+            _ => {
+                let ev = self.eval(batch, rows);
+                (Cow::Owned(ev.column), ev.failed)
+            }
         }
     }
 
@@ -288,9 +307,8 @@ impl CExpr {
             } => {
                 let and = matches!(op, BinaryOp::And);
                 let decides = |v: &Value| if and { decides_and(v) } else { decides_or(v) };
-                let l = left.eval(batch, rows);
+                let (l, mut failed) = left.eval_cow(batch, rows);
                 let mut live = rows.to_vec();
-                let mut failed = l.failed;
                 if let Some((f, _)) = &failed {
                     let f = *f;
                     live.retain(|&r| r < f);
@@ -298,21 +316,21 @@ impl CExpr {
                 let undecided: Vec<u32> = live
                     .iter()
                     .copied()
-                    .filter(|&r| !decides(&l.column.get(r as usize)))
+                    .filter(|&r| !decides(&l.get(r as usize)))
                     .collect();
-                let r = right.eval(batch, &undecided);
-                if let Some((f, e)) = r.failed {
+                let (r, rfailed) = right.eval_cow(batch, &undecided);
+                if let Some((f, e)) = rfailed {
                     live.retain(|&row| row < f);
                     failed = Some((f, e));
                 }
                 let mut out = vec![Value::Null; len];
                 for &row in &live {
-                    let lv = l.column.get(row as usize);
+                    let lv = l.get(row as usize);
                     out[row as usize] = match (decides(&lv), and) {
                         (true, true) => Value::Int(0),
                         (true, false) => Value::Int(1),
-                        (false, true) => and_values(&lv, &r.column.get(row as usize)),
-                        (false, false) => or_values(&lv, &r.column.get(row as usize)),
+                        (false, true) => and_values(&lv, &r.get(row as usize)),
+                        (false, false) => or_values(&lv, &r.get(row as usize)),
                     };
                 }
                 Evaluated {
@@ -411,7 +429,7 @@ mod tests {
                 }
             }
         }
-        let batch = Batch::from_rows(rows, 3);
+        let batch = Batch::from_rows(rows.to_vec(), 3);
         let got = compile(&expr, &scope).eval(&batch, active);
         assert_eq!(got.column.len(), batch.len, "{fragment}: column length");
         for (k, v) in &expected {
@@ -562,7 +580,7 @@ mod tests {
         assert_eq!(check("a = 0 AND @@autocommit", &rows), Some(1));
         let two = Scope::single(Some("x"), &["a".into()])
             .concat(&Scope::single(Some("y"), &["a".into()]));
-        let batch = Batch::from_rows(&[vec![i(1), i(2)]], 2);
+        let batch = Batch::from_rows(vec![vec![i(1), i(2)]], 2);
         let got = compile(&expr_of("a + 1"), &two).eval(&batch, &[0]);
         let want = eval(&expr_of("a + 1"), &two, &[i(1), i(2)]).unwrap_err();
         assert_eq!(
@@ -588,7 +606,7 @@ mod tests {
 
     #[test]
     fn column_out_of_range_is_an_error() {
-        let batch = Batch::from_rows(&[vec![i(1)], vec![i(2)]], 1);
+        let batch = Batch::from_rows(vec![vec![i(1)], vec![i(2)]], 1);
         let got = CExpr::Column(3).eval(&batch, &[1]);
         let (row, e) = got.failed.expect("an error, not a panic");
         assert_eq!(row, 1);

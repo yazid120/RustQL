@@ -8,15 +8,16 @@
 //! before returning a row, so an input error comes at once.)
 
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use rustql_sql::Expr;
 
 use crate::error::{Error, Result};
 use crate::eval::{Scope, is_true};
 use crate::query::aggregate::AggState;
-use crate::query::exec::{Op, Row, hash_table, null_extended};
+use crate::query::exec::{Op, Row, hash_table};
 use crate::query::keys::hash_key;
-use crate::vector::batch::{BOp, Batch, BatchOperator, Column, ColumnData};
+use crate::vector::batch::{BOp, Batch, BatchOperator, Column, ColumnBuilder, ColumnData};
 use crate::vector::expr::CExpr;
 
 /// The active positions of `batch`, ascending.
@@ -53,17 +54,17 @@ impl BatchOperator for BatchFilter<'_> {
         }
         while let Some(mut batch) = self.input.next_batch()? {
             let rows = active_rows(&batch);
-            let ev = self.cond.eval(&batch, &rows);
-            let end = ev
-                .failed
+            let (column, failed) = self.cond.eval_cow(&batch, &rows);
+            let end = failed
                 .as_ref()
                 .map_or(rows.len(), |(f, _)| rows.partition_point(|r| r < f));
             let keep: Vec<u32> = rows[..end]
                 .iter()
                 .copied()
-                .filter(|&r| is_true(&ev.column.get(r as usize)))
+                .filter(|&r| is_true(&column.get(r as usize)))
                 .collect();
-            if let Some((_, e)) = ev.failed {
+            drop(column);
+            if let Some((_, e)) = failed {
                 if keep.is_empty() {
                     return Err(e);
                 }
@@ -103,20 +104,27 @@ impl BatchOperator for BatchProject<'_> {
         if let Some(e) = self.pending.take() {
             return Err(e);
         }
-        while let Some(batch) = self.input.next_batch()? {
+        while let Some(mut batch) = self.input.next_batch()? {
             // Each expression runs only on the rows before the earliest
             // failure so far, so the error kept is the one at the lowest
-            // row, and on a tie the leftmost expression's.
+            // row, and on a tie the leftmost expression's. A bare input
+            // column cannot fail; it is taken from the input at the end.
             let mut rows = active_rows(&batch);
             let mut failed = None;
-            let mut columns = Vec::with_capacity(self.exprs.len());
+            let mut outs = Vec::with_capacity(self.exprs.len());
             for e in &self.exprs {
+                if let CExpr::Column(i) = e
+                    && *i < batch.columns.len()
+                {
+                    outs.push(Err(*i));
+                    continue;
+                }
                 let ev = e.eval(&batch, &rows);
                 if let Some((f, err)) = ev.failed {
                     rows.retain(|&r| r < f);
                     failed = Some(err);
                 }
-                columns.push(ev.column);
+                outs.push(Ok(ev.column));
             }
             if let Some(e) = failed {
                 if rows.is_empty() {
@@ -127,15 +135,53 @@ impl BatchOperator for BatchProject<'_> {
             if rows.is_empty() {
                 continue;
             }
-            let len = batch.len;
-            let out = Batch {
-                columns,
-                len,
-                sel: (rows.len() != len).then_some(rows),
-            };
-            return Ok(Some(out.compact()));
+            return Ok(Some(project_columns(&mut batch, outs, rows)));
         }
         Ok(None)
+    }
+}
+
+/// The output of `BatchProject` over `rows` (ascending, not empty) of
+/// `batch`: per expression its computed column (`Ok`) or the input column it
+/// names (`Err`), dense. Input columns used once, when every row is kept,
+/// are moved out of `batch` rather than copied.
+fn project_columns(
+    batch: &mut Batch,
+    outs: Vec<std::result::Result<Column, usize>>,
+    rows: Vec<u32>,
+) -> Batch {
+    let len = rows.len();
+    let columns = if len == batch.len {
+        let mut uses = vec![0usize; batch.columns.len()];
+        for i in outs.iter().filter_map(|o| o.as_ref().err()) {
+            uses[*i] += 1;
+        }
+        outs.into_iter()
+            .map(|o| match o {
+                Ok(c) => c,
+                Err(i) => {
+                    uses[i] -= 1;
+                    if uses[i] == 0 {
+                        std::mem::replace(&mut batch.columns[i], Column::from_values(Vec::new()))
+                    } else {
+                        batch.columns[i].clone()
+                    }
+                }
+            })
+            .collect()
+    } else {
+        let idx: Vec<usize> = rows.iter().map(|&r| r as usize).collect();
+        outs.into_iter()
+            .map(|o| match o {
+                Ok(c) => c.gather(&idx),
+                Err(i) => batch.columns[i].gather(&idx),
+            })
+            .collect()
+    };
+    Batch {
+        columns,
+        len,
+        sel: None,
     }
 }
 
@@ -233,26 +279,26 @@ impl<'a> BatchAggregate<'a> {
             let mut failed: Option<(u32, Option<usize>, Error)> = None;
             let mut group_cols = Vec::with_capacity(self.group.len());
             for e in &self.group {
-                let ev = e.eval(&batch, &rows);
-                if let Some((f, err)) = ev.failed {
+                let (column, err) = e.eval_cow(&batch, &rows);
+                if let Some((f, err)) = err {
                     rows.retain(|&r| r < f);
                     failed = Some((f, None, err));
                 }
-                group_cols.push(ev.column);
+                group_cols.push(column);
             }
             let mut arg_cols = Vec::with_capacity(self.arg_exprs.len());
             for (k, e) in self.arg_exprs.iter().enumerate() {
                 let column = e.as_ref().map(|e| {
-                    let ev = e.eval(&batch, &rows);
-                    if let Some((f, err)) = ev.failed {
+                    let (column, err) = e.eval_cow(&batch, &rows);
+                    if let Some((f, err)) = err {
                         rows.retain(|&r| r < f);
                         failed = Some((f, Some(k), err));
                     }
-                    ev.column
+                    column
                 });
                 arg_cols.push(column);
             }
-            let args: Vec<Arg<'_>> = arg_cols.iter().map(|c| Arg::of(c.as_ref())).collect();
+            let args: Vec<Arg<'_>> = arg_cols.iter().map(|c| Arg::of(c.as_deref())).collect();
             let mut group_of = |r: usize| -> usize {
                 if group_cols.is_empty() {
                     return 0;
@@ -322,7 +368,7 @@ impl BatchOperator for BatchAggregate<'_> {
             return Ok(None);
         }
         let width = self.group.len() + self.aggs.len();
-        Ok(Some(Batch::from_rows(&out, width)))
+        Ok(Some(Batch::from_rows(out, width)))
     }
 }
 
@@ -337,7 +383,8 @@ struct Build<'a> {
 /// The left batch being probed: its active rows before any key failure,
 /// their probe keys, and how far the probe has got.
 struct LeftBatch {
-    batch: Batch,
+    /// Shared with the slots that refer to its rows.
+    batch: Rc<Batch>,
     rows: Vec<u32>,
     /// `keys[i]` is the key of `rows[i]`, `None` when a key value is NULL.
     keys: Vec<Option<Vec<u8>>>,
@@ -345,19 +392,79 @@ struct LeftBatch {
     pos: usize,
     /// The next candidate in the bucket of `rows[pos]`.
     bucket_pos: usize,
-    /// The left row at `rows[pos]`, once read.
-    row: Option<Row>,
 }
 
 /// The output slots of a probe step, in output order. Each gives at most
-/// one output row.
+/// one output row: a left row followed by a bucket row, or by NULLs.
 #[derive(Default)]
 struct Slots {
-    rows: Vec<Row>,
-    /// Per row: `Some(last)` for a left row joined with a bucket row, `last`
+    /// The left batches the slots refer to, in the order first referred to.
+    lefts: Vec<Rc<Batch>>,
+    /// Per slot: an index into `lefts` and a position in that batch. The
+    /// slots of one left batch are consecutive.
+    left: Vec<(usize, usize)>,
+    /// Per slot: the bucket row, `None` for a NULL-extended left row.
+    right: Vec<Option<Row>>,
+    /// Per slot: `Some(last)` for a left row joined with a bucket row, `last`
     /// when the bucket ends with it; `None` for a NULL-extended left row with
     /// no candidates (a left join).
     candidate: Vec<Option<bool>>,
+}
+
+impl Slots {
+    fn len(&self) -> usize {
+        self.left.len()
+    }
+
+    fn push(&mut self, batch: &Rc<Batch>, pos: usize, right: Option<Row>, candidate: Option<bool>) {
+        if self.lefts.last().is_none_or(|b| !Rc::ptr_eq(b, batch)) {
+            self.lefts.push(Rc::clone(batch));
+        }
+        self.left.push((self.lefts.len() - 1, pos));
+        self.right.push(right);
+        self.candidate.push(candidate);
+    }
+
+    /// The joined rows as a batch, in slot order, and the candidate marks.
+    /// The left columns are gathered from the left batches, the right ones
+    /// built from the bucket rows; a NULL-extended slot is NULL on the right.
+    fn into_batch(self, right_width: usize) -> (Batch, Vec<Option<bool>>) {
+        let len = self.len();
+        let left_width = self.lefts.first().map_or(0, |b| b.columns.len());
+        let mut columns = Vec::with_capacity(left_width + right_width);
+        for c in 0..left_width {
+            let mut parts = Vec::with_capacity(self.lefts.len());
+            let mut start = 0;
+            while start < len {
+                let seg = self.left[start].0;
+                let end = start + self.left[start..].partition_point(|&(s, _)| s == seg);
+                let idx: Vec<usize> = self.left[start..end].iter().map(|&(_, p)| p).collect();
+                parts.push(self.lefts[seg].columns[c].gather(&idx));
+                start = end;
+            }
+            columns.push(Column::concat(parts));
+        }
+        let mut builders: Vec<ColumnBuilder> = (0..right_width)
+            .map(|_| ColumnBuilder::untyped(len))
+            .collect();
+        for right in self.right {
+            match right {
+                Some(row) => {
+                    for (b, v) in builders.iter_mut().zip(row) {
+                        b.push_owned(v);
+                    }
+                }
+                None => builders.iter_mut().for_each(ColumnBuilder::push_null),
+            }
+        }
+        columns.extend(builders.into_iter().map(ColumnBuilder::finish));
+        let batch = Batch {
+            columns,
+            len,
+            sel: None,
+        };
+        (batch, self.candidate)
+    }
 }
 
 /// The probe side of a hash join. The right input is read into the table
@@ -428,40 +535,40 @@ impl<'a> BatchHashJoin<'a> {
     /// `key_of`, a row's keys are evaluated in order up to its first NULL.
     fn probe_keys(&mut self, batch: Batch) -> LeftBatch {
         let mut rows = active_rows(&batch);
-        // The rows whose keys so far are all non-NULL.
-        let mut live = rows.clone();
-        let mut columns = Vec::with_capacity(self.left_keys.len());
-        for e in &self.left_keys {
-            let ev = e.eval(&batch, &live);
-            if let Some((f, err)) = ev.failed {
-                rows.retain(|&r| r < f);
-                live.retain(|&r| r < f);
-                self.key_error = Some(err);
+        let keys = {
+            // The rows whose keys so far are all non-NULL.
+            let mut live = rows.clone();
+            let mut columns = Vec::with_capacity(self.left_keys.len());
+            for e in &self.left_keys {
+                let (column, failed) = e.eval_cow(&batch, &live);
+                if let Some((f, err)) = failed {
+                    rows.retain(|&r| r < f);
+                    live.retain(|&r| r < f);
+                    self.key_error = Some(err);
+                }
+                live.retain(|&r| !column.is_null(r as usize));
+                columns.push(column);
             }
-            live.retain(|&r| !ev.column.is_null(r as usize));
-            columns.push(ev.column);
-        }
-        let mut is_live = vec![false; batch.len];
-        for &r in &live {
-            is_live[r as usize] = true;
-        }
-        let keys = rows
-            .iter()
-            .map(|&r| {
-                let r = r as usize;
-                is_live[r].then(|| {
-                    let values: Row = columns.iter().map(|c| c.get(r)).collect();
-                    hash_key(&values)
+            let mut is_live = vec![false; batch.len];
+            for &r in &live {
+                is_live[r as usize] = true;
+            }
+            rows.iter()
+                .map(|&r| {
+                    let r = r as usize;
+                    is_live[r].then(|| {
+                        let values: Row = columns.iter().map(|c| c.get(r)).collect();
+                        hash_key(&values)
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
         LeftBatch {
-            batch,
+            batch: Rc::new(batch),
             rows,
             keys,
             pos: 0,
             bucket_pos: 0,
-            row: None,
         }
     }
 
@@ -469,7 +576,7 @@ impl<'a> BatchHashJoin<'a> {
     /// output row, and the error that follows the last of them, if any.
     fn gather(&mut self) -> (Slots, Option<Error>) {
         let mut slots = Slots::default();
-        while slots.rows.len() < self.batch_size {
+        while slots.len() < self.batch_size {
             let exhausted = self
                 .current
                 .as_ref()
@@ -490,27 +597,21 @@ impl<'a> BatchHashJoin<'a> {
                 continue;
             }
             let lb = self.current.as_mut().expect("not exhausted");
-            let left_row = lb
-                .row
-                .get_or_insert_with(|| lb.batch.row(lb.rows[lb.pos] as usize));
+            let pos = lb.rows[lb.pos] as usize;
             let bucket = lb.keys[lb.pos]
                 .as_ref()
                 .and_then(|k| self.table.get(k))
                 .map_or(&[][..], Vec::as_slice);
             if bucket.is_empty() {
                 if self.left_join {
-                    let row = std::mem::take(left_row);
-                    slots.rows.push(null_extended(row, self.right_width));
-                    slots.candidate.push(None);
+                    slots.push(&lb.batch, pos, None, None);
                 }
             } else {
-                while lb.bucket_pos < bucket.len() && slots.rows.len() < self.batch_size {
-                    let mut row = Vec::with_capacity(left_row.len() + self.right_width);
-                    row.extend_from_slice(left_row);
-                    row.extend_from_slice(&bucket[lb.bucket_pos]);
+                while lb.bucket_pos < bucket.len() && slots.len() < self.batch_size {
+                    let right = bucket[lb.bucket_pos].clone();
                     lb.bucket_pos += 1;
-                    slots.rows.push(row);
-                    slots.candidate.push(Some(lb.bucket_pos == bucket.len()));
+                    let last = lb.bucket_pos == bucket.len();
+                    slots.push(&lb.batch, pos, Some(right), Some(last));
                 }
                 if lb.bucket_pos < bucket.len() {
                     continue;
@@ -518,25 +619,28 @@ impl<'a> BatchHashJoin<'a> {
             }
             lb.pos += 1;
             lb.bucket_pos = 0;
-            lb.row = None;
         }
         (slots, None)
     }
 
-    /// The output rows of `slots`, and the residual error that cuts them
-    /// short, if any.
-    fn resolve(&mut self, slots: Slots) -> (Vec<Row>, Option<Error>) {
-        let mut end = slots.rows.len();
+    /// The output rows of `slots` as the active rows of a batch (`None`
+    /// when there are none), and the residual error that cuts them short,
+    /// if any.
+    fn resolve(&mut self, slots: Slots) -> (Option<Batch>, Option<Error>) {
+        if slots.len() == 0 {
+            return (None, None);
+        }
+        let (mut batch, candidate) = slots.into_batch(self.right_width);
+        let mut end = batch.len;
         let mut failed = None;
         let mut column = None;
         if let Some(residual) = &self.residual {
             let candidates: Vec<u32> = (0..end as u32)
-                .filter(|&i| slots.candidate[i as usize].is_some())
+                .filter(|&i| candidate[i as usize].is_some())
                 .collect();
             if !candidates.is_empty() {
                 // The NULL-extended rows are inactive: the residual never
                 // sees them.
-                let mut batch = Batch::from_rows(&slots.rows, slots.rows[0].len());
                 batch.sel = Some(candidates.clone());
                 let ev = residual.eval(&batch, &candidates);
                 if let Some((f, err)) = ev.failed {
@@ -546,25 +650,32 @@ impl<'a> BatchHashJoin<'a> {
                 column = Some(ev.column);
             }
         }
-        let mut out = Vec::with_capacity(end);
-        let slots = slots.rows.into_iter().zip(slots.candidate).take(end);
-        for (i, (mut row, candidate)) in slots.enumerate() {
+        let right_start = batch.columns.len() - self.right_width;
+        let mut keep = Vec::with_capacity(end);
+        for (i, candidate) in candidate.into_iter().take(end).enumerate() {
             let Some(last) = candidate else {
-                out.push(row);
+                keep.push(i as u32);
                 continue;
             };
             if column.as_ref().is_none_or(|c| is_true(&c.get(i))) {
                 self.matched = true;
-                out.push(row);
+                keep.push(i as u32);
             } else if last && self.left_join && !self.matched {
-                row.truncate(row.len() - self.right_width);
-                out.push(null_extended(row, self.right_width));
+                // The slot's bucket row is not output: NULL-extend it.
+                for c in &mut batch.columns[right_start..] {
+                    c.set_null(i);
+                }
+                keep.push(i as u32);
             }
             if last {
                 self.matched = false;
             }
         }
-        (out, failed)
+        if keep.is_empty() {
+            return (None, failed);
+        }
+        batch.sel = (keep.len() != batch.len).then_some(keep);
+        (Some(batch), failed)
     }
 }
 
@@ -578,12 +689,12 @@ impl BatchOperator for BatchHashJoin<'_> {
         }
         loop {
             let (slots, gather_error) = self.gather();
-            let at_end = slots.rows.is_empty() && gather_error.is_none();
+            let at_end = slots.len() == 0 && gather_error.is_none();
             let (out, residual_error) = self.resolve(slots);
             // A residual error comes before every later slot, and so before
             // the error that ended the gathering.
             let error = residual_error.or(gather_error);
-            if out.is_empty() {
+            let Some(out) = out else {
                 if let Some(e) = error {
                     return Err(e);
                 }
@@ -591,10 +702,9 @@ impl BatchOperator for BatchHashJoin<'_> {
                     return Ok(None);
                 }
                 continue;
-            }
+            };
             self.pending = error;
-            let width = out[0].len();
-            return Ok(Some(Batch::from_rows(&out, width)));
+            return Ok(Some(out));
         }
     }
 }
@@ -616,7 +726,7 @@ mod tests {
 
     fn batch(vals: &[i64], sel: Option<Vec<u32>>) -> Batch {
         let rows: Vec<Row> = vals.iter().map(|&v| vec![Value::Int(v)]).collect();
-        let mut b = Batch::from_rows(&rows, 1);
+        let mut b = Batch::from_rows(rows, 1);
         b.sel = sel;
         b
     }
@@ -755,7 +865,7 @@ mod tests {
             .iter()
             .map(|&(g, x)| vec![Value::Int(g), Value::Double(x)])
             .collect();
-        let input = Batch::from_rows(&rows, 2);
+        let input = Batch::from_rows(rows.clone(), 2);
         let mut a = BatchAggregate::new(
             Box::new(Stub(vec![input])),
             vec![CExpr::Column(0)],
@@ -771,7 +881,7 @@ mod tests {
 
         // With room for every group, the rows before the failing group come
         // out first, then the error.
-        let input = Batch::from_rows(&rows, 2);
+        let input = Batch::from_rows(rows.clone(), 2);
         let mut a = BatchAggregate::new(
             Box::new(Stub(vec![input])),
             vec![CExpr::Column(0)],
@@ -812,7 +922,7 @@ mod tests {
         let width = left[0].len();
         let right_keys = [rcol("b"), rcol("y")][..left_keys.len()].to_vec();
         BatchHashJoin::new(
-            Box::new(Stub(vec![Batch::from_rows(&left, width)])),
+            Box::new(Stub(vec![Batch::from_rows(left, width)])),
             Box::new(Rows(right)),
             left_join,
             left_keys,

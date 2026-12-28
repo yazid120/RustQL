@@ -62,35 +62,73 @@ impl Column {
 
     /// A typed column when every non-NULL value has the same variant,
     /// `Values` otherwise. All NULL (or empty) gives `Int` with every row NULL.
+    /// The values are moved, not copied.
     pub fn from_values(values: Vec<Value>) -> Column {
-        let first = values.iter().find(|v| **v != Value::Null);
-        let same = |a: &Value, b: &Value| std::mem::discriminant(a) == std::mem::discriminant(b);
-        let uniform = match first {
-            Some(f) => values.iter().all(|v| *v == Value::Null || same(v, f)),
-            None => true,
-        };
-        if !uniform {
-            return Column {
-                data: ColumnData::Values(values),
-                nulls: None,
-            };
-        }
-        let mut b = match first {
-            Some(Value::Int(_)) | None => ColumnBuilder::new(ColumnData::Int(Vec::new())),
-            Some(Value::Double(_)) => ColumnBuilder::new(ColumnData::Double(Vec::new())),
-            Some(Value::Text(_)) => ColumnBuilder::new(ColumnData::Text(Vec::new())),
-            Some(Value::Date(_)) => ColumnBuilder::new(ColumnData::Date(Vec::new())),
-            Some(Value::DateTime(_)) => ColumnBuilder::new(ColumnData::DateTime(Vec::new())),
-            Some(Value::Null) => unreachable!("first is a non-NULL value"),
-        };
-        for v in &values {
-            b.push_value(v);
+        let mut b = ColumnBuilder::untyped(values.len());
+        for v in values {
+            b.push_owned(v);
         }
         b.finish()
     }
 
+    /// The rows of `parts`, one part after another. Parts of one typed
+    /// variant are appended as they are; mixed parts give `Values`.
+    pub fn concat(parts: Vec<Column>) -> Column {
+        let mut parts = parts.into_iter();
+        let Some(mut acc) = parts.next() else {
+            return Column::from_values(Vec::new());
+        };
+        for part in parts {
+            acc.append(part);
+        }
+        acc
+    }
+
+    fn append(&mut self, other: Column) {
+        let (n, m) = (self.len(), other.len());
+        let same = std::mem::discriminant(&self.data) == std::mem::discriminant(&other.data);
+        if !same {
+            let mut b = ColumnBuilder::untyped(n + m);
+            for i in 0..n {
+                b.push_owned(self.get(i));
+            }
+            for i in 0..m {
+                b.push_owned(other.get(i));
+            }
+            *self = b.finish();
+            return;
+        }
+        match (&mut self.data, other.data) {
+            (ColumnData::Int(a), ColumnData::Int(b)) => a.extend(b),
+            (ColumnData::Double(a), ColumnData::Double(b)) => a.extend(b),
+            (ColumnData::Text(a), ColumnData::Text(b)) => a.extend(b),
+            (ColumnData::Date(a), ColumnData::Date(b)) => a.extend(b),
+            (ColumnData::DateTime(a), ColumnData::DateTime(b)) => a.extend(b),
+            (ColumnData::Values(a), ColumnData::Values(b)) => a.extend(b),
+            _ => unreachable!("same variant"),
+        }
+        self.nulls = match (self.nulls.take(), other.nulls) {
+            (None, None) => None,
+            (a, b) => {
+                let mut a = a.unwrap_or_else(|| vec![false; n]);
+                a.extend(b.unwrap_or_else(|| vec![false; m]));
+                Some(a)
+            }
+        };
+    }
+
+    /// Marks row `i` NULL.
+    pub fn set_null(&mut self, i: usize) {
+        if let ColumnData::Values(v) = &mut self.data {
+            v[i] = Value::Null;
+            return;
+        }
+        let len = self.len();
+        self.nulls.get_or_insert_with(|| vec![false; len])[i] = true;
+    }
+
     /// The rows at `idx`, in that order.
-    fn gather(&self, idx: &[usize]) -> Column {
+    pub fn gather(&self, idx: &[usize]) -> Column {
         fn pick<T: Clone>(v: &[T], idx: &[usize]) -> Vec<T> {
             idx.iter().map(|&i| v[i].clone()).collect()
         }
@@ -112,6 +150,9 @@ pub(crate) struct ColumnBuilder {
     data: ColumnData,
     nulls: Vec<bool>,
     any_null: bool,
+    /// No non-NULL value pushed yet to a builder made by `untyped`: the
+    /// first one picks the representation.
+    untyped: bool,
 }
 
 impl ColumnBuilder {
@@ -120,6 +161,79 @@ impl ColumnBuilder {
             data,
             nulls: Vec::new(),
             any_null: false,
+            untyped: false,
+        }
+    }
+
+    /// A builder whose representation is that of the first non-NULL value
+    /// pushed (`Int` if there is none), switching to `Values` on a mismatch.
+    pub fn untyped(capacity: usize) -> ColumnBuilder {
+        let mut b = ColumnBuilder::new(ColumnData::Int(Vec::new()));
+        b.nulls.reserve(capacity);
+        b.untyped = true;
+        b
+    }
+
+    /// Before the first non-NULL value of an untyped builder: switch to its
+    /// variant, keeping the NULLs pushed so far.
+    fn settle(&mut self, v: &Value) {
+        if !self.untyped || *v == Value::Null {
+            return;
+        }
+        self.untyped = false;
+        let n = self.nulls.len();
+        let cap = self.nulls.capacity();
+        let mut data = match v {
+            Value::Int(_) | Value::Null => return,
+            Value::Double(_) => ColumnData::Double(Vec::with_capacity(cap)),
+            Value::Text(_) => ColumnData::Text(Vec::with_capacity(cap)),
+            Value::Date(_) => ColumnData::Date(Vec::with_capacity(cap)),
+            Value::DateTime(_) => ColumnData::DateTime(Vec::with_capacity(cap)),
+        };
+        match &mut data {
+            ColumnData::Double(c) => c.resize(n, 0.0),
+            ColumnData::Text(c) => c.resize(n, String::new()),
+            ColumnData::Date(c) => c.resize(n, 0),
+            ColumnData::DateTime(c) => c.resize(n, 0),
+            ColumnData::Int(_) | ColumnData::Values(_) => unreachable!("not built above"),
+        }
+        self.data = data;
+    }
+
+    /// Append `v`, moving it. A variant the builder does not hold converts
+    /// it to `Values`.
+    pub fn push_owned(&mut self, v: Value) {
+        self.settle(&v);
+        match (&mut self.data, v) {
+            (_, Value::Null) => self.push_null(),
+            (ColumnData::Int(c), Value::Int(x)) => {
+                c.push(x);
+                self.nulls.push(false);
+            }
+            (ColumnData::Double(c), Value::Double(x)) => {
+                c.push(x);
+                self.nulls.push(false);
+            }
+            (ColumnData::Text(c), Value::Text(x)) => {
+                c.push(x);
+                self.nulls.push(false);
+            }
+            (ColumnData::Date(c), Value::Date(x)) => {
+                c.push(x);
+                self.nulls.push(false);
+            }
+            (ColumnData::DateTime(c), Value::DateTime(x)) => {
+                c.push(x);
+                self.nulls.push(false);
+            }
+            (ColumnData::Values(c), v) => {
+                c.push(v);
+                self.nulls.push(false);
+            }
+            (_, v) => {
+                self.convert_to_values();
+                self.push_owned(v);
+            }
         }
     }
 
@@ -203,6 +317,7 @@ impl ColumnBuilder {
 
     /// Append `v`. A variant the builder does not hold converts it to `Values`.
     pub fn push_value(&mut self, v: &Value) {
+        self.settle(v);
         match (&mut self.data, v) {
             (_, Value::Null) => self.push_null(),
             (ColumnData::Int(c), Value::Int(x)) => {
@@ -296,6 +411,7 @@ impl Batch {
     }
 
     /// Drop the inactive rows; the result has no selection vector.
+    #[cfg(test)]
     pub fn compact(self) -> Batch {
         let Some(sel) = &self.sel else {
             return self;
@@ -308,13 +424,20 @@ impl Batch {
         }
     }
 
-    pub fn from_rows(rows: &[Row], width: usize) -> Batch {
-        let columns = (0..width)
-            .map(|c| Column::from_values(rows.iter().map(|r| r[c].clone()).collect()))
-            .collect();
+    /// The rows as columns of `width`, each typed as `Column::from_values`
+    /// types it. The values are moved, not copied.
+    pub fn from_rows(rows: Vec<Row>, width: usize) -> Batch {
+        let len = rows.len();
+        let mut builders: Vec<ColumnBuilder> =
+            (0..width).map(|_| ColumnBuilder::untyped(len)).collect();
+        for row in rows {
+            for (b, v) in builders.iter_mut().zip(row) {
+                b.push_owned(v);
+            }
+        }
         Batch {
-            columns,
-            len: rows.len(),
+            columns: builders.into_iter().map(ColumnBuilder::finish).collect(),
+            len,
             sel: None,
         }
     }
@@ -439,11 +562,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn concat_and_set_null() {
+        let ints = |v: Vec<Value>| Column::from_values(v);
+        let c = Column::concat(vec![
+            ints(vec![Value::Int(1), Value::Null]),
+            ints(vec![Value::Int(3)]),
+            ints(vec![Value::Null, Value::Int(5)]),
+        ]);
+        assert!(matches!(c.data, ColumnData::Int(_)));
+        let all = |c: &Column| (0..c.len()).map(|i| c.get(i)).collect::<Vec<_>>();
+        assert_eq!(
+            all(&c),
+            vec![
+                Value::Int(1),
+                Value::Null,
+                Value::Int(3),
+                Value::Null,
+                Value::Int(5)
+            ]
+        );
+        // Mixed parts give Values, keeping NULLs.
+        let mut m = Column::concat(vec![
+            ints(vec![Value::Int(1), Value::Null]),
+            ints(vec![Value::Text("a".into())]),
+        ]);
+        assert!(matches!(m.data, ColumnData::Values(_)));
+        assert_eq!(
+            all(&m),
+            vec![Value::Int(1), Value::Null, Value::Text("a".into())]
+        );
+        m.set_null(2);
+        let mut t = ints(vec![Value::Text("x".into()), Value::Text("y".into())]);
+        t.set_null(0);
+        assert_eq!(all(&m), vec![Value::Int(1), Value::Null, Value::Null]);
+        assert_eq!(all(&t), vec![Value::Null, Value::Text("y".into())]);
+        // An untyped builder takes the first non-NULL value's variant.
+        let d = ints(vec![Value::Null, Value::Double(2.5)]);
+        assert!(matches!(d.data, ColumnData::Double(_)));
+        assert_eq!(all(&d), vec![Value::Null, Value::Double(2.5)]);
+    }
+
     fn five_rows() -> Batch {
         let rows: Vec<Row> = (0..5)
             .map(|i| vec![Value::Int(i), Value::Text(format!("r{i}"))])
             .collect();
-        Batch::from_rows(&rows, 2)
+        Batch::from_rows(rows, 2)
     }
 
     #[test]

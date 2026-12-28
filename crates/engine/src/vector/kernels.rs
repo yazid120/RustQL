@@ -147,22 +147,6 @@ impl Opnd<'_> {
     }
 }
 
-/// The column `e` gives on `rows`, borrowed when `e` is a batch column,
-/// with its failure.
-fn column_of<'a>(
-    e: &CExpr,
-    batch: &'a Batch,
-    rows: &[u32],
-) -> (Cow<'a, Column>, Option<(u32, Error)>) {
-    match e {
-        CExpr::Column(i) if *i < batch.columns.len() => (Cow::Borrowed(&batch.columns[*i]), None),
-        _ => {
-            let ev = e.eval(batch, rows);
-            (Cow::Owned(ev.column), ev.failed)
-        }
-    }
-}
-
 /// Operands evaluated left to right, each only on the rows before the
 /// earliest failure so far.
 struct Ops<'a> {
@@ -189,7 +173,7 @@ impl<'a> Ops<'a> {
             let opnd = match literal_of(child) {
                 Some(v) => Opnd::Scalar(v),
                 None => {
-                    let (col, failed) = column_of(child, batch, &ops.rows);
+                    let (col, failed) = child.eval_cow(batch, &ops.rows);
                     if let Some((f, e)) = failed {
                         ops.rows.to_mut().retain(|&r| r < f);
                         ops.failed = Some((f, e));
@@ -751,7 +735,7 @@ fn and_or(
     rows: &[u32],
 ) -> (Evaluated, bool) {
     let len = batch.len;
-    let (l, mut failed) = column_of(left, batch, rows);
+    let (l, mut failed) = left.eval_cow(batch, rows);
     let mut live = Cow::Borrowed(rows);
     if let Some((f, _)) = &failed {
         let f = *f;
@@ -773,7 +757,7 @@ fn and_or(
                 .collect()
         }
     };
-    let (r, rfailed) = column_of(right, batch, &undecided);
+    let (r, rfailed) = right.eval_cow(batch, &undecided);
     if let Some((f, e)) = rfailed {
         live.to_mut().retain(|&row| row < f);
         failed = Some((f, e));
