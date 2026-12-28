@@ -15,9 +15,9 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
   - [x] 5b: row locks, locking reads, deadlock detection, concurrent writers.
   - [x] 5c: B+tree latch coupling, concurrent mtrs, disk I/O outside the buffer pool mutex, WAL group commit (throughput only, no SQL-visible change). See [Concurrency inside the storage engine](#concurrency-inside-the-storage-engine) and [Benchmark](#benchmark).
 - [x] Milestone 6: MySQL wire protocol.
-- [ ] Milestone 7: Advanced (cost-based optimizer, vectorized execution, benchmarks).
+- [x] Milestone 7: Advanced (cost-based optimizer, vectorized execution, benchmarks).
   - [x] 7a: cost-based optimizer: persistent sampled statistics, `ANALYZE TABLE`, histograms, index dives, cost-based access paths, join order and join methods, `EXPLAIN` estimates, `EXPLAIN ANALYZE`, and a benchmark against the rule-based baseline, MySQL and SQLite. See [Cost-based optimizer](#cost-based-optimizer).
-  - [ ] 7b: vectorized (column-batch) execution.
+  - [x] 7b: vectorized (column-batch) execution of scans, filters, projections, hash aggregates and hash-join probes, with a benchmark of row against vectorized. `SET rustql_vectorized = OFF` switches back to the row path and `SET rustql_batch_size = N` (1..65536, default 1024) sets the batch size; results are identical either way. See [7b-compare.md](docs/benchmarks/7b-compare.md).
 
 ## Storage architecture
 
