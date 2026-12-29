@@ -358,18 +358,56 @@ fn orphan_log_is_deleted_at_start() {
 }
 
 #[test]
-fn crash_between_drop_deletes_leaves_database() {
+fn crash_between_drop_deletes_leaves_orphan_log() {
     let dir = TempDir::new();
     make_db(
         &dir,
         "d",
         "CREATE TABLE t (x INT); INSERT INTO t VALUES (5)",
     );
-    fs::remove_file(dir.file("d.db.wal")).unwrap();
+    // A drop that crashed after deleting the data file, before the log.
+    fs::remove_file(dir.file("d.db")).unwrap();
+    assert!(dir.file("d.db.wal").exists());
     let inst = open(&dir, None);
-    assert_eq!(inst.names(), vec!["d"]);
-    let l = inst.lease("d").unwrap();
-    assert_eq!(scalar(l.database(), "SELECT x FROM t"), Value::Int(5));
+    assert!(inst.names().is_empty());
+    assert!(!dir.file("d.db.wal").exists());
+    let w = inst.warnings();
+    assert!(w.iter().any(|l| l.contains("d.db.wal")), "{w:?}");
+    assert_eq!(inst.create("d", false).unwrap(), 1);
+    assert_eq!(
+        inst.lease("d").unwrap().database().table_count().unwrap(),
+        0
+    );
+}
+
+#[test]
+fn undeletable_orphan_log_is_a_warning() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.file("x.db.wal")).unwrap();
+    let inst = open(&dir, Some("shop"));
+    assert_eq!(inst.names(), vec!["shop"]);
+    let w = inst.warnings();
+    assert!(w.iter().any(|l| l.contains("x.db.wal")), "{w:?}");
+}
+
+#[test]
+fn case_only_rename_never_moves_over_a_skipped_file() {
+    let dir = TempDir::new();
+    make_db(&dir, "Shop", "");
+    make_db(&dir, "shop", "");
+    let before = fs::read(dir.file("shop.db")).unwrap();
+    if !dir.file("Shop.db").exists() || fs::read_dir(dir.path()).unwrap().count() < 4 {
+        return; // a case-insensitive file system: one file, nothing to test
+    }
+    let inst = open(&dir, None);
+    // Sorted listing: `Shop.db` opens, `shop.db` is skipped.
+    assert_eq!(inst.names(), vec!["Shop"]);
+    assert_eq!(
+        inst.rename("Shop", "shop", None).unwrap_err().0.to_string(),
+        "ERROR 1007: Can't create database 'shop'; database exists"
+    );
+    assert_eq!(fs::read(dir.file("shop.db")).unwrap(), before);
+    assert_eq!(inst.names(), vec!["Shop"]);
 }
 
 #[test]

@@ -190,10 +190,16 @@ impl Instance {
             if let Some(stem) = file.strip_suffix(".db.wal") {
                 let data = dir.join(format!("{stem}.db"));
                 if !data.exists() {
-                    remove_if_exists(&dir.join(&file)).map_err(io_error)?;
-                    warnings.push(format!(
-                        "deleted {file}: no {stem}.db beside it (a log without its data file is never replayed)"
-                    ));
+                    // One bad file must not stop the server: a log that
+                    // can't be deleted is only noted.
+                    match remove_if_exists(&dir.join(&file)) {
+                        Ok(()) => warnings.push(format!(
+                            "deleted {file}: no {stem}.db beside it (a log without its data file is never replayed)"
+                        )),
+                        Err(e) => warnings.push(format!(
+                            "could not delete {file} (no {stem}.db beside it): {e}"
+                        )),
+                    }
                 }
             }
         }
@@ -408,10 +414,13 @@ impl Instance {
             self.reinsert(&name, was_starting, false);
             return Err((e, None));
         }
-        // The log first: a crash before the data file goes leaves a closed,
-        // intact database that reopens fine.
-        remove_if_exists(&log_path(&data)).map_err(|e| (io_error(e), None))?;
+        // The data file first, then the log. A crash between the two leaves
+        // a log with no data file, which the next start (or a `create` or
+        // `rename` onto the name) deletes without replaying: the drop is
+        // complete. Deleting the log first could instead leave the data file
+        // of a broken database without the log holding its committed changes.
         remove_if_exists(&data).map_err(|e| (io_error(e), None))?;
+        remove_if_exists(&log_path(&data)).map_err(|e| (io_error(e), None))?;
         Ok(tables)
     }
 
@@ -438,6 +447,12 @@ impl Instance {
                 return Err((invalid_error(to), own));
             }
             if !case_only && (st.open.contains_key(&to_key) || self.is_known_file(&st, to)) {
+                return Err((exists_error(to), own));
+            }
+            // On a case-sensitive file system a skipped file may differ from
+            // `from` only in case (`shop.db` beside an open `Shop.db`): a
+            // case-only rename must not move over it.
+            if case_only && st.skipped.contains(&to_key) {
                 return Err((exists_error(to), own));
             }
             if let Err(e) = check_free(entry, from, own.as_ref()) {
