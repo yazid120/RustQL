@@ -258,6 +258,8 @@ impl Parser<'_> {
             self.drop()
         } else if self.accept_kw("SHOW") {
             self.show()
+        } else if self.accept_kw("RENAME") {
+            self.rename()
         } else if self.accept_kw("DESCRIBE") || self.accept_kw("DESC") {
             self.ident().map(Statement::Describe)
         } else if self.accept_kw("BEGIN") {
@@ -794,7 +796,24 @@ impl Parser<'_> {
 
     fn show(&mut self) -> Result<Statement, ParseError> {
         if self.accept_kw("DATABASES") || self.accept_kw("SCHEMAS") {
-            return Ok(Statement::ShowDatabases);
+            let like = self.opt_like()?;
+            return Ok(Statement::ShowDatabases { like });
+        }
+        if self.accept_kw("DATABASE") {
+            self.expect_kw("STATUS")?;
+            let like = self.opt_like()?;
+            return Ok(Statement::ShowDatabaseStatus { like });
+        }
+        if self.accept_kw("CREATE") {
+            if !(self.accept_kw("DATABASE") || self.accept_kw("SCHEMA")) {
+                return Err(self.err());
+            }
+            let if_not_exists = self.if_not_exists()?;
+            let name = self.ident()?;
+            return Ok(Statement::ShowCreateDatabase {
+                name,
+                if_not_exists,
+            });
         }
         if self.accept_kw("TABLES") {
             return Ok(Statement::ShowTables);
@@ -808,7 +827,49 @@ impl Parser<'_> {
         Err(self.err())
     }
 
+    /// `[LIKE 'pattern']`.
+    fn opt_like(&mut self) -> Result<Option<String>, ParseError> {
+        if !self.accept_kw("LIKE") {
+            return Ok(None);
+        }
+        match self.peek().clone() {
+            Tok::Str(s) => {
+                self.advance();
+                Ok(Some(s))
+            }
+            _ => Err(self.err()),
+        }
+    }
+
+    /// `[IF NOT EXISTS]`.
+    fn if_not_exists(&mut self) -> Result<bool, ParseError> {
+        if self.accept_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn rename(&mut self) -> Result<Statement, ParseError> {
+        if !(self.accept_kw("DATABASE") || self.accept_kw("SCHEMA")) {
+            return Err(self.err());
+        }
+        let from = self.ident()?;
+        self.expect_kw("TO")?;
+        let to = self.ident()?;
+        Ok(Statement::RenameDatabase { from, to })
+    }
+
     fn create(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("DATABASE") || self.accept_kw("SCHEMA") {
+            let if_not_exists = self.if_not_exists()?;
+            let name = self.ident()?;
+            return Ok(Statement::CreateDatabase {
+                name,
+                if_not_exists,
+            });
+        }
         let unique = self.accept_kw("UNIQUE");
         if unique || self.is_kw("INDEX") {
             self.expect_kw("INDEX")?;
@@ -827,6 +888,16 @@ impl Parser<'_> {
     }
 
     fn drop(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("DATABASE") || self.accept_kw("SCHEMA") {
+            let if_exists = if self.accept_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.ident()?;
+            return Ok(Statement::DropDatabase { name, if_exists });
+        }
         if self.accept_kw("INDEX") {
             let name = self.ident()?;
             self.expect_kw("ON")?;
@@ -2273,11 +2344,86 @@ mod tests {
     }
 
     #[test]
+    fn database_statements_parse() {
+        let db = |n: &str| n.to_string();
+        let cases = [
+            (
+                "CREATE DATABASE shop",
+                Statement::CreateDatabase {
+                    name: db("shop"),
+                    if_not_exists: false,
+                },
+            ),
+            (
+                "create schema if not exists `Shop`",
+                Statement::CreateDatabase {
+                    name: db("Shop"),
+                    if_not_exists: true,
+                },
+            ),
+            (
+                "DROP DATABASE IF EXISTS shop",
+                Statement::DropDatabase {
+                    name: db("shop"),
+                    if_exists: true,
+                },
+            ),
+            (
+                "RENAME DATABASE a TO b",
+                Statement::RenameDatabase {
+                    from: db("a"),
+                    to: db("b"),
+                },
+            ),
+            (
+                "SHOW DATABASES LIKE 'sh%'",
+                Statement::ShowDatabases {
+                    like: Some(db("sh%")),
+                },
+            ),
+            ("SHOW SCHEMAS", Statement::ShowDatabases { like: None }),
+            (
+                "SHOW CREATE DATABASE IF NOT EXISTS shop",
+                Statement::ShowCreateDatabase {
+                    name: db("shop"),
+                    if_not_exists: true,
+                },
+            ),
+            (
+                "SHOW DATABASE STATUS LIKE 's%'",
+                Statement::ShowDatabaseStatus {
+                    like: Some(db("s%")),
+                },
+            ),
+            (
+                "SHOW DATABASE STATUS",
+                Statement::ShowDatabaseStatus { like: None },
+            ),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(first_of(sql), want, "{sql}");
+            assert_eq!(first_of(&want.to_string()), want, "round trip of {sql}");
+        }
+        assert_eq!(
+            first_of("SHOW DATABASES LIKE 'it''s'").to_string(),
+            "SHOW DATABASES LIKE 'it''s'"
+        );
+        assert!(parse("RENAME DATABASE a b").is_err());
+        assert!(parse("SHOW DATABASE").is_err());
+    }
+
+    #[test]
     fn parses_use_and_show_databases() {
         assert_eq!(first_of("USE shop"), Statement::Use("shop".into()));
         assert_eq!(first_of("USE `shop`"), Statement::Use("shop".into()));
-        assert_eq!(first_of("SHOW DATABASES"), Statement::ShowDatabases);
-        assert_eq!(first_of("show schemas"), Statement::ShowDatabases);
+        assert_eq!(
+            first_of("SHOW DATABASES"),
+            Statement::ShowDatabases { like: None }
+        );
+        assert_eq!(
+            first_of("show schemas"),
+            Statement::ShowDatabases { like: None }
+        );
         assert!(parse("USE").is_err());
     }
 

@@ -8,7 +8,7 @@
 
 use rustql_sql::{
     Expr, IsolationLevel, IsolationScope, Join, Literal, OrderItem, Select, SelectItem,
-    SetAssignment, TableWithJoins, VarScope,
+    SetAssignment, Statement, TableWithJoins, VarScope,
 };
 
 use crate::database::QueryResult;
@@ -427,12 +427,55 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// `SHOW DATABASES`: the one database.
-    pub(crate) fn show_databases(&self) -> QueryResult {
+    /// The database statements, as the single-database shell answers them:
+    /// `SHOW DATABASES` and `SHOW CREATE DATABASE` for the one database, the
+    /// rest need the server. `None` for any other statement.
+    pub(crate) fn database_statement(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
+        let needs_server = |what: &str| {
+            Some(Err(Error::sql(
+                1105,
+                format!("{what} needs the server (--serve)"),
+            )))
+        };
+        match stmt {
+            Statement::ShowDatabases { like } => Some(Ok(self.show_databases(like.as_deref()))),
+            Statement::ShowCreateDatabase { name, .. } => Some(self.show_create_database(name)),
+            Statement::CreateDatabase { .. } => needs_server("CREATE DATABASE"),
+            Statement::DropDatabase { .. } => needs_server("DROP DATABASE"),
+            Statement::RenameDatabase { .. } => needs_server("RENAME DATABASE"),
+            Statement::ShowDatabaseStatus { .. } => needs_server("SHOW DATABASE STATUS"),
+            _ => None,
+        }
+    }
+
+    /// `SHOW DATABASES [LIKE 'pat']`: the one database, if it matches
+    /// (case-insensitively).
+    fn show_databases(&self, like: Option<&str>) -> QueryResult {
+        let name = &self.shared.name;
+        let hit = like.is_none_or(|p| crate::eval::like(&name.to_lowercase(), &p.to_lowercase()));
         QueryResult::Rows {
             columns: vec!["Database".to_string()],
-            rows: vec![vec![text(&self.shared.name)]],
+            rows: if hit { vec![vec![text(name)]] } else { vec![] },
         }
+    }
+
+    /// `SHOW CREATE DATABASE name`: the database's own name, compared
+    /// case-insensitively; else ERROR 1049.
+    fn show_create_database(&self, name: &str) -> Result<QueryResult> {
+        let own = &self.shared.name;
+        if !name.eq_ignore_ascii_case(own) {
+            return Err(Error::sql(1049, format!("Unknown database '{name}'")));
+        }
+        Ok(QueryResult::Rows {
+            columns: vec!["Database".to_string(), "Create Database".to_string()],
+            rows: vec![vec![
+                text(own),
+                text(&format!(
+                    "CREATE DATABASE `{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 */",
+                    own.replace('`', "``")
+                )),
+            ]],
+        })
     }
 }
 

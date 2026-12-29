@@ -282,7 +282,13 @@ fn kind(stmt: &Statement) -> Kind {
         | Statement::SetIsolation { .. }
         | Statement::SetVariables(_)
         | Statement::SetNames { .. }
-        | Statement::Use(_) => Kind::Control,
+        | Statement::Use(_)
+        | Statement::ShowDatabases { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::DropDatabase { .. }
+        | Statement::RenameDatabase { .. }
+        | Statement::ShowCreateDatabase { .. }
+        | Statement::ShowDatabaseStatus { .. } => Kind::Control,
         Statement::CreateTable(_)
         | Statement::DropTable { .. }
         | Statement::CreateIndex(_)
@@ -290,7 +296,6 @@ fn kind(stmt: &Statement) -> Kind {
         Statement::Select(_)
         | Statement::Explain { .. }
         | Statement::ShowTables
-        | Statement::ShowDatabases
         | Statement::Describe(_)
         | Statement::ShowIndex(_) => Kind::Read,
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
@@ -506,6 +511,9 @@ impl<'a> Exec<'a> {
     fn run_statement(&mut self, stmt: &Statement) -> Result<QueryResult> {
         match kind(stmt) {
             Kind::Control => {
+                if let Some(r) = self.database_statement(stmt) {
+                    return r;
+                }
                 match stmt {
                     Statement::Begin => {
                         self.commit_open()?;
@@ -860,7 +868,6 @@ impl<'a> Exec<'a> {
             Statement::ShowIndex(table) => self.show_index(table),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
             Statement::ShowTables => self.show_tables(),
-            Statement::ShowDatabases => Ok(self.show_databases()),
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
@@ -886,7 +893,13 @@ impl<'a> Exec<'a> {
             | Statement::SetIsolation { .. }
             | Statement::SetVariables(_)
             | Statement::SetNames { .. }
-            | Statement::Use(_) => Ok(QueryResult::Affected { rows: 0 }),
+            | Statement::Use(_)
+            | Statement::ShowDatabases { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::DropDatabase { .. }
+            | Statement::RenameDatabase { .. }
+            | Statement::ShowCreateDatabase { .. }
+            | Statement::ShowDatabaseStatus { .. } => Ok(QueryResult::Affected { rows: 0 }),
         }
     }
 }

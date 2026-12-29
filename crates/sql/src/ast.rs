@@ -335,8 +335,34 @@ pub enum Statement {
     Update(Update),
     Delete(Delete),
     ShowTables,
-    /// `SHOW DATABASES` or `SHOW SCHEMAS`.
-    ShowDatabases,
+    /// `SHOW DATABASES|SCHEMAS [LIKE 'pat']`.
+    ShowDatabases {
+        like: Option<String>,
+    },
+    /// `CREATE DATABASE|SCHEMA [IF NOT EXISTS] name`.
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+    },
+    /// `DROP DATABASE|SCHEMA [IF EXISTS] name`.
+    DropDatabase {
+        name: String,
+        if_exists: bool,
+    },
+    /// `RENAME DATABASE|SCHEMA from TO to`.
+    RenameDatabase {
+        from: String,
+        to: String,
+    },
+    /// `SHOW CREATE DATABASE|SCHEMA [IF NOT EXISTS] name`.
+    ShowCreateDatabase {
+        name: String,
+        if_not_exists: bool,
+    },
+    /// `SHOW DATABASE STATUS [LIKE 'pat']`.
+    ShowDatabaseStatus {
+        like: Option<String>,
+    },
     /// `USE db`.
     Use(String),
     Describe(String),

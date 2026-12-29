@@ -257,3 +257,26 @@ query
 EXPLAIN SELECT id FROM t WHERE id = LAST_INSERT_ID()
 ----
 -> Single-row index lookup on t using PRIMARY (t.id = 11)  (cost=2.10 rows=1)
+
+query
+SHOW DATABASES LIKE 'server%'
+----
+server_sql
+
+query
+SHOW DATABASES LIKE 'nope%'
+----
+
+query
+SHOW CREATE DATABASE SERVER_SQL
+----
+server_sql|CREATE DATABASE `server_sql` /*!40100 DEFAULT CHARACTER SET utf8mb4 */
+
+statement error ERROR 1049: Unknown database 'other'
+SHOW CREATE DATABASE other
+
+statement error ERROR 1105: CREATE DATABASE needs the server (--serve)
+CREATE DATABASE other
+
+statement error ERROR 1105: SHOW DATABASE STATUS needs the server (--serve)
+SHOW DATABASE STATUS
