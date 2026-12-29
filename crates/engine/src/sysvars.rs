@@ -439,7 +439,10 @@ impl Exec<'_> {
         };
         match stmt {
             Statement::ShowDatabases { like } => Some(Ok(self.show_databases(like.as_deref()))),
-            Statement::ShowCreateDatabase { name, .. } => Some(self.show_create_database(name)),
+            Statement::ShowCreateDatabase {
+                name,
+                if_not_exists,
+            } => Some(self.show_create_database(name, *if_not_exists)),
             Statement::CreateDatabase { .. } => needs_server("CREATE DATABASE"),
             Statement::DropDatabase { .. } => needs_server("DROP DATABASE"),
             Statement::RenameDatabase { .. } => needs_server("RENAME DATABASE"),
@@ -460,8 +463,8 @@ impl Exec<'_> {
     }
 
     /// `SHOW CREATE DATABASE name`: the database's own name, compared
-    /// case-insensitively; else ERROR 1049.
-    fn show_create_database(&self, name: &str) -> Result<QueryResult> {
+    /// case-insensitively; else ERROR 1049. `IF NOT EXISTS` shows in the text.
+    fn show_create_database(&self, name: &str, if_not_exists: bool) -> Result<QueryResult> {
         let own = &self.shared.name;
         if !name.eq_ignore_ascii_case(own) {
             return Err(Error::sql(1049, format!("Unknown database '{name}'")));
@@ -471,7 +474,8 @@ impl Exec<'_> {
             rows: vec![vec![
                 text(own),
                 text(&format!(
-                    "CREATE DATABASE `{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 */",
+                    "CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 */",
+                    if if_not_exists { "IF NOT EXISTS " } else { "" },
                     own.replace('`', "``")
                 )),
             ]],

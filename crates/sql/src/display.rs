@@ -2,7 +2,7 @@
 
 use crate::ast::{
     AggFunc, Analyze, BinaryOp, Expr, HistogramOp, Literal, LockClause, LockStrength,
-    LockWaitPolicy, Statement, UnaryOp, VarScope,
+    LockWaitPolicy, UnaryOp, VarScope,
 };
 use std::fmt::{self, Display, Formatter};
 
@@ -184,68 +184,6 @@ impl Display for Analyze {
                 f.write_str(" DROP HISTOGRAM ON ")?;
                 write_idents(f, columns)
             }
-        }
-    }
-}
-
-fn write_ident(f: &mut Formatter<'_>, name: &str) -> fmt::Result {
-    write!(f, "`{}`", name.replace('`', "``"))
-}
-
-fn write_like(f: &mut Formatter<'_>, like: &Option<String>) -> fmt::Result {
-    match like {
-        Some(p) => write!(f, " LIKE '{}'", p.replace('\'', "''")),
-        None => Ok(()),
-    }
-}
-
-/// Canonical text of the database statements. Other statements have no
-/// canonical text yet and print a placeholder.
-impl Display for Statement {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Statement::ShowDatabases { like } => {
-                f.write_str("SHOW DATABASES")?;
-                write_like(f, like)
-            }
-            Statement::CreateDatabase {
-                name,
-                if_not_exists,
-            } => {
-                f.write_str("CREATE DATABASE ")?;
-                if *if_not_exists {
-                    f.write_str("IF NOT EXISTS ")?;
-                }
-                write_ident(f, name)
-            }
-            Statement::DropDatabase { name, if_exists } => {
-                f.write_str("DROP DATABASE ")?;
-                if *if_exists {
-                    f.write_str("IF EXISTS ")?;
-                }
-                write_ident(f, name)
-            }
-            Statement::RenameDatabase { from, to } => {
-                f.write_str("RENAME DATABASE ")?;
-                write_ident(f, from)?;
-                f.write_str(" TO ")?;
-                write_ident(f, to)
-            }
-            Statement::ShowCreateDatabase {
-                name,
-                if_not_exists,
-            } => {
-                f.write_str("SHOW CREATE DATABASE ")?;
-                if *if_not_exists {
-                    f.write_str("IF NOT EXISTS ")?;
-                }
-                write_ident(f, name)
-            }
-            Statement::ShowDatabaseStatus { like } => {
-                f.write_str("SHOW DATABASE STATUS")?;
-                write_like(f, like)
-            }
-            _ => f.write_str("<statement>"),
         }
     }
 }

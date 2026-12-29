@@ -280,3 +280,8 @@ CREATE DATABASE other
 
 statement error ERROR 1105: SHOW DATABASE STATUS needs the server (--serve)
 SHOW DATABASE STATUS
+
+query
+SHOW CREATE DATABASE IF NOT EXISTS server_sql
+----
+server_sql|CREATE DATABASE IF NOT EXISTS `server_sql` /*!40100 DEFAULT CHARACTER SET utf8mb4 */

@@ -2402,12 +2402,7 @@ mod tests {
         ];
         for (sql, want) in cases {
             assert_eq!(first_of(sql), want, "{sql}");
-            assert_eq!(first_of(&want.to_string()), want, "round trip of {sql}");
         }
-        assert_eq!(
-            first_of("SHOW DATABASES LIKE 'it''s'").to_string(),
-            "SHOW DATABASES LIKE 'it''s'"
-        );
         assert!(parse("RENAME DATABASE a b").is_err());
         assert!(parse("SHOW DATABASE").is_err());
     }
