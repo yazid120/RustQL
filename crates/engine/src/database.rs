@@ -118,6 +118,10 @@ pub(crate) struct Shared {
     pub(crate) schema: SchemaLock,
     /// The settings shared with the server's other databases.
     pub(crate) globals: Arc<Globals>,
+    /// A value `Database::set_lock_wait_timeout` set that the default
+    /// session has not yet been offered (`Database::execute` takes it).
+    /// `SET GLOBAL` leaves it alone: it never reaches existing sessions.
+    api_lock_wait_timeout: Mutex<Option<Duration>>,
     /// The next session id.
     next_session: AtomicU64,
     /// Each table's AUTO_INCREMENT and hidden row-id counters, by table
@@ -490,6 +494,7 @@ impl Database {
             broken: AtomicBool::new(false),
             schema: SchemaLock::default(),
             globals: Arc::clone(&globals),
+            api_lock_wait_timeout: Mutex::new(None),
             next_session: AtomicU64::new(1),
             counters: Mutex::new(HashMap::new()),
             stats: Mutex::new(StatsState {
@@ -558,6 +563,11 @@ impl Database {
     /// `session()` keep their own value.
     pub fn set_lock_wait_timeout(&self, timeout: Duration) {
         self.shared.globals.set_lock_wait_timeout(timeout);
+        *self
+            .shared
+            .api_lock_wait_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(timeout);
     }
 
     /// Runs `sql` in the default session: parses all statements first (a
@@ -566,11 +576,18 @@ impl Database {
     /// statement changes nothing (see `Exec::execute` and
     /// `Exec::run_in_txn`).
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
-        let shared = self.shared.lock_wait_timeout();
-        if self.default.lock_wait_timeout == self.default_synced {
-            self.default.lock_wait_timeout = shared;
+        let api = self
+            .shared
+            .api_lock_wait_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(timeout) = api {
+            if self.default.lock_wait_timeout == self.default_synced {
+                self.default.lock_wait_timeout = timeout;
+            }
+            self.default_synced = timeout;
         }
-        self.default_synced = shared;
         Exec::new(&self.shared, &mut self.default).execute(sql)
     }
 
@@ -583,11 +600,20 @@ impl Database {
     /// Closes the database cleanly, as a MySQL disconnect does: rolls back
     /// the default session's open transaction, then checkpoints (everything
     /// on disk, log emptied) and syncs. A broken database is only released
-    /// (`Ok`): the next open recovers from the log. No other session can be
-    /// alive: they borrow the database.
+    /// (`Ok`): the next open recovers from the log. Sessions from
+    /// `owned_session` must be dropped first: while one is alive, `close`
+    /// fails with ERROR 1105 and the database is dropped as `Drop` does.
     pub fn close(mut self) -> Result<()> {
         if self.shared.is_broken() {
             return Ok(());
+        }
+        // The statistics thread holds one handle of its own.
+        let own = 1 + usize::from(self.stats_thread.is_some());
+        if Arc::strong_count(&self.shared) > own {
+            return Err(Error::sql(
+                1105,
+                "Unknown error: cannot close a database while a session on it is still open",
+            ));
         }
         Exec::new(&self.shared, &mut self.default).rollback_open()?;
         let pool = Arc::clone(&self.shared.pool);
@@ -1760,6 +1786,31 @@ mod instance_support_tests {
         );
         assert_eq!(t.id(), 42);
         assert_eq!(scalar_in(&mut t, "SELECT CONNECTION_ID()"), Value::Int(42));
+    }
+
+    #[test]
+    fn close_fails_while_an_owned_session_lives() {
+        let (db, _dir) = temp_db("close");
+        let s = db.owned_session();
+        let (db2, _dir2) = temp_db("close2");
+        let s2 = db2.owned_session();
+        let e = db2.close().unwrap_err();
+        assert_eq!(e.code(), 1105);
+        drop(s2);
+        drop(s);
+        db.close().unwrap();
+    }
+    #[test]
+    fn set_global_lock_wait_timeout_spares_existing_sessions() {
+        let (mut db, _dir) = temp_db("lwt");
+        db.execute("SET GLOBAL innodb_lock_wait_timeout = 3")
+            .unwrap();
+        let r = db.execute("SELECT @@innodb_lock_wait_timeout").unwrap();
+        assert!(matches!(&r[0], QueryResult::Rows { rows, .. } if rows[0][0] == Value::Int(50)));
+        assert_eq!(
+            scalar(&db, "SELECT @@innodb_lock_wait_timeout"),
+            Value::Int(3)
+        );
     }
 
     #[test]
