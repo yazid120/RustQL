@@ -391,7 +391,7 @@ impl Instance {
                     ))
                 };
             };
-            if let Err(e) = check_free(entry, name, own.as_ref()) {
+            if let Err(e) = check_free(entry, own.as_ref()) {
                 return Err((e, own));
             }
             let tables = match entry.db.table_count() {
@@ -455,7 +455,7 @@ impl Instance {
             if case_only && st.skipped.contains(&to_key) {
                 return Err((exists_error(to), own));
             }
-            if let Err(e) = check_free(entry, from, own.as_ref()) {
+            if let Err(e) = check_free(entry, own.as_ref()) {
                 return Err((e, own));
             }
             if entry.name == to {
@@ -604,8 +604,10 @@ fn close_entry(entry: Entry) -> Result<()> {
 /// registry's and `own` (when `own` is a lease on it), and no session on
 /// it outlives its lease.
 /// `own`, when given, must be a lease on this database: one on another
-/// database would be released by the change, so it is refused.
-fn check_free(entry: &Entry, name: &str, own: Option<&Lease>) -> Result<()> {
+/// database would be released by the change, so it is refused. Errors name
+/// the database in its stored spelling.
+fn check_free(entry: &Entry, own: Option<&Lease>) -> Result<()> {
+    let name = &entry.name;
     if own.is_some_and(|l| !Arc::ptr_eq(&l.db, &entry.db)) {
         return Err(Error::sql(
             1105,

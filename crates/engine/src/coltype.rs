@@ -23,7 +23,7 @@ pub struct ColumnType {
 
 impl ColumnType {
     /// A column of type `ty` without flags.
-    fn of(ty: Option<DataType>) -> ColumnType {
+    pub(crate) fn of(ty: Option<DataType>) -> ColumnType {
         ColumnType {
             ty,
             not_null: false,

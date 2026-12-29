@@ -7,6 +7,7 @@ pub mod catalog;
 mod coltype;
 #[cfg(test)]
 mod concurrency_tests;
+mod connection;
 #[cfg(test)]
 mod crash_tests;
 mod database;
@@ -37,6 +38,7 @@ mod vector;
 mod vector_tests;
 
 pub use coltype::ColumnType;
+pub use connection::Connection;
 pub use database::{Database, Globals, QueryResult};
 pub use error::{Error, Result};
 pub use instance::{DatabaseStatus, Instance, Lease, valid_database_name};

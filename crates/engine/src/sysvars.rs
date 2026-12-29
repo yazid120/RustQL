@@ -488,17 +488,23 @@ impl Exec<'_> {
         if !name.eq_ignore_ascii_case(own) {
             return Err(Error::sql(1049, format!("Unknown database '{name}'")));
         }
-        Ok(QueryResult::Rows {
-            columns: vec!["Database".to_string(), "Create Database".to_string()],
-            rows: vec![vec![
-                text(own),
-                text(&format!(
-                    "CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 */",
-                    if if_not_exists { "IF NOT EXISTS " } else { "" },
-                    own.replace('`', "``")
-                )),
-            ]],
-        })
+        Ok(create_database_result(own, if_not_exists))
+    }
+}
+
+/// The `SHOW CREATE DATABASE` result for the database `name` (its stored
+/// spelling); `IF NOT EXISTS` shows in the text when asked.
+pub(crate) fn create_database_result(name: &str, if_not_exists: bool) -> QueryResult {
+    QueryResult::Rows {
+        columns: vec!["Database".to_string(), "Create Database".to_string()],
+        rows: vec![vec![
+            text(name),
+            text(&format!(
+                "CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 */",
+                if if_not_exists { "IF NOT EXISTS " } else { "" },
+                name.replace('`', "``")
+            )),
+        ]],
     }
 }
 
