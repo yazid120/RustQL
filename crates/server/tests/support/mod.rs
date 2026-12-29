@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rustql_engine::Database;
+use rustql_engine::{Database, Instance, StorageOptions};
 use rustql_server::Config;
 use rustql_server::auth::native_password_response;
 use rustql_server::packet::PacketIo;
@@ -65,6 +65,8 @@ pub struct Client {
     io: PacketIo<TcpStream>,
     /// The negotiated capabilities (client's & server's).
     pub caps: u32,
+    /// The connection id from the handshake.
+    pub thread_id: u32,
 }
 
 fn parse_err(p: &[u8]) -> ServerErr {
@@ -134,7 +136,8 @@ impl Client {
         assert_eq!(hs[0], 10, "protocol version");
         let mut pos = 1;
         let _version = cstr(&hs, &mut pos);
-        pos += 4; // connection id
+        let thread_id = u32::from_le_bytes(hs[pos..pos + 4].try_into().unwrap());
+        pos += 4;
         let mut scramble = [0u8; 20];
         scramble[..8].copy_from_slice(&hs[pos..pos + 8]);
         pos += 9;
@@ -200,6 +203,7 @@ impl Client {
             0x00 => Ok(Ok(Client {
                 io,
                 caps: caps & server_caps,
+                thread_id,
             })),
             0xFF => Ok(Err(parse_err(&reply))),
             b => panic!("unexpected login reply 0x{b:02X}"),
@@ -392,9 +396,26 @@ impl Client {
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// A temp directory holding the served databases; removed on drop.
+pub struct TestDir {
+    dir: PathBuf,
+}
+
+impl TestDir {
+    pub fn path(&self) -> &std::path::Path {
+        &self.dir
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// A temp directory holding the served database; removed on drop.
 pub struct TestDb {
-    dir: PathBuf,
+    _dir: TestDir,
     name: String,
 }
 
@@ -405,10 +426,12 @@ impl TestDb {
     }
 }
 
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+fn fresh_dir() -> TestDir {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("rustql-server-test-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TestDir { dir }
 }
 
 /// Starts a server on 127.0.0.1:0 over a fresh database.
@@ -416,23 +439,35 @@ pub fn start_server(cfg: Config) -> (SocketAddr, TestDb) {
     start_server_with(cfg, |_| {})
 }
 
-/// As `start_server`, running `setup` on the database before serving.
+/// As `start_server`, running `setup` on the database before serving
+/// (`shop`, the starting database).
 pub fn start_server_with(
     cfg: Config,
     setup: impl FnOnce(&Database) + Send + 'static,
 ) -> (SocketAddr, TestDb) {
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("rustql-server-test-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fresh_dir();
     let name = "shop".to_string();
-    let path = dir.join(format!("{name}.rql"));
+    let db = Database::open(&dir.path().join("shop.db")).unwrap();
+    setup(&db);
+    db.close().unwrap();
+    let instance = Instance::open(dir.path(), Some("shop"), StorageOptions::default()).unwrap();
+    let addr = serve_instance(instance, cfg);
+    (addr, TestDb { _dir: dir, name })
+}
+
+/// Starts a server over an empty data folder with no starting database.
+pub fn start_datadir_server(cfg: Config) -> (SocketAddr, TestDir) {
+    let dir = fresh_dir();
+    let instance = Instance::open(dir.path(), None, StorageOptions::default()).unwrap();
+    let addr = serve_instance(instance, cfg);
+    (addr, dir)
+}
+
+fn serve_instance(instance: std::sync::Arc<Instance>, cfg: Config) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let db = Database::open(&path).unwrap();
-    setup(&db);
     std::thread::spawn(move || {
-        let _ = rustql_server::serve(&db, listener, &cfg);
+        let _ = rustql_server::serve(instance, listener, &cfg);
     });
-    (addr, TestDb { dir, name })
+    addr
 }

@@ -1,13 +1,15 @@
 //! One client connection: handshake, authentication, then the command loop.
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustql_engine::{
-    BatchOutcome, ColumnType, DataType, Database, Error, QueryResult, Session, is_single_statement,
+    BatchOutcome, ColumnType, Connection, DataType, Error, Instance, QueryResult,
+    is_single_statement,
 };
 use rustql_sql::{ParseError, parse_first};
 
@@ -61,26 +63,29 @@ pub fn error_packet(e: &Error) -> Vec<u8> {
     err_packet(e.code(), e.sqlstate(), msg)
 }
 
-/// The status flags for an OK or EOF packet, from the session's state.
-pub fn status_flags(session: &Session<'_>) -> u16 {
+/// The status flags for an OK or EOF packet, from the connection's state.
+pub fn status_flags(conn: &Connection) -> u16 {
     let mut s = 0;
-    if session.autocommit() {
+    if conn.autocommit() {
         s |= SERVER_STATUS_AUTOCOMMIT;
     }
-    if session.in_transaction() {
+    if conn.in_transaction() {
         s |= SERVER_STATUS_IN_TRANS;
     }
     s
 }
 
-/// Set once the broken-database message has been logged.
-static BROKEN_LOGGED: AtomicBool = AtomicBool::new(false);
+/// The databases whose broken message has been logged.
+static BROKEN_LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-/// Logs, once per process, that the database is broken if it is (a failed
-/// commit or rollback: every later statement fails until a restart).
-fn note_broken(session: &Session<'_>) {
-    if session.is_database_broken() && !BROKEN_LOGGED.swap(true, Ordering::SeqCst) {
-        eprintln!("database broken; restart the server to recover");
+/// Logs, once per database name, that a database is broken if it is (a
+/// failed commit or rollback: every later statement fails until a restart).
+fn note_broken(conn: &Connection) {
+    if let Some(name) = conn.is_database_broken() {
+        let mut logged = BROKEN_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if logged.get_or_insert_with(HashSet::new).insert(name.clone()) {
+            eprintln!("database '{name}' is broken; restart the server to recover");
+        }
     }
 }
 
@@ -133,15 +138,20 @@ fn fallback_type() -> ColumnType {
     }
 }
 
-/// A new session whose `@@wait_timeout` is the configured one.
-fn new_session<'db>(db: &'db Database, cfg: &Config) -> Session<'db> {
-    let mut session = db.session();
+/// Applies the configured `@@wait_timeout` to `conn` (a new or a reset one).
+fn apply_wait_timeout(conn: &mut Connection, cfg: &Config) {
     let secs = cfg.wait_timeout.as_secs().max(1);
-    if session.wait_timeout() != secs {
+    if conn.wait_timeout() != secs {
         // Cannot fail: `secs` is at least 1.
-        let _ = session.execute(&format!("SET wait_timeout = {secs}"));
+        let _ = conn.execute_batch(&format!("SET wait_timeout = {secs}"));
     }
-    session
+}
+
+/// A new connection whose `@@wait_timeout` is the configured one.
+fn new_connection(instance: Arc<Instance>, cfg: &Config) -> Connection {
+    let mut conn = Connection::new(instance);
+    apply_wait_timeout(&mut conn, cfg);
+    conn
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -215,10 +225,9 @@ impl Write for Deadline<'_> {
 
 /// A connection after login.
 struct Conn<'db> {
-    db: &'db Database,
     cfg: &'db Config,
     io: PacketIo<TcpStream>,
-    session: Session<'db>,
+    conn: Connection,
     /// The negotiated capabilities (client's & `SERVER_CAPS`).
     caps: u32,
 }
@@ -226,29 +235,28 @@ struct Conn<'db> {
 /// Serves one client until it quits, disconnects or idles out. `Err` is an
 /// I/O or protocol error worth logging; a timeout (reading or writing) or a
 /// client that went away ends the connection quietly, and the dropped
-/// session rolls back.
-pub fn handle(db: &Database, stream: TcpStream, cfg: &Config) -> io::Result<()> {
-    match serve_client(db, stream, cfg) {
+/// connection rolls back.
+pub fn handle(instance: Arc<Instance>, stream: TcpStream, cfg: &Config) -> io::Result<()> {
+    match serve_client(instance, stream, cfg) {
         Err(e) if is_quiet_end(&e) => Ok(()),
         r => r,
     }
 }
 
-fn serve_client(db: &Database, stream: TcpStream, cfg: &Config) -> io::Result<()> {
+fn serve_client(instance: Arc<Instance>, stream: TcpStream, cfg: &Config) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let peer = stream.peer_addr()?.ip();
-    let mut session = new_session(db, cfg);
-    let Some(caps) = login(&stream, &mut session, peer, cfg)? else {
+    let mut connection = new_connection(instance, cfg);
+    let Some(caps) = login(&stream, &mut connection, peer, cfg)? else {
         return Ok(());
     };
     let mut io = PacketIo::new(stream);
     io.set_max_packet(MAX_ALLOWED_PACKET);
     let mut conn = Conn {
-        db,
         cfg,
         io,
-        session,
+        conn: connection,
         caps,
     };
     conn.command_loop()
@@ -260,7 +268,7 @@ fn serve_client(db: &Database, stream: TcpStream, cfg: &Config) -> io::Result<()
 /// it was refused or went away.
 fn login(
     stream: &TcpStream,
-    session: &mut Session<'_>,
+    conn: &mut Connection,
     peer: std::net::IpAddr,
     cfg: &Config,
 ) -> io::Result<Option<u32>> {
@@ -271,7 +279,7 @@ fn login(
     io.set_max_packet(HANDSHAKE_MAX_PACKET);
 
     let mut salt = scramble();
-    io.write_packet(&handshake_v10(session.id() as u32, &salt, SERVER_CAPS))?;
+    io.write_packet(&handshake_v10(conn.id() as u32, &salt, SERVER_CAPS))?;
     io.flush()?;
     let Some(p) = read_or_close(&mut io)? else {
         return Ok(None);
@@ -306,26 +314,26 @@ fn login(
         return Ok(None);
     }
     if let Some(name) = resp.database.as_deref().filter(|n| !n.is_empty())
-        && let Err(e) = session.select_db(name)
+        && let Err(e) = conn.select_db(name)
     {
         io.write_packet(&error_packet(&e))?;
         io.flush()?;
         return Ok(None);
     }
-    io.write_packet(&ok_packet(0, 0, status_flags(session), false))?;
+    io.write_packet(&ok_packet(0, 0, status_flags(conn), false))?;
     io.flush()?;
     Ok(Some(resp.caps & SERVER_CAPS))
 }
 
 impl Conn<'_> {
     fn ok(&mut self) -> io::Result<()> {
-        let status = status_flags(&self.session);
+        let status = status_flags(&self.conn);
         self.io.write_packet(&ok_packet(0, 0, status, false))
     }
 
     fn command_loop(&mut self) -> io::Result<()> {
         let mut timeout = self.cfg.wait_timeout;
-        let mut seen_wait = self.session.wait_timeout();
+        let mut seen_wait = self.conn.wait_timeout();
         loop {
             self.io.get_mut().set_read_timeout(Some(timeout))?;
             self.io.reset_seq();
@@ -334,13 +342,13 @@ impl Conn<'_> {
             };
             let outcome = guarded(|| self.command(&p));
             // Right after the statement that broke it, not one later.
-            note_broken(&self.session);
+            note_broken(&self.conn);
             match outcome {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => return Ok(()),
                 Ok(Err(e)) => return Err(e),
                 Err(()) => {
-                    // The panic message is already on stderr; the session
+                    // The panic message is already on stderr; the connection
                     // (dropped with the connection) rolls back.
                     let _ = self
                         .io
@@ -351,7 +359,7 @@ impl Conn<'_> {
             }
             self.io.flush()?;
             // `SET wait_timeout` (or a reset) takes effect from the next command.
-            let wait = self.session.wait_timeout();
+            let wait = self.conn.wait_timeout();
             if wait != seen_wait {
                 seen_wait = wait;
                 timeout = Duration::from_secs(wait);
@@ -366,7 +374,7 @@ impl Conn<'_> {
             Some(&COM_PING) => self.ok()?,
             Some(&COM_INIT_DB) => {
                 let name = String::from_utf8_lossy(&p[1..]);
-                match self.session.select_db(&name) {
+                match self.conn.select_db(&name) {
                     Ok(()) => self.ok()?,
                     Err(e) => self.io.write_packet(&error_packet(&e))?,
                 }
@@ -374,14 +382,10 @@ impl Conn<'_> {
             Some(&COM_QUERY) => self.query(&p[1..])?,
             Some(&COM_SET_OPTION) => self.set_option(&p[1..])?,
             Some(&COM_RESET_CONNECTION) => {
-                let db = self.session.database().map(str::to_string);
-                // Replacing the session drops the old one, which rolls back.
-                self.session = new_session(self.db, self.cfg);
-                // The selected database survives a reset, as in MySQL.
-                if let Some(db) = db {
-                    // Cannot fail: it was selected before.
-                    let _ = self.session.select_db(&db);
-                }
+                // The selected database survives a reset, as in MySQL; the
+                // open transaction rolls back.
+                self.conn.reset();
+                apply_wait_timeout(&mut self.conn, self.cfg);
                 self.ok()?;
             }
             _ => {
@@ -404,7 +408,7 @@ impl Conn<'_> {
                 return self.io.write_packet(&e);
             }
         }
-        let status = status_flags(&self.session);
+        let status = status_flags(&self.conn);
         if self.caps & CLIENT_DEPRECATE_EOF != 0 {
             self.io.write_packet(&ok_packet(0, 0, status, true))
         } else {
@@ -427,8 +431,8 @@ impl Conn<'_> {
                 .io
                 .write_packet(&error_packet(&multi_statement_refused(sql)));
         }
-        let BatchOutcome { results, error } = self.session.execute_batch(sql);
-        let status = status_flags(&self.session);
+        let BatchOutcome { results, error } = self.conn.execute_batch(sql);
+        let status = status_flags(&self.conn);
         let n = results.len();
         for (i, r) in results.into_iter().enumerate() {
             let more = i + 1 < n || error.is_some();

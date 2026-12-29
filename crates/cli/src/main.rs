@@ -233,7 +233,12 @@ fn run_server(db_file: &str, args: ServeArgs) -> ExitCode {
         password: args.password,
         wait_timeout: Duration::from_secs(args.wait_timeout),
     };
-    match rustql_server::run(Path::new(db_file), &args.bind, args.port, &cfg) {
+    match rustql_server::run(
+        &rustql_server::Target::File(Path::new(db_file).to_path_buf()),
+        &args.bind,
+        args.port,
+        &cfg,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
