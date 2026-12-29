@@ -431,10 +431,10 @@ Note for Windows: on a machine with Smart App Control enabled the `rustql` binar
 `rustql --serve` speaks the MySQL client/server protocol (4.1+), so the `mysql` command-line client and PHP's mysqli and PDO can connect to a RustQL database:
 
 ```
-rustql --serve [DB_FILE] [--port N] [--bind ADDR] [--password PW] [--wait-timeout SECS]
+rustql --serve [DB_FILE | --datadir DIR] [--port N] [--bind ADDR] [--password PW] [--wait-timeout SECS]
 ```
 
-It listens on `127.0.0.1:3307` by default (3307, so it does not clash with a MySQL server on 3306). The only user is `root`, with an empty password unless `--password` sets one. `--wait-timeout` (default 28800, at least 1) is how many seconds a connection may stay idle between commands; it is also what `@@wait_timeout` reports. The database is opened once and serves many connections at the same time, each with its own session (autocommit, transaction, isolation level). The database name is the file stem: `demo` for `demo.db`.
+It listens on `127.0.0.1:3307` by default (3307, so it does not clash with a MySQL server on 3306). The only user is `root`, with an empty password unless `--password` sets one. `--wait-timeout` (default 28800, at least 1) is how many seconds a connection may stay idle between commands; it is also what `@@wait_timeout` reports. The server serves many connections at the same time, each with its own session (autocommit, transaction, isolation level). A database's name is its file stem: `demo` for `demo.db`. See [Databases](#databases) for serving several.
 
 On Windows with Smart App Control, start the server in WSL; Windows programs reach it on `127.0.0.1` (WSL2 forwards localhost):
 
@@ -500,8 +500,38 @@ Not supported:
 - Server-side prepared statements (`COM_STMT_*`) and binary result rows: PDO with `ATTR_EMULATE_PREPARES => false` gets an error.
 - TLS, compression, `caching_sha2_password` as the server's own method, other users, privileges.
 - `KILL`: Ctrl-C in the mysql client cannot cancel a running query.
-- More than one database per server, `CREATE DATABASE`; GUI tools' `information_schema`, `SHOW VARIABLES` and `SHOW STATUS` queries.
+- GUI tools' `information_schema`, `SHOW VARIABLES` and `SHOW STATUS` queries.
 - Graceful shutdown: stopping the server with Ctrl-C is a crash. Committed transactions are safe in the log, and the next start recovers from it and rolls back what was not committed.
+
+## Databases
+
+One server can serve many databases. Each is a file `<name>.db` (with its log `<name>.db.wal`) in one folder, the data folder.
+
+```
+rustql --serve --datadir data      # serve every <name>.db in the folder data (created if missing)
+rustql --serve admin.db            # the folder of admin.db is the data folder; connections start in admin
+```
+
+With `--serve FILE` the file's name must be `<name>.db`, with the name made of letters, digits, `_` or `$`. Files in the folder that are unreadable or from an older file format are skipped with a warning (they do not appear in `SHOW DATABASES`). Connections start in the `FILE` database; with `--datadir` they start with no database selected until `USE`.
+
+```sql
+CREATE DATABASE shop;                 -- also CREATE SCHEMA, IF NOT EXISTS
+USE shop;                             -- switches the connection's database
+SHOW DATABASES;                       -- also SHOW SCHEMAS, LIKE 'pattern'
+SHOW CREATE DATABASE shop;
+SHOW DATABASE STATUS;                 -- RustQL extension: Tables, Data_length, Log_length, Total_length, Create_time, Format
+RENAME DATABASE shop TO store;        -- RustQL extension (MySQL removed it)
+DROP DATABASE store;                  -- also IF EXISTS; deletes the data file, then its log
+```
+
+Rules:
+
+- Database names are case-insensitive (`Shop` and `shop` are the same database); the spelling used at creation is what `SHOW DATABASES` and `DATABASE()` return.
+- `DROP DATABASE` and `RENAME DATABASE` are refused while another connection is in that database.
+- `USE` to another database inside an open transaction is refused; commit or roll back first.
+- `RENAME DATABASE` is a RustQL extension, not MySQL syntax.
+- `SET GLOBAL innodb_stats_auto_recalc` and `innodb_lock_wait_timeout` are server-wide.
+- The `rustql` shell stays one database: `rustql FILE` opens that file, and `CREATE DATABASE`/`USE` are for the server.
 
 ## Watching locks and deadlocks
 
