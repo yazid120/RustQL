@@ -13,11 +13,12 @@ pub mod sha1;
 
 use std::io;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use rustql_engine::Database;
+use rustql_engine::{Instance, StorageOptions};
 
 /// Server settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +39,8 @@ impl Default for Config {
 }
 
 /// Serves connections from `listener` forever (or until accept fails fatally).
-/// Each connection runs on its own scoped thread, borrowing `db`.
-pub fn serve(db: &Database, listener: TcpListener, cfg: &Config) -> io::Result<()> {
+/// Each connection runs on its own scoped thread, sharing `instance`.
+pub fn serve(instance: Arc<Instance>, listener: TcpListener, cfg: &Config) -> io::Result<()> {
     thread::scope(|s| {
         for (n, stream) in listener.incoming().enumerate() {
             let stream = match stream {
@@ -52,10 +53,11 @@ pub fn serve(db: &Database, listener: TcpListener, cfg: &Config) -> io::Result<(
                 }
             };
             let name = format!("conn-{n}");
+            let instance = Arc::clone(&instance);
             let spawned = thread::Builder::new()
                 .name(name.clone())
                 .spawn_scoped(s, move || {
-                    if let Err(e) = conn::handle(db, stream, cfg) {
+                    if let Err(e) = conn::handle(instance, stream, cfg) {
                         eprintln!("{name}: {e}");
                     }
                 });
@@ -67,10 +69,38 @@ pub fn serve(db: &Database, listener: TcpListener, cfg: &Config) -> io::Result<(
     })
 }
 
-/// Opens `db_path`, binds `bind:port`, prints `listening on <addr>` to stderr, serves.
-pub fn run(db_path: &Path, bind: &str, port: u16, cfg: &Config) -> io::Result<()> {
-    let db = Database::open(db_path).map_err(io::Error::other)?;
+/// What the server serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A folder of databases (`*.db`), with none selected at login.
+    DataDir(PathBuf),
+    /// One database file: its folder is the data folder and its stem is the
+    /// database a connection starts in.
+    File(PathBuf),
+}
+
+/// Opens the instance for `target`, binds `bind:port`, prints the instance's
+/// warnings and then `listening on <addr>` to stderr, serves.
+pub fn run(target: &Target, bind: &str, port: u16, cfg: &Config) -> io::Result<()> {
+    let instance = match target {
+        Target::DataDir(dir) => Instance::open(dir, None, StorageOptions::default()),
+        Target::File(path) => {
+            let dir = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| io::Error::other("the database file name is not valid UTF-8"))?;
+            Instance::open(dir, Some(stem), StorageOptions::default())
+        }
+    }
+    .map_err(io::Error::other)?;
+    for w in instance.warnings() {
+        eprintln!("{w}");
+    }
     let listener = TcpListener::bind((bind, port))?;
     eprintln!("listening on {}", listener.local_addr()?);
-    serve(&db, listener, cfg)
+    serve(instance, listener, cfg)
 }

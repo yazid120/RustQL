@@ -8,7 +8,7 @@
 
 use rustql_sql::{
     Expr, IsolationLevel, IsolationScope, Join, Literal, OrderItem, Select, SelectItem,
-    SetAssignment, TableWithJoins, VarScope,
+    SetAssignment, Statement, TableWithJoins, VarScope,
 };
 
 use crate::database::QueryResult;
@@ -30,7 +30,6 @@ const USER: &str = "root@localhost";
 pub(crate) const DEFAULT_WAIT_TIMEOUT: u64 = 28800;
 
 /// `@@innodb_lock_wait_timeout`'s default and range, in seconds.
-const DEFAULT_LOCK_WAIT_TIMEOUT_SECS: u64 = 50;
 const MAX_LOCK_WAIT_TIMEOUT_SECS: i64 = 1_073_741_824;
 
 /// The character sets `SET NAMES` accepts (all of them handled as utf8mb4).
@@ -47,6 +46,8 @@ pub(crate) struct SessionCtx<'a> {
     pub(crate) last_insert_id: u64,
     pub(crate) wait_timeout: u64,
     pub(crate) lock_wait_timeout: u64,
+    /// `@@global.innodb_lock_wait_timeout`, in seconds.
+    pub(crate) global_lock_wait_timeout: u64,
     /// `@@innodb_stats_auto_recalc` (global only).
     pub(crate) stats_auto_recalc: bool,
     pub(crate) vectorized: bool,
@@ -56,6 +57,10 @@ pub(crate) struct SessionCtx<'a> {
 /// The variables only `SET GLOBAL` sets (any other `SET GLOBAL` is refused
 /// with ERROR 1227).
 const GLOBAL_ONLY: [&str; 1] = ["innodb_stats_auto_recalc"];
+
+/// Session variables `SET GLOBAL` sets too (the server-wide value new
+/// sessions start from).
+const ALSO_GLOBAL: [&str; 1] = ["innodb_lock_wait_timeout"];
 
 fn text(s: &str) -> Value {
     Value::Text(s.to_string())
@@ -109,7 +114,7 @@ fn read_var(scope: VarScope, name: &str, ctx: &SessionCtx<'_>) -> Option<Value> 
         "innodb_lock_wait_timeout" => int(if session {
             ctx.lock_wait_timeout
         } else {
-            DEFAULT_LOCK_WAIT_TIMEOUT_SECS
+            ctx.global_lock_wait_timeout
         }),
         "innodb_stats_auto_recalc" => Value::Int(i64::from(ctx.stats_auto_recalc)),
         "rustql_vectorized" => Value::Int(i64::from(!session || ctx.vectorized)),
@@ -269,6 +274,7 @@ enum SetAction {
     Isolation(IsolationLevel),
     WaitTimeout(u64),
     LockWaitTimeout(u64),
+    GlobalLockWaitTimeout(u64),
     StatsAutoRecalc(bool),
     Vectorized(bool),
     BatchSize(usize),
@@ -348,10 +354,11 @@ impl Exec<'_> {
             autocommit: self.st.autocommit,
             isolation: self.st.isolation,
             current_db: self.st.current_db.as_deref(),
-            connection_id: self.st.id,
+            connection_id: self.st.connection_id.unwrap_or(self.st.id),
             last_insert_id: self.st.last_insert_id,
             wait_timeout: self.st.wait_timeout,
             lock_wait_timeout: self.st.lock_wait_timeout.as_secs(),
+            global_lock_wait_timeout: self.shared.globals.lock_wait_timeout().as_secs(),
             stats_auto_recalc: self.shared.recalc.auto(),
             vectorized: self.st.vectorized,
             batch_size: self.st.batch_size,
@@ -383,7 +390,10 @@ impl Exec<'_> {
                         ),
                     ));
                 }
-                if !global_only && a.scope == VarScope::Global {
+                if !global_only
+                    && a.scope == VarScope::Global
+                    && !ALSO_GLOBAL.contains(&a.name.as_str())
+                {
                     return Err(Error::sql(
                         1227,
                         "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
@@ -395,7 +405,11 @@ impl Exec<'_> {
                     Expr::Column { table: None, name } => Value::Text(name.clone()),
                     e => eval(&rewrite_expr(e, &ctx)?, &Scope::default(), &[])?,
                 };
-                actions.push(set_action(&a.name, &value)?);
+                let mut action = set_action(&a.name, &value)?;
+                if let (SetAction::LockWaitTimeout(n), VarScope::Global) = (&action, a.scope) {
+                    action = SetAction::GlobalLockWaitTimeout(*n);
+                }
+                actions.push(action);
             }
         }
         for action in actions {
@@ -407,6 +421,11 @@ impl Exec<'_> {
                 SetAction::WaitTimeout(n) => self.st.wait_timeout = n,
                 SetAction::LockWaitTimeout(n) => {
                     self.st.lock_wait_timeout = Duration::from_secs(n);
+                }
+                SetAction::GlobalLockWaitTimeout(n) => {
+                    self.shared
+                        .globals
+                        .set_lock_wait_timeout(Duration::from_secs(n));
                 }
                 SetAction::StatsAutoRecalc(on) => self.shared.recalc.set_auto(on),
                 SetAction::Vectorized(on) => self.st.vectorized = on,
@@ -427,12 +446,65 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// `SHOW DATABASES`: the one database.
-    pub(crate) fn show_databases(&self) -> QueryResult {
+    /// The database statements, as the single-database shell answers them:
+    /// `SHOW DATABASES` and `SHOW CREATE DATABASE` for the one database, the
+    /// rest need the server. `None` for any other statement.
+    pub(crate) fn database_statement(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
+        let needs_server = |what: &str| {
+            Some(Err(Error::sql(
+                1105,
+                format!("{what} needs the server (--serve)"),
+            )))
+        };
+        match stmt {
+            Statement::ShowDatabases { like } => Some(Ok(self.show_databases(like.as_deref()))),
+            Statement::ShowCreateDatabase {
+                name,
+                if_not_exists,
+            } => Some(self.show_create_database(name, *if_not_exists)),
+            Statement::CreateDatabase { .. } => needs_server("CREATE DATABASE"),
+            Statement::DropDatabase { .. } => needs_server("DROP DATABASE"),
+            Statement::RenameDatabase { .. } => needs_server("RENAME DATABASE"),
+            Statement::ShowDatabaseStatus { .. } => needs_server("SHOW DATABASE STATUS"),
+            _ => None,
+        }
+    }
+
+    /// `SHOW DATABASES [LIKE 'pat']`: the one database, if it matches
+    /// (case-insensitively).
+    fn show_databases(&self, like: Option<&str>) -> QueryResult {
+        let name = &self.shared.name;
+        let hit = like.is_none_or(|p| crate::eval::like(&name.to_lowercase(), &p.to_lowercase()));
         QueryResult::Rows {
             columns: vec!["Database".to_string()],
-            rows: vec![vec![text(&self.shared.name)]],
+            rows: if hit { vec![vec![text(name)]] } else { vec![] },
         }
+    }
+
+    /// `SHOW CREATE DATABASE name`: the database's own name, compared
+    /// case-insensitively; else ERROR 1049. `IF NOT EXISTS` shows in the text.
+    fn show_create_database(&self, name: &str, if_not_exists: bool) -> Result<QueryResult> {
+        let own = &self.shared.name;
+        if !name.eq_ignore_ascii_case(own) {
+            return Err(Error::sql(1049, format!("Unknown database '{name}'")));
+        }
+        Ok(create_database_result(own, if_not_exists))
+    }
+}
+
+/// The `SHOW CREATE DATABASE` result for the database `name` (its stored
+/// spelling); `IF NOT EXISTS` shows in the text when asked.
+pub(crate) fn create_database_result(name: &str, if_not_exists: bool) -> QueryResult {
+    QueryResult::Rows {
+        columns: vec!["Database".to_string(), "Create Database".to_string()],
+        rows: vec![vec![
+            text(name),
+            text(&format!(
+                "CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 */",
+                if if_not_exists { "IF NOT EXISTS " } else { "" },
+                name.replace('`', "``")
+            )),
+        ]],
     }
 }
 

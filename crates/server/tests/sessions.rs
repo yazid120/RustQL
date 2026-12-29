@@ -3,7 +3,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use rustql_server::Config;
-use support::{Client, ClientOpts, Reply, start_server, start_server_with};
+use support::{Client, ClientOpts, Reply, start_server};
 
 fn s(v: &str) -> Option<String> {
     Some(v.to_string())
@@ -19,6 +19,15 @@ fn rows(c: &mut Client, sql: &str) -> Vec<Vec<Option<String>>> {
         [Reply::Rows { rows, .. }] => rows.clone(),
         r => panic!("{sql}: {r:?}"),
     }
+}
+
+/// Sets the global lock wait timeout (the connections opened after it get it).
+fn set_lock_wait_secs(addr: std::net::SocketAddr, secs: u64) {
+    let mut c = Client::connect(addr, "root", "", None, ClientOpts::default()).unwrap();
+    ok(
+        &mut c,
+        &format!("SET GLOBAL innodb_lock_wait_timeout = {secs}"),
+    );
 }
 
 fn ids(c: &mut Client) -> Vec<Vec<Option<String>>> {
@@ -50,9 +59,8 @@ fn two_connections_isolated() {
 
 #[test]
 fn dropped_connection_rolls_back() {
-    let (addr, db) = start_server_with(Config::default(), |db| {
-        db.set_lock_wait_timeout(Duration::from_millis(200));
-    });
+    let (addr, db) = start_server(Config::default());
+    set_lock_wait_secs(addr, 1);
     let open =
         || Client::connect(addr, "root", "", Some(db.name()), ClientOpts::default()).unwrap();
     let mut a = open();
@@ -62,7 +70,7 @@ fn dropped_connection_rolls_back() {
     drop(a); // no COM_QUIT
 
     let mut b = open();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match b.query(b"INSERT INTO t VALUES (2)").as_slice() {
             [Reply::Ok { .. }] => break,
@@ -75,9 +83,8 @@ fn dropped_connection_rolls_back() {
 
 #[test]
 fn writer_times_out_1205() {
-    let (addr, db) = start_server_with(Config::default(), |db| {
-        db.set_lock_wait_timeout(Duration::from_millis(300));
-    });
+    let (addr, db) = start_server(Config::default());
+    set_lock_wait_secs(addr, 1);
     let open =
         || Client::connect(addr, "root", "", Some(db.name()), ClientOpts::default()).unwrap();
     let (mut a, mut b) = (open(), open());
@@ -110,9 +117,8 @@ fn join_in_time<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
 
 #[test]
 fn two_connections_deadlock_one_gets_1213_40001() {
-    let (addr, db) = start_server_with(Config::default(), |db| {
-        db.set_lock_wait_timeout(Duration::from_secs(2));
-    });
+    let (addr, db) = start_server(Config::default());
+    set_lock_wait_secs(addr, 2);
     let open =
         || Client::connect(addr, "root", "", Some(db.name()), ClientOpts::default()).unwrap();
     let (mut a, mut b) = (open(), open());
@@ -159,9 +165,8 @@ fn two_connections_deadlock_one_gets_1213_40001() {
 /// locks it held.
 #[test]
 fn dropped_connection_releases_locks() {
-    let (addr, db) = start_server_with(Config::default(), |db| {
-        db.set_lock_wait_timeout(Duration::from_secs(2));
-    });
+    let (addr, db) = start_server(Config::default());
+    set_lock_wait_secs(addr, 2);
     let open =
         || Client::connect(addr, "root", "", Some(db.name()), ClientOpts::default()).unwrap();
     let (mut a, mut b) = (open(), open());

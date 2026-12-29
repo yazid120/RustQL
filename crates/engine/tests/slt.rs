@@ -27,6 +27,11 @@
 //! line run on `default`. Sessions share the database, so a record that would
 //! wait for another session's lock fails after the lock-wait timeout.
 //!
+//! A file whose first line is `# mode: instance` runs on an `Instance` over a
+//! temp folder instead, with a starting database named after the file; its
+//! connections are `Connection`s, and each record runs through
+//! `Connection::execute_batch`.
+//!
 //! NULL prints as `NULL` and the empty string as `(empty)`; every other value uses its
 //! `Display`. Rows are compared in the order the engine returns them, except under
 //! `query rowsort`: there the actual and the expected lines are both sorted (as
@@ -35,10 +40,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rustql_engine::{Database, FlushPolicy, QueryResult, Session, StorageOptions, Value};
+use rustql_engine::{
+    Connection, Database, FlushPolicy, Instance, QueryResult, Session, StorageOptions, Value,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -56,6 +64,11 @@ impl TempDb {
         std::fs::create_dir_all(&dir).unwrap();
         TempDb(dir.join(format!("{stem}.rql")))
     }
+
+    /// The temp folder the file is in.
+    fn dir(&self) -> &Path {
+        self.0.parent().expect("a temp file has a folder")
+    }
 }
 
 impl Drop for TempDb {
@@ -66,15 +79,19 @@ impl Drop for TempDb {
     }
 }
 
+/// The suite's storage options: no log sync at each commit.
+fn nosync() -> StorageOptions {
+    StorageOptions {
+        flush: FlushPolicy::NoSync,
+        ..StorageOptions::default()
+    }
+}
+
 /// Opens `path` without syncing the log at each commit (the suite would
 /// otherwise fsync after every statement) and with automatic statistics
 /// recalculation off, so plans change only through `ANALYZE TABLE`.
 fn open_nosync(path: &Path) -> rustql_engine::Result<Database> {
-    let opts = StorageOptions {
-        flush: FlushPolicy::NoSync,
-        ..StorageOptions::default()
-    };
-    let db = Database::open_with(path, opts)?;
+    let db = Database::open_with(path, nosync())?;
     db.set_stats_auto_recalc(false);
     Ok(db)
 }
@@ -179,7 +196,24 @@ fn format_rows(rows: &[Vec<Value>]) -> Vec<String> {
 
 /// Runs one record; `Err` carries the expected-versus-actual description.
 fn run_record(session: &mut Session<'_>, rec: &Record) -> Result<(), String> {
-    let outcome = session.execute(&rec.sql);
+    check_record(rec, session.execute(&rec.sql))
+}
+
+/// Runs one record on a `Connection`, as one batch.
+fn run_conn_record(conn: &mut Connection, rec: &Record) -> Result<(), String> {
+    let outcome = conn.execute_batch(&rec.sql);
+    let outcome = match outcome.error {
+        Some(e) => Err(e),
+        None => Ok(outcome.results.into_iter().map(|r| r.result).collect()),
+    };
+    check_record(rec, outcome)
+}
+
+/// Checks a record's outcome against what the record expects.
+fn check_record(
+    rec: &Record,
+    outcome: rustql_engine::Result<Vec<QueryResult>>,
+) -> Result<(), String> {
     match &rec.kind {
         Kind::StatementOk => match outcome {
             Ok(_) => Ok(()),
@@ -247,6 +281,9 @@ fn run_file(path: &Path) -> Vec<String> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temp = TempDb::new(&stem);
+    if text.lines().next().map(str::trim_end) == Some("# mode: instance") {
+        return run_instance_file(&name, &stem, &temp, &records);
+    }
     let db = match open_nosync(&temp.0) {
         Ok(db) => db,
         Err(e) => return vec![format!("{name}: cannot open database: {e}")],
@@ -261,6 +298,40 @@ fn run_file(path: &Path) -> Vec<String> {
             .entry(rec.conn.clone())
             .or_insert_with(|| db.session());
         if let Err(why) = run_record(session, rec) {
+            failures.push(format!(
+                "{name}:{}: {}\n    sql: {}",
+                rec.line,
+                why,
+                rec.sql.replace('\n', "\n         ")
+            ));
+        }
+    }
+    failures
+}
+
+/// Runs a `# mode: instance` file: an `Instance` over `temp`'s folder with
+/// the starting database `stem`, one `Connection` per connection name.
+fn run_instance_file(name: &str, stem: &str, temp: &TempDb, records: &[Record]) -> Vec<String> {
+    let instance = match Instance::open(temp.dir(), Some(stem), nosync()) {
+        Ok(i) => i,
+        Err(e) => return vec![format!("{name}: cannot open instance: {e}")],
+    };
+    // As for a single database: statistics change only through ANALYZE
+    // TABLE, and a record that blocks waits at most 5 s (sessions made from
+    // now on start with that timeout).
+    let setup = Connection::new(Arc::clone(&instance)).execute_batch(
+        "SET GLOBAL innodb_stats_auto_recalc = 0; SET GLOBAL innodb_lock_wait_timeout = 5",
+    );
+    if let Some(e) = setup.error {
+        return vec![format!("{name}: cannot set up instance: {e}")];
+    }
+    let mut failures = Vec::new();
+    let mut conns: BTreeMap<String, Connection> = BTreeMap::new();
+    for rec in records {
+        let conn = conns
+            .entry(rec.conn.clone())
+            .or_insert_with(|| Connection::new(Arc::clone(&instance)));
+        if let Err(why) = run_conn_record(conn, rec) {
             failures.push(format!(
                 "{name}:{}: {}\n    sql: {}",
                 rec.line,

@@ -406,9 +406,14 @@ mod tests {
     fn start_server(dir: &Path) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let db = rustql_engine::Database::open(&dir.join("bench.rql")).unwrap();
+        let instance = rustql_engine::Instance::open(
+            dir,
+            Some("bench"),
+            rustql_engine::StorageOptions::default(),
+        )
+        .unwrap();
         std::thread::spawn(move || {
-            let _ = rustql_server::serve(&db, listener, &rustql_server::Config::default());
+            let _ = rustql_server::serve(instance, listener, &rustql_server::Config::default());
         });
         addr
     }

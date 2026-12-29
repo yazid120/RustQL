@@ -1,6 +1,7 @@
 //! Sessions: the per-connection state, and the `Exec` context that runs a
 //! session's statements against the shared `Database` state.
 
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -31,6 +32,9 @@ const PURGE_BATCH: usize = 8;
 pub(crate) struct SessionState {
     /// The session id, the owner of its locks.
     pub(crate) id: u64,
+    /// The connection id `CONNECTION_ID()` reports, if the server set one
+    /// (`Session::set_connection_id`); `id` otherwise.
+    pub(crate) connection_id: Option<u64>,
     /// `SET autocommit`: when off, the first statement opens a
     /// transaction that stays open until `COMMIT` or `ROLLBACK`.
     pub(crate) autocommit: bool,
@@ -86,6 +90,7 @@ impl SessionState {
     pub(crate) fn new(id: u64, lock_wait_timeout: Duration) -> SessionState {
         SessionState {
             id,
+            connection_id: None,
             autocommit: true,
             txn: None,
             holds_schema: false,
@@ -113,21 +118,73 @@ impl SessionState {
 /// statements at once, from different threads. Dropping a session rolls
 /// back its open transaction and releases its locks.
 pub struct Session<'db> {
-    shared: &'db Shared,
+    shared: Arc<Shared>,
     state: SessionState,
+    /// Ties the session to the database it came from for `Database::session`;
+    /// `owned_session` makes it `'static`.
+    _db: PhantomData<&'db ()>,
+}
+
+/// The settings of a session that a connection carries when it switches to
+/// another database (`Session::settings`, `Session::apply_settings`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSettings {
+    pub autocommit: bool,
+    pub isolation: IsolationLevel,
+    pub wait_timeout: u64,
+    pub lock_wait_timeout: Duration,
+    pub vectorized: bool,
+    pub batch_size: usize,
+    pub last_insert_id: u64,
 }
 
 impl<'db> Session<'db> {
-    pub(crate) fn new(shared: &'db Shared) -> Session<'db> {
+    pub(crate) fn new(shared: Arc<Shared>) -> Session<'db> {
+        let state = SessionState::new(shared.next_session_id(), shared.lock_wait_timeout());
         Session {
             shared,
-            state: SessionState::new(shared.next_session_id(), shared.lock_wait_timeout()),
+            state,
+            _db: PhantomData,
         }
+    }
+
+    /// This session's settings, to carry to a session on another database.
+    pub fn settings(&self) -> SessionSettings {
+        let s = &self.state;
+        SessionSettings {
+            autocommit: s.autocommit,
+            isolation: s.isolation,
+            wait_timeout: s.wait_timeout,
+            lock_wait_timeout: s.lock_wait_timeout,
+            vectorized: s.vectorized,
+            batch_size: s.batch_size,
+            last_insert_id: s.last_insert_id,
+        }
+    }
+
+    /// Sets this session's settings to `settings` (taken from another
+    /// session's `settings`).
+    pub fn apply_settings(&mut self, settings: &SessionSettings) {
+        let s = &mut self.state;
+        s.autocommit = settings.autocommit;
+        s.isolation = settings.isolation;
+        s.wait_timeout = settings.wait_timeout;
+        s.lock_wait_timeout = settings.lock_wait_timeout;
+        s.vectorized = settings.vectorized;
+        s.batch_size = settings.batch_size;
+        s.last_insert_id = settings.last_insert_id;
+    }
+
+    /// From now on `id()` and `CONNECTION_ID()` return `id` (a server's
+    /// connection id, stable across database switches). Lock ownership keeps
+    /// the per-database id.
+    pub fn set_connection_id(&mut self, id: u64) {
+        self.state.connection_id = Some(id);
     }
 
     /// Runs `sql` as `Database::execute` does, in this session.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
-        Exec::new(self.shared, &mut self.state).execute(sql)
+        Exec::new(&self.shared, &mut self.state).execute(sql)
     }
 
     /// Runs the statements of `sql` one at a time, as MySQL runs a
@@ -137,7 +194,7 @@ impl<'db> Session<'db> {
     /// types and the first AUTO_INCREMENT value it generated. A batch with
     /// no statement is ERROR 1065.
     pub fn execute_batch(&mut self, sql: &str) -> BatchOutcome {
-        Exec::new(self.shared, &mut self.state).execute_batch(sql)
+        Exec::new(&self.shared, &mut self.state).execute_batch(sql)
     }
 
     /// Whether the database is broken (a failed commit, rollback or
@@ -156,7 +213,7 @@ impl<'db> Session<'db> {
     /// and a connect with a database): the database's own name, compared
     /// case-insensitively, else ERROR 1049.
     pub fn select_db(&mut self, name: &str) -> Result<()> {
-        Exec::new(self.shared, &mut self.state).use_db(name)
+        Exec::new(&self.shared, &mut self.state).use_db(name)
     }
 
     /// The selected database as `USE` or `select_db` named it, if any
@@ -172,7 +229,7 @@ impl<'db> Session<'db> {
 
     /// The session (connection) id, as `CONNECTION_ID()` returns it.
     pub fn id(&self) -> u64 {
-        self.state.id
+        self.state.connection_id.unwrap_or(self.state.id)
     }
 
     /// `@@wait_timeout`, in seconds (28800 unless the session set it).
@@ -192,7 +249,7 @@ impl<'db> Session<'db> {
         &mut self,
         work: impl FnOnce(&mut Exec<'_>) -> Result<QueryResult>,
     ) -> Result<QueryResult> {
-        Exec::new(self.shared, &mut self.state).run_test_statement(work)
+        Exec::new(&self.shared, &mut self.state).run_test_statement(work)
     }
 }
 
@@ -201,7 +258,7 @@ impl Drop for Session<'_> {
     /// the database is broken) and releases the session's locks. Never
     /// panics, so it is safe while unwinding.
     fn drop(&mut self) {
-        Exec::new(self.shared, &mut self.state).finish();
+        Exec::new(&self.shared, &mut self.state).finish();
     }
 }
 
@@ -282,7 +339,13 @@ fn kind(stmt: &Statement) -> Kind {
         | Statement::SetIsolation { .. }
         | Statement::SetVariables(_)
         | Statement::SetNames { .. }
-        | Statement::Use(_) => Kind::Control,
+        | Statement::Use(_)
+        | Statement::ShowDatabases { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::DropDatabase { .. }
+        | Statement::RenameDatabase { .. }
+        | Statement::ShowCreateDatabase { .. }
+        | Statement::ShowDatabaseStatus { .. } => Kind::Control,
         Statement::CreateTable(_)
         | Statement::DropTable { .. }
         | Statement::CreateIndex(_)
@@ -290,7 +353,6 @@ fn kind(stmt: &Statement) -> Kind {
         Statement::Select(_)
         | Statement::Explain { .. }
         | Statement::ShowTables
-        | Statement::ShowDatabases
         | Statement::Describe(_)
         | Statement::ShowIndex(_) => Kind::Read,
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
@@ -506,6 +568,9 @@ impl<'a> Exec<'a> {
     fn run_statement(&mut self, stmt: &Statement) -> Result<QueryResult> {
         match kind(stmt) {
             Kind::Control => {
+                if let Some(r) = self.database_statement(stmt) {
+                    return r;
+                }
                 match stmt {
                     Statement::Begin => {
                         self.commit_open()?;
@@ -860,7 +925,6 @@ impl<'a> Exec<'a> {
             Statement::ShowIndex(table) => self.show_index(table),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
             Statement::ShowTables => self.show_tables(),
-            Statement::ShowDatabases => Ok(self.show_databases()),
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
@@ -886,7 +950,13 @@ impl<'a> Exec<'a> {
             | Statement::SetIsolation { .. }
             | Statement::SetVariables(_)
             | Statement::SetNames { .. }
-            | Statement::Use(_) => Ok(QueryResult::Affected { rows: 0 }),
+            | Statement::Use(_)
+            | Statement::ShowDatabases { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::DropDatabase { .. }
+            | Statement::RenameDatabase { .. }
+            | Statement::ShowCreateDatabase { .. }
+            | Statement::ShowDatabaseStatus { .. } => Ok(QueryResult::Affected { rows: 0 }),
         }
     }
 }

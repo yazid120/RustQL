@@ -1,0 +1,119 @@
+# mode: instance
+
+query
+SELECT DATABASE()
+----
+databases
+
+statement ok
+CREATE DATABASE Shop
+
+statement error ERROR 1007: Can't create database 'SHOP'; database exists
+CREATE DATABASE SHOP
+
+statement ok
+CREATE DATABASE IF NOT EXISTS shop
+
+query
+SHOW DATABASES
+----
+databases
+Shop
+
+statement ok
+USE SHOP
+
+query
+SELECT DATABASE()
+----
+Shop
+
+statement ok
+CREATE DATABASE d; USE d; CREATE TABLE t (a INT); INSERT INTO t VALUES (1)
+
+query
+SELECT a FROM t
+----
+1
+
+statement error ERROR 1146
+CREATE DATABASE e; USE e; SELECT * FROM missing; CREATE TABLE never (a INT)
+
+query
+SELECT DATABASE()
+----
+e
+
+query
+SHOW TABLES
+----
+
+statement ok
+USE d
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (2)
+
+statement error ERROR 1105: Cannot change the database while a transaction is open; COMMIT or ROLLBACK first
+USE shop
+
+statement ok
+USE D
+
+statement ok
+DROP DATABASE d
+
+query
+SELECT DATABASE()
+----
+NULL
+
+statement error ERROR 1046: No database selected
+SHOW TABLES
+
+query
+SELECT 1 + 1
+----
+2
+
+statement error ERROR 1049: Unknown database 'd'
+USE d
+
+connection other
+
+statement ok
+USE shop
+
+connection default
+
+statement error ERROR 1105: Database 'Shop' is in use by another connection
+DROP DATABASE shop
+
+statement error ERROR 1105: Database 'Shop' is in use by another connection
+RENAME DATABASE shop TO store
+
+connection other
+
+statement ok
+USE databases
+
+connection default
+
+statement ok
+RENAME DATABASE shop TO store
+
+query
+SHOW DATABASES LIKE 'st%'
+----
+store
+
+query
+SHOW CREATE DATABASE STORE
+----
+store|CREATE DATABASE `store` /*!40100 DEFAULT CHARACTER SET utf8mb4 */
+
+statement ok
+DROP DATABASE IF EXISTS nope

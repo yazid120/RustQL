@@ -1,7 +1,8 @@
 # innodb_lock_wait_timeout and the locking-read clauses.
 
 # The harness opens its database with a 5 s lock-wait timeout (the 50 s
-# default is checked by a unit test); the GLOBAL value is always the default.
+# default is checked by a unit test); the GLOBAL value is the server-wide one,
+# the same 5 here, and `SET GLOBAL` changes it without touching the session.
 query
 SELECT @@innodb_lock_wait_timeout
 ----
@@ -15,11 +16,11 @@ SELECT @@innodb_lock_wait_timeout, @@session.innodb_lock_wait_timeout
 ----
 3|3
 
-# The global value is the default.
+# The global value is the server-wide one.
 query
 SELECT @@global.innodb_lock_wait_timeout
 ----
-50
+5
 
 statement error ERROR 1231: Variable 'innodb_lock_wait_timeout' can't be set to the value of '0'
 SET innodb_lock_wait_timeout = 0
@@ -38,10 +39,16 @@ SELECT @@innodb_lock_wait_timeout
 ----
 7
 
-statement error ERROR 1227
+statement ok
 SET GLOBAL innodb_lock_wait_timeout = 3
 
-# A failed SET changes nothing.
+# SET GLOBAL leaves the session value as it is, and sets the global one.
+
+query
+SELECT @@global.innodb_lock_wait_timeout
+----
+3
+
 query
 SELECT @@innodb_lock_wait_timeout
 ----
