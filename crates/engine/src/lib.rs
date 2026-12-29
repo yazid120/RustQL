@@ -18,6 +18,7 @@ pub mod eval;
 mod index;
 #[cfg(test)]
 mod index_tests;
+mod instance;
 mod locking_scan;
 mod locks;
 #[cfg(test)]
@@ -38,6 +39,7 @@ mod vector_tests;
 pub use coltype::ColumnType;
 pub use database::{Database, Globals, QueryResult};
 pub use error::{Error, Result};
+pub use instance::{DatabaseStatus, Instance, Lease, valid_database_name};
 pub use rustql_sql::DataType;
 pub use rustql_sql::IsolationLevel;
 pub use session::{BatchOutcome, Session, SessionSettings, StatementResult, is_single_statement};

@@ -607,9 +607,7 @@ impl Database {
         if self.shared.is_broken() {
             return Ok(());
         }
-        // The statistics thread holds one handle of its own.
-        let own = 1 + usize::from(self.stats_thread.is_some());
-        if Arc::strong_count(&self.shared) > own {
+        if self.has_open_sessions() {
             return Err(Error::sql(
                 1105,
                 "Unknown error: cannot close a database while a session on it is still open",
@@ -621,6 +619,14 @@ impl Database {
         // handles: `pool` is the last one.
         drop(self);
         Ok(pool.close()?)
+    }
+
+    /// Whether a session (from `session` or `owned_session`) is still
+    /// alive; `close` refuses while one is.
+    pub(crate) fn has_open_sessions(&self) -> bool {
+        // The statistics thread holds one handle of its own.
+        let own = 1 + usize::from(self.stats_thread.is_some());
+        Arc::strong_count(&self.shared) > own
     }
 
     /// Turns automatic statistics recalculation on or off
