@@ -22,14 +22,20 @@ use crate::value::Value;
 
 /// One client connection to an `Instance`: a stable id, a current database
 /// (or none) and a session in it, carried across `USE`.
+///
+/// Fields drop in declaration order: the session, then the lease, then the
+/// instance, so that a caller holding the last `Arc<Instance>` through a
+/// connection gets every database closed cleanly (the instance closes only
+/// databases no session or lease holds any more).
 pub struct Connection {
-    instance: Arc<Instance>,
     id: u64,
     /// The session in the current database, or on the scratch database
     /// when there is none. Declared before `lease`, so it is dropped first.
     session: Session<'static>,
     /// The hold on the current database; `None` with no database selected.
     lease: Option<Lease>,
+    /// Declared last, so it is dropped last.
+    instance: Arc<Instance>,
 }
 
 /// ERROR 1046.
@@ -147,10 +153,10 @@ impl Connection {
         let mut session = instance.scratch_session();
         session.set_connection_id(id);
         let mut conn = Connection {
-            instance,
             id,
             session,
             lease: None,
+            instance,
         };
         if let Some(lease) = lease {
             let settings = conn.session.settings();
@@ -171,13 +177,15 @@ impl Connection {
 
     /// Makes `name` (any case) the current database, as `USE` does (also
     /// for a login database and `COM_INIT_DB`). The current database is a
-    /// no-op; another one is refused while a transaction is open.
+    /// no-op; another one is refused while a transaction is open in the
+    /// current database. With no database selected, an open transaction on
+    /// the scratch session (it can touch no table) is rolled back instead.
     pub fn select_db(&mut self, name: &str) -> Result<()> {
         if self.is_current(name) {
             return Ok(());
         }
         let lease = self.instance.lease(name)?;
-        if self.session.in_transaction() {
+        if self.lease.is_some() && self.session.in_transaction() {
             return Err(Error::sql(
                 1105,
                 "Cannot change the database while a transaction is open; COMMIT or ROLLBACK first",
@@ -716,6 +724,74 @@ mod tests {
         assert!(!dir.path().join("a.db").exists());
         assert!(!dir.path().join("a.db.wal").exists());
         assert_eq!(scalar(&mut c, "SHOW DATABASES"), text("b"));
+    }
+
+    /// A broken database's log may hold committed changes not yet in its
+    /// data file: renaming it is refused, its files untouched.
+    #[test]
+    fn broken_database_rename_is_refused() {
+        let dir = TempDir::new();
+        let inst = open(&dir, Some("a"));
+        let mut c = Connection::new(Arc::clone(&inst));
+        ok(
+            &mut c,
+            "CREATE TABLE t (x INT); INSERT INTO t VALUES (1); CREATE DATABASE b",
+        );
+        c.lease.as_ref().unwrap().database().shared.set_broken();
+        let data = std::fs::read(dir.path().join("a.db")).unwrap();
+        let log = std::fs::read(dir.path().join("a.db.wal")).unwrap();
+        let broken = "ERROR 1105: Unknown error: database must be reopened after a failed commit or rollback";
+        // Renaming the current database (own lease) ...
+        assert_eq!(err(&mut c, "RENAME DATABASE a TO z"), broken);
+        assert_eq!(c.database(), Some("a"));
+        // ... and from another database.
+        ok(&mut c, "USE b");
+        assert_eq!(err(&mut c, "RENAME DATABASE a TO z"), broken);
+        assert_eq!(err(&mut c, "RENAME DATABASE a TO A"), broken);
+        assert_eq!(std::fs::read(dir.path().join("a.db")).unwrap(), data);
+        assert_eq!(std::fs::read(dir.path().join("a.db.wal")).unwrap(), log);
+        assert!(!dir.path().join("z.db").exists());
+        assert!(!dir.path().join("z.db.wal").exists());
+        assert_eq!(inst.names(), vec!["a", "b"]);
+    }
+
+    /// A connection holding the last `Arc<Instance>` closes its database
+    /// cleanly when dropped: everything checkpointed, the log emptied.
+    #[test]
+    fn last_instance_handle_in_a_connection_closes_cleanly() {
+        let dir = TempDir::new();
+        let mut c = Connection::new(open(&dir, Some("a")));
+        ok(&mut c, "CREATE TABLE t (x INT); INSERT INTO t VALUES (1)");
+        let log = dir.path().join("a.db.wal");
+        assert!(std::fs::metadata(&log).unwrap().len() > 32);
+        drop(c);
+        // A checkpoint leaves only the log's 32-byte header.
+        assert!(std::fs::metadata(&log).map_or(0, |m| m.len()) <= 32);
+    }
+
+    /// With no database selected, an open transaction on the scratch
+    /// session (autocommit off) does not block `USE`: it is rolled back.
+    #[test]
+    fn no_database_use_with_open_transaction() {
+        let dir = TempDir::new();
+        let mut c = Connection::new(open(&dir, None));
+        ok(&mut c, "CREATE DATABASE x; SET autocommit = 0; SELECT 1");
+        assert!(c.in_transaction());
+        ok(&mut c, "USE x");
+        assert_eq!(c.database(), Some("x"));
+        assert!(!c.in_transaction());
+        assert_eq!(scalar(&mut c, "SELECT @@autocommit"), Value::Int(0));
+        c.select_db("x").unwrap();
+        // With a database, the rule stands.
+        ok(
+            &mut c,
+            "CREATE DATABASE y; CREATE TABLE t (a INT); INSERT INTO t VALUES (1)",
+        );
+        assert!(c.in_transaction());
+        assert_eq!(
+            err(&mut c, "USE y"),
+            "ERROR 1105: Cannot change the database while a transaction is open; COMMIT or ROLLBACK first"
+        );
     }
 
     #[test]

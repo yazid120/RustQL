@@ -510,9 +510,20 @@ One server can serve many databases. Each is a file `<name>.db` (with its log `<
 ```
 rustql --serve --datadir data      # serve every <name>.db in the folder data (created if missing)
 rustql --serve admin.db            # the folder of admin.db is the data folder; connections start in admin
+rustql --serve                     # the current folder is the data folder; connections start in rustql (rustql.db)
 ```
 
-With `--serve FILE` the file's name must be `<name>.db`, with the name made of letters, digits, `_` or `$`. Files in the folder that are unreadable or from an older file format are skipped with a warning (they do not appear in `SHOW DATABASES`). Connections start in the `FILE` database; with `--datadir` they start with no database selected until `USE`.
+With `--serve FILE` the file's name must be `<name>.db`, with the name made of letters, digits, `_` or `$`. Connections start in the `FILE` database; with `--datadir` they start with no database selected until `USE`.
+
+The server acts on every file in the data folder, also with `--serve FILE` and bare `--serve`, where that is the file's folder or the current one. At start:
+
+- a log `<name>.db.wal` with no `<name>.db` beside it is deleted (never replayed);
+- a `.db` file in the previous file format (v4) is upgraded in place to v5, after which older RustQL binaries can no longer open it;
+- a zero-byte `.db` file becomes an empty database;
+- a `.db` file whose name is not a valid database name is ignored with a warning;
+- a `.db` file that is unreadable or from a format too old to upgrade is skipped with a warning: it does not appear in `SHOW DATABASES`, and `CREATE DATABASE` of its name is ERROR 1007, so it is never overwritten.
+
+So give the server a folder of its own: `--datadir DIR` with a dedicated folder, rather than `--serve FILE` on a file in a folder holding other things.
 
 ```sql
 CREATE DATABASE shop;                 -- also CREATE SCHEMA, IF NOT EXISTS
@@ -528,10 +539,12 @@ Rules:
 
 - Database names are case-insensitive (`Shop` and `shop` are the same database); the spelling used at creation is what `SHOW DATABASES` and `DATABASE()` return.
 - `DROP DATABASE` and `RENAME DATABASE` are refused while another connection is in that database.
-- `USE` to another database inside an open transaction is refused; commit or roll back first.
+- `USE` to another database inside an open transaction is refused; commit or roll back first. (With no database selected yet, an open transaction is rolled back and `USE` goes ahead.)
+- `CREATE`, `DROP` and `RENAME DATABASE` commit the connection's open transaction first, as other DDL does.
+- `RENAME DATABASE` of a broken database (one that failed a commit or rollback) is refused; restart the server to recover it first.
 - `RENAME DATABASE` is a RustQL extension, not MySQL syntax.
 - `SET GLOBAL innodb_stats_auto_recalc` and `innodb_lock_wait_timeout` are server-wide.
-- The `rustql` shell stays one database: `rustql FILE` opens that file, and `CREATE DATABASE`/`USE` are for the server.
+- The `rustql` shell stays one database: `rustql FILE` opens that file, and `USE` of that one database works there; `CREATE`, `DROP` and `RENAME DATABASE` and `SHOW DATABASE STATUS` need the server (`--serve`).
 
 ## Watching locks and deadlocks
 

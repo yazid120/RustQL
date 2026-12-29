@@ -26,7 +26,7 @@ use std::time::SystemTime;
 
 use rustql_storage::{SimDisk, StorageOptions, log_path};
 
-use crate::database::{Database, Globals};
+use crate::database::{Database, Globals, broken_error};
 use crate::error::{Error, Result};
 use crate::session::Session;
 
@@ -103,7 +103,8 @@ pub struct Instance {
     globals: Arc<Globals>,
     /// An in-memory database for connections with no database selected.
     scratch: Database,
-    warnings: Vec<String>,
+    /// Start-up notes, and later ones from a failed reopen.
+    warnings: Mutex<Vec<String>>,
     next_id: AtomicU64,
     changes: Mutex<()>,
     state: Mutex<State>,
@@ -286,16 +287,18 @@ impl Instance {
             opts,
             globals,
             scratch,
-            warnings,
+            warnings: Mutex::new(warnings),
             next_id: AtomicU64::new(1),
             changes: Mutex::new(()),
             state: Mutex::new(st),
         }))
     }
 
-    /// Start-up notes, one line each, each naming its file.
+    /// Start-up notes, one line each, each naming its file (and any later
+    /// note from a database that could not be reopened after a failed
+    /// drop or rename).
     pub fn warnings(&self) -> Vec<String> {
-        self.warnings.clone()
+        lock(&self.warnings).clone()
     }
 
     /// The starting database's current spelling (it follows a rename);
@@ -411,7 +414,7 @@ impl Instance {
         let data = self.data_path(&name);
         if let Err(e) = close_entry(entry) {
             // Its files are untouched: it reopens (recovering) and stays.
-            self.reinsert(&name, was_starting, false);
+            self.reinsert(&name, was_starting, false, None);
             return Err((e, None));
         }
         // The data file first, then the log. A crash between the two leaves
@@ -458,6 +461,12 @@ impl Instance {
             if let Err(e) = check_free(entry, own.as_ref()) {
                 return Err((e, own));
             }
+            // A broken database is closed without a checkpoint: its log may
+            // hold committed changes its data file lacks, and moving the
+            // two apart could lose them. It recovers at the next start.
+            if entry.db.is_broken() {
+                return Err((broken_error(), own));
+            }
             if entry.name == to {
                 return Ok(own);
             }
@@ -470,24 +479,36 @@ impl Instance {
             (entry, was_starting)
         };
         let old_name = entry.name.clone();
-        let restore = |e: Error| {
-            let lease = self.reinsert(&old_name, was_starting, wanted);
-            (e, lease)
-        };
-        close_entry(entry).map_err(restore)?;
         let old_data = self.data_path(&old_name);
         let new_data = self.data_path(to);
+        let restore = |e: Error| {
+            let lease = self.reinsert(&old_name, was_starting, wanted, Some(&new_data));
+            (e, lease)
+        };
+        // Broken databases are refused above, so `clean` holds after a
+        // successful close; it is kept explicit for the log below.
+        let clean = !entry.db.is_broken();
+        close_entry(entry).map_err(restore)?;
         if !case_only {
             // A stray log under the new name must not be replayed.
             remove_if_exists(&log_path(&new_data)).map_err(|e| restore(io_error(e)))?;
         }
         move_file(&old_data, &new_data, case_only).map_err(|e| restore(io_error(e)))?;
         let old_log = log_path(&old_data);
-        if old_log.exists() && move_file(&old_log, &log_path(&new_data), case_only).is_err() {
-            // The database was closed cleanly: its log holds nothing to
-            // replay, so it can go (as at start-up, for a log with no data
-            // file).
-            let _ = fs::remove_file(&old_log);
+        if old_log.exists()
+            && let Err(e) = move_file(&old_log, &log_path(&new_data), case_only)
+        {
+            // After a clean close the log holds nothing to replay, so it may
+            // go (as at start-up, for a log with no data file). Otherwise,
+            // or if it can't go, the data file moves back beside it and the
+            // rename fails with the error.
+            let gone = clean && remove_if_exists(&old_log).is_ok();
+            if !gone {
+                // If even that fails, the reopen finds no data file and
+                // records a warning naming where it is.
+                let _ = move_file(&new_data, &old_data, case_only);
+                return Err(restore(io_error(e)));
+            }
         }
         match self.insert(to) {
             Ok(db) => {
@@ -566,14 +587,46 @@ impl Instance {
 
     /// After a failed drop or rename step: reopens `name` (its files
     /// untouched, so recovery runs if the close did not finish), with a
-    /// lease if `wanted`. If even that fails, the name is marked as
-    /// a skipped file so it is never overwritten.
-    fn reinsert(&self, name: &str, was_starting: bool, wanted: bool) -> Option<Lease> {
+    /// lease if `wanted`. A data file left under the case-only rename's
+    /// temporary name (`<name>.db.renaming`, any case) is moved back first.
+    /// If the data file is still missing, nothing is created: the name is
+    /// marked as a skipped file, with a warning naming where the data may
+    /// be (`hint`, the rename's target). If the reopen fails, the name is
+    /// marked skipped too, so it is never overwritten.
+    fn reinsert(
+        &self,
+        name: &str,
+        was_starting: bool,
+        wanted: bool,
+        hint: Option<&Path>,
+    ) -> Option<Lease> {
         let key = name.to_ascii_lowercase();
+        let data = self.data_path(name);
+        self.move_back_renaming(&data);
+        if !data.is_file() {
+            lock(&self.state).skipped.insert(key);
+            let file = |p: &Path| {
+                p.file_name()
+                    .map_or_else(String::new, |f| f.to_string_lossy().into_owned())
+            };
+            let place = match hint {
+                Some(h) => format!(" (its data may be in {} or {}.renaming)", file(h), file(h)),
+                None => String::new(),
+            };
+            lock(&self.warnings).push(format!(
+                "database '{name}' could not be reopened: {name}.db is missing{place}"
+            ));
+            return None;
+        }
+        // A skipped file already marked under this name (another case on
+        // disk) must stay protected after the reopen.
+        let was_skipped = lock(&self.state).skipped.contains(&key);
         match self.insert(name) {
             Ok(db) => {
                 let mut st = lock(&self.state);
-                st.skipped.remove(&key);
+                if !was_skipped {
+                    st.skipped.remove(&key);
+                }
                 if was_starting {
                     st.starting = Some(key);
                 }
@@ -582,9 +635,35 @@ impl Instance {
                     db,
                 })
             }
-            Err(_) => {
+            Err(e) => {
                 lock(&self.state).skipped.insert(key);
+                lock(&self.warnings).push(format!(
+                    "database '{name}' could not be reopened: {}",
+                    describe(&e)
+                ));
                 None
+            }
+        }
+    }
+
+    /// Moves `<data>.renaming` and `<data>.wal.renaming` (names compared
+    /// case-insensitively), left by a case-only rename's failed second
+    /// step, back to `data` and its log, when those are missing. Best
+    /// effort.
+    fn move_back_renaming(&self, data: &Path) {
+        let Ok(files) = list_dir(&self.dir) else {
+            return;
+        };
+        for target in [data.to_path_buf(), log_path(data)] {
+            let Some(base) = target.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            let tmp = format!("{base}.renaming").to_ascii_lowercase();
+            if target.exists() {
+                continue;
+            }
+            if let Some(found) = files.iter().find(|f| f.to_ascii_lowercase() == tmp) {
+                let _ = fs::rename(self.dir.join(found), &target);
             }
         }
     }
@@ -643,6 +722,92 @@ impl Drop for Instance {
             if let Ok(db) = Arc::try_unwrap(entry.db) {
                 let _ = db.close();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rustql_storage::StorageOptions;
+
+    use super::Instance;
+    use crate::database::{Database, QueryResult};
+    use crate::value::Value;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// A fresh, empty temp folder, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> TempDir {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir()
+                .join(format!("rustql-instance-unit-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A reopen with the data file gone (moved away by a rename step that
+    /// failed) must not create an empty database over the name.
+    #[test]
+    fn reinsert_without_data_file_skips_the_name() {
+        let dir = TempDir::new();
+        let inst = Instance::open(&dir.0, None, StorageOptions::default()).unwrap();
+        let hint = dir.0.join("elsewhere.db");
+        assert!(inst.reinsert("ghost", false, true, Some(&hint)).is_none());
+        assert!(!dir.0.join("ghost.db").exists());
+        assert!(inst.names().is_empty());
+        assert!(super::lock(&inst.state).skipped.contains("ghost"));
+        let w = inst.warnings();
+        assert!(
+            w.iter()
+                .any(|l| l.contains("ghost.db") && l.contains("elsewhere.db")),
+            "{w:?}"
+        );
+        assert_eq!(
+            inst.create("GHOST", false).unwrap_err().to_string(),
+            "ERROR 1007: Can't create database 'GHOST'; database exists"
+        );
+    }
+
+    /// A data file left under the two-step rename's temporary name is
+    /// moved back and reopened.
+    #[test]
+    fn reinsert_moves_a_renaming_file_back() {
+        let dir = TempDir::new();
+        let path = dir.0.join("Keep.db");
+        let mut db = Database::open(&path).unwrap();
+        db.execute("CREATE TABLE t (x INT); INSERT INTO t VALUES (5)")
+            .unwrap();
+        db.close().unwrap();
+        fs::rename(&path, dir.0.join("KEEP.db.renaming")).unwrap();
+        let inst = Instance::open(&dir.0, None, StorageOptions::default()).unwrap();
+        assert!(inst.names().is_empty());
+        let lease = inst.reinsert("Keep", false, true, None).unwrap();
+        assert!(path.exists());
+        assert!(!dir.0.join("KEEP.db.renaming").exists());
+        match lease
+            .database()
+            .session()
+            .execute("SELECT x FROM t")
+            .unwrap()
+            .pop()
+        {
+            Some(QueryResult::Rows { rows, .. }) => assert_eq!(rows, vec![vec![Value::Int(5)]]),
+            other => panic!("{other:?}"),
         }
     }
 }

@@ -410,6 +410,30 @@ fn case_only_rename_never_moves_over_a_skipped_file() {
     assert_eq!(inst.names(), vec!["Shop"]);
 }
 
+/// A failed rename reopens the database; that must not unprotect a skipped
+/// file that differs from it only in case.
+#[test]
+fn failed_rename_keeps_a_skipped_case_variant_protected() {
+    let dir = TempDir::new();
+    make_db(&dir, "Shop", "");
+    make_db(&dir, "shop", "");
+    if !dir.file("Shop.db").exists() || fs::read_dir(dir.path()).unwrap().count() < 4 {
+        return; // a case-insensitive file system: one file, nothing to test
+    }
+    let inst = open(&dir, None);
+    assert_eq!(inst.names(), vec!["Shop"]);
+    // A directory where the stray log under the new name would be removed:
+    // the rename fails after the close and reopens `Shop`.
+    fs::create_dir(dir.file("z.db.wal")).unwrap();
+    assert!(inst.rename("Shop", "z", None).is_err());
+    assert_eq!(inst.names(), vec!["Shop"]);
+    inst.drop_database("Shop", false, None).unwrap();
+    assert_eq!(
+        err(inst.create("SHOP", false)),
+        "ERROR 1007: Can't create database 'SHOP'; database exists"
+    );
+}
+
 #[test]
 fn stray_log_is_not_replayed_on_create() {
     let dir = TempDir::new();

@@ -149,6 +149,10 @@ This milestone is in two parts, built in order:
   is open; COMMIT or ROLLBACK first`. Switching to the current database is a
   no-op and always allowed. (MySQL allows it and lets one transaction span
   databases; RustQL's databases are independent engines, so it cannot.)
+  The rule applies only while the connection has a current database: with
+  none selected, a transaction open on its scratch session (autocommit off
+  opens one with any statement; it can touch no table) is rolled back and
+  the switch goes ahead.
 - What survives a switch: the connection id (`CONNECTION_ID()` and the id
   in the handshake), `@@autocommit`, the session isolation level,
   `@@wait_timeout`, `@@innodb_lock_wait_timeout`, `@@rustql_vectorized`,
@@ -187,10 +191,12 @@ This milestone is in two parts, built in order:
 - The dropping connection may drop its own current database; afterwards it
   has no current database (`DATABASE()` is NULL) even if that was the
   starting database, like MySQL.
-- Closes the database cleanly, then deletes the log first and the data
-  file second. A crash between the two leaves a closed, intact database
-  file with no log, which reopens fine on the next start (the drop simply
-  did not happen). A crash after both is a completed drop.
+- Closes the database cleanly, then deletes the data file first and the
+  log second. A crash between the two leaves a log with no data file of
+  its name, which the next start deletes without replaying it: the drop
+  completed. (Deleting the log first could leave a broken database's data
+  file without the log holding its committed changes.) A crash after both
+  is a completed drop.
 - The starting database may be dropped. New connections that name no
   database then have none (ERROR 1046 rules apply).
 - Result: OK with affected rows = the number of tables the database held
@@ -212,6 +218,10 @@ This milestone is in two parts, built in order:
   beside `old.db.wal`; at start, a log with no data file of its name is
   deleted (it holds nothing to replay, the database was closed cleanly), so
   `new` opens fine.
+- A broken database (see below) is refused with its ERROR 1105 (`must be
+  reopened`): it closes without a checkpoint, so its log may hold committed
+  changes its data file lacks, and the two must not be moved apart. A
+  restart recovers it; then it can be renamed.
 - If the renaming connection's current database was `old`, it is now
   `new`. If `old` was the starting database, `new` becomes the starting
   database.
@@ -275,7 +285,8 @@ This milestone is in two parts, built in order:
   database refuses statements. Other databases keep working. The stderr
   note names the database. `DROP DATABASE` of a broken database is allowed
   (it closes without the clean-close step and deletes both files), and so
-  is switching away from it. A restart reopens it with crash recovery, as
+  is switching away from it. `RENAME DATABASE` of it is refused (see
+  RENAME DATABASE). A restart reopens it with crash recovery, as
   today.
 
 ### Shell mode
@@ -301,7 +312,8 @@ This milestone is in two parts, built in order:
   other is in the database; switch refused inside a transaction; connection
   id and settings survive `USE`; login with a database; `COM_INIT_DB`;
   ERROR 1046 with `--datadir`; starting database behaviour with `FILE`.
-- Crash tests: crash between the two deletes of a drop and between the two
+- Crash tests: crash between the two deletes of a drop (the orphan log is
+  deleted at restart and the database is gone) and between the two
   renames, then restart; a stray log is never replayed into a new database
   of the same name.
 - Start-up: an old-format file in the folder is skipped with a warning and
