@@ -225,7 +225,7 @@ fn stale_secondary_once() {
     // from removing the old `ti` entries. The session borrows its own
     // handle on the shared state, so `db` stays free for `assert_same`.
     let shared = std::sync::Arc::clone(&db.shared);
-    let mut c = crate::session::Session::new(&shared);
+    let mut c = crate::session::Session::new(std::sync::Arc::clone(&shared));
     run(&mut c, "BEGIN");
     assert_eq!(query(&mut c, "SELECT * FROM t").len(), 50);
     db.execute("UPDATE t SET i = i + 1000 WHERE id <= 5")

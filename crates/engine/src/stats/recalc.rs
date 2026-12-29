@@ -20,12 +20,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use crate::catalog::TableDef;
-use crate::database::Shared;
+use crate::database::{Globals, Shared};
 use crate::error::Result;
 
 /// The fewest changed rows that trigger a recalculation.
@@ -54,8 +55,8 @@ struct State {
 pub(crate) struct Recalc {
     state: Mutex<State>,
     cv: Condvar,
-    /// `@@innodb_stats_auto_recalc`.
-    auto: AtomicBool,
+    /// The server-wide settings, `@@innodb_stats_auto_recalc` among them.
+    globals: Arc<Globals>,
     /// Test only: the next table the thread analyzes panics once it holds
     /// the schema lock.
     #[cfg(test)]
@@ -65,11 +66,11 @@ pub(crate) struct Recalc {
 impl Recalc {
     /// Auto-recalc starts on, except in the engine's own unit tests, whose
     /// plans change only through an explicit `ANALYZE TABLE`.
-    pub(crate) fn new() -> Recalc {
+    pub(crate) fn new(globals: Arc<Globals>) -> Recalc {
         Recalc {
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
-            auto: AtomicBool::new(!cfg!(test)),
+            globals,
             #[cfg(test)]
             panic_next: AtomicBool::new(false),
         }
@@ -80,11 +81,11 @@ impl Recalc {
     }
 
     pub(crate) fn auto(&self) -> bool {
-        self.auto.load(Ordering::SeqCst)
+        self.globals.auto_recalc()
     }
 
     pub(crate) fn set_auto(&self, on: bool) {
-        self.auto.store(on, Ordering::SeqCst);
+        self.globals.set_auto_recalc(on);
     }
 
     /// Adds `rows` to `name`'s counter; returns the new count.

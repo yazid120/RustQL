@@ -23,6 +23,48 @@ use crate::value::Value;
 /// The default lock-wait timeout (`innodb_lock_wait_timeout`'s default).
 const DEFAULT_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(50);
 
+/// Settings shared by every database of a server: `innodb_stats_auto_recalc`
+/// and the global `innodb_lock_wait_timeout`. A lone `Database` has its own;
+/// an instance passes one `Globals` to all its databases (`Database::open_in`).
+pub struct Globals {
+    auto_recalc: AtomicBool,
+    lock_wait_timeout: Mutex<Duration>,
+}
+
+impl Globals {
+    /// The defaults: auto-recalc on (off in the engine's own unit tests,
+    /// whose plans change only through an explicit `ANALYZE TABLE`), lock
+    /// wait timeout 50 s.
+    pub fn new() -> Arc<Globals> {
+        Arc::new(Globals {
+            auto_recalc: AtomicBool::new(!cfg!(test)),
+            lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
+        })
+    }
+
+    pub(crate) fn auto_recalc(&self) -> bool {
+        self.auto_recalc.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_auto_recalc(&self, on: bool) {
+        self.auto_recalc.store(on, Ordering::SeqCst);
+    }
+
+    pub(crate) fn lock_wait_timeout(&self) -> Duration {
+        *self
+            .lock_wait_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_lock_wait_timeout(&self, timeout: Duration) {
+        *self
+            .lock_wait_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = timeout;
+    }
+}
+
 /// The outcome of one statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryResult {
@@ -74,7 +116,8 @@ pub(crate) struct Shared {
     /// error reporting the log poisoned; cleared only by reopening.
     broken: AtomicBool,
     pub(crate) schema: SchemaLock,
-    lock_wait_timeout: Mutex<Duration>,
+    /// The settings shared with the server's other databases.
+    pub(crate) globals: Arc<Globals>,
     /// The next session id.
     next_session: AtomicU64,
     /// Each table's AUTO_INCREMENT and hidden row-id counters, by table
@@ -216,10 +259,7 @@ impl Shared {
     }
 
     pub(crate) fn lock_wait_timeout(&self) -> Duration {
-        *self
-            .lock_wait_timeout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.globals.lock_wait_timeout()
     }
 
     /// Runs `f` on the counters of `def`'s table, loading them from `def`
@@ -369,13 +409,18 @@ impl Database {
     /// Opens the database file and its log (`<path>.wal`), creating them
     /// (and the catalog) if needed, and recovering from a crash.
     pub fn open_with(path: &Path, opts: StorageOptions) -> Result<Database> {
+        Database::open_in(path, opts, Globals::new())
+    }
+
+    /// `open_with`, sharing `globals` with the server's other databases.
+    pub fn open_in(path: &Path, opts: StorageOptions, globals: Arc<Globals>) -> Result<Database> {
         let pool = BufferPool::open(path, opts)?;
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "rustql".to_string());
-        Database::with_pool(pool, name)
+        Database::with_pool(pool, name, globals)
     }
 
     /// Opens a database over the data file `data` and the log file `log`
@@ -385,11 +430,21 @@ impl Database {
         log: Box<dyn FileIo>,
         opts: StorageOptions,
     ) -> Result<Database> {
-        let pool = BufferPool::open_with(data, log, opts)?;
-        Database::with_pool(pool, "rustql".to_string())
+        Database::open_on_in(data, log, opts, Globals::new())
     }
 
-    fn with_pool(pool: Arc<BufferPool>, name: String) -> Result<Database> {
+    /// `open_on`, sharing `globals` with the server's other databases.
+    pub fn open_on_in(
+        data: Box<dyn FileIo>,
+        log: Box<dyn FileIo>,
+        opts: StorageOptions,
+        globals: Arc<Globals>,
+    ) -> Result<Database> {
+        let pool = BufferPool::open_with(data, log, opts)?;
+        Database::with_pool(pool, "rustql".to_string(), globals)
+    }
+
+    fn with_pool(pool: Arc<BufferPool>, name: String, globals: Arc<Globals>) -> Result<Database> {
         let root = pool.root_pointer();
         // Outside a transaction: these mtrs are redo-only and the log keeps
         // them in order, so recovery never sees the root pointer without
@@ -434,14 +489,14 @@ impl Database {
             name,
             broken: AtomicBool::new(false),
             schema: SchemaLock::default(),
-            lock_wait_timeout: Mutex::new(DEFAULT_LOCK_WAIT_TIMEOUT),
+            globals: Arc::clone(&globals),
             next_session: AtomicU64::new(1),
             counters: Mutex::new(HashMap::new()),
             stats: Mutex::new(StatsState {
                 store,
                 cache: HashMap::new(),
             }),
-            recalc: Recalc::new(),
+            recalc: Recalc::new(globals),
             #[cfg(test)]
             catalog_locks: AtomicU64::new(0),
             #[cfg(test)]
@@ -470,7 +525,29 @@ impl Database {
     /// this database with every other session. It borrows the database, so
     /// `close` can't run while it lives.
     pub fn session(&self) -> Session<'_> {
-        Session::new(&self.shared)
+        Session::new(Arc::clone(&self.shared))
+    }
+
+    /// A session that holds the database's shared state by `Arc`, so it
+    /// outlives any borrow of the database (a connection keeps one across
+    /// database switches). It must be dropped before `close`.
+    pub fn owned_session(&self) -> Session<'static> {
+        Session::new(Arc::clone(&self.shared))
+    }
+
+    /// How many tables the catalog lists.
+    pub fn table_count(&self) -> Result<u64> {
+        Ok(self.shared.catalog().list()?.len() as u64)
+    }
+
+    /// The file format version this database is written in.
+    pub fn format_version(&self) -> u32 {
+        self.shared.pool.format_version()
+    }
+
+    /// Whether the database is broken (see `Database`); it must be reopened.
+    pub fn is_broken(&self) -> bool {
+        self.shared.is_broken()
     }
 
     /// How long a statement waits for a lock (the schema lock or a row
@@ -480,11 +557,7 @@ impl Database {
     /// own `SET innodb_lock_wait_timeout`. Sessions already opened with
     /// `session()` keep their own value.
     pub fn set_lock_wait_timeout(&self, timeout: Duration) {
-        *self
-            .shared
-            .lock_wait_timeout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = timeout;
+        self.shared.globals.set_lock_wait_timeout(timeout);
     }
 
     /// Runs `sql` in the default session: parses all statements first (a
@@ -1602,5 +1675,97 @@ mod tests {
         db.execute("INSERT INTO t (a) VALUES (4)").unwrap();
         let r = rows(db.execute("SELECT id FROM t").unwrap());
         assert_eq!(r.last(), Some(&vec![Value::Int(4)]));
+    }
+}
+
+#[cfg(test)]
+mod instance_support_tests {
+    use super::*;
+    use crate::test_util::{TempPath, tmp};
+
+    fn temp_db_in(_tag: &str, globals: Arc<Globals>) -> (Database, TempPath) {
+        let (guard, path) = tmp();
+        let db = Database::open_in(&path, StorageOptions::default(), globals).unwrap();
+        (db, guard)
+    }
+
+    fn temp_db(tag: &str) -> (Database, TempPath) {
+        temp_db_in(tag, Globals::new())
+    }
+
+    fn scalar_in(s: &mut Session<'_>, sql: &str) -> Value {
+        match s.execute(sql).unwrap().pop().unwrap() {
+            QueryResult::Rows { mut rows, .. } => rows.pop().unwrap().pop().unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn scalar(db: &Database, sql: &str) -> Value {
+        scalar_in(&mut db.session(), sql)
+    }
+
+    #[test]
+    fn owned_session_outlives_the_borrow() {
+        let (db, _dir) = temp_db("owned");
+        let mut s: Session<'static> = db.owned_session();
+        s.execute("CREATE TABLE t (a INT)").unwrap();
+        s.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert_eq!(db.table_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn globals_are_shared_between_databases() {
+        let g = Globals::new();
+        let (a, _da) = temp_db_in("a", Arc::clone(&g));
+        let (b, _db) = temp_db_in("b", Arc::clone(&g));
+        a.session()
+            .execute("SET GLOBAL innodb_stats_auto_recalc = ON")
+            .unwrap();
+        assert_eq!(
+            scalar(&b, "SELECT @@global.innodb_stats_auto_recalc"),
+            Value::Int(1)
+        );
+        a.session()
+            .execute("SET GLOBAL innodb_lock_wait_timeout = 7")
+            .unwrap();
+        assert_eq!(
+            scalar(&b, "SELECT @@global.innodb_lock_wait_timeout"),
+            Value::Int(7)
+        );
+    }
+
+    #[test]
+    fn settings_carry_to_another_database() {
+        let (a, _da) = temp_db("a");
+        let (b, _db) = temp_db("b");
+        let mut s = a.owned_session();
+        s.execute("SET autocommit = 0").unwrap();
+        s.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .unwrap();
+        s.execute("SET wait_timeout = 99, rustql_batch_size = 16, rustql_vectorized = OFF")
+            .unwrap();
+        s.set_connection_id(42);
+        let mut t = b.owned_session();
+        t.apply_settings(&s.settings());
+        t.set_connection_id(42);
+        assert_eq!(scalar_in(&mut t, "SELECT @@autocommit"), Value::Int(0));
+        assert_eq!(
+            scalar_in(&mut t, "SELECT @@transaction_isolation"),
+            Value::Text("READ-COMMITTED".into())
+        );
+        assert_eq!(scalar_in(&mut t, "SELECT @@wait_timeout"), Value::Int(99));
+        assert_eq!(
+            scalar_in(&mut t, "SELECT @@rustql_batch_size"),
+            Value::Int(16)
+        );
+        assert_eq!(t.id(), 42);
+        assert_eq!(scalar_in(&mut t, "SELECT CONNECTION_ID()"), Value::Int(42));
+    }
+
+    #[test]
+    fn format_version_is_current() {
+        let (db, _dir) = temp_db("fmt");
+        assert_eq!(db.format_version(), 5);
+        assert!(!db.is_broken());
     }
 }

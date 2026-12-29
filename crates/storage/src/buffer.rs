@@ -876,6 +876,12 @@ impl BufferPool {
         Ok(out)
     }
 
+    /// The file format version this pool writes (opening an older file
+    /// upgrades its header).
+    pub fn format_version(&self) -> u32 {
+        FORMAT_VERSION
+    }
+
     /// The opaque root pointer stored in the file header (0 if never set).
     pub fn root_pointer(&self) -> u64 {
         self.lock_inner().root_pointer
