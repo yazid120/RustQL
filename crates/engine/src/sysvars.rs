@@ -466,6 +466,15 @@ impl Exec<'_> {
             Statement::DropDatabase { .. } => needs_server("DROP DATABASE"),
             Statement::RenameDatabase { .. } => needs_server("RENAME DATABASE"),
             Statement::ShowDatabaseStatus { .. } => needs_server("SHOW DATABASE STATUS"),
+            Statement::CreateUser { .. } => needs_server("CREATE USER"),
+            Statement::DropUser { .. } => needs_server("DROP USER"),
+            Statement::AlterUserPassword { .. } => needs_server("ALTER USER"),
+            Statement::RenameUser { .. } => needs_server("RENAME USER"),
+            Statement::SetPassword { .. } => needs_server("SET PASSWORD"),
+            Statement::Grant { .. } => needs_server("GRANT"),
+            Statement::Revoke { .. } | Statement::RevokeAll { .. } => needs_server("REVOKE"),
+            Statement::ShowGrants { .. } => needs_server("SHOW GRANTS"),
+            Statement::FlushPrivileges => needs_server("FLUSH PRIVILEGES"),
             _ => None,
         }
     }

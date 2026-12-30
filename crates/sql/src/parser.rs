@@ -260,6 +260,15 @@ impl Parser<'_> {
             self.show()
         } else if self.accept_kw("RENAME") {
             self.rename()
+        } else if self.accept_kw("ALTER") {
+            self.alter()
+        } else if self.accept_kw("GRANT") {
+            self.grant()
+        } else if self.accept_kw("REVOKE") {
+            self.revoke()
+        } else if self.accept_kw("FLUSH") {
+            self.expect_kw("PRIVILEGES")?;
+            Ok(Statement::FlushPrivileges)
         } else if self.accept_kw("DESCRIBE") || self.accept_kw("DESC") {
             self.ident().map(Statement::Describe)
         } else if self.accept_kw("BEGIN") {
@@ -334,6 +343,9 @@ impl Parser<'_> {
     /// `SET autocommit = <word|number|string>` is `SetAutocommit` (its value is
     /// `0`, `1`, `ON` or `OFF`, else error 1231).
     fn set(&mut self) -> Result<Statement, ParseError> {
+        if self.is_kw("PASSWORD") && (self.is_punct_at(1, "=") || self.is_kw_at(1, "FOR")) {
+            return self.set_password();
+        }
         if self.is_kw("NAMES") && !self.is_punct_at(1, "=") && !self.is_punct_at(1, ":=") {
             self.advance();
             let charset = self.charset_name()?;
@@ -815,8 +827,21 @@ impl Parser<'_> {
                 if_not_exists,
             });
         }
+        if self.accept_kw("GRANTS") {
+            let account = if self.accept_kw("FOR") {
+                Some(self.account()?)
+            } else {
+                None
+            };
+            return Ok(Statement::ShowGrants { account });
+        }
         if self.accept_kw("TABLES") {
-            return Ok(Statement::ShowTables);
+            let from = if self.accept_kw("FROM") || self.accept_kw("IN") {
+                Some(self.ident()?)
+            } else {
+                None
+            };
+            return Ok(Statement::ShowTables { from });
         }
         if self.accept_kw("INDEX") || self.accept_kw("INDEXES") || self.accept_kw("KEYS") {
             if !self.accept_kw("FROM") {
@@ -851,7 +876,215 @@ impl Parser<'_> {
         Ok(false)
     }
 
+    // ---- accounts and privileges ----
+
+    /// `name` or `'name'` / `"name"` / `` `name` ``.
+    fn account_part(&mut self) -> Result<String, ParseError> {
+        match self.peek().clone() {
+            Tok::Str(s) | Tok::QuotedIdent(s) => {
+                self.advance();
+                Ok(s)
+            }
+            _ => self.ident(),
+        }
+    }
+
+    /// `user[@host]`, each part optionally quoted; the host defaults to `%`.
+    fn account(&mut self) -> Result<Account, ParseError> {
+        let user = self.account_part()?;
+        let host = if self.accept_punct("@") {
+            match self.peek().clone() {
+                Tok::Word(w) => {
+                    self.advance();
+                    w
+                }
+                _ => self.account_part()?,
+            }
+        } else {
+            "%".to_string()
+        };
+        Ok(Account { user, host })
+    }
+
+    /// A string literal (a password).
+    fn password_literal(&mut self) -> Result<String, ParseError> {
+        match self.peek().clone() {
+            Tok::Str(s) => {
+                self.advance();
+                Ok(s)
+            }
+            _ => Err(self.err()),
+        }
+    }
+
+    /// `IDENTIFIED BY 'pw'`.
+    fn identified_by(&mut self) -> Result<String, ParseError> {
+        self.expect_kw("IDENTIFIED")?;
+        self.expect_kw("BY")?;
+        self.password_literal()
+    }
+
+    /// `CREATE USER ...`, after `CREATE USER`.
+    fn create_user(&mut self) -> Result<Statement, ParseError> {
+        let if_not_exists = self.if_not_exists()?;
+        let account = self.account()?;
+        let password = if self.is_kw("IDENTIFIED") {
+            Some(self.identified_by()?)
+        } else {
+            None
+        };
+        Ok(Statement::CreateUser {
+            account,
+            password,
+            if_not_exists,
+        })
+    }
+
+    /// `ALTER USER acct IDENTIFIED BY 'pw'`, after `ALTER`.
+    fn alter(&mut self) -> Result<Statement, ParseError> {
+        self.expect_kw("USER")?;
+        let account = self.account()?;
+        let password = self.identified_by()?;
+        Ok(Statement::AlterUserPassword { account, password })
+    }
+
+    /// `SET PASSWORD [FOR acct] = 'pw'`, after `SET`.
+    fn set_password(&mut self) -> Result<Statement, ParseError> {
+        self.expect_kw("PASSWORD")?;
+        let account = if self.accept_kw("FOR") {
+            Some(self.account()?)
+        } else {
+            None
+        };
+        self.expect_punct("=")?;
+        let password = self.password_literal()?;
+        Ok(Statement::SetPassword { account, password })
+    }
+
+    fn privilege(&mut self) -> Result<Privilege, ParseError> {
+        let p = if self.accept_kw("SELECT") {
+            Privilege::Select
+        } else if self.accept_kw("INSERT") {
+            Privilege::Insert
+        } else if self.accept_kw("UPDATE") {
+            Privilege::Update
+        } else if self.accept_kw("DELETE") {
+            Privilege::Delete
+        } else if self.accept_kw("CREATE") {
+            if self.accept_kw("USER") {
+                Privilege::CreateUser
+            } else {
+                Privilege::Create
+            }
+        } else if self.accept_kw("DROP") {
+            Privilege::Drop
+        } else if self.accept_kw("ALTER") {
+            Privilege::Alter
+        } else if self.accept_kw("INDEX") {
+            Privilege::Index
+        } else if self.accept_kw("RELOAD") {
+            Privilege::Reload
+        } else if self.accept_kw("SUPER") {
+            Privilege::Super
+        } else if self.accept_kw("GRANT") {
+            self.expect_kw("OPTION")?;
+            Privilege::GrantOption
+        } else if self.accept_kw("ALL") {
+            self.accept_kw("PRIVILEGES");
+            Privilege::All
+        } else if self.accept_kw("USAGE") {
+            Privilege::Usage
+        } else {
+            return Err(self.err());
+        };
+        Ok(p)
+    }
+
+    fn privilege_list(&mut self) -> Result<Vec<Privilege>, ParseError> {
+        let mut privs = vec![self.privilege()?];
+        while self.accept_punct(",") {
+            privs.push(self.privilege()?);
+        }
+        Ok(privs)
+    }
+
+    /// `*.*`, `*`, `db.*`, `table` or `db.table`, after `ON`.
+    fn priv_level(&mut self) -> Result<PrivLevel, ParseError> {
+        if self.accept_punct("*") {
+            if self.accept_punct(".") {
+                self.expect_punct("*")?;
+                return Ok(PrivLevel::Global);
+            }
+            return Ok(PrivLevel::CurrentDb);
+        }
+        let first = self.ident()?;
+        if self.accept_punct(".") {
+            if self.accept_punct("*") {
+                return Ok(PrivLevel::Database(first));
+            }
+            let table = self.ident()?;
+            return Ok(PrivLevel::Table {
+                db: Some(first),
+                table,
+            });
+        }
+        Ok(PrivLevel::Table {
+            db: None,
+            table: first,
+        })
+    }
+
+    /// `GRANT privs ON level TO acct [WITH GRANT OPTION]`, after `GRANT`.
+    fn grant(&mut self) -> Result<Statement, ParseError> {
+        let privileges = self.privilege_list()?;
+        self.expect_kw("ON")?;
+        let level = self.priv_level()?;
+        self.expect_kw("TO")?;
+        let account = self.account()?;
+        let grant_option = if self.accept_kw("WITH") {
+            self.expect_kw("GRANT")?;
+            self.expect_kw("OPTION")?;
+            true
+        } else {
+            false
+        };
+        Ok(Statement::Grant {
+            privileges,
+            level,
+            account,
+            grant_option,
+        })
+    }
+
+    /// `REVOKE privs ON level FROM acct` or
+    /// `REVOKE ALL [PRIVILEGES], GRANT OPTION FROM acct`, after `REVOKE`.
+    fn revoke(&mut self) -> Result<Statement, ParseError> {
+        let privileges = self.privilege_list()?;
+        if !self.accept_kw("ON") {
+            if privileges != [Privilege::All, Privilege::GrantOption] {
+                return Err(self.err());
+            }
+            self.expect_kw("FROM")?;
+            let account = self.account()?;
+            return Ok(Statement::RevokeAll { account });
+        }
+        let level = self.priv_level()?;
+        self.expect_kw("FROM")?;
+        let account = self.account()?;
+        Ok(Statement::Revoke {
+            privileges,
+            level,
+            account,
+        })
+    }
+
     fn rename(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("USER") {
+            let from = self.account()?;
+            self.expect_kw("TO")?;
+            let to = self.account()?;
+            return Ok(Statement::RenameUser { from, to });
+        }
         if !(self.accept_kw("DATABASE") || self.accept_kw("SCHEMA")) {
             return Err(self.err());
         }
@@ -862,6 +1095,9 @@ impl Parser<'_> {
     }
 
     fn create(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("USER") {
+            return self.create_user();
+        }
         if self.accept_kw("DATABASE") || self.accept_kw("SCHEMA") {
             let if_not_exists = self.if_not_exists()?;
             let name = self.ident()?;
@@ -888,6 +1124,16 @@ impl Parser<'_> {
     }
 
     fn drop(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("USER") {
+            let if_exists = if self.accept_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let account = self.account()?;
+            return Ok(Statement::DropUser { account, if_exists });
+        }
         if self.accept_kw("DATABASE") || self.accept_kw("SCHEMA") {
             let if_exists = if self.accept_kw("IF") {
                 self.expect_kw("EXISTS")?;
@@ -2117,7 +2363,7 @@ mod tests {
                 selection: None
             })
         );
-        assert_eq!(got[3], Statement::ShowTables);
+        assert_eq!(got[3], Statement::ShowTables { from: None });
         assert_eq!(got[4], Statement::Describe("t".into()));
         assert_eq!(got[5], Statement::Describe("u".into()));
         assert_eq!(
@@ -2235,6 +2481,154 @@ mod tests {
 
     fn first_of(sql: &str) -> Statement {
         parse(sql).unwrap().remove(0)
+    }
+
+    #[test]
+    fn account_statements_parse() {
+        let ana = |h: &str| Account {
+            user: "ana".into(),
+            host: h.into(),
+        };
+        assert_eq!(
+            first_of("CREATE USER ana"),
+            Statement::CreateUser {
+                account: ana("%"),
+                password: None,
+                if_not_exists: false
+            }
+        );
+        assert_eq!(
+            first_of("create user if not exists 'ana'@'localhost' identified by 'pw'"),
+            Statement::CreateUser {
+                account: ana("localhost"),
+                password: Some("pw".into()),
+                if_not_exists: true
+            }
+        );
+        assert_eq!(
+            first_of("DROP USER IF EXISTS `ana`@`%`"),
+            Statement::DropUser {
+                account: ana("%"),
+                if_exists: true
+            }
+        );
+        assert_eq!(
+            first_of("ALTER USER ana IDENTIFIED BY 'x'"),
+            Statement::AlterUserPassword {
+                account: ana("%"),
+                password: "x".into()
+            }
+        );
+        assert_eq!(
+            first_of("RENAME USER ana TO 'bo'@'localhost'"),
+            Statement::RenameUser {
+                from: ana("%"),
+                to: Account {
+                    user: "bo".into(),
+                    host: "localhost".into()
+                }
+            }
+        );
+        assert_eq!(
+            first_of("SET PASSWORD = 'x'"),
+            Statement::SetPassword {
+                account: None,
+                password: "x".into()
+            }
+        );
+        assert_eq!(
+            first_of("SET PASSWORD FOR ana = 'x'"),
+            Statement::SetPassword {
+                account: Some(ana("%")),
+                password: "x".into()
+            }
+        );
+        assert_eq!(
+            first_of("GRANT SELECT, INSERT ON shop.* TO ana WITH GRANT OPTION"),
+            Statement::Grant {
+                privileges: vec![Privilege::Select, Privilege::Insert],
+                level: PrivLevel::Database("shop".into()),
+                account: ana("%"),
+                grant_option: true
+            }
+        );
+        assert_eq!(
+            first_of("GRANT ALL PRIVILEGES ON *.* TO ana"),
+            Statement::Grant {
+                privileges: vec![Privilege::All],
+                level: PrivLevel::Global,
+                account: ana("%"),
+                grant_option: false
+            }
+        );
+        assert_eq!(
+            first_of("GRANT CREATE USER, RELOAD ON *.* TO ana"),
+            Statement::Grant {
+                privileges: vec![Privilege::CreateUser, Privilege::Reload],
+                level: PrivLevel::Global,
+                account: ana("%"),
+                grant_option: false
+            }
+        );
+        assert_eq!(
+            first_of("REVOKE GRANT OPTION ON t FROM ana"),
+            Statement::Revoke {
+                privileges: vec![Privilege::GrantOption],
+                level: PrivLevel::Table {
+                    db: None,
+                    table: "t".into()
+                },
+                account: ana("%")
+            }
+        );
+        assert_eq!(
+            first_of("REVOKE DELETE ON `shop`.`orders` FROM ana"),
+            Statement::Revoke {
+                privileges: vec![Privilege::Delete],
+                level: PrivLevel::Table {
+                    db: Some("shop".into()),
+                    table: "orders".into()
+                },
+                account: ana("%")
+            }
+        );
+        assert_eq!(
+            first_of("GRANT USAGE ON * TO ana"),
+            Statement::Grant {
+                privileges: vec![Privilege::Usage],
+                level: PrivLevel::CurrentDb,
+                account: ana("%"),
+                grant_option: false
+            }
+        );
+        assert_eq!(
+            first_of("REVOKE ALL PRIVILEGES, GRANT OPTION FROM ana"),
+            Statement::RevokeAll { account: ana("%") }
+        );
+        assert_eq!(
+            first_of("SHOW GRANTS"),
+            Statement::ShowGrants { account: None }
+        );
+        assert_eq!(
+            first_of("SHOW GRANTS FOR ana@localhost"),
+            Statement::ShowGrants {
+                account: Some(ana("localhost"))
+            }
+        );
+        assert_eq!(first_of("FLUSH PRIVILEGES"), Statement::FlushPrivileges);
+        assert_eq!(
+            first_of("SHOW TABLES IN shop"),
+            Statement::ShowTables {
+                from: Some("shop".into())
+            }
+        );
+        assert_eq!(
+            first_of("SHOW TABLES"),
+            Statement::ShowTables { from: None }
+        );
+        assert!(parse("GRANT SELECT ON shop.* ana").is_err());
+        assert!(parse("CREATE USER ana, bo").is_err());
+        assert!(parse("GRANT FLY ON *.* TO ana").is_err());
     }
 
     fn assign(scope: VarScope, name: &str, value: Expr) -> SetAssignment {

@@ -234,6 +234,11 @@ impl Lexer<'_> {
             Some('\'' | '"') => self.lex_string()?,
             Some('@') => match self.lex_sysvar() {
                 Some(t) => t,
+                // A lone `@` separates user and host in an account name.
+                None if self.peek_at(1) != Some('@') => {
+                    self.bump();
+                    Tok::Punct("@")
+                }
                 None => return Err(self.error_at(offset, line, col)),
             },
             Some(_) => match self.lex_punct() {
@@ -462,8 +467,8 @@ mod tests {
 
     #[test]
     fn unexpected_char_errors() {
-        let e = tokenize("select @x").unwrap_err();
-        assert!(e.message.contains("near '@x' at line 1"), "{e}");
+        let e = tokenize("select ~x").unwrap_err();
+        assert!(e.message.contains("near '~x' at line 1"), "{e}");
         assert_eq!((e.line, e.col), (1, 8));
     }
 }

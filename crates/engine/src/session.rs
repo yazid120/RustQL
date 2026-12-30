@@ -345,14 +345,24 @@ fn kind(stmt: &Statement) -> Kind {
         | Statement::DropDatabase { .. }
         | Statement::RenameDatabase { .. }
         | Statement::ShowCreateDatabase { .. }
-        | Statement::ShowDatabaseStatus { .. } => Kind::Control,
+        | Statement::ShowDatabaseStatus { .. }
+        | Statement::CreateUser { .. }
+        | Statement::DropUser { .. }
+        | Statement::AlterUserPassword { .. }
+        | Statement::RenameUser { .. }
+        | Statement::SetPassword { .. }
+        | Statement::Grant { .. }
+        | Statement::Revoke { .. }
+        | Statement::RevokeAll { .. }
+        | Statement::ShowGrants { .. }
+        | Statement::FlushPrivileges => Kind::Control,
         Statement::CreateTable(_)
         | Statement::DropTable { .. }
         | Statement::CreateIndex(_)
         | Statement::DropIndex { .. } => Kind::Ddl,
         Statement::Select(_)
         | Statement::Explain { .. }
-        | Statement::ShowTables
+        | Statement::ShowTables { .. }
         | Statement::Describe(_)
         | Statement::ShowIndex(_) => Kind::Read,
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
@@ -924,7 +934,11 @@ impl<'a> Exec<'a> {
             Statement::DropIndex { name, table } => self.drop_index(name, table),
             Statement::ShowIndex(table) => self.show_index(table),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
-            Statement::ShowTables => self.show_tables(),
+            Statement::ShowTables { from: None } => self.show_tables(),
+            Statement::ShowTables { from: Some(_) } => Err(Error::sql(
+                1105,
+                "SHOW TABLES FROM needs the server (--serve)",
+            )),
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
@@ -956,7 +970,17 @@ impl<'a> Exec<'a> {
             | Statement::DropDatabase { .. }
             | Statement::RenameDatabase { .. }
             | Statement::ShowCreateDatabase { .. }
-            | Statement::ShowDatabaseStatus { .. } => Ok(QueryResult::Affected { rows: 0 }),
+            | Statement::ShowDatabaseStatus { .. }
+            | Statement::CreateUser { .. }
+            | Statement::DropUser { .. }
+            | Statement::AlterUserPassword { .. }
+            | Statement::RenameUser { .. }
+            | Statement::SetPassword { .. }
+            | Statement::Grant { .. }
+            | Statement::Revoke { .. }
+            | Statement::RevokeAll { .. }
+            | Statement::ShowGrants { .. }
+            | Statement::FlushPrivileges => Ok(QueryResult::Affected { rows: 0 }),
         }
     }
 }
