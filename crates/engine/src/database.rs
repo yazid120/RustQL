@@ -985,7 +985,10 @@ mod tests {
         );
         assert_eq!(
             err(&mut db, "DESCRIBE Missing"),
-            "ERROR 1146: Table 'Missing' doesn't exist"
+            format!(
+                "ERROR 1146: Table '{}.Missing' doesn't exist",
+                db.shared.name
+            )
         );
         // Tag + 4n + terminator per VARCHAR column: 511 + 515 = 1026 > 1024.
         assert_eq!(
@@ -1171,10 +1174,7 @@ mod tests {
                 "CREATE INDEX x ON t (tx)",
                 "ERROR 1170: BLOB/TEXT column 'tx' used in key specification without a key length",
             ),
-            (
-                "CREATE INDEX x ON nope (a)",
-                "ERROR 1146: Table 'nope' doesn't exist",
-            ),
+            ("CREATE INDEX x ON nope (a)", "ERROR 1146: Table '"),
             (
                 "DROP INDEX nope ON t",
                 "ERROR 1091: Can't DROP 'nope'; check that column/key exists",
@@ -1183,10 +1183,7 @@ mod tests {
                 "DROP INDEX `PRIMARY` ON t",
                 "ERROR 1091: Can't DROP 'PRIMARY'; check that column/key exists",
             ),
-            (
-                "DROP INDEX named ON nope",
-                "ERROR 1146: Table 'nope' doesn't exist",
-            ),
+            ("DROP INDEX named ON nope", "ERROR 1146: Table '"),
             (
                 "CREATE TABLE d (a INT, INDEX i (a), KEY I (a))",
                 "ERROR 1061: Duplicate key name 'I'",
@@ -1197,6 +1194,9 @@ mod tests {
             let e = err(&mut db, sql);
             assert!(e.starts_with(want), "{sql}: got {e}");
         }
+        let missing = format!("ERROR 1146: Table '{}.nope' doesn't exist", db.shared.name);
+        assert_eq!(err(&mut db, "CREATE INDEX x ON nope (a)"), missing);
+        assert_eq!(err(&mut db, "DROP INDEX named ON nope"), missing);
         // A failed CREATE TABLE leaves nothing behind.
         assert_eq!(rows(db.execute("SHOW TABLES").unwrap()), vec![vec![t("t")]]);
 

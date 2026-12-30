@@ -332,14 +332,14 @@ enum Kind {
 }
 
 /// ERROR 1235 for a statement that parses but is not executed yet.
-fn unsupported(feature: &str) -> Error {
+pub(crate) fn unsupported(feature: &str) -> Error {
     Error::sql(
         1235,
         format!("This version of RustQL doesn't yet support '{feature}'"),
     )
 }
 
-/// The bare table names of `names`; qualified names were refused earlier.
+/// The table names of `names`; `run_checked` refused other databases.
 fn plain(names: &[rustql_sql::TableName]) -> Vec<String> {
     names.iter().map(|n| n.name.clone()).collect()
 }
@@ -532,6 +532,7 @@ impl<'a> Exec<'a> {
     /// `run_in_txn`, marking the database broken if the statement found the
     /// log poisoned.
     fn run_checked(&mut self, stmt: &Statement) -> Result<QueryResult> {
+        crate::names::require_local(stmt, &self.shared.name)?;
         crate::gate::refuse_unsupported(stmt)?;
         let r = self.run_in_txn(stmt);
         if let Err(Error::Storage(rustql_storage::Error::WalPoisoned)) = &r {

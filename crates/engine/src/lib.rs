@@ -27,6 +27,7 @@ mod locking_scan;
 mod locks;
 #[cfg(test)]
 mod mvcc_tests;
+mod names;
 pub mod password;
 mod privcheck;
 mod query;

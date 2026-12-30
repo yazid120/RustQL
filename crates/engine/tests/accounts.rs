@@ -848,3 +848,28 @@ fn show_tables_from() {
     assert_eq!(lines(&mut a, "SHOW TABLES FROM shop"), vec!["orders"]);
     assert_eq!(a.database(), None);
 }
+
+#[test]
+fn qualified_name_checks_written_database() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    ok(&mut r, "CREATE DATABASE a");
+    ok(&mut r, "CREATE DATABASE b");
+    ok(&mut r, "USE b");
+    ok(&mut r, "CREATE TABLE t (x INT)");
+    ok(&mut r, "USE a");
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT SELECT ON a.* TO ana");
+    let mut c = as_user(&inst, "ana", "%");
+    ok(&mut c, "USE a");
+    // The privilege check names the database written, and runs before the
+    // statement (which a later task lets read across databases).
+    assert_eq!(
+        err(&mut c, "SELECT * FROM b.t"),
+        "ERROR 1142: SELECT command denied to user 'ana'@'localhost' for table 't'"
+    );
+    assert_eq!(
+        err(&mut c, "INSERT INTO b.t VALUES (1)"),
+        "ERROR 1142: INSERT command denied to user 'ana'@'localhost' for table 't'"
+    );
+}

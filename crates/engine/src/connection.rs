@@ -18,8 +18,9 @@ use crate::database::QueryResult;
 use crate::error::{Error, Result};
 use crate::grants::AccountKey;
 use crate::instance::{DatabaseStatus, Instance, Lease};
+use crate::names;
 use crate::privcheck;
-use crate::session::{BatchOutcome, Session, SessionSettings, StatementResult};
+use crate::session::{BatchOutcome, Session, SessionSettings, StatementResult, unsupported};
 use crate::sysvars::create_database_result;
 use crate::value::Value;
 
@@ -311,6 +312,7 @@ impl Connection {
             any = true;
             if let Err(e) = self
                 .check_privileges(&stmt)
+                .and_then(|()| self.check_names(&stmt))
                 .and_then(|()| crate::gate::refuse_unsupported(&stmt))
             {
                 self.flush(sql, &mut run, results)?;
@@ -345,6 +347,39 @@ impl Connection {
         };
         let needs = privcheck::needs(stmt, self.database());
         privcheck::check(&grants, me, &me.user, &self.client_host, &needs)
+    }
+
+    /// The tables a statement names in other databases. A write to one is
+    /// refused (1235); a read is refused too until reads can cross
+    /// databases, with ERROR 1049 first for a database that does not exist.
+    fn check_names(&self, stmt: &Statement) -> Result<()> {
+        let current = self.database();
+        let other = |t: &rustql_sql::TableName| -> Result<Option<String>> {
+            Ok(match names::target(t, current)? {
+                names::Target::Local(_) => None,
+                names::Target::Other { db, .. } => Some(db.to_string()),
+            })
+        };
+        for t in names::write_targets(stmt) {
+            if other(t)?.is_some() {
+                return Err(unsupported("writing to another database"));
+            }
+        }
+        for t in names::scan(stmt).tables {
+            if let Some(db) = other(t)? {
+                let known = self
+                    .instance
+                    .names()
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&db));
+                return Err(if known {
+                    unsupported("reading another database")
+                } else {
+                    names::unknown_database(&db)
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Runs the pending run of ordinary statements, if any, on the session.

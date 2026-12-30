@@ -35,10 +35,6 @@ fn invalid_default(column: &str) -> Error {
     Error::sql(1067, format!("Invalid default value for '{column}'"))
 }
 
-pub(crate) fn no_such_table(name: &str) -> Error {
-    Error::sql(1146, format!("Table '{name}' doesn't exist"))
-}
-
 /// ERROR 1059 if `name` is longer than MySQL allows.
 fn check_identifier(name: &str) -> Result<()> {
     if name.chars().count() > MAX_IDENTIFIER {
@@ -104,7 +100,8 @@ impl Shared {
     /// Table `name`'s definition (cached: see `table_def`), or ERROR 1146.
     /// The caller must hold the schema lock, shared or exclusive.
     pub(crate) fn lookup(&self, name: &str) -> Result<Arc<TableDef>> {
-        self.table_def(name)?.ok_or_else(|| no_such_table(name))
+        self.table_def(name)?
+            .ok_or_else(|| crate::names::no_such_table(&self.name, name))
     }
 }
 

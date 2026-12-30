@@ -701,7 +701,7 @@ mod tests {
         );
         assert_eq!(
             err(&mut db, "SELECT * FROM nope"),
-            "ERROR 1146: Table 'nope' doesn't exist"
+            format!("ERROR 1146: Table '{}.nope' doesn't exist", db.shared.name)
         );
         assert_eq!(
             err(&mut db, "INSERT INTO t VALUES (1, 'z', 0)"),

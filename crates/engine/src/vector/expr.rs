@@ -77,10 +77,12 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
     let sub = |e: &Expr| Box::new(compile(e, scope));
     match expr {
         Expr::Literal(l) => CExpr::Literal(l.clone()),
-        Expr::Column { table, name, .. } => match column_position(scope, table.as_deref(), name) {
-            Ok(i) => CExpr::Column(i),
-            Err(e) => CExpr::Error(e),
-        },
+        Expr::Column { db, table, name } => {
+            match column_position(scope, db.as_deref(), table.as_deref(), name) {
+                Ok(i) => CExpr::Column(i),
+                Err(e) => CExpr::Error(e),
+            }
+        }
         Expr::Unary { op, expr } => CExpr::Unary {
             op: op.clone(),
             expr: sub(expr),

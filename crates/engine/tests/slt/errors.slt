@@ -99,19 +99,19 @@ SELECT id FROM ms
 
 # ---------------------------------------------------------------- 1146 no such table
 
-statement error ERROR 1146: Table 'ghost' doesn't exist
+statement error ERROR 1146: Table 'errors.ghost' doesn't exist
 SELECT * FROM ghost
 
-statement error ERROR 1146: Table 'ghost' doesn't exist
+statement error ERROR 1146: Table 'errors.ghost' doesn't exist
 INSERT INTO ghost VALUES (1)
 
-statement error ERROR 1146: Table 'ghost' doesn't exist
+statement error ERROR 1146: Table 'errors.ghost' doesn't exist
 UPDATE ghost SET a = 1
 
-statement error ERROR 1146: Table 'ghost' doesn't exist
+statement error ERROR 1146: Table 'errors.ghost' doesn't exist
 DELETE FROM ghost
 
-statement error ERROR 1146: Table 'ghost' doesn't exist
+statement error ERROR 1146: Table 'errors.ghost' doesn't exist
 DESCRIBE ghost
 
 # ---------------------------------------------------------------- 1051 unknown table

@@ -15,6 +15,9 @@ pub(crate) const WHERE_CLAUSE: &str = "where clause";
 /// One column an expression can refer to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeColumn {
+    /// Lowercased name of the table's database, if known; `None` for an
+    /// aliased table, which hides it.
+    pub db: Option<String>,
     /// Lowercased alias or table name, if any.
     pub table: Option<String>,
     /// Column name as written.
@@ -38,11 +41,18 @@ pub enum Lookup {
 impl Scope {
     /// A scope over one table (or none) with the given column names.
     pub fn single(table: Option<&str>, names: &[String]) -> Scope {
+        Scope::single_in(None, table, names)
+    }
+
+    /// `single`, for a table of database `db`.
+    pub fn single_in(db: Option<&str>, table: Option<&str>, names: &[String]) -> Scope {
+        let db = db.map(str::to_ascii_lowercase);
         let table = table.map(str::to_ascii_lowercase);
         Scope {
             columns: names
                 .iter()
                 .map(|n| ScopeColumn {
+                    db: db.clone(),
                     table: table.clone(),
                     name: n.clone(),
                 })
@@ -59,9 +69,23 @@ impl Scope {
 
     /// Looks a column up, matching names and qualifiers case-insensitively.
     pub fn lookup(&self, table: Option<&str>, name: &str) -> Lookup {
+        self.lookup_in(None, table, name)
+    }
+
+    /// `lookup` for `db.table.name` (`db` needs `table`): a column matches
+    /// `db` only if its table is in that database.
+    pub fn lookup_in(&self, db: Option<&str>, table: Option<&str>, name: &str) -> Lookup {
         let mut found = None;
         for (i, c) in self.columns.iter().enumerate() {
             if !c.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if let Some(d) = db
+                && !c
+                    .db
+                    .as_deref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(d))
+            {
                 continue;
             }
             if let Some(t) = table
@@ -89,10 +113,11 @@ impl Scope {
     }
 }
 
-fn unknown_column(table: Option<&str>, name: &str, clause: &str) -> Error {
-    let full = match table {
-        Some(t) => format!("{t}.{name}"),
-        None => name.to_string(),
+fn unknown_column(db: Option<&str>, table: Option<&str>, name: &str, clause: &str) -> Error {
+    let full = match (db, table) {
+        (Some(d), Some(t)) => format!("{d}.{t}.{name}"),
+        (_, Some(t)) => format!("{t}.{name}"),
+        _ => name.to_string(),
     };
     Error::sql(1054, format!("Unknown column '{full}' in '{clause}'"))
 }
@@ -114,11 +139,18 @@ pub(crate) fn no_such_function(name: &str) -> Error {
 pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
     match expr {
         Expr::Literal(_) | Expr::SysVar { .. } => Ok(()),
-        Expr::Column { table, name, .. } => match scope.lookup(table.as_deref(), name) {
-            Lookup::Found(_) => Ok(()),
-            Lookup::Missing => Err(unknown_column(table.as_deref(), name, clause)),
-            Lookup::Ambiguous => Err(ambiguous_column(name, clause)),
-        },
+        Expr::Column { db, table, name } => {
+            match scope.lookup_in(db.as_deref(), table.as_deref(), name) {
+                Lookup::Found(_) => Ok(()),
+                Lookup::Missing => Err(unknown_column(
+                    db.as_deref(),
+                    table.as_deref(),
+                    name,
+                    clause,
+                )),
+                Lookup::Ambiguous => Err(ambiguous_column(name, clause)),
+            }
+        }
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
             check_columns(expr, scope, clause)
         }
@@ -654,10 +686,15 @@ pub(crate) fn sysvar_unsupported() -> Error {
 
 /// The position of a column, or the error evaluating it raises when it does
 /// not resolve uniquely.
-pub(crate) fn column_position(scope: &Scope, table: Option<&str>, name: &str) -> Result<usize> {
-    match scope.lookup(table, name) {
+pub(crate) fn column_position(
+    scope: &Scope,
+    db: Option<&str>,
+    table: Option<&str>,
+    name: &str,
+) -> Result<usize> {
+    match scope.lookup_in(db, table, name) {
         Lookup::Found(i) => Ok(i),
-        Lookup::Missing => Err(unknown_column(table, name, "field list")),
+        Lookup::Missing => Err(unknown_column(db, table, name, "field list")),
         Lookup::Ambiguous => Err(ambiguous_column(name, "field list")),
     }
 }
@@ -667,11 +704,11 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
     let ev = |e: &Expr| eval(e, scope, row);
     match expr {
         Expr::Literal(l) => Ok(literal_value(l)),
-        Expr::Column { table, name, .. } => {
-            let i = column_position(scope, table.as_deref(), name)?;
+        Expr::Column { db, table, name } => {
+            let i = column_position(scope, db.as_deref(), table.as_deref(), name)?;
             row.get(i)
                 .cloned()
-                .ok_or_else(|| unknown_column(table.as_deref(), name, "field list"))
+                .ok_or_else(|| unknown_column(db.as_deref(), table.as_deref(), name, "field list"))
         }
         Expr::Unary { op, expr } => unary_value(op, ev(expr)?),
         Expr::Binary { op, left, right } => {

@@ -141,6 +141,7 @@ pub(crate) enum Plan {
 /// Synthetic column names start with NUL so they never collide with user identifiers.
 fn synthetic(prefix: char, n: usize) -> ScopeColumn {
     ScopeColumn {
+        db: None,
         table: None,
         name: format!("\u{0}{prefix}{n}"),
     }

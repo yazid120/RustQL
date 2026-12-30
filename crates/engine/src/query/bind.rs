@@ -8,7 +8,8 @@ use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableSource, Tab
 use crate::catalog::TableDef;
 use crate::database::Shared;
 use crate::error::{Error, Result};
-use crate::eval::{Scope, check_columns};
+use crate::eval::{Lookup, Scope, check_columns};
+use crate::names;
 
 const FIELD_LIST: &str = "field list";
 const ON_CLAUSE: &str = "on clause";
@@ -16,6 +17,9 @@ const ON_CLAUSE: &str = "on clause";
 /// A table in the FROM clause under the label its columns are qualified with.
 pub(crate) struct BoundTable {
     pub def: Arc<TableDef>,
+    /// Lowercased name of the table's database; `None` under an alias, which
+    /// hides it.
+    pub db: Option<String>,
     /// Lowercased alias, else the table name.
     pub label: String,
 }
@@ -38,7 +42,7 @@ pub(crate) struct BoundFrom {
 
 fn table_scope(t: &BoundTable) -> Scope {
     let names: Vec<String> = t.def.columns.iter().map(|c| c.name.clone()).collect();
-    Scope::single(Some(&t.label), &names)
+    Scope::single_in(t.db.as_deref(), Some(&t.label), &names)
 }
 
 fn not_unique(label: &str) -> Error {
@@ -85,15 +89,27 @@ impl Shared {
         let TableSource::Named(name) = &tref.source else {
             return Err(crate::gate::subqueries_unsupported());
         };
-        let def = self.lookup(&name.name)?;
-        let label = match &tref.alias {
-            Some(a) => a.to_ascii_lowercase(),
-            None => def.name.to_ascii_lowercase(),
+        let table = match names::target(name, Some(&self.name))? {
+            names::Target::Local(t) => t,
+            names::Target::Other { db, .. } => return Err(names::unknown_database(db)),
         };
-        if bound.iter().any(|t| t.label == label) {
+        let def = self.lookup(table)?;
+        let (label, db) = match &tref.alias {
+            Some(a) => (a.to_ascii_lowercase(), None),
+            None => (
+                def.name.to_ascii_lowercase(),
+                Some(self.name.to_ascii_lowercase()),
+            ),
+        };
+        // Labels are unique per database: tables of different databases may
+        // share one, but an alias hides its table's database.
+        if bound
+            .iter()
+            .any(|t| t.label == label && (t.db == db || t.db.is_none() || db.is_none()))
+        {
             return Err(not_unique(&label));
         }
-        Ok(BoundTable { def, label })
+        Ok(BoundTable { def, db, label })
     }
 }
 
@@ -108,12 +124,14 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
     let b = |e: &Expr| Box::new(label_columns(e, scope));
     match expr {
         Expr::Literal(_) | Expr::SysVar { .. } => expr.clone(),
-        Expr::Column { table, name, .. } => {
+        Expr::Column { db, table, name } => {
             // The column's own spelling, so equal references compare equal whatever
-            // case they were written in.
-            let found = scope
-                .resolve(table.as_deref(), name)
-                .and_then(|i| scope.columns.get(i));
+            // case they were written in. The database is dropped: the label says
+            // which table it is.
+            let found = match scope.lookup_in(db.as_deref(), table.as_deref(), name) {
+                Lookup::Found(i) => scope.columns.get(i),
+                _ => None,
+            };
             Expr::Column {
                 db: None,
                 table: found
@@ -211,7 +229,7 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard { table, .. } => {
+            SelectItem::Wildcard { db, table } => {
                 if from.tables.is_empty() {
                     return Err(Error::sql(1096, "No tables used"));
                 }
@@ -219,6 +237,14 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
                 for t in &from.tables {
                     if let Some(q) = table
                         && !t.label.eq_ignore_ascii_case(q)
+                    {
+                        continue;
+                    }
+                    if let Some(d) = db
+                        && !t
+                            .db
+                            .as_deref()
+                            .is_some_and(|own| own.eq_ignore_ascii_case(d))
                     {
                         continue;
                     }
@@ -233,7 +259,10 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
                     }
                 }
                 if !matched && let Some(q) = table {
-                    return Err(Error::sql(1051, format!("Unknown table '{q}'")));
+                    let full = db
+                        .as_ref()
+                        .map_or_else(|| q.clone(), |d| format!("{d}.{q}"));
+                    return Err(Error::sql(1051, format!("Unknown table '{full}'")));
                 }
             }
             SelectItem::Expr { expr, alias, text } => {
@@ -331,7 +360,7 @@ mod tests {
         );
         assert_eq!(
             bind_err(&db, "SELECT 1 FROM nope"),
-            "ERROR 1146: Table 'nope' doesn't exist"
+            format!("ERROR 1146: Table '{}.nope' doesn't exist", db.shared.name)
         );
     }
 

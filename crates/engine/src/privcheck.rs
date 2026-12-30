@@ -1,6 +1,6 @@
 //! What a statement needs, and the check against an account's grants.
 
-use rustql_sql::{Expr, Statement, TableSource, VarScope};
+use rustql_sql::{Expr, Statement, TableName, TableSource, VarScope};
 
 use crate::error::{Error, Result};
 use crate::grants::{AccountKey, Grants, Priv};
@@ -53,13 +53,20 @@ fn names_column(e: &Expr) -> bool {
 /// refuses them with ERROR 1046).
 pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
     let db = current_db.map(str::to_ascii_lowercase);
-    let table = |p: Priv, t: &str| -> Vec<Need> {
-        db.iter()
+    // A name's database: the one it names, else the current one.
+    let db_of = |t: &TableName| -> Option<String> {
+        t.db.as_deref()
+            .map(str::to_ascii_lowercase)
+            .or_else(|| db.clone())
+    };
+    let table = |p: Priv, t: &TableName| -> Vec<Need> {
+        db_of(t)
             .map(|d| Need::Table {
                 privilege: p,
-                db: d.clone(),
-                table: t.to_ascii_lowercase(),
+                db: d,
+                table: t.name.to_ascii_lowercase(),
             })
+            .into_iter()
             .collect()
     };
     let database = |p: Priv, name: &str| Need::Database {
@@ -70,11 +77,11 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
         let mut out = Vec::new();
         for from in &s.from {
             if let TableSource::Named(n) = &from.base.source {
-                out.extend(table(Priv::Select, &n.name));
+                out.extend(table(Priv::Select, n));
             }
             for j in &from.joins {
                 if let TableSource::Named(n) = &j.table.source {
-                    out.extend(table(Priv::Select, &n.name));
+                    out.extend(table(Priv::Select, n));
                 }
             }
         }
@@ -82,43 +89,42 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
     };
     match stmt {
         Statement::Select(s) | Statement::Explain { select: s, .. } => selects(s),
-        Statement::Insert(i) => table(Priv::Insert, &i.table.name),
+        Statement::Insert(i) => table(Priv::Insert, &i.table),
         Statement::Update(u) => {
-            let mut out = table(Priv::Update, &u.table.name);
+            let mut out = table(Priv::Update, &u.table);
             if u.selection.is_some() || u.assignments.iter().any(|(_, e)| names_column(e)) {
-                out.extend(table(Priv::Select, &u.table.name));
+                out.extend(table(Priv::Select, &u.table));
             }
             out
         }
         Statement::Delete(d) => {
-            let mut out = table(Priv::Delete, &d.table.name);
+            let mut out = table(Priv::Delete, &d.table);
             if d.selection.is_some() {
-                out.extend(table(Priv::Select, &d.table.name));
+                out.extend(table(Priv::Select, &d.table));
             }
             out
         }
-        Statement::CreateTable(c) => table(Priv::Create, &c.name.name),
-        Statement::DropTable { names, .. } => names
-            .iter()
-            .flat_map(|n| table(Priv::Drop, &n.name))
-            .collect(),
-        Statement::CreateIndex(c) => table(Priv::Index, &c.table.name),
-        Statement::DropIndex { table: t, .. } => table(Priv::Index, &t.name),
+        Statement::CreateTable(c) => table(Priv::Create, &c.name),
+        Statement::DropTable { names, .. } => {
+            names.iter().flat_map(|n| table(Priv::Drop, n)).collect()
+        }
+        Statement::CreateIndex(c) => table(Priv::Index, &c.table),
+        Statement::DropIndex { table: t, .. } => table(Priv::Index, t),
         Statement::Analyze(a) => a
             .tables
             .iter()
             .flat_map(|t| {
-                let mut v = table(Priv::Select, &t.name);
-                v.extend(table(Priv::Insert, &t.name));
+                let mut v = table(Priv::Select, t);
+                v.extend(table(Priv::Insert, t));
                 v
             })
             .collect(),
-        Statement::Describe(t) | Statement::ShowIndex(t) => db
-            .iter()
+        Statement::Describe(t) | Statement::ShowIndex(t) => db_of(t)
             .map(|d| Need::AnyOnTable {
-                db: d.clone(),
+                db: d,
                 table: t.name.to_ascii_lowercase(),
             })
+            .into_iter()
             .collect(),
         Statement::CreateDatabase { name, .. } => vec![database(Priv::Create, name)],
         Statement::DropDatabase { name, .. } => vec![database(Priv::Drop, name)],
