@@ -496,3 +496,76 @@ fn names_lowercased() {
         "GRANT SELECT ON `shop`.`orders` TO `ana`@`%`"
     );
 }
+
+// ---- review fix round 1 ----
+
+#[test]
+fn revoke_all_needs_every_privilege_of_the_level() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "CREATE USER bo");
+    ok(&mut r, "GRANT USAGE ON shop.* TO ana WITH GRANT OPTION");
+    ok(&mut r, "GRANT SELECT, DELETE ON shop.* TO bo");
+    let mut a = as_user(&inst, "ana", "%");
+    assert_eq!(
+        err(&mut a, "REVOKE ALL ON shop.* FROM bo"),
+        "ERROR 1044: Access denied for user 'ana'@'localhost' to database 'shop'"
+    );
+    assert_eq!(
+        lines(&mut r, "SHOW GRANTS FOR bo")[1],
+        "GRANT SELECT, DELETE ON `shop`.* TO `bo`@`%`"
+    );
+}
+
+#[test]
+fn revoke_all_of_nothing_held_is_an_error() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    assert_eq!(
+        err(&mut r, "REVOKE ALL ON shop.* FROM ana"),
+        "ERROR 1141: There is no such grant defined for user 'ana' on host '%'"
+    );
+    assert_eq!(
+        err(&mut r, "REVOKE ALL PRIVILEGES ON *.* FROM ana"),
+        "ERROR 1141: There is no such grant defined for user 'ana' on host '%'"
+    );
+    assert_eq!(
+        err(&mut r, "REVOKE ALL ON shop.t FROM ana"),
+        "ERROR 1147: There is no such grant defined for user 'ana' on host '%' on table 't'"
+    );
+    ok(&mut r, "GRANT SELECT ON shop.* TO ana");
+    ok(&mut r, "REVOKE ALL ON shop.* FROM ana");
+    assert_eq!(lines(&mut r, "SHOW GRANTS FOR ana").len(), 1);
+}
+
+#[test]
+fn access_control_denials() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "CREATE USER bo");
+    ok(&mut r, "GRANT SELECT ON shop.* TO bo");
+    ok(&mut r, "GRANT SELECT ON shop.* TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    let create_user = "ERROR 1227: Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation";
+    assert_eq!(
+        err(&mut a, "REVOKE SELECT ON shop.* FROM bo"),
+        "ERROR 1044: Access denied for user 'ana'@'localhost' to database 'shop'"
+    );
+    assert_eq!(err(&mut a, "DROP USER bo"), create_user);
+    assert_eq!(err(&mut a, "RENAME USER bo TO bob"), create_user);
+    assert_eq!(err(&mut a, "SET PASSWORD FOR bo = 'x'"), create_user);
+    assert_eq!(
+        err(&mut a, "GRANT SELECT ON shop.t TO bo"),
+        "ERROR 1142: GRANT command denied to user 'ana'@'localhost' for table 't'"
+    );
+    assert_eq!(
+        err(&mut a, "GRANT SELECT ON *.* TO bo"),
+        "ERROR 1227: Access denied; you need (at least one of) the GRANT OPTION privilege(s) for this operation"
+    );
+}

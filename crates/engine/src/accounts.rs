@@ -850,7 +850,12 @@ pub(crate) fn run(
             let k = key_of(account);
             let level = who_is.level(level)?;
             let (set, grant, all) = expand(privileges, &level)?;
-            who_is.require_grant(&level, set)?;
+            let needed = if all {
+                PrivSet::all_for(level.clone())
+            } else {
+                set
+            };
+            who_is.require_grant(&level, needed)?;
             commit()?;
             let table = match &level {
                 Level::Table(_, t) => Some(t.clone()),
@@ -862,7 +867,8 @@ pub(crate) fn run(
                     return Err(missing());
                 }
                 let (mut have, had_grant, row) = read_level(s, &k, &level)?;
-                if set.iter().any(|p| !have.contains(p)) || (grant && !had_grant) {
+                let nothing = all && have.is_empty() && !had_grant;
+                if nothing || set.iter().any(|p| !have.contains(p)) || (grant && !had_grant) {
                     return Err(missing());
                 }
                 if all {
