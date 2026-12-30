@@ -227,7 +227,7 @@ fn columns_of(e: &Expr) -> Vec<(&Option<String>, &str)> {
 fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>) {
     match e {
         Expr::Literal(_) | Expr::SysVar { .. } => {}
-        Expr::Column { table, name } => out.push((table, name)),
+        Expr::Column { table, name, .. } => out.push((table, name)),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
             collect_columns(expr, out)
         }
@@ -257,6 +257,10 @@ fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>
                 collect_columns(a, out);
             }
         }
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => {}
         Expr::Function { args, .. } => {
             for x in args {
                 collect_columns(x, out);
@@ -309,6 +313,7 @@ fn column_type<'a>(e: &Expr, tables: &'a [BoundTable]) -> Option<&'a DataType> {
     let Expr::Column {
         table: Some(label),
         name,
+        ..
     } = e
     else {
         return None;
@@ -810,6 +815,7 @@ fn select_outputs(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<Output>>
 /// A reference to synthetic column `<prefix><i>` (see `synthetic`).
 fn synthetic_ref(prefix: char, i: usize) -> Expr {
     Expr::Column {
+        db: None,
         table: None,
         name: synthetic(prefix, i).name,
     }
@@ -844,7 +850,10 @@ fn order_target(
     if let Expr::Literal(Literal::Int(n)) = item {
         return Ok((position(*n, outputs.len(), ORDER_CLAUSE)?, false));
     }
-    if let Expr::Column { table: None, name } = item {
+    if let Expr::Column {
+        table: None, name, ..
+    } = item
+    {
         let mut named = outputs.iter().enumerate().filter(|(_, o)| {
             o.order_name
                 .as_deref()
@@ -874,7 +883,9 @@ fn order_target(
 /// aggregate in the result is 1056.
 fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
     let alias = match item {
-        Expr::Column { table: None, name } if scope.lookup(None, name) == Lookup::Missing => {
+        Expr::Column {
+            table: None, name, ..
+        } if scope.lookup(None, name) == Lookup::Missing => {
             outputs.iter().find(|o| o.has_alias(name))
         }
         _ => None,
@@ -902,7 +913,9 @@ fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
 /// column. Aggregate arguments see only `FROM`.
 fn resolve_having(e: &Expr, outputs: &[Output], group: &[Expr], scope: &Scope) -> Result<Expr> {
     map_expr(e, &mut |x| match x {
-        Expr::Column { table: None, name } => match outputs.iter().find(|o| o.has_alias(name)) {
+        Expr::Column {
+            table: None, name, ..
+        } => match outputs.iter().find(|o| o.has_alias(name)) {
             Some(o) => {
                 if matches!(scope.lookup(None, name), Lookup::Found(_)) {
                     let column = qualify(x, scope, HAVING_CLAUSE)?;
@@ -982,9 +995,9 @@ fn not_in_distinct(
         ));
     }
     let (label, name) = columns_of(e).into_iter().find(|(label, name)| {
-        !selected
-            .iter()
-            .any(|s| matches!(s, Expr::Column { table, name: sn } if table == *label && sn == name))
+        !selected.iter().any(
+            |s| matches!(s, Expr::Column { table, name: sn, .. } if table == *label && sn == name),
+        )
     })?;
     Some(Error::sql(
         3065,
@@ -1604,6 +1617,7 @@ mod tests {
             .bind_from(&select("SELECT 1 FROM u").from)
             .unwrap();
         let stray = Expr::Column {
+            db: None,
             table: Some("zz".to_string()),
             name: "x".to_string(),
         };

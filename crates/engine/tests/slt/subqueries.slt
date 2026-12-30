@@ -1,0 +1,109 @@
+# Milestone 10: the grammar for subqueries, derived tables, INSERT ... SELECT
+# and database-qualified names is parsed; until later tasks run each form, the
+# engine refuses it with ERROR 1235. These records are replaced as each form
+# starts to work.
+
+statement ok
+CREATE TABLE t (a INT PRIMARY KEY, b INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE TABLE u (a INT PRIMARY KEY, b INT)
+
+# Subquery forms.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT (SELECT 1)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT a FROM t WHERE a IN (SELECT a FROM u)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT a FROM t WHERE a NOT IN (SELECT a FROM u)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT a FROM t WHERE a > ANY (SELECT a FROM u)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT a FROM t WHERE b >= ALL (SELECT b FROM u)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT d.x FROM (SELECT a AS x FROM t) AS d
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+INSERT INTO u SELECT a, b FROM t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+INSERT INTO u (a, b) SELECT a, b FROM t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+UPDATE t SET b = (SELECT 1) WHERE a = 1
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+DELETE FROM t WHERE a IN (SELECT a FROM u)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+EXPLAIN SELECT a FROM t WHERE a IN (SELECT a FROM u)
+
+# Refused before anything runs: nothing was written.
+query
+SELECT a, b FROM t ORDER BY a
+----
+1|10
+2|20
+
+query
+SELECT COUNT(*) FROM u
+----
+0
+
+# Qualified names.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+SELECT * FROM slt.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+SELECT slt.t.a FROM t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+SELECT slt.t.* FROM t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+INSERT INTO other.t VALUES (1, 1)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+UPDATE other.t SET b = 1
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+DELETE FROM other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+CREATE TABLE other.v (a INT)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+CREATE INDEX i ON other.t (b)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+DROP INDEX i ON other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+DROP TABLE other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+DESCRIBE other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+SHOW INDEX FROM other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'qualified table names'
+ANALYZE TABLE other.t
+
+# A derived table needs an alias; the parser says so.
+statement error ERROR 1248: Every derived table must have its own alias
+SELECT 1 FROM (SELECT 1)

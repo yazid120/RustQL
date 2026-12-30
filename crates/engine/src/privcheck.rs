@@ -1,6 +1,6 @@
 //! What a statement needs, and the check against an account's grants.
 
-use rustql_sql::{Expr, Statement, VarScope};
+use rustql_sql::{Expr, Statement, TableSource, VarScope};
 
 use crate::error::{Error, Result};
 use crate::grants::{AccountKey, Grants, Priv};
@@ -40,6 +40,11 @@ fn names_column(e: &Expr) -> bool {
         } => names_column(expr) || names_column(low) || names_column(high),
         Expr::Aggregate { arg, .. } => arg.as_deref().is_some_and(names_column),
         Expr::Function { args, .. } => args.iter().any(names_column),
+        // Subqueries are refused before privileges are checked (see `gate`).
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => true,
     }
 }
 
@@ -64,42 +69,47 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
     let selects = |s: &rustql_sql::Select| -> Vec<Need> {
         let mut out = Vec::new();
         for from in &s.from {
-            out.extend(table(Priv::Select, &from.base.name));
+            if let TableSource::Named(n) = &from.base.source {
+                out.extend(table(Priv::Select, &n.name));
+            }
             for j in &from.joins {
-                out.extend(table(Priv::Select, &j.table.name));
+                if let TableSource::Named(n) = &j.table.source {
+                    out.extend(table(Priv::Select, &n.name));
+                }
             }
         }
         out
     };
     match stmt {
         Statement::Select(s) | Statement::Explain { select: s, .. } => selects(s),
-        Statement::Insert(i) => table(Priv::Insert, &i.table),
+        Statement::Insert(i) => table(Priv::Insert, &i.table.name),
         Statement::Update(u) => {
-            let mut out = table(Priv::Update, &u.table);
+            let mut out = table(Priv::Update, &u.table.name);
             if u.selection.is_some() || u.assignments.iter().any(|(_, e)| names_column(e)) {
-                out.extend(table(Priv::Select, &u.table));
+                out.extend(table(Priv::Select, &u.table.name));
             }
             out
         }
         Statement::Delete(d) => {
-            let mut out = table(Priv::Delete, &d.table);
+            let mut out = table(Priv::Delete, &d.table.name);
             if d.selection.is_some() {
-                out.extend(table(Priv::Select, &d.table));
+                out.extend(table(Priv::Select, &d.table.name));
             }
             out
         }
-        Statement::CreateTable(c) => table(Priv::Create, &c.name),
-        Statement::DropTable { names, .. } => {
-            names.iter().flat_map(|n| table(Priv::Drop, n)).collect()
-        }
-        Statement::CreateIndex(c) => table(Priv::Index, &c.table),
-        Statement::DropIndex { table: t, .. } => table(Priv::Index, t),
+        Statement::CreateTable(c) => table(Priv::Create, &c.name.name),
+        Statement::DropTable { names, .. } => names
+            .iter()
+            .flat_map(|n| table(Priv::Drop, &n.name))
+            .collect(),
+        Statement::CreateIndex(c) => table(Priv::Index, &c.table.name),
+        Statement::DropIndex { table: t, .. } => table(Priv::Index, &t.name),
         Statement::Analyze(a) => a
             .tables
             .iter()
             .flat_map(|t| {
-                let mut v = table(Priv::Select, t);
-                v.extend(table(Priv::Insert, t));
+                let mut v = table(Priv::Select, &t.name);
+                v.extend(table(Priv::Insert, &t.name));
                 v
             })
             .collect(),
@@ -107,7 +117,7 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
             .iter()
             .map(|d| Need::AnyOnTable {
                 db: d.clone(),
-                table: t.to_ascii_lowercase(),
+                table: t.name.to_ascii_lowercase(),
             })
             .collect(),
         Statement::CreateDatabase { name, .. } => vec![database(Priv::Create, name)],

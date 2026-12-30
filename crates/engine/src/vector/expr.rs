@@ -77,7 +77,7 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
     let sub = |e: &Expr| Box::new(compile(e, scope));
     match expr {
         Expr::Literal(l) => CExpr::Literal(l.clone()),
-        Expr::Column { table, name } => match column_position(scope, table.as_deref(), name) {
+        Expr::Column { table, name, .. } => match column_position(scope, table.as_deref(), name) {
             Ok(i) => CExpr::Column(i),
             Err(e) => CExpr::Error(e),
         },
@@ -133,6 +133,10 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             negated: *negated,
         },
         Expr::Aggregate { .. } => CExpr::Error(group_function_misuse()),
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => CExpr::Error(crate::gate::subqueries_unsupported()),
         Expr::Function { name, .. } => CExpr::Error(no_such_function(name)),
         Expr::SysVar { .. } => CExpr::Error(sysvar_unsupported()),
     }

@@ -63,7 +63,7 @@ fn is_integer(ty: &DataType) -> bool {
 pub(crate) fn expr_type(e: &Expr, tables: &[BoundTable]) -> ColumnType {
     use BinaryOp as B;
     let ty = match e {
-        Expr::Column { table, name } => {
+        Expr::Column { table, name, .. } => {
             if let Some(t) = column_type(table.as_deref(), name, tables) {
                 return t;
             }
@@ -94,7 +94,7 @@ pub(crate) fn expr_type(e: &Expr, tables: &[BoundTable]) -> ColumnType {
             arg: Some(arg),
             ..
         } => match &**arg {
-            Expr::Column { table, name } => column_type(table.as_deref(), name, tables)
+            Expr::Column { table, name, .. } => column_type(table.as_deref(), name, tables)
                 .and_then(|c| c.ty)
                 .and_then(|ty| match func {
                     AggFunc::Sum if is_integer(&ty) => Some(DataType::BigInt),

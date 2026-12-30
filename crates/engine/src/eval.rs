@@ -114,7 +114,7 @@ pub(crate) fn no_such_function(name: &str) -> Error {
 pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
     match expr {
         Expr::Literal(_) | Expr::SysVar { .. } => Ok(()),
-        Expr::Column { table, name } => match scope.lookup(table.as_deref(), name) {
+        Expr::Column { table, name, .. } => match scope.lookup(table.as_deref(), name) {
             Lookup::Found(_) => Ok(()),
             Lookup::Missing => Err(unknown_column(table.as_deref(), name, clause)),
             Lookup::Ambiguous => Err(ambiguous_column(name, clause)),
@@ -145,6 +145,10 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
         Expr::Aggregate { arg, .. } => arg
             .as_deref()
             .map_or(Ok(()), |a| check_columns(a, scope, clause)),
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => Err(crate::gate::subqueries_unsupported()),
         Expr::Function { name, .. } => Err(no_such_function(name)),
     }
 }
@@ -663,7 +667,7 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
     let ev = |e: &Expr| eval(e, scope, row);
     match expr {
         Expr::Literal(l) => Ok(literal_value(l)),
-        Expr::Column { table, name } => {
+        Expr::Column { table, name, .. } => {
             let i = column_position(scope, table.as_deref(), name)?;
             row.get(i)
                 .cloned()
@@ -713,6 +717,10 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
         }
         Expr::SysVar { .. } => Err(sysvar_unsupported()),
         Expr::Aggregate { .. } => Err(group_function_misuse()),
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => Err(crate::gate::subqueries_unsupported()),
         Expr::Function { name, .. } => Err(no_such_function(name)),
     }
 }
@@ -745,6 +753,7 @@ mod tests {
     }
     fn col(name: &str) -> Expr {
         Expr::Column {
+            db: None,
             table: None,
             name: name.to_string(),
         }
@@ -985,6 +994,7 @@ mod tests {
             "ERROR 1054: Unknown column 'x' in 'where clause'"
         );
         let q = Expr::Column {
+            db: None,
             table: Some("t".into()),
             name: "zz".into(),
         };
@@ -993,6 +1003,7 @@ mod tests {
             "ERROR 1054: Unknown column 't.zz' in 'field list'"
         );
         let wrong = Expr::Column {
+            db: None,
             table: Some("u".into()),
             name: "a".into(),
         };
@@ -1001,6 +1012,7 @@ mod tests {
         let nested = bin(BinaryOp::And, and, col("nope"));
         assert!(check_columns(&nested, &sc, "where clause").is_err());
         let ok = Expr::Column {
+            db: None,
             table: Some("T".into()),
             name: "b".into(),
         };

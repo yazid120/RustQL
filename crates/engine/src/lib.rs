@@ -17,6 +17,7 @@ mod dml;
 pub mod encoding;
 pub mod error;
 pub mod eval;
+mod gate;
 pub mod grants;
 mod index;
 #[cfg(test)]

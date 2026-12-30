@@ -27,6 +27,10 @@ pub(crate) fn contains_aggregate(e: &Expr) -> bool {
         Expr::Between {
             expr, low, high, ..
         } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => false,
         Expr::Function { args, .. } => args.iter().any(contains_aggregate),
     }
 }
@@ -114,6 +118,10 @@ pub(crate) fn map_expr(e: &Expr, f: &mut Rewriter<'_>) -> Result<Expr> {
             distinct: *distinct,
             arg: arg.as_deref().map(|a| bx(a, f)).transpose()?,
         },
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => return Err(crate::gate::subqueries_unsupported()),
         Expr::Function { name, args } => Expr::Function {
             name: name.clone(),
             args: args
@@ -380,6 +388,7 @@ mod tests {
             distinct,
             arg: (!star).then(|| {
                 Box::new(Expr::Column {
+                    db: None,
                     table: Some("t".into()),
                     name: "x".into(),
                 })

@@ -309,7 +309,9 @@ impl Connection {
             };
             let Some((stmt, next)) = parsed else { break };
             any = true;
-            if let Err(e) = self.check_privileges(&stmt) {
+            if let Err(e) =
+                crate::gate::refuse_unsupported(&stmt).and_then(|()| self.check_privileges(&stmt))
+            {
                 self.flush(sql, &mut run, results)?;
                 return Err(e);
             }
@@ -543,9 +545,9 @@ impl Connection {
             return Ok(());
         }
         let hit = match stmt {
-            Statement::DropTable { names, .. } => names.iter().any(|n| is_grant_table(n)),
-            Statement::CreateIndex(c) => is_grant_table(&c.table),
-            Statement::DropIndex { table, .. } => is_grant_table(table),
+            Statement::DropTable { names, .. } => names.iter().any(|n| is_grant_table(&n.name)),
+            Statement::CreateIndex(c) => is_grant_table(&c.table.name),
+            Statement::DropIndex { table, .. } => is_grant_table(&table.name),
             _ => false,
         };
         if hit {

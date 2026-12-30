@@ -407,7 +407,9 @@ impl Exec<'_> {
                 let value = match &a.value {
                     // A bare word is the string of its text, as in MySQL
                     // (`SET sql_mode = TRADITIONAL`).
-                    Expr::Column { table: None, name } => Value::Text(name.clone()),
+                    Expr::Column {
+                        table: None, name, ..
+                    } => Value::Text(name.clone()),
                     e => eval(&rewrite_expr(e, &ctx)?, &Scope::default(), &[])?,
                 };
                 let mut action = set_action(&a.name, &value)?;

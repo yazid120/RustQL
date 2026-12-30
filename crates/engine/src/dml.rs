@@ -22,7 +22,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rustql_sql::{DataType, Delete, Expr, Insert, LockWaitPolicy, Update};
+use rustql_sql::{DataType, Delete, Expr, Insert, InsertSource, LockWaitPolicy, Update};
 use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, TryInsert, Txn};
 
 use crate::catalog::TableDef;
@@ -269,7 +269,10 @@ impl Exec<'_> {
     }
 
     pub(crate) fn insert(&mut self, ins: &Insert) -> Result<QueryResult> {
-        let def = self.lookup(&ins.table)?;
+        let InsertSource::Values(rows) = &ins.source else {
+            return Err(crate::gate::subqueries_unsupported());
+        };
+        let def = self.lookup(&ins.table.name)?;
         let targets: Vec<usize> = match &ins.columns {
             None => (0..def.columns.len()).collect(),
             Some(names) => {
@@ -294,10 +297,10 @@ impl Exec<'_> {
         let mut tree = self.tree(&def)?;
 
         // Phase 1: build and check every row.
-        let mut prepared: Vec<(Vec<u8>, Vec<u8>, Vec<Value>)> = Vec::with_capacity(ins.rows.len());
+        let mut prepared: Vec<(Vec<u8>, Vec<u8>, Vec<Value>)> = Vec::with_capacity(rows.len());
         let mut batch_keys: HashSet<Vec<u8>> = HashSet::new();
         let mut batch_unique: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); def.indexes.len()];
-        for (r, exprs) in ins.rows.iter().enumerate() {
+        for (r, exprs) in rows.iter().enumerate() {
             let rownum = r + 1;
             if exprs.len() != targets.len() {
                 return Err(Error::sql(
@@ -463,7 +466,7 @@ impl Exec<'_> {
     }
 
     pub(crate) fn update(&mut self, upd: &Update) -> Result<QueryResult> {
-        let def = self.lookup(&upd.table)?;
+        let def = self.lookup(&upd.table.name)?;
         let scope = table_scope(&def);
         let mut sets = Vec::with_capacity(upd.assignments.len());
         for (name, expr) in &upd.assignments {
@@ -569,7 +572,7 @@ impl Exec<'_> {
     }
 
     pub(crate) fn delete(&mut self, del: &Delete) -> Result<QueryResult> {
-        let def = self.lookup(&del.table)?;
+        let def = self.lookup(&del.table.name)?;
         let scope = table_scope(&def);
         if let Some(cond) = &del.selection {
             check_columns(cond, &scope, WHERE_CLAUSE)?;

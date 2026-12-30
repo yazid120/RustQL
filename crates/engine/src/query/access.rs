@@ -60,6 +60,7 @@ fn column_of(e: &Expr, t: &BoundTable) -> Option<usize> {
         Expr::Column {
             table: Some(label),
             name,
+            ..
         } if *label == t.label => t.def.column_index(name),
         _ => None,
     }

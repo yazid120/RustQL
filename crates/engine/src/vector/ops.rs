@@ -851,6 +851,7 @@ mod tests {
             func: rustql_sql::AggFunc::Sum,
             distinct: false,
             arg: Some(Box::new(Expr::Column {
+                db: None,
                 table: Some("t".into()),
                 name: "x".into(),
             })),
@@ -904,6 +905,7 @@ mod tests {
 
     fn rcol(name: &str) -> Expr {
         Expr::Column {
+            db: None,
             table: Some("r".into()),
             name: name.into(),
         }

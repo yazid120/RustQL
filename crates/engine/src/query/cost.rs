@@ -178,7 +178,7 @@ pub(crate) fn scope_tables(plan: &Plan) -> Vec<(&str, &TableDef)> {
 /// The table and position of column `e` among `tables`: qualified by a
 /// label, or unqualified and in exactly one of them.
 fn column<'t>(e: &Expr, tables: &[(&str, &'t TableDef)]) -> Option<(&'t TableDef, usize)> {
-    let Expr::Column { table, name } = e else {
+    let Expr::Column { table, name, .. } = e else {
         return None;
     };
     match table {

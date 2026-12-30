@@ -160,7 +160,9 @@ fn find_agg(plan: &Plan) -> Option<(&[Expr], &[Expr])> {
 /// Replaces each synthetic column `\0<prefix><i>` by `table[i]` (when it exists).
 fn substitute(e: &Expr, prefix: char, table: &[Expr]) -> Expr {
     map_expr(e, &mut |x| {
-        if let Expr::Column { table: None, name } = x
+        if let Expr::Column {
+            table: None, name, ..
+        } = x
             && let Some(rest) = name
                 .strip_prefix('\u{0}')
                 .and_then(|r| r.strip_prefix(prefix))

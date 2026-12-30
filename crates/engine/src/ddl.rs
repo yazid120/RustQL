@@ -110,7 +110,7 @@ impl Shared {
 
 impl Exec<'_> {
     pub(crate) fn create_table(&mut self, ct: &CreateTable) -> Result<QueryResult> {
-        check_identifier(&ct.name)?;
+        check_identifier(&ct.name.name)?;
         for c in &ct.columns {
             check_identifier(&c.name)?;
         }
@@ -236,18 +236,18 @@ impl Exec<'_> {
             });
         }
 
-        if self.catalog().get(&ct.name)?.is_some() {
+        if self.catalog().get(&ct.name.name)?.is_some() {
             if ct.if_not_exists {
                 return Ok(QueryResult::Affected { rows: 0 });
             }
             return Err(Error::sql(
                 1050,
-                format!("Table '{}' already exists", ct.name),
+                format!("Table '{}' already exists", ct.name.name),
             ));
         }
 
         let mut def = TableDef {
-            name: ct.name.to_ascii_lowercase(),
+            name: ct.name.name.to_ascii_lowercase(),
             columns,
             primary_key,
             tree_meta: PageId(0),
@@ -294,7 +294,7 @@ impl Exec<'_> {
     }
 
     pub(crate) fn create_index(&mut self, ci: &CreateIndex) -> Result<QueryResult> {
-        let mut def = (*self.lookup(&ci.table)?).clone();
+        let mut def = (*self.lookup(&ci.table.name)?).clone();
         let (name, columns) = validate_index(&def, Some(&ci.name), &ci.columns)?;
         let mut idx = IndexDef {
             name,

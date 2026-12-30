@@ -339,6 +339,11 @@ fn unsupported(feature: &str) -> Error {
     )
 }
 
+/// The bare table names of `names`; qualified names were refused earlier.
+fn plain(names: &[rustql_sql::TableName]) -> Vec<String> {
+    names.iter().map(|n| n.name.clone()).collect()
+}
+
 /// Refuses (1235) the isolation levels the engine does not run: READ
 /// UNCOMMITTED and SERIALIZABLE.
 pub(crate) fn check_isolation(level: IsolationLevel) -> Result<()> {
@@ -527,6 +532,7 @@ impl<'a> Exec<'a> {
     /// `run_in_txn`, marking the database broken if the statement found the
     /// log poisoned.
     fn run_checked(&mut self, stmt: &Statement) -> Result<QueryResult> {
+        crate::gate::refuse_unsupported(stmt)?;
         let r = self.run_in_txn(stmt);
         if let Err(Error::Storage(rustql_storage::Error::WalPoisoned)) = &r {
             self.set_broken();
@@ -643,7 +649,7 @@ impl<'a> Exec<'a> {
                     | Statement::DropIndex { table, .. },
                 ) = (&r, stmt)
                 {
-                    self.shared.refresh_stats(table, true);
+                    self.shared.refresh_stats(&table.name, true);
                 }
                 self.release_locks();
                 r
@@ -950,16 +956,18 @@ impl<'a> Exec<'a> {
         match stmt {
             Statement::CreateTable(ct) => self.create_table(ct),
             Statement::CreateIndex(ci) => self.create_index(ci),
-            Statement::DropIndex { name, table } => self.drop_index(name, table),
-            Statement::ShowIndex(table) => self.show_index(table),
-            Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
+            Statement::DropIndex { name, table } => self.drop_index(name, &table.name),
+            Statement::ShowIndex(table) => self.show_index(&table.name),
+            Statement::DropTable { names, if_exists } => {
+                self.drop_tables(&plain(names), *if_exists)
+            }
             Statement::ShowTables { from } => match from {
                 Some(db) if !db.eq_ignore_ascii_case(&self.shared.name) => {
                     Err(Error::sql(1049, format!("Unknown database '{db}'")))
                 }
                 _ => self.show_tables(),
             },
-            Statement::Describe(name) => self.describe(name),
+            Statement::Describe(name) => self.describe(&name.name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
             Statement::Explain {
@@ -971,8 +979,8 @@ impl<'a> Exec<'a> {
                 select,
             } => self.explain_analyze(select),
             Statement::Analyze(a) => match &a.histogram {
-                None => self.analyze_tables(&a.tables),
-                Some(op) => self.analyze_histogram(&a.tables, op),
+                None => self.analyze_tables(&plain(&a.tables)),
+                Some(op) => self.analyze_histogram(&plain(&a.tables), op),
             },
             Statement::Update(upd) => self.update(upd),
             Statement::Delete(del) => self.delete(del),

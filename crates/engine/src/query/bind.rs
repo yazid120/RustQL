@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableWithJoins};
+use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableSource, TableWithJoins};
 
 use crate::catalog::TableDef;
 use crate::database::Shared;
@@ -82,7 +82,10 @@ impl Shared {
     }
 
     fn bind_table(&self, tref: &TableRef, bound: &[BoundTable]) -> Result<BoundTable> {
-        let def = self.lookup(&tref.name)?;
+        let TableSource::Named(name) = &tref.source else {
+            return Err(crate::gate::subqueries_unsupported());
+        };
+        let def = self.lookup(&name.name)?;
         let label = match &tref.alias {
             Some(a) => a.to_ascii_lowercase(),
             None => def.name.to_ascii_lowercase(),
@@ -105,13 +108,14 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
     let b = |e: &Expr| Box::new(label_columns(e, scope));
     match expr {
         Expr::Literal(_) | Expr::SysVar { .. } => expr.clone(),
-        Expr::Column { table, name } => {
+        Expr::Column { table, name, .. } => {
             // The column's own spelling, so equal references compare equal whatever
             // case they were written in.
             let found = scope
                 .resolve(table.as_deref(), name)
                 .and_then(|i| scope.columns.get(i));
             Expr::Column {
+                db: None,
                 table: found
                     .and_then(|c| c.table.clone())
                     .or_else(|| table.clone()),
@@ -178,6 +182,10 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
             distinct: *distinct,
             arg: arg.as_deref().map(b),
         },
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => expr.clone(),
         Expr::Function { name, args } => Expr::Function {
             name: name.clone(),
             args: args.iter().map(|e| label_columns(e, scope)).collect(),
@@ -203,7 +211,7 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard { table } => {
+            SelectItem::Wildcard { table, .. } => {
                 if from.tables.is_empty() {
                     return Err(Error::sql(1096, "No tables used"));
                 }
@@ -217,6 +225,7 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
                     matched = true;
                     for c in &t.def.columns {
                         let col = Expr::Column {
+                            db: None,
                             table: Some(t.label.clone()),
                             name: c.name.clone(),
                         };

@@ -1389,6 +1389,7 @@ mod tests {
 
     fn col(t: &str, n: &str) -> Expr {
         Expr::Column {
+            db: None,
             table: Some(t.to_string()),
             name: n.to_string(),
         }
