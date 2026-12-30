@@ -782,6 +782,10 @@ fn global_privilege_sees_everything() {
         lines(&mut a, "SHOW DATABASES"),
         vec!["blog", "mysql", "shop"]
     );
+    assert_eq!(lines(&mut a, "SHOW DATABASE STATUS").len(), 3);
+    ok(&mut r, "CREATE USER bob");
+    let mut b = as_user(&inst, "bob", "%");
+    assert!(lines(&mut b, "SHOW DATABASES").is_empty());
 }
 
 #[test]
