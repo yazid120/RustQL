@@ -18,6 +18,7 @@ use crate::database::QueryResult;
 use crate::error::{Error, Result};
 use crate::grants::AccountKey;
 use crate::instance::{DatabaseStatus, Instance, Lease};
+use crate::privcheck;
 use crate::session::{BatchOutcome, Session, SessionSettings, StatementResult};
 use crate::sysvars::create_database_result;
 use crate::value::Value;
@@ -293,6 +294,10 @@ impl Connection {
             };
             let Some((stmt, next)) = parsed else { break };
             any = true;
+            if let Err(e) = self.check_privileges(&stmt) {
+                self.flush(sql, &mut run, results)?;
+                return Err(e);
+            }
             if is_connection_statement(&stmt) {
                 self.flush(sql, &mut run, results)?;
                 results.push(self.run_connection_statement(&stmt)?);
@@ -312,6 +317,16 @@ impl Connection {
             return Err(Error::sql(1065, "Query was empty"));
         }
         Ok(())
+    }
+
+    /// The privilege check of a logged-in connection (none for the built-in
+    /// account); ERROR 1142, 1044 or 1227 for the first unmet need.
+    fn check_privileges(&self, stmt: &Statement) -> Result<()> {
+        let (Some(me), Some(grants)) = (self.account.as_ref(), self.instance.grants()) else {
+            return Ok(());
+        };
+        let needs = privcheck::needs(stmt, self.database());
+        privcheck::check(&grants, me, &me.user, &self.client_host, &needs)
     }
 
     /// Runs the pending run of ordinary statements, if any, on the session.

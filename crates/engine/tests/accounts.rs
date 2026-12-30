@@ -413,6 +413,7 @@ fn rename_moves_grants_and_live_connection_loses_them() {
     ok(&mut r, "CREATE USER ana");
     ok(&mut r, "GRANT SELECT ON shop.* TO ana");
     let mut a = as_user(&inst, "ana", "%");
+    ok(&mut a, "USE shop");
     ok(&mut r, "RENAME USER ana TO anna");
     assert!(
         lines(&mut r, "SHOW GRANTS FOR anna")
@@ -422,6 +423,10 @@ fn rename_moves_grants_and_live_connection_loses_them() {
     assert_eq!(
         err(&mut a, "SHOW GRANTS"),
         "ERROR 1141: There is no such grant defined for user 'ana' on host '%'"
+    );
+    assert_eq!(
+        err(&mut a, "SELECT * FROM t"),
+        "ERROR 1142: SELECT command denied to user 'ana'@'localhost' for table 't'"
     );
 }
 
@@ -568,4 +573,162 @@ fn access_control_denials() {
         err(&mut a, "GRANT SELECT ON *.* TO bo"),
         "ERROR 1227: Access denied; you need (at least one of) the GRANT OPTION privilege(s) for this operation"
     );
+}
+
+const D1142: &str = "command denied to user 'ana'@'localhost' for table";
+const D1227: &str = "ERROR 1227: Access denied; you need (at least one of) the SUPER privilege(s) for this operation";
+
+fn denied_db(db: &str) -> String {
+    format!("ERROR 1044: Access denied for user 'ana'@'localhost' to database '{db}'")
+}
+
+/// ana with `grants` (plus `INSERT` on a table nothing below needs, so
+/// that she may `USE shop`), already using `shop`.
+fn ana_with(inst: &Arc<Instance>, grants: &[&str]) -> Connection {
+    let mut r = root(inst);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT INSERT ON shop.items TO ana");
+    for g in grants {
+        ok(&mut r, g);
+    }
+    let mut a = as_user(inst, "ana", "%");
+    ok(&mut a, "USE shop");
+    a
+}
+
+fn shop_instance() -> (TempDir, Arc<Instance>) {
+    let (d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE TABLE u (a INT)");
+    ok(&mut r, "CREATE TABLE items (a INT)");
+    (d, inst)
+}
+
+#[test]
+fn select_refused_then_granted() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &["GRANT INSERT ON shop.t TO ana"]);
+    assert_eq!(
+        err(&mut a, "SELECT * FROM t"),
+        format!("ERROR 1142: SELECT {D1142} 't'")
+    );
+    ok(&mut root(&inst), "GRANT SELECT ON shop.t TO ana");
+    ok(&mut a, "SELECT * FROM t");
+}
+
+#[test]
+fn join_names_the_missing_table() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &["GRANT SELECT ON shop.orders TO ana"]);
+    assert_eq!(
+        err(
+            &mut a,
+            "SELECT * FROM orders JOIN items ON orders.a = items.a"
+        ),
+        format!("ERROR 1142: SELECT {D1142} 'items'")
+    );
+}
+
+#[test]
+fn update_with_where_needs_select() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &["GRANT UPDATE, DELETE ON shop.t TO ana"]);
+    ok(&mut a, "UPDATE t SET a = 1");
+    assert_eq!(
+        err(&mut a, "UPDATE t SET a = 1 WHERE a = 2"),
+        format!("ERROR 1142: SELECT {D1142} 't'")
+    );
+    ok(&mut a, "DELETE FROM t");
+    assert_eq!(
+        err(&mut a, "DELETE FROM t WHERE a = 1"),
+        format!("ERROR 1142: SELECT {D1142} 't'")
+    );
+}
+
+#[test]
+fn ddl_needs_its_privilege() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &[]);
+    assert_eq!(
+        err(&mut a, "CREATE TABLE x (a INT)"),
+        format!("ERROR 1142: CREATE {D1142} 'x'")
+    );
+    ok(&mut root(&inst), "GRANT CREATE ON shop.* TO ana");
+    ok(&mut a, "CREATE TABLE x (a INT)");
+    assert_eq!(
+        err(&mut a, "DROP TABLE x"),
+        format!("ERROR 1142: DROP {D1142} 'x'")
+    );
+    assert_eq!(
+        err(&mut a, "CREATE INDEX i ON t (a)"),
+        format!("ERROR 1142: INDEX {D1142} 't'")
+    );
+}
+
+#[test]
+fn database_statements_need_privileges() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &[]);
+    let mut r = root(&inst);
+    assert_eq!(err(&mut a, "CREATE DATABASE d"), denied_db("d"));
+    ok(&mut r, "GRANT CREATE ON d.* TO ana");
+    ok(&mut a, "CREATE DATABASE d");
+    assert_eq!(err(&mut a, "DROP DATABASE d"), denied_db("d"));
+    assert_eq!(err(&mut a, "RENAME DATABASE d TO e"), denied_db("d"));
+    ok(&mut r, "GRANT ALTER ON d.* TO ana");
+    assert_eq!(err(&mut a, "RENAME DATABASE d TO e"), denied_db("d"));
+    ok(&mut r, "GRANT DROP ON d.* TO ana");
+    assert_eq!(err(&mut a, "RENAME DATABASE d TO e"), denied_db("e"));
+    ok(&mut r, "GRANT CREATE ON e.* TO ana");
+    ok(&mut a, "RENAME DATABASE d TO e");
+    assert_eq!(err(&mut a, "DROP DATABASE e"), denied_db("e"));
+    ok(&mut r, "GRANT DROP ON e.* TO ana");
+    ok(&mut a, "DROP DATABASE e");
+}
+
+#[test]
+fn set_global_needs_super() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &[]);
+    assert_eq!(
+        err(&mut a, "SET GLOBAL innodb_lock_wait_timeout = 5"),
+        D1227
+    );
+    ok(&mut a, "SET SESSION innodb_lock_wait_timeout = 5");
+}
+
+#[test]
+fn revoke_mid_transaction() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &["GRANT SELECT ON shop.t TO ana"]);
+    ok(&mut a, "BEGIN; SELECT * FROM t");
+    ok(&mut root(&inst), "REVOKE SELECT ON shop.t FROM ana");
+    assert_eq!(
+        err(&mut a, "SELECT * FROM t"),
+        format!("ERROR 1142: SELECT {D1142} 't'")
+    );
+    assert!(a.in_transaction());
+    ok(&mut a, "COMMIT");
+}
+
+#[test]
+fn rename_database_leaves_grants() {
+    let (_d, inst) = shop_instance();
+    let mut r = root(&inst);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT SELECT ON shop.* TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    ok(&mut r, "RENAME DATABASE shop TO store");
+    assert_eq!(err(&mut a, "USE store"), denied_db("store"));
+    ok(&mut r, "CREATE DATABASE shop");
+    ok(&mut a, "USE shop");
+}
+
+#[test]
+fn batch_grant_then_use() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &[]);
+    ok(&mut root(&inst), "GRANT SELECT ON shop.* TO ana");
+    ok(&mut a, "SELECT * FROM t; SELECT * FROM u");
 }

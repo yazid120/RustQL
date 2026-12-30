@@ -27,6 +27,7 @@ mod locks;
 #[cfg(test)]
 mod mvcc_tests;
 pub mod password;
+mod privcheck;
 mod query;
 mod rowlock;
 mod session;
