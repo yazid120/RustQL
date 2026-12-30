@@ -1145,7 +1145,11 @@ impl Parser<'_> {
             return Ok(Statement::DropDatabase { name, if_exists });
         }
         if self.accept_kw("INDEX") {
-            let name = self.ident()?;
+            let name = if self.accept_kw("PRIMARY") {
+                "PRIMARY".to_string()
+            } else {
+                self.ident()?
+            };
             self.expect_kw("ON")?;
             let table = self.ident()?;
             return Ok(Statement::DropIndex { name, table });

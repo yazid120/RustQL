@@ -12,6 +12,7 @@ use std::time::UNIX_EPOCH;
 
 use rustql_sql::{DataType, Statement, parse_first};
 
+use crate::accounts::{is_grant_table, system_schema_error};
 use crate::coltype::ColumnType;
 use crate::database::QueryResult;
 use crate::error::{Error, Result};
@@ -287,6 +288,9 @@ impl Connection {
             if is_connection_statement(&stmt) {
                 self.flush(sql, &mut run, results)?;
                 results.push(self.run_connection_statement(&stmt)?);
+            } else if let Err(e) = self.guard(&stmt) {
+                self.flush(sql, &mut run, results)?;
+                return Err(e);
             } else if self.lease.is_none() && needs_database(&stmt) {
                 self.flush(sql, &mut run, results)?;
                 return Err(no_database());
@@ -381,6 +385,24 @@ impl Connection {
             }
             _ => unreachable!("not a connection statement: {stmt:?}"),
         }
+    }
+
+    /// ERROR 3552 for a statement that would drop or index a grant table
+    /// while `mysql` is the current database and accounts are enabled.
+    fn guard(&self, stmt: &Statement) -> Result<()> {
+        if !self.is_current("mysql") || self.instance.grants().is_none() {
+            return Ok(());
+        }
+        let hit = match stmt {
+            Statement::DropTable { names, .. } => names.iter().any(|n| is_grant_table(n)),
+            Statement::CreateIndex(c) => is_grant_table(&c.table),
+            Statement::DropIndex { table, .. } => is_grant_table(table),
+            _ => false,
+        };
+        if hit {
+            return Err(system_schema_error());
+        }
+        Ok(())
     }
 
     /// Commits the session's open transaction, as DDL does, before a

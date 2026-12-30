@@ -1,6 +1,7 @@
 //! Query engine for RustQL: runtime values, type coercion, on-disk encodings,
 //! the catalog and the `Database` entry point.
 
+mod accounts;
 #[cfg(test)]
 mod batch_tests;
 pub mod catalog;
