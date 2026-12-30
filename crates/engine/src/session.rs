@@ -953,7 +953,12 @@ impl<'a> Exec<'a> {
             Statement::DropIndex { name, table } => self.drop_index(name, table),
             Statement::ShowIndex(table) => self.show_index(table),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
-            Statement::ShowTables { .. } => self.show_tables(),
+            Statement::ShowTables { from } => match from {
+                Some(db) if !db.eq_ignore_ascii_case(&self.shared.name) => {
+                    Err(Error::sql(1049, format!("Unknown database '{db}'")))
+                }
+                _ => self.show_tables(),
+            },
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
