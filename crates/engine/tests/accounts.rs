@@ -732,3 +732,80 @@ fn batch_grant_then_use() {
     ok(&mut root(&inst), "GRANT SELECT ON shop.* TO ana");
     ok(&mut a, "SELECT * FROM t; SELECT * FROM u");
 }
+
+fn two_dbs(inst: &Arc<Instance>) {
+    let mut r = root(inst);
+    ok(&mut r, "CREATE DATABASE shop");
+    ok(&mut r, "CREATE DATABASE blog");
+    ok(&mut r, "USE shop");
+    ok(&mut r, "CREATE TABLE orders (a INT)");
+    ok(&mut r, "CREATE TABLE items (a INT)");
+}
+
+#[test]
+fn lists_follow_privileges() {
+    let (_d, inst) = setup();
+    two_dbs(&inst);
+    let mut r = root(&inst);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT SELECT ON shop.orders TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    assert_eq!(lines(&mut a, "SHOW DATABASES"), vec!["shop"]);
+    let status = lines(&mut a, "SHOW DATABASE STATUS");
+    assert_eq!(status.len(), 1);
+    assert!(status[0].starts_with("shop|"));
+    ok(&mut a, "USE shop");
+    assert_eq!(lines(&mut a, "SHOW TABLES"), vec!["orders"]);
+    assert_eq!(
+        err(&mut a, "USE blog"),
+        "ERROR 1044: Access denied for user 'ana'@'localhost' to database 'blog'"
+    );
+    assert_eq!(
+        err(&mut a, "USE nope"),
+        "ERROR 1044: Access denied for user 'ana'@'localhost' to database 'nope'"
+    );
+    assert_eq!(
+        a.select_db("nope").unwrap_err().to_string(),
+        "ERROR 1044: Access denied for user 'ana'@'localhost' to database 'nope'"
+    );
+}
+
+#[test]
+fn global_privilege_sees_everything() {
+    let (_d, inst) = setup();
+    two_dbs(&inst);
+    let mut r = root(&inst);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT SELECT ON *.* TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    assert_eq!(
+        lines(&mut a, "SHOW DATABASES"),
+        vec!["blog", "mysql", "shop"]
+    );
+}
+
+#[test]
+fn show_tables_from() {
+    let (_d, inst) = setup();
+    two_dbs(&inst);
+    let mut r = root(&inst);
+    ok(&mut r, "USE blog");
+    assert_eq!(
+        lines(&mut r, "SHOW TABLES FROM shop"),
+        vec!["items", "orders"]
+    );
+    assert_eq!(r.database(), Some("blog"));
+    assert_eq!(
+        err(&mut r, "SHOW TABLES IN nope"),
+        "ERROR 1049: Unknown database 'nope'"
+    );
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT SELECT ON shop.orders TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    assert_eq!(
+        err(&mut a, "SHOW TABLES FROM blog"),
+        "ERROR 1044: Access denied for user 'ana'@'localhost' to database 'blog'"
+    );
+    assert_eq!(lines(&mut a, "SHOW TABLES FROM shop"), vec!["orders"]);
+    assert_eq!(a.database(), None);
+}

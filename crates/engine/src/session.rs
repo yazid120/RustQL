@@ -226,6 +226,15 @@ impl<'db> Session<'db> {
         Exec::new(&self.shared, &mut self.state).use_db(name)
     }
 
+    /// The names of this session's database's tables, sorted; ERROR 1105
+    /// if the database is broken.
+    pub(crate) fn table_names(&self) -> Result<Vec<String>> {
+        if self.shared.is_broken() {
+            return Err(broken_error());
+        }
+        self.shared.catalog().list()
+    }
+
     /// The selected database as `USE` or `select_db` named it, if any
     /// (what `DATABASE()` returns).
     pub fn database(&self) -> Option<&str> {
@@ -944,11 +953,7 @@ impl<'a> Exec<'a> {
             Statement::DropIndex { name, table } => self.drop_index(name, table),
             Statement::ShowIndex(table) => self.show_index(table),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
-            Statement::ShowTables { from: None } => self.show_tables(),
-            Statement::ShowTables { from: Some(_) } => Err(Error::sql(
-                1105,
-                "SHOW TABLES FROM needs the server (--serve)",
-            )),
+            Statement::ShowTables { .. } => self.show_tables(),
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),

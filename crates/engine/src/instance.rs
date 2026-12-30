@@ -463,6 +463,14 @@ impl Instance {
         })
     }
 
+    /// The table names of the open database `db` (any case), with its
+    /// stored spelling; ERROR 1049 if there is none.
+    pub fn table_names(&self, db: &str) -> Result<(String, Vec<String>)> {
+        let lease = self.lease(db)?;
+        let names = lease.database().owned_session().table_names()?;
+        Ok((lease.name().to_string(), names))
+    }
+
     /// A session on the instance's in-memory scratch database, for a
     /// connection with no database selected.
     pub fn scratch_session(&self) -> Session<'static> {

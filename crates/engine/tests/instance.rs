@@ -589,3 +589,47 @@ fn owned_session_outliving_its_lease_blocks_drop() {
         Ok(0)
     );
 }
+
+#[test]
+fn show_tables_from_without_accounts() {
+    let dir = TempDir::new();
+    let inst = open(&dir, None);
+    inst.create("shop", false).unwrap();
+    inst.create("blog", false).unwrap();
+    let mut c = rustql_engine::Connection::new(Arc::clone(&inst));
+    let rows = |c: &mut rustql_engine::Connection, sql: &str| match c
+        .execute_batch(sql)
+        .results
+        .pop()
+        .unwrap()
+        .result
+    {
+        QueryResult::Rows { columns, rows } => (
+            columns,
+            rows.iter().map(|r| r[0].to_string()).collect::<Vec<_>>(),
+        ),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        c.execute_batch("SHOW TABLES").error.unwrap().to_string(),
+        "ERROR 1046: No database selected"
+    );
+    assert!(
+        c.execute_batch(
+            "USE shop; CREATE TABLE orders (a INT); CREATE TABLE items (a INT); USE blog"
+        )
+        .error
+        .is_none()
+    );
+    let (cols, names) = rows(&mut c, "SHOW TABLES FROM SHOP");
+    assert_eq!(cols, vec!["Tables_in_shop"]);
+    assert_eq!(names, vec!["items", "orders"]);
+    assert_eq!(c.database(), Some("blog"));
+    assert_eq!(
+        c.execute_batch("SHOW TABLES IN nope")
+            .error
+            .unwrap()
+            .to_string(),
+        "ERROR 1049: Unknown database 'nope'"
+    );
+}

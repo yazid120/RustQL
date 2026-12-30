@@ -79,6 +79,7 @@ fn is_connection_statement(stmt: &Statement) -> bool {
             | Statement::ShowDatabases { .. }
             | Statement::ShowCreateDatabase { .. }
             | Statement::ShowDatabaseStatus { .. }
+            | Statement::ShowTables { .. }
     ) || accounts::is_account_statement(stmt)
 }
 
@@ -190,6 +191,7 @@ impl Connection {
     /// current database. With no database selected, an open transaction on
     /// the scratch session (it can touch no table) is rolled back instead.
     pub fn select_db(&mut self, name: &str) -> Result<()> {
+        self.check_any_on_db(name)?;
         if self.is_current(name) {
             return Ok(());
         }
@@ -375,6 +377,7 @@ impl Connection {
                     .instance
                     .names()
                     .into_iter()
+                    .filter(|n| self.sees_db(n))
                     .filter(|n| {
                         pattern
                             .as_deref()
@@ -404,10 +407,58 @@ impl Connection {
                 ))
             }
             Statement::ShowDatabaseStatus { like } => {
-                Ok(status_result(self.instance.status(like.as_deref())?))
+                let mut list = self.instance.status(like.as_deref())?;
+                list.retain(|d| self.sees_db(&d.name));
+                Ok(status_result(list))
             }
+            Statement::ShowTables { from } => self.show_tables(from.as_deref()),
             _ => self.run_account_statement(stmt),
         }
+    }
+
+    /// ERROR 1044 unless the connection holds some privilege reaching
+    /// database `name` (never for the built-in account).
+    fn check_any_on_db(&self, name: &str) -> Result<()> {
+        let (Some(me), Some(g)) = (self.account.as_ref(), self.instance.grants()) else {
+            return Ok(());
+        };
+        let needs = [privcheck::Need::AnyOnDb(name.to_lowercase())];
+        privcheck::check(&g, me, &me.user, &self.client_host, &needs)
+    }
+
+    /// Whether the connection may list database `name`.
+    fn sees_db(&self, name: &str) -> bool {
+        match (self.account.as_ref(), self.instance.grants()) {
+            (Some(me), Some(g)) => g.any_on_db(me, &name.to_lowercase()),
+            _ => true,
+        }
+    }
+
+    /// `SHOW TABLES [FROM db]`: the current database's tables, or those of
+    /// `from` without switching to it; a logged-in connection needs a
+    /// privilege on the database and sees the tables it has one on.
+    fn show_tables(&mut self, from: Option<&str>) -> Result<StatementResult> {
+        let target = match from {
+            Some(db) => db.to_string(),
+            None => self.database().ok_or_else(no_database)?.to_string(),
+        };
+        self.check_any_on_db(&target)?;
+        let (stored, mut names) = if self.is_current(&target) {
+            let name = self.database().unwrap_or_default().to_string();
+            (name, self.session.table_names()?)
+        } else {
+            self.instance.table_names(&target)?
+        };
+        if let (Some(me), Some(g)) = (self.account.as_ref(), self.instance.grants()) {
+            let db = stored.to_lowercase();
+            names.retain(|t| g.any_on_table(me, &db, &t.to_lowercase()));
+        }
+        let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
+        let result = QueryResult::Rows {
+            columns: vec![format!("Tables_in_{stored}")],
+            rows,
+        };
+        Ok(rows_result(result, &[DataType::Text]))
     }
 
     /// The `USER()` / `CURRENT_USER()` values of the logged-in account.
