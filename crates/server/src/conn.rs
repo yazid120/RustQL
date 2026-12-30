@@ -317,7 +317,8 @@ fn login(
         Ok(None)
     };
     if let Some(g) = conn_grants {
-        let loopback = peer.is_loopback();
+        let peer = peer.to_canonical();
+        let loopback = is_loopback(peer);
         let host = if loopback {
             "localhost".to_string()
         } else {
@@ -582,5 +583,26 @@ mod tests {
         assert_eq!(e.code(), 1064);
         let msg = e.to_string();
         assert!(msg.contains("near 'SELECT 2' at line 2"), "{msg}");
+    }
+}
+
+/// Whether a peer is this machine; an IPv4-mapped address (a dual-stack
+/// socket's `::ffff:127.0.0.1`) counts by its IPv4 form.
+fn is_loopback(peer: std::net::IpAddr) -> bool {
+    peer.to_canonical().is_loopback()
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::is_loopback;
+
+    #[test]
+    fn mapped_loopback_counts() {
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(is_loopback(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["10.0.0.1", "::ffff:10.0.0.1"] {
+            assert!(!is_loopback(ip.parse().unwrap()), "{ip}");
+        }
     }
 }

@@ -135,12 +135,33 @@ fn restart_keeps_accounts_and_recovery() {
         let mut root = login(addr, "root", "pw", None);
         ok(&mut root, "CREATE USER ana IDENTIFIED BY 'a1'");
     }
-    let addr = s.serve(None, None);
-    login(addr, "ana", "a1", None);
-    login(addr, "root", "pw", None);
+    s.stop();
 
+    // A restart without --password: the stored accounts stand.
+    let addr = s.serve(None, None);
+    {
+        login(addr, "ana", "a1", None);
+        login(addr, "root", "pw", None);
+    }
+    s.stop();
+
+    // A restart with --password: root gets the new password, others stay.
     let addr = s.serve(None, Some("new"));
     login(addr, "root", "new", None);
     assert_eq!(denied(try_login(addr, "root", "pw", None)).code, 1045);
     login(addr, "ana", "a1", None);
+    s.stop();
+}
+
+#[test]
+fn login_naming_a_missing_database_without_privilege() {
+    let (addr, _s) = start_accounts_server();
+    let mut root = login(addr, "root", "pw", None);
+    ok(&mut root, "CREATE USER ana IDENTIFIED BY 'a1'");
+    let e = denied(try_login(addr, "ana", "a1", Some("nope")));
+    assert_eq!(e.code, 1044);
+    assert_eq!(
+        e.msg,
+        "Access denied for user 'ana'@'localhost' to database 'nope'"
+    );
 }
