@@ -319,3 +319,18 @@ fn set_option_toggles_multi_statements() {
         assert_eq!(rows(&mut c, "SELECT 3"), [vec![s("3")]]);
     }
 }
+
+/// Client SQL nested past the parser's depth limit is an error reply, not a
+/// crash of the connection thread's stack, and the connection stays usable.
+#[test]
+fn deeply_nested_sql_is_an_error_and_the_connection_survives() {
+    let (mut c, _db) = connect(ClientOpts::default());
+    let depth = 128 + 10;
+    let parens = format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth));
+    let subs = format!("SELECT {}1{}", "(SELECT ".repeat(depth), ")".repeat(depth));
+    for sql in [parens, subs] {
+        let (code, _, _) = err(&mut c, sql.as_bytes());
+        assert_eq!(code, 1064);
+        assert_eq!(rows(&mut c, "SELECT 1"), vec![vec![s("1")]]);
+    }
+}

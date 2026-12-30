@@ -309,8 +309,9 @@ impl Connection {
             };
             let Some((stmt, next)) = parsed else { break };
             any = true;
-            if let Err(e) =
-                crate::gate::refuse_unsupported(&stmt).and_then(|()| self.check_privileges(&stmt))
+            if let Err(e) = self
+                .check_privileges(&stmt)
+                .and_then(|()| crate::gate::refuse_unsupported(&stmt))
             {
                 self.flush(sql, &mut run, results)?;
                 return Err(e);

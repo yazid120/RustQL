@@ -56,6 +56,7 @@ pub fn serve(instance: Arc<Instance>, listener: TcpListener, cfg: &Config) -> io
             let instance = Arc::clone(&instance);
             let spawned = thread::Builder::new()
                 .name(name.clone())
+                .stack_size(rustql_engine::STATEMENT_STACK)
                 .spawn_scoped(s, move || {
                     if let Err(e) = conn::handle(instance, stream, cfg) {
                         eprintln!("{name}: {e}");

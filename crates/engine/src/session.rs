@@ -17,7 +17,7 @@ use crate::sysvars::{DEFAULT_WAIT_TIMEOUT, set_names};
 use std::time::Duration;
 
 /// Stack size of the worker thread that runs statements (see `Exec::execute`).
-const STATEMENT_STACK: usize = 64 * 1024 * 1024;
+pub const STATEMENT_STACK: usize = 64 * 1024 * 1024;
 
 /// ERROR 1213: a lock wait closed a deadlock and this transaction is the
 /// victim.
