@@ -35,6 +35,9 @@ pub(crate) struct SessionState {
     /// The connection id `CONNECTION_ID()` reports, if the server set one
     /// (`Session::set_connection_id`); `id` otherwise.
     pub(crate) connection_id: Option<u64>,
+    /// What `USER()` and `CURRENT_USER()` return; `None` is the built-in
+    /// account (`root@localhost`).
+    pub(crate) user_values: Option<(String, String)>,
     /// `SET autocommit`: when off, the first statement opens a
     /// transaction that stays open until `COMMIT` or `ROLLBACK`.
     pub(crate) autocommit: bool,
@@ -91,6 +94,7 @@ impl SessionState {
         SessionState {
             id,
             connection_id: None,
+            user_values: None,
             autocommit: true,
             txn: None,
             holds_schema: false,
@@ -180,6 +184,12 @@ impl<'db> Session<'db> {
     /// the per-database id.
     pub fn set_connection_id(&mut self, id: u64) {
         self.state.connection_id = Some(id);
+    }
+
+    /// From now on `USER()` returns `user` and `CURRENT_USER()` returns
+    /// `current`; `None` restores the built-in account's `root@localhost`.
+    pub fn set_user_values(&mut self, values: Option<(String, String)>) {
+        self.state.user_values = values;
     }
 
     /// Runs `sql` as `Database::execute` does, in this session.

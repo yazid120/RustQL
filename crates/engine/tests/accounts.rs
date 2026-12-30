@@ -239,3 +239,260 @@ fn without_accounts_nothing_changes() {
     assert!(!dir.path().join("mysql.db").exists());
     assert!(inst.grants().is_none());
 }
+
+// ---- account and privilege statements (milestone 9, task 4) ----
+
+fn setup() -> (TempDir, Arc<Instance>) {
+    let dir = TempDir::new();
+    let inst = open(&dir);
+    inst.enable_accounts(Some("pw")).unwrap();
+    (dir, inst)
+}
+
+fn as_user(inst: &Arc<Instance>, user: &str, host: &str) -> Connection {
+    let mut c = Connection::new(Arc::clone(inst));
+    c.login(key(user, host), "localhost");
+    c
+}
+
+fn root(inst: &Arc<Instance>) -> Connection {
+    as_user(inst, "root", "%")
+}
+
+fn ok(c: &mut Connection, sql: &str) {
+    let out = c.execute_batch(sql);
+    assert!(out.error.is_none(), "{sql}: {:?}", out.error);
+}
+
+fn lines(c: &mut Connection, sql: &str) -> Vec<String> {
+    let out = c.execute_batch(sql);
+    assert!(out.error.is_none(), "{sql}: {:?}", out.error);
+    match &out.results.last().unwrap().result {
+        QueryResult::Rows { rows, .. } => rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn shop(c: &mut Connection) {
+    ok(c, "CREATE DATABASE shop");
+    ok(c, "USE shop");
+    ok(c, "CREATE TABLE orders (a INT)");
+    ok(c, "CREATE TABLE t (a INT)");
+}
+
+#[test]
+fn create_grant_show_revoke_drop() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana IDENTIFIED BY 'pw'");
+    ok(
+        &mut r,
+        "GRANT SELECT, INSERT ON shop.* TO ana WITH GRANT OPTION",
+    );
+    ok(&mut r, "GRANT ALL ON shop.orders TO ana");
+    assert_eq!(
+        lines(&mut r, "SHOW GRANTS FOR ana"),
+        vec![
+            "GRANT USAGE ON *.* TO `ana`@`%`",
+            "GRANT SELECT, INSERT ON `shop`.* TO `ana`@`%` WITH GRANT OPTION",
+            "GRANT ALL PRIVILEGES ON `shop`.`orders` TO `ana`@`%`",
+        ]
+    );
+    ok(&mut r, "REVOKE INSERT ON shop.* FROM ana");
+    assert_eq!(
+        lines(&mut r, "SHOW GRANTS FOR ana")[1],
+        "GRANT SELECT ON `shop`.* TO `ana`@`%` WITH GRANT OPTION"
+    );
+    ok(&mut r, "DROP USER ana");
+    assert_eq!(
+        err(&mut r, "SHOW GRANTS FOR ana"),
+        "ERROR 1141: There is no such grant defined for user 'ana' on host '%'"
+    );
+}
+
+#[test]
+fn account_errors() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    assert_eq!(
+        err(&mut r, "CREATE USER ana"),
+        "ERROR 1396: Operation CREATE USER failed for 'ana'@'%'"
+    );
+    assert_eq!(
+        err(&mut r, "DROP USER bo"),
+        "ERROR 1396: Operation DROP USER failed for 'bo'@'%'"
+    );
+    ok(&mut r, "CREATE USER IF NOT EXISTS ana");
+    ok(&mut r, "DROP USER IF EXISTS bo");
+    assert_eq!(
+        err(&mut r, "CREATE USER 'x'@'10.0.0.1'"),
+        "ERROR 1105: Only '%' and 'localhost' hosts are supported"
+    );
+    assert_eq!(
+        err(&mut r, "GRANT SELECT ON *.* TO nobody"),
+        "ERROR 1410: You are not allowed to create a user with GRANT"
+    );
+    assert_eq!(
+        err(&mut r, "GRANT RELOAD ON shop.* TO ana"),
+        "ERROR 1221: Incorrect usage of DB GRANT and GLOBAL PRIVILEGES"
+    );
+    assert_eq!(
+        err(&mut r, "GRANT SELECT ON shop.nope TO ana"),
+        "ERROR 1146: Table 'shop.nope' doesn't exist"
+    );
+    assert_eq!(
+        err(&mut r, "REVOKE DELETE ON shop.* FROM ana"),
+        "ERROR 1141: There is no such grant defined for user 'ana' on host '%'"
+    );
+    assert_eq!(
+        err(&mut r, "REVOKE DELETE ON shop.t FROM ana"),
+        "ERROR 1147: There is no such grant defined for user 'ana' on host '%' on table 't'"
+    );
+}
+
+#[test]
+fn privilege_on_account_statements() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    ok(&mut r, "CREATE USER ana");
+    let mut a = as_user(&inst, "ana", "%");
+    assert_eq!(
+        err(&mut a, "CREATE USER bo"),
+        "ERROR 1227: Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation"
+    );
+    ok(&mut a, "SET PASSWORD = 'new'");
+    let g = inst.grants().unwrap();
+    assert_eq!(g.login("ana", false).unwrap().auth, hash_password("new"));
+    assert!(err(&mut a, "ALTER USER root IDENTIFIED BY 'x'").starts_with("ERROR 1227:"));
+    assert_eq!(
+        err(&mut a, "FLUSH PRIVILEGES"),
+        "ERROR 1227: Access denied; you need (at least one of) the RELOAD privilege(s) for this operation"
+    );
+    assert_eq!(
+        err(&mut a, "SHOW GRANTS FOR root"),
+        "ERROR 1044: Access denied for user 'ana'@'localhost' to database 'mysql'"
+    );
+    assert_eq!(
+        lines(&mut a, "SHOW GRANTS"),
+        vec!["GRANT USAGE ON *.* TO `ana`@`%`"]
+    );
+}
+
+#[test]
+fn grant_needs_grant_option() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "CREATE USER bo");
+    ok(&mut r, "GRANT SELECT ON shop.* TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    let denied = "ERROR 1044: Access denied for user 'ana'@'localhost' to database 'shop'";
+    assert_eq!(err(&mut a, "GRANT SELECT ON shop.* TO bo"), denied);
+    ok(&mut r, "GRANT SELECT ON shop.* TO ana WITH GRANT OPTION");
+    ok(&mut a, "GRANT SELECT ON shop.* TO bo");
+    assert_eq!(err(&mut a, "GRANT DELETE ON shop.* TO bo"), denied);
+}
+
+#[test]
+fn rename_moves_grants_and_live_connection_loses_them() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT SELECT ON shop.* TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    ok(&mut r, "RENAME USER ana TO anna");
+    assert!(
+        lines(&mut r, "SHOW GRANTS FOR anna")
+            .contains(&"GRANT SELECT ON `shop`.* TO `anna`@`%`".to_string())
+    );
+    assert!(!inst.grants().unwrap().exists(&key("ana", "%")));
+    assert_eq!(
+        err(&mut a, "SHOW GRANTS"),
+        "ERROR 1141: There is no such grant defined for user 'ana' on host '%'"
+    );
+}
+
+#[test]
+fn user_functions() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    let mut a = as_user(&inst, "ana", "%");
+    assert_eq!(
+        lines(&mut a, "SELECT USER(), CURRENT_USER()"),
+        vec!["ana@localhost|ana@%"]
+    );
+    ok(&mut r, "GRANT SELECT ON shop.* TO ana");
+    ok(&mut a, "USE shop");
+    assert_eq!(
+        lines(&mut a, "SELECT USER(), CURRENT_USER()"),
+        vec!["ana@localhost|ana@%"]
+    );
+    let mut plain = Connection::new(Arc::clone(&inst));
+    assert_eq!(lines(&mut plain, "SELECT USER()"), vec!["root@localhost"]);
+}
+
+#[test]
+fn account_statement_commits_transaction() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "BEGIN; INSERT INTO t VALUES (1); CREATE USER bo");
+    assert!(!r.in_transaction());
+    let mut other = root(&inst);
+    ok(&mut other, "USE shop");
+    assert_eq!(lines(&mut other, "SELECT a FROM t"), vec!["1"]);
+}
+
+#[test]
+fn flush_reads_direct_edits() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    ok(&mut r, "USE mysql");
+    ok(
+        &mut r,
+        "INSERT INTO user VALUES ('%','cy','','Y','N','N','N','N','N','N','N','N','N','N','N')",
+    );
+    ok(
+        &mut r,
+        "INSERT INTO user VALUES ('10.0.0.%','dz','','N','N','N','N','N','N','N','N','N','N','N','N')",
+    );
+    assert!(inst.grants().unwrap().login("cy", false).is_none());
+    ok(&mut r, "FLUSH PRIVILEGES");
+    let g = inst.grants().unwrap();
+    assert!(g.exists(&key("cy", "%")));
+    assert!(g.allows(
+        &key("cy", "%"),
+        rustql_engine::grants::Priv::Select,
+        None,
+        None
+    ));
+    assert!(inst.warnings().iter().any(|w| w.contains("dz")));
+}
+
+#[test]
+fn names_lowercased() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT SELECT ON Shop.Orders TO ana");
+    assert_eq!(
+        lines(&mut r, "SHOW GRANTS FOR ana")[1],
+        "GRANT SELECT ON `shop`.`orders` TO `ana`@`%`"
+    );
+}

@@ -12,10 +12,11 @@ use std::time::UNIX_EPOCH;
 
 use rustql_sql::{DataType, Statement, parse_first};
 
-use crate::accounts::{is_grant_table, system_schema_error};
+use crate::accounts::{self, is_grant_table, system_schema_error};
 use crate::coltype::ColumnType;
 use crate::database::QueryResult;
 use crate::error::{Error, Result};
+use crate::grants::AccountKey;
 use crate::instance::{DatabaseStatus, Instance, Lease};
 use crate::session::{BatchOutcome, Session, SessionSettings, StatementResult};
 use crate::sysvars::create_database_result;
@@ -35,6 +36,10 @@ pub struct Connection {
     session: Session<'static>,
     /// The hold on the current database; `None` with no database selected.
     lease: Option<Lease>,
+    /// The account logged in as; `None` is the built-in all-powerful one.
+    account: Option<AccountKey>,
+    /// Where the client connects from, for `USER()` and error texts.
+    client_host: String,
     /// Declared last, so it is dropped last.
     instance: Arc<Instance>,
 }
@@ -73,7 +78,7 @@ fn is_connection_statement(stmt: &Statement) -> bool {
             | Statement::ShowDatabases { .. }
             | Statement::ShowCreateDatabase { .. }
             | Statement::ShowDatabaseStatus { .. }
-    )
+    ) || accounts::is_account_statement(stmt)
 }
 
 /// A result of `rows` rows (OK packet) made by the connection.
@@ -157,6 +162,8 @@ impl Connection {
             id,
             session,
             lease: None,
+            account: None,
+            client_host: "localhost".to_string(),
             instance,
         };
         if let Some(lease) = lease {
@@ -250,6 +257,7 @@ impl Connection {
         };
         session.apply_settings(settings);
         session.set_connection_id(self.id);
+        session.set_user_values(self.user_values());
         if let Some(l) = &lease {
             // The database's own name: the lease's spelling always matches.
             let _ = session.select_db(l.name());
@@ -383,8 +391,70 @@ impl Connection {
             Statement::ShowDatabaseStatus { like } => {
                 Ok(status_result(self.instance.status(like.as_deref())?))
             }
-            _ => unreachable!("not a connection statement: {stmt:?}"),
+            _ => self.run_account_statement(stmt),
         }
+    }
+
+    /// The `USER()` / `CURRENT_USER()` values of the logged-in account.
+    fn user_values(&self) -> Option<(String, String)> {
+        self.account.as_ref().map(|a| {
+            (
+                format!("{}@{}", a.user, self.client_host),
+                format!("{}@{}", a.user, a.host),
+            )
+        })
+    }
+
+    /// Records the account this connection runs as and where the client
+    /// connects from. A connection never logged in runs as the built-in
+    /// all-powerful account.
+    pub fn login(&mut self, account: AccountKey, client_host: &str) {
+        self.account = Some(account);
+        self.client_host = client_host.to_string();
+        self.session.set_user_values(self.user_values());
+    }
+
+    /// The account logged in as; `None` is the built-in account.
+    pub fn account(&self) -> Option<&AccountKey> {
+        self.account.as_ref()
+    }
+
+    /// Where the client connects from.
+    pub fn client_host(&self) -> &str {
+        &self.client_host
+    }
+
+    /// An account or privilege statement (see `accounts::run`).
+    fn run_account_statement(&mut self, stmt: &Statement) -> Result<StatementResult> {
+        let instance = Arc::clone(&self.instance);
+        let Some(grants) = instance.grants() else {
+            return Err(accounts::needs_server(stmt));
+        };
+        let current = self.database().map(str::to_string);
+        let actor = accounts::Actor {
+            instance: &instance,
+            grants: &grants,
+            me: self.account.as_ref(),
+            client_host: &self.client_host,
+            current_db: current.as_deref(),
+        };
+        let session = &mut self.session;
+        let outcome = accounts::run(stmt, &actor, &mut || {
+            if session.in_transaction() {
+                session.execute("COMMIT")?;
+            }
+            Ok(())
+        })?;
+        Ok(match outcome {
+            accounts::Outcome::Done => affected(0),
+            accounts::Outcome::Grants { header, lines } => rows_result(
+                QueryResult::Rows {
+                    columns: vec![header],
+                    rows: lines.into_iter().map(|l| vec![Value::Text(l)]).collect(),
+                },
+                &[DataType::Text],
+            ),
+        })
     }
 
     /// ERROR 3552 for a statement that would drop or index a grant table
@@ -423,6 +493,7 @@ impl Connection {
         let mut scratch = self.instance.scratch_session();
         scratch.apply_settings(&settings);
         scratch.set_connection_id(self.id);
+        scratch.set_user_values(self.user_values());
         drop(std::mem::replace(&mut self.session, scratch));
         (settings, self.lease.take())
     }
