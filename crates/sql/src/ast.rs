@@ -316,6 +316,45 @@ pub enum HistogramOp {
     },
 }
 
+/// A user account `'user'@'host'`; the host is `%` when omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub user: String,
+    pub host: String,
+}
+
+/// The object a privilege applies to in `GRANT` / `REVOKE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivLevel {
+    /// `*.*`
+    Global,
+    /// `*`: the current database.
+    CurrentDb,
+    /// `db.*`
+    Database(String),
+    /// `[db.]table`
+    Table { db: Option<String>, table: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Privilege {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Create,
+    Drop,
+    Alter,
+    Index,
+    CreateUser,
+    Reload,
+    Super,
+    GrantOption,
+    /// `ALL [PRIVILEGES]`.
+    All,
+    Usage,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTable),
@@ -334,7 +373,59 @@ pub enum Statement {
     Analyze(Analyze),
     Update(Update),
     Delete(Delete),
-    ShowTables,
+    /// `SHOW TABLES [FROM|IN db]`.
+    ShowTables {
+        from: Option<String>,
+    },
+    /// `CREATE USER [IF NOT EXISTS] acct [IDENTIFIED BY 'pw']`.
+    CreateUser {
+        account: Account,
+        password: Option<String>,
+        if_not_exists: bool,
+    },
+    /// `DROP USER [IF EXISTS] acct`.
+    DropUser {
+        account: Account,
+        if_exists: bool,
+    },
+    /// `ALTER USER acct IDENTIFIED BY 'pw'`.
+    AlterUserPassword {
+        account: Account,
+        password: String,
+    },
+    /// `RENAME USER from TO to`.
+    RenameUser {
+        from: Account,
+        to: Account,
+    },
+    /// `SET PASSWORD [FOR acct] = 'pw'`.
+    SetPassword {
+        account: Option<Account>,
+        password: String,
+    },
+    /// `GRANT privs ON level TO acct [WITH GRANT OPTION]`.
+    Grant {
+        privileges: Vec<Privilege>,
+        level: PrivLevel,
+        account: Account,
+        grant_option: bool,
+    },
+    /// `REVOKE privs ON level FROM acct`.
+    Revoke {
+        privileges: Vec<Privilege>,
+        level: PrivLevel,
+        account: Account,
+    },
+    /// `REVOKE ALL [PRIVILEGES], GRANT OPTION FROM acct`.
+    RevokeAll {
+        account: Account,
+    },
+    /// `SHOW GRANTS [FOR acct]`.
+    ShowGrants {
+        account: Option<Account>,
+    },
+    /// `FLUSH PRIVILEGES`.
+    FlushPrivileges,
     /// `SHOW DATABASES|SCHEMAS [LIKE 'pat']`.
     ShowDatabases {
         like: Option<String>,

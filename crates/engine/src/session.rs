@@ -35,6 +35,9 @@ pub(crate) struct SessionState {
     /// The connection id `CONNECTION_ID()` reports, if the server set one
     /// (`Session::set_connection_id`); `id` otherwise.
     pub(crate) connection_id: Option<u64>,
+    /// What `USER()` and `CURRENT_USER()` return; `None` is the built-in
+    /// account (`root@localhost`).
+    pub(crate) user_values: Option<(String, String)>,
     /// `SET autocommit`: when off, the first statement opens a
     /// transaction that stays open until `COMMIT` or `ROLLBACK`.
     pub(crate) autocommit: bool,
@@ -91,6 +94,7 @@ impl SessionState {
         SessionState {
             id,
             connection_id: None,
+            user_values: None,
             autocommit: true,
             txn: None,
             holds_schema: false,
@@ -182,6 +186,12 @@ impl<'db> Session<'db> {
         self.state.connection_id = Some(id);
     }
 
+    /// From now on `USER()` returns `user` and `CURRENT_USER()` returns
+    /// `current`; `None` restores the built-in account's `root@localhost`.
+    pub fn set_user_values(&mut self, values: Option<(String, String)>) {
+        self.state.user_values = values;
+    }
+
     /// Runs `sql` as `Database::execute` does, in this session.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
         Exec::new(&self.shared, &mut self.state).execute(sql)
@@ -214,6 +224,15 @@ impl<'db> Session<'db> {
     /// case-insensitively, else ERROR 1049.
     pub fn select_db(&mut self, name: &str) -> Result<()> {
         Exec::new(&self.shared, &mut self.state).use_db(name)
+    }
+
+    /// The names of this session's database's tables, sorted; ERROR 1105
+    /// if the database is broken.
+    pub(crate) fn table_names(&self) -> Result<Vec<String>> {
+        if self.shared.is_broken() {
+            return Err(broken_error());
+        }
+        self.shared.catalog().list()
     }
 
     /// The selected database as `USE` or `select_db` named it, if any
@@ -345,14 +364,24 @@ fn kind(stmt: &Statement) -> Kind {
         | Statement::DropDatabase { .. }
         | Statement::RenameDatabase { .. }
         | Statement::ShowCreateDatabase { .. }
-        | Statement::ShowDatabaseStatus { .. } => Kind::Control,
+        | Statement::ShowDatabaseStatus { .. }
+        | Statement::CreateUser { .. }
+        | Statement::DropUser { .. }
+        | Statement::AlterUserPassword { .. }
+        | Statement::RenameUser { .. }
+        | Statement::SetPassword { .. }
+        | Statement::Grant { .. }
+        | Statement::Revoke { .. }
+        | Statement::RevokeAll { .. }
+        | Statement::ShowGrants { .. }
+        | Statement::FlushPrivileges => Kind::Control,
         Statement::CreateTable(_)
         | Statement::DropTable { .. }
         | Statement::CreateIndex(_)
         | Statement::DropIndex { .. } => Kind::Ddl,
         Statement::Select(_)
         | Statement::Explain { .. }
-        | Statement::ShowTables
+        | Statement::ShowTables { .. }
         | Statement::Describe(_)
         | Statement::ShowIndex(_) => Kind::Read,
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
@@ -924,7 +953,12 @@ impl<'a> Exec<'a> {
             Statement::DropIndex { name, table } => self.drop_index(name, table),
             Statement::ShowIndex(table) => self.show_index(table),
             Statement::DropTable { names, if_exists } => self.drop_tables(names, *if_exists),
-            Statement::ShowTables => self.show_tables(),
+            Statement::ShowTables { from } => match from {
+                Some(db) if !db.eq_ignore_ascii_case(&self.shared.name) => {
+                    Err(Error::sql(1049, format!("Unknown database '{db}'")))
+                }
+                _ => self.show_tables(),
+            },
             Statement::Describe(name) => self.describe(name),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
@@ -956,7 +990,17 @@ impl<'a> Exec<'a> {
             | Statement::DropDatabase { .. }
             | Statement::RenameDatabase { .. }
             | Statement::ShowCreateDatabase { .. }
-            | Statement::ShowDatabaseStatus { .. } => Ok(QueryResult::Affected { rows: 0 }),
+            | Statement::ShowDatabaseStatus { .. }
+            | Statement::CreateUser { .. }
+            | Statement::DropUser { .. }
+            | Statement::AlterUserPassword { .. }
+            | Statement::RenameUser { .. }
+            | Statement::SetPassword { .. }
+            | Statement::Grant { .. }
+            | Statement::Revoke { .. }
+            | Statement::RevokeAll { .. }
+            | Statement::ShowGrants { .. }
+            | Statement::FlushPrivileges => Ok(QueryResult::Affected { rows: 0 }),
         }
     }
 }

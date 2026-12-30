@@ -26,8 +26,10 @@ use std::time::SystemTime;
 
 use rustql_storage::{SimDisk, StorageOptions, log_path};
 
+use crate::accounts;
 use crate::database::{Database, Globals, broken_error};
 use crate::error::{Error, Result};
+use crate::grants::Grants;
 use crate::session::Session;
 
 /// Whether `name` is a valid database name: 1 to 64 characters from
@@ -107,6 +109,14 @@ pub struct Instance {
     warnings: Mutex<Vec<String>>,
     next_id: AtomicU64,
     changes: Mutex<()>,
+    /// Serializes account changes (`with_accounts`).
+    account_changes: Mutex<()>,
+    /// True inside `enable_accounts`: its reload leaves printing to the caller.
+    enabling: std::sync::atomic::AtomicBool,
+    /// The grants snapshot; `None` until `enable_accounts`.
+    grants: Mutex<Option<Arc<Grants>>>,
+    /// The instance's own hold on `mysql` once accounts are enabled.
+    mysql_lease: Mutex<Option<Lease>>,
     state: Mutex<State>,
 }
 
@@ -290,8 +300,141 @@ impl Instance {
             warnings: Mutex::new(warnings),
             next_id: AtomicU64::new(1),
             changes: Mutex::new(()),
+            account_changes: Mutex::new(()),
+            enabling: std::sync::atomic::AtomicBool::new(false),
+            grants: Mutex::new(None),
+            mysql_lease: Mutex::new(None),
             state: Mutex::new(st),
         }))
+    }
+
+    /// Turns accounts on: opens (creating) `mysql`, holds a lease on it for
+    /// the life of the instance, creates the missing grant tables, makes
+    /// sure `root` exists (see below) and loads the grants snapshot. Without
+    /// `enable_accounts` an instance behaves as before.
+    ///
+    /// With no `user` rows, `root@%` is inserted with every global
+    /// privilege and the password `root_password` (none: empty). With a
+    /// password given and rows present, `root@%` (inserted if missing) and
+    /// any `root@localhost` are reset to that password and every global
+    /// privilege: the recovery path. A grant table with other columns
+    /// refuses to start.
+    pub fn enable_accounts(&self, root_password: Option<&str>) -> Result<()> {
+        let _changes = lock(&self.changes);
+        if lock(&self.mysql_lease).is_some() {
+            return Err(Error::sql(1105, "Accounts are already enabled"));
+        }
+        let have = {
+            let st = lock(&self.state);
+            if st.open.contains_key("mysql") {
+                true
+            } else if st.skipped.contains("mysql") {
+                return Err(Error::sql(
+                    1105,
+                    "mysql.db could not be opened; move it aside to recreate it",
+                ));
+            } else {
+                false
+            }
+        };
+        if !have {
+            self.insert("mysql")?;
+        }
+        *lock(&self.mysql_lease) = Some(self.lease("mysql")?);
+        self.enabling
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = self.bootstrap_accounts(root_password);
+        self.enabling
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if result.is_err() {
+            *lock(&self.mysql_lease) = None;
+            *lock(&self.grants) = None;
+        }
+        result
+    }
+
+    fn bootstrap_accounts(&self, root_password: Option<&str>) -> Result<()> {
+        {
+            let mut s = self.mysql_session()?;
+            accounts::ensure_tables(&mut s)?;
+        }
+        self.with_accounts(|s| accounts::bootstrap(s, root_password))
+    }
+
+    /// The grants snapshot; `None` until accounts are enabled.
+    pub fn grants(&self) -> Option<Arc<Grants>> {
+        lock(&self.grants).clone()
+    }
+
+    /// Re-reads the grant tables into a new snapshot; on an error the old
+    /// one stays. Rows that are skipped add a line to `warnings` (once). The
+    /// lines that are new are returned, and written to standard error as
+    /// they are found, except while accounts are being enabled (the server
+    /// prints `warnings` itself after that).
+    pub fn reload_grants(&self) -> Result<Vec<String>> {
+        let (grants, notes) = {
+            let mut s = self.mysql_session()?;
+            accounts::read_grants(&mut s)?
+        };
+        let mut fresh = Vec::new();
+        {
+            let mut w = lock(&self.warnings);
+            for n in notes {
+                if !w.contains(&n) {
+                    w.push(n.clone());
+                    fresh.push(n);
+                }
+            }
+        }
+        if !self.enabling.load(std::sync::atomic::Ordering::SeqCst) {
+            for n in &fresh {
+                eprintln!("{n}");
+            }
+        }
+        *lock(&self.grants) = Some(Arc::new(grants));
+        Ok(fresh)
+    }
+
+    /// Runs `f` on a fresh session on `mysql` in one transaction (committed
+    /// on `Ok`, rolled back on `Err`), one account change at a time, then
+    /// reloads the grants.
+    pub fn with_accounts<T>(&self, f: impl FnOnce(&mut Session<'_>) -> Result<T>) -> Result<T> {
+        let _one = lock(&self.account_changes);
+        let mut s = self.mysql_session()?;
+        s.execute("BEGIN")?;
+        match f(&mut s) {
+            Ok(v) => {
+                if let Err(e) = s.execute("COMMIT") {
+                    let _ = s.execute("ROLLBACK");
+                    return Err(e);
+                }
+                drop(s);
+                self.reload_grants()?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = s.execute("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// A new session on `mysql`, through the instance's own lease.
+    fn mysql_session(&self) -> Result<Session<'static>> {
+        let guard = lock(&self.mysql_lease);
+        let lease = guard.as_ref().ok_or_else(accounts::not_enabled_error)?;
+        let mut s = lease.database().owned_session();
+        s.select_db(lease.name())?;
+        Ok(s)
+    }
+
+    /// ERROR 3552 when accounts are enabled and any of `names` is `mysql`
+    /// (any case).
+    pub(crate) fn check_not_system(&self, names: &[&str]) -> Result<()> {
+        if names.iter().any(|n| n.eq_ignore_ascii_case("mysql")) && self.grants().is_some() {
+            return Err(accounts::system_schema_error());
+        }
+        Ok(())
     }
 
     /// Start-up notes, one line each, each naming its file (and any later
@@ -337,6 +480,14 @@ impl Instance {
         })
     }
 
+    /// The table names of the open database `db` (any case), with its
+    /// stored spelling; ERROR 1049 if there is none.
+    pub fn table_names(&self, db: &str) -> Result<(String, Vec<String>)> {
+        let lease = self.lease(db)?;
+        let names = lease.database().owned_session().table_names()?;
+        Ok((lease.name().to_string(), names))
+    }
+
     /// A session on the instance's in-memory scratch database, for a
     /// connection with no database selected.
     pub fn scratch_session(&self) -> Session<'static> {
@@ -377,6 +528,9 @@ impl Instance {
         if_exists: bool,
         own: Option<Lease>,
     ) -> std::result::Result<u64, (Error, Option<Lease>)> {
+        if let Err(e) = self.check_not_system(&[name]) {
+            return Err((e, own));
+        }
         let _changes = lock(&self.changes);
         let key = name.to_ascii_lowercase();
         let (entry, tables, was_starting) = {
@@ -436,6 +590,9 @@ impl Instance {
         to: &str,
         own: Option<Lease>,
     ) -> std::result::Result<Option<Lease>, (Error, Option<Lease>)> {
+        if let Err(e) = self.check_not_system(&[from, to]) {
+            return Err((e, own));
+        }
         let _changes = lock(&self.changes);
         let from_key = from.to_ascii_lowercase();
         let to_key = to.to_ascii_lowercase();
@@ -717,6 +874,7 @@ impl Drop for Instance {
     /// Closes every database no lease holds any more cleanly (best effort);
     /// the rest are left to recover on the next open.
     fn drop(&mut self) {
+        *lock(&self.mysql_lease) = None;
         let open = std::mem::take(&mut lock(&self.state).open);
         for (_, entry) in open {
             if let Ok(db) = Arc::try_unwrap(entry.db) {

@@ -275,6 +275,14 @@ server_sql|CREATE DATABASE `server_sql` /*!40100 DEFAULT CHARACTER SET utf8mb4 *
 statement error ERROR 1049: Unknown database 'other'
 SHOW CREATE DATABASE other
 
+query
+SHOW TABLES FROM SERVER_SQL
+----
+t
+
+statement error ERROR 1049: Unknown database 'other'
+SHOW TABLES FROM other
+
 statement error ERROR 1105: CREATE DATABASE needs the server (--serve)
 CREATE DATABASE other
 
@@ -285,3 +293,15 @@ query
 SHOW CREATE DATABASE IF NOT EXISTS server_sql
 ----
 server_sql|CREATE DATABASE IF NOT EXISTS `server_sql` /*!40100 DEFAULT CHARACTER SET utf8mb4 */
+
+statement error ERROR 1105: CREATE USER needs the server (--serve)
+CREATE USER ana
+
+statement error ERROR 1105: GRANT needs the server (--serve)
+GRANT SELECT ON *.* TO ana
+
+statement error ERROR 1105: SHOW GRANTS needs the server (--serve)
+SHOW GRANTS
+
+statement error ERROR 1105: FLUSH PRIVILEGES needs the server (--serve)
+FLUSH PRIVILEGES

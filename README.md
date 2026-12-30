@@ -434,7 +434,7 @@ Note for Windows: on a machine with Smart App Control enabled the `rustql` binar
 rustql --serve [DB_FILE | --datadir DIR] [--port N] [--bind ADDR] [--password PW] [--wait-timeout SECS]
 ```
 
-It listens on `127.0.0.1:3307` by default (3307, so it does not clash with a MySQL server on 3306). The only user is `root`, with an empty password unless `--password` sets one. `--wait-timeout` (default 28800, at least 1) is how many seconds a connection may stay idle between commands; it is also what `@@wait_timeout` reports. The server serves many connections at the same time, each with its own session (autocommit, transaction, isolation level). A database's name is its file stem: `demo` for `demo.db`. See [Databases](#databases) for serving several.
+It listens on `127.0.0.1:3307` by default (3307, so it does not clash with a MySQL server on 3306). The first start creates the account `root`, with an empty password unless `--password` sets one; see [Users and privileges](#users-and-privileges). `--wait-timeout` (default 28800, at least 1) is how many seconds a connection may stay idle between commands; it is also what `@@wait_timeout` reports. The server serves many connections at the same time, each with its own session (autocommit, transaction, isolation level). A database's name is its file stem: `demo` for `demo.db`. See [Databases](#databases) for serving several.
 
 On Windows with Smart App Control, start the server in WSL; Windows programs reach it on `127.0.0.1` (WSL2 forwards localhost):
 
@@ -457,7 +457,7 @@ mysql> SHOW TABLES;
 
 `-e "SELECT 1; SELECT 2"` and piped scripts (`mysql.exe -h 127.0.0.1 -P 3307 -u root demo < script.sql`) work too. If a client insists on TLS, pass `--ssl-mode=DISABLED`: the server does not offer TLS.
 
-Security: the default bind address only accepts connections from this machine. `--bind 0.0.0.0` without `--password` lets anyone who can reach the port log in as `root` with no password (the server prints a warning when started like that). `--password PW` is visible to other users of the machine in the process list (the command line), so use it only where that is acceptable; there is no TLS either, so the login exchange and all data travel unencrypted.
+Security: the default bind address only accepts connections from this machine. `--bind 0.0.0.0` without `--password` lets anyone who can reach the port log in to a `%` account with no password, `root` by default (the server prints a warning naming those accounts when started like that). `--password PW` is visible to other users of the machine in the process list (the command line), so use it only where that is acceptable; there is no TLS either, so the login exchange and all data travel unencrypted.
 
 From PHP (PDO must use its default emulated prepares):
 
@@ -498,7 +498,7 @@ Supported:
 Not supported:
 
 - Server-side prepared statements (`COM_STMT_*`) and binary result rows: PDO with `ATTR_EMULATE_PREPARES => false` gets an error.
-- TLS, compression, `caching_sha2_password` as the server's own method, other users, privileges.
+- TLS, compression, `caching_sha2_password` as the server's own method.
 - `KILL`: Ctrl-C in the mysql client cannot cancel a running query.
 - GUI tools' `information_schema`, `SHOW VARIABLES` and `SHOW STATUS` queries.
 - Graceful shutdown: stopping the server with Ctrl-C is a crash. Committed transactions are safe in the log, and the next start recovers from it and rolls back what was not committed.
@@ -545,6 +545,48 @@ Rules:
 - `RENAME DATABASE` is a RustQL extension, not MySQL syntax.
 - `SET GLOBAL innodb_stats_auto_recalc` and `innodb_lock_wait_timeout` are server-wide.
 - The `rustql` shell stays one database: `rustql FILE` opens that file, and `USE` of that one database works there; `CREATE`, `DROP` and `RENAME DATABASE` and `SHOW DATABASE STATUS` need the server (`--serve`).
+
+## Users and privileges
+
+`rustql --serve` keeps its accounts in a database named `mysql`: `mysql.db` appears in the data folder at the first start (beside the file too with `--serve FILE`, since that file's folder is the data folder). It is an ordinary database that `USE` and `SELECT` can read; `DROP DATABASE mysql` and `RENAME DATABASE mysql ...` are refused. Its three tables follow MySQL: `user`, `db` and `tables_priv`.
+
+The first start creates `'root'@'%'` with every privilege and the password from `--password` (empty without it). A later start with `--password PW` sets `root`'s password to `PW` and gives it every privilege again, also when it was lost, revoked or dropped: that is how to get back in. An existing `'root'@'localhost'` is reset the same way, since a client on this machine tries `localhost` first. Without `--password` the stored accounts stand. The shell (`rustql FILE`) and in-process use run as an all-powerful built-in account; the account statements below need the server.
+
+An account is a user name and a host, `'ana'@'%'` or `'bo'@'localhost'`. Only the hosts `%` (anywhere) and `localhost` (a client on this machine) exist, and no host means `%`. A client on this machine matches `localhost` first, then `%`; any other client matches `%`. Passwords are stored as MySQL's `mysql_native_password` hash, never as text.
+
+```sql
+CREATE USER ana IDENTIFIED BY 'a1';
+GRANT SELECT, INSERT ON shop.* TO ana;
+GRANT SELECT ON shop.orders TO 'bo'@'localhost' WITH GRANT OPTION;
+SHOW GRANTS FOR ana;
+REVOKE INSERT ON shop.* FROM ana;
+ALTER USER ana IDENTIFIED BY 'new';
+SET PASSWORD = 'mine';                 -- own password
+RENAME USER ana TO anna;
+DROP USER anna;
+FLUSH PRIVILEGES;                      -- re-read mysql.user, mysql.db, mysql.tables_priv
+```
+
+Statements: `CREATE USER [IF NOT EXISTS]`, `DROP USER [IF EXISTS]`, `ALTER USER ... IDENTIFIED BY`, `RENAME USER`, `SET PASSWORD [FOR acct]`, `GRANT`, `REVOKE` (also `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`), `SHOW GRANTS [FOR acct]`, `FLUSH PRIVILEGES`, and `SHOW TABLES FROM db`. One account per statement. A grant or revoke applies from the affected connection's next statement, without reconnecting.
+
+| Privilege | Levels | Allows |
+|---|---|---|
+| `SELECT` | global, database, table | reading rows; `DESCRIBE` and `SHOW INDEX` need any privilege on the table |
+| `INSERT`, `UPDATE`, `DELETE` | global, database, table | the statement of that name |
+| `CREATE` | global, database, table | `CREATE TABLE`, `CREATE DATABASE` |
+| `DROP` | global, database, table | `DROP TABLE`, `DROP DATABASE` |
+| `ALTER` | global, database, table | `RENAME DATABASE` (with `DROP` on the old name and `CREATE` on the new) |
+| `INDEX` | global, database, table | `CREATE INDEX`, `DROP INDEX` |
+| `CREATE USER` | global | `CREATE`, `DROP`, `RENAME USER`, `ALTER USER`, `SET PASSWORD FOR` another account |
+| `RELOAD` | global | `FLUSH PRIVILEGES` |
+| `SUPER` | global | `SET GLOBAL ...` |
+| `GRANT OPTION` | global, database, table | granting and revoking the privileges one holds at that level |
+
+`ALL [PRIVILEGES]` is every privilege of the level except `GRANT OPTION`; `USAGE` is none. A privilege at a level covers everything beneath it.
+
+What a statement needs: `SELECT` on every table it reads (every table in `FROM` and `JOIN`); `INSERT`, `UPDATE`, `DELETE` on the target, with `SELECT` as well when the statement reads column values; `ANALYZE TABLE` needs `SELECT` and `INSERT`. `USE db` and a login naming a database need some privilege on it (ERROR 1044 without); `SHOW DATABASES` and `SHOW TABLES` list only what the account holds a privilege on. `SELECT` with no table, session settings, transactions and `SHOW GRANTS` for oneself need nothing. Refusals use MySQL's codes: 1142 for a table, 1044 for a database, 1227 for a global privilege. An account that logs in to a server whose starting database (`--serve FILE`) it has no privilege on starts with no database selected.
+
+Not supported: host patterns (`'ana'@'10.0.0.%'`), column privileges, roles, password expiry and `caching_sha2_password` accounts, and lists of accounts in one statement.
 
 ## Watching locks and deadlocks
 

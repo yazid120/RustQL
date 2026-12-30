@@ -1,0 +1,290 @@
+//! What a statement needs, and the check against an account's grants.
+
+use rustql_sql::{Expr, Statement, VarScope};
+
+use crate::error::{Error, Result};
+use crate::grants::{AccountKey, Grants, Priv};
+
+/// One thing a statement needs the account to hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Need {
+    Table {
+        privilege: Priv,
+        db: String,
+        table: String,
+    },
+    AnyOnTable {
+        db: String,
+        table: String,
+    },
+    Database {
+        privilege: Priv,
+        db: String,
+    },
+    AnyOnDb(String),
+    Global(Priv),
+}
+
+fn names_column(e: &Expr) -> bool {
+    match e {
+        Expr::Column { .. } => true,
+        Expr::Literal(_) | Expr::SysVar { .. } => false,
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
+            names_column(expr)
+        }
+        Expr::Binary { left, right, .. } => names_column(left) || names_column(right),
+        Expr::Like { expr, pattern, .. } => names_column(expr) || names_column(pattern),
+        Expr::InList { expr, list, .. } => names_column(expr) || list.iter().any(names_column),
+        Expr::Between {
+            expr, low, high, ..
+        } => names_column(expr) || names_column(low) || names_column(high),
+        Expr::Aggregate { arg, .. } => arg.as_deref().is_some_and(names_column),
+        Expr::Function { args, .. } => args.iter().any(names_column),
+    }
+}
+
+/// What `stmt` needs, with names lowercased. Statements on tables need a
+/// current database; without one they need nothing here (the session
+/// refuses them with ERROR 1046).
+pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
+    let db = current_db.map(str::to_ascii_lowercase);
+    let table = |p: Priv, t: &str| -> Vec<Need> {
+        db.iter()
+            .map(|d| Need::Table {
+                privilege: p,
+                db: d.clone(),
+                table: t.to_ascii_lowercase(),
+            })
+            .collect()
+    };
+    let database = |p: Priv, name: &str| Need::Database {
+        privilege: p,
+        db: name.to_ascii_lowercase(),
+    };
+    let selects = |s: &rustql_sql::Select| -> Vec<Need> {
+        let mut out = Vec::new();
+        for from in &s.from {
+            out.extend(table(Priv::Select, &from.base.name));
+            for j in &from.joins {
+                out.extend(table(Priv::Select, &j.table.name));
+            }
+        }
+        out
+    };
+    match stmt {
+        Statement::Select(s) | Statement::Explain { select: s, .. } => selects(s),
+        Statement::Insert(i) => table(Priv::Insert, &i.table),
+        Statement::Update(u) => {
+            let mut out = table(Priv::Update, &u.table);
+            if u.selection.is_some() || u.assignments.iter().any(|(_, e)| names_column(e)) {
+                out.extend(table(Priv::Select, &u.table));
+            }
+            out
+        }
+        Statement::Delete(d) => {
+            let mut out = table(Priv::Delete, &d.table);
+            if d.selection.is_some() {
+                out.extend(table(Priv::Select, &d.table));
+            }
+            out
+        }
+        Statement::CreateTable(c) => table(Priv::Create, &c.name),
+        Statement::DropTable { names, .. } => {
+            names.iter().flat_map(|n| table(Priv::Drop, n)).collect()
+        }
+        Statement::CreateIndex(c) => table(Priv::Index, &c.table),
+        Statement::DropIndex { table: t, .. } => table(Priv::Index, t),
+        Statement::Analyze(a) => a
+            .tables
+            .iter()
+            .flat_map(|t| {
+                let mut v = table(Priv::Select, t);
+                v.extend(table(Priv::Insert, t));
+                v
+            })
+            .collect(),
+        Statement::Describe(t) | Statement::ShowIndex(t) => db
+            .iter()
+            .map(|d| Need::AnyOnTable {
+                db: d.clone(),
+                table: t.to_ascii_lowercase(),
+            })
+            .collect(),
+        Statement::CreateDatabase { name, .. } => vec![database(Priv::Create, name)],
+        Statement::DropDatabase { name, .. } => vec![database(Priv::Drop, name)],
+        Statement::RenameDatabase { from, to } => vec![
+            database(Priv::Alter, from),
+            database(Priv::Drop, from),
+            database(Priv::Create, to),
+        ],
+        Statement::Use(name) | Statement::ShowCreateDatabase { name, .. } => {
+            vec![Need::AnyOnDb(name.to_ascii_lowercase())]
+        }
+        Statement::SetVariables(a) if a.iter().any(|x| x.scope == VarScope::Global) => {
+            vec![Need::Global(Priv::Super)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The first need `me` does not meet, as the error MySQL gives.
+pub(crate) fn check(
+    g: &Grants,
+    me: &AccountKey,
+    login_user: &str,
+    client_host: &str,
+    needs: &[Need],
+) -> Result<()> {
+    let who = format!("'{login_user}'@'{client_host}'");
+    for n in needs {
+        match n {
+            Need::Table {
+                privilege,
+                db,
+                table,
+            } => {
+                if !g.allows(me, *privilege, Some(db), Some(table)) {
+                    return Err(denied_table(privilege.name(), &who, table));
+                }
+            }
+            Need::AnyOnTable { db, table } => {
+                if !g.any_on_table(me, db, table) {
+                    return Err(denied_table("SELECT", &who, table));
+                }
+            }
+            Need::Database { privilege, db } => {
+                if !g.allows(me, *privilege, Some(db), None) {
+                    return Err(denied_db(&who, db));
+                }
+            }
+            Need::AnyOnDb(db) => {
+                if !g.any_on_db(me, db) {
+                    return Err(denied_db(&who, db));
+                }
+            }
+            Need::Global(p) => {
+                if !g.allows(me, *p, None, None) {
+                    return Err(Error::sql(
+                        1227,
+                        format!(
+                            "Access denied; you need (at least one of) the {} privilege(s) for this operation",
+                            p.name()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn denied_table(privilege: &str, who: &str, table: &str) -> Error {
+    Error::sql(
+        1142,
+        format!("{privilege} command denied to user {who} for table '{table}'"),
+    )
+}
+
+fn denied_db(who: &str, db: &str) -> Error {
+    Error::sql(
+        1044,
+        format!("Access denied for user {who} to database '{db}'"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(sql: &str) -> Vec<Need> {
+        let (stmt, _) = rustql_sql::parse_first(sql, 0).unwrap().unwrap();
+        needs(&stmt, Some("Shop"))
+    }
+    fn t(p: Priv, table: &str) -> Need {
+        Need::Table {
+            privilege: p,
+            db: "shop".into(),
+            table: table.into(),
+        }
+    }
+    fn d(p: Priv, db: &str) -> Need {
+        Need::Database {
+            privilege: p,
+            db: db.into(),
+        }
+    }
+
+    #[test]
+    fn select_and_explain_need_each_table() {
+        assert_eq!(n("SELECT 1"), vec![]);
+        assert_eq!(n("SELECT * FROM T"), vec![t(Priv::Select, "t")]);
+        assert_eq!(
+            n("SELECT * FROM a JOIN b ON a.x = b.x, c"),
+            vec![
+                t(Priv::Select, "a"),
+                t(Priv::Select, "b"),
+                t(Priv::Select, "c")
+            ]
+        );
+        assert_eq!(n("EXPLAIN SELECT * FROM t"), vec![t(Priv::Select, "t")]);
+    }
+
+    #[test]
+    fn dml_needs() {
+        assert_eq!(n("INSERT INTO t VALUES (1)"), vec![t(Priv::Insert, "t")]);
+        assert_eq!(n("UPDATE t SET a = 1"), vec![t(Priv::Update, "t")]);
+        let both = vec![t(Priv::Update, "t"), t(Priv::Select, "t")];
+        assert_eq!(n("UPDATE t SET a = a + 1"), both);
+        assert_eq!(n("UPDATE t SET a = 1 WHERE b = 2"), both);
+        assert_eq!(n("DELETE FROM t"), vec![t(Priv::Delete, "t")]);
+        assert_eq!(
+            n("DELETE FROM t WHERE a = 1"),
+            vec![t(Priv::Delete, "t"), t(Priv::Select, "t")]
+        );
+    }
+
+    #[test]
+    fn ddl_and_analyze_needs() {
+        assert_eq!(n("CREATE TABLE x (a INT)"), vec![t(Priv::Create, "x")]);
+        assert_eq!(
+            n("DROP TABLE x, y"),
+            vec![t(Priv::Drop, "x"), t(Priv::Drop, "y")]
+        );
+        assert_eq!(n("CREATE INDEX i ON t (a)"), vec![t(Priv::Index, "t")]);
+        assert_eq!(n("DROP INDEX i ON t"), vec![t(Priv::Index, "t")]);
+        assert_eq!(
+            n("ANALYZE TABLE t"),
+            vec![t(Priv::Select, "t"), t(Priv::Insert, "t")]
+        );
+        let any = Need::AnyOnTable {
+            db: "shop".into(),
+            table: "t".into(),
+        };
+        assert_eq!(n("DESCRIBE t"), vec![any.clone()]);
+        assert_eq!(n("SHOW INDEX FROM t"), vec![any]);
+    }
+
+    #[test]
+    fn database_and_set_needs() {
+        assert_eq!(n("CREATE DATABASE D"), vec![d(Priv::Create, "d")]);
+        assert_eq!(n("DROP DATABASE d"), vec![d(Priv::Drop, "d")]);
+        assert_eq!(
+            n("RENAME DATABASE d TO e"),
+            vec![
+                d(Priv::Alter, "d"),
+                d(Priv::Drop, "d"),
+                d(Priv::Create, "e")
+            ]
+        );
+        assert_eq!(n("USE d"), vec![Need::AnyOnDb("d".into())]);
+        assert_eq!(n("SHOW CREATE DATABASE d"), vec![Need::AnyOnDb("d".into())]);
+        assert_eq!(
+            n("SET GLOBAL innodb_lock_wait_timeout = 5"),
+            vec![Need::Global(Priv::Super)]
+        );
+        assert_eq!(n("SET SESSION innodb_lock_wait_timeout = 5"), vec![]);
+        assert_eq!(n("BEGIN"), vec![]);
+        assert_eq!(n("SHOW TABLES"), vec![]);
+        assert_eq!(n("CREATE USER u"), vec![]);
+    }
+}

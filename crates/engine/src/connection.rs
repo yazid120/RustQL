@@ -12,10 +12,13 @@ use std::time::UNIX_EPOCH;
 
 use rustql_sql::{DataType, Statement, parse_first};
 
+use crate::accounts::{self, is_grant_table, system_schema_error};
 use crate::coltype::ColumnType;
 use crate::database::QueryResult;
 use crate::error::{Error, Result};
+use crate::grants::AccountKey;
 use crate::instance::{DatabaseStatus, Instance, Lease};
+use crate::privcheck;
 use crate::session::{BatchOutcome, Session, SessionSettings, StatementResult};
 use crate::sysvars::create_database_result;
 use crate::value::Value;
@@ -34,6 +37,10 @@ pub struct Connection {
     session: Session<'static>,
     /// The hold on the current database; `None` with no database selected.
     lease: Option<Lease>,
+    /// The account logged in as; `None` is the built-in all-powerful one.
+    account: Option<AccountKey>,
+    /// Where the client connects from, for `USER()` and error texts.
+    client_host: String,
     /// Declared last, so it is dropped last.
     instance: Arc<Instance>,
 }
@@ -72,7 +79,8 @@ fn is_connection_statement(stmt: &Statement) -> bool {
             | Statement::ShowDatabases { .. }
             | Statement::ShowCreateDatabase { .. }
             | Statement::ShowDatabaseStatus { .. }
-    )
+            | Statement::ShowTables { .. }
+    ) || accounts::is_account_statement(stmt)
 }
 
 /// A result of `rows` rows (OK packet) made by the connection.
@@ -156,6 +164,8 @@ impl Connection {
             id,
             session,
             lease: None,
+            account: None,
+            client_host: "localhost".to_string(),
             instance,
         };
         if let Some(lease) = lease {
@@ -181,6 +191,7 @@ impl Connection {
     /// current database. With no database selected, an open transaction on
     /// the scratch session (it can touch no table) is rolled back instead.
     pub fn select_db(&mut self, name: &str) -> Result<()> {
+        self.check_any_on_db(name)?;
         if self.is_current(name) {
             return Ok(());
         }
@@ -239,6 +250,19 @@ impl Connection {
         self.enter(lease, &defaults);
     }
 
+    /// After login: leaves the current database for no database when the
+    /// logged-in account has no privilege on it (the server's starting
+    /// database may be one it cannot use).
+    pub fn leave_database_if_denied(&mut self) {
+        let Some(name) = self.database().map(str::to_string) else {
+            return;
+        };
+        if self.check_any_on_db(&name).is_err() {
+            let settings = self.session.settings();
+            self.enter(None, &settings);
+        }
+    }
+
     /// Makes `lease` (or no database) current, with a new session carrying
     /// `settings` and the connection id; the old session, then the old
     /// lease, are dropped after the new ones are made.
@@ -249,6 +273,7 @@ impl Connection {
         };
         session.apply_settings(settings);
         session.set_connection_id(self.id);
+        session.set_user_values(self.user_values());
         if let Some(l) = &lease {
             // The database's own name: the lease's spelling always matches.
             let _ = session.select_db(l.name());
@@ -284,9 +309,16 @@ impl Connection {
             };
             let Some((stmt, next)) = parsed else { break };
             any = true;
+            if let Err(e) = self.check_privileges(&stmt) {
+                self.flush(sql, &mut run, results)?;
+                return Err(e);
+            }
             if is_connection_statement(&stmt) {
                 self.flush(sql, &mut run, results)?;
                 results.push(self.run_connection_statement(&stmt)?);
+            } else if let Err(e) = self.guard(&stmt) {
+                self.flush(sql, &mut run, results)?;
+                return Err(e);
             } else if self.lease.is_none() && needs_database(&stmt) {
                 self.flush(sql, &mut run, results)?;
                 return Err(no_database());
@@ -300,6 +332,16 @@ impl Connection {
             return Err(Error::sql(1065, "Query was empty"));
         }
         Ok(())
+    }
+
+    /// The privilege check of a logged-in connection (none for the built-in
+    /// account); ERROR 1142, 1044 or 1227 for the first unmet need.
+    fn check_privileges(&self, stmt: &Statement) -> Result<()> {
+        let (Some(me), Some(grants)) = (self.account.as_ref(), self.instance.grants()) else {
+            return Ok(());
+        };
+        let needs = privcheck::needs(stmt, self.database());
+        privcheck::check(&grants, me, &me.user, &self.client_host, &needs)
     }
 
     /// Runs the pending run of ordinary statements, if any, on the session.
@@ -348,6 +390,7 @@ impl Connection {
                     .instance
                     .names()
                     .into_iter()
+                    .filter(|n| self.sees_db(n))
                     .filter(|n| {
                         pattern
                             .as_deref()
@@ -377,10 +420,138 @@ impl Connection {
                 ))
             }
             Statement::ShowDatabaseStatus { like } => {
-                Ok(status_result(self.instance.status(like.as_deref())?))
+                let mut list = self.instance.status(like.as_deref())?;
+                list.retain(|d| self.sees_db(&d.name));
+                Ok(status_result(list))
             }
-            _ => unreachable!("not a connection statement: {stmt:?}"),
+            Statement::ShowTables { from } => self.show_tables(from.as_deref()),
+            _ => self.run_account_statement(stmt),
         }
+    }
+
+    /// ERROR 1044 unless the connection holds some privilege reaching
+    /// database `name` (never for the built-in account).
+    fn check_any_on_db(&self, name: &str) -> Result<()> {
+        let (Some(me), Some(g)) = (self.account.as_ref(), self.instance.grants()) else {
+            return Ok(());
+        };
+        let needs = [privcheck::Need::AnyOnDb(name.to_ascii_lowercase())];
+        privcheck::check(&g, me, &me.user, &self.client_host, &needs)
+    }
+
+    /// Whether the connection may list database `name`.
+    fn sees_db(&self, name: &str) -> bool {
+        match (self.account.as_ref(), self.instance.grants()) {
+            (Some(me), Some(g)) => g.any_on_db(me, &name.to_ascii_lowercase()),
+            _ => true,
+        }
+    }
+
+    /// `SHOW TABLES [FROM db]`: the current database's tables, or those of
+    /// `from` without switching to it; a logged-in connection needs a
+    /// privilege on the database and sees the tables it has one on.
+    fn show_tables(&mut self, from: Option<&str>) -> Result<StatementResult> {
+        let target = match from {
+            Some(db) => db.to_string(),
+            None => self.database().ok_or_else(no_database)?.to_string(),
+        };
+        self.check_any_on_db(&target)?;
+        let (stored, mut names) = if self.is_current(&target) {
+            let name = self.database().unwrap_or_default().to_string();
+            (name, self.session.table_names()?)
+        } else {
+            self.instance.table_names(&target)?
+        };
+        if let (Some(me), Some(g)) = (self.account.as_ref(), self.instance.grants()) {
+            let db = stored.to_ascii_lowercase();
+            names.retain(|t| g.any_on_table(me, &db, &t.to_ascii_lowercase()));
+        }
+        let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
+        let result = QueryResult::Rows {
+            columns: vec![format!("Tables_in_{stored}")],
+            rows,
+        };
+        Ok(rows_result(result, &[DataType::Text]))
+    }
+
+    /// The `USER()` / `CURRENT_USER()` values of the logged-in account.
+    fn user_values(&self) -> Option<(String, String)> {
+        self.account.as_ref().map(|a| {
+            (
+                format!("{}@{}", a.user, self.client_host),
+                format!("{}@{}", a.user, a.host),
+            )
+        })
+    }
+
+    /// Records the account this connection runs as and where the client
+    /// connects from. A connection never logged in runs as the built-in
+    /// all-powerful account.
+    pub fn login(&mut self, account: AccountKey, client_host: &str) {
+        self.account = Some(account);
+        self.client_host = client_host.to_string();
+        self.session.set_user_values(self.user_values());
+    }
+
+    /// The account logged in as; `None` is the built-in account.
+    pub fn account(&self) -> Option<&AccountKey> {
+        self.account.as_ref()
+    }
+
+    /// Where the client connects from.
+    pub fn client_host(&self) -> &str {
+        &self.client_host
+    }
+
+    /// An account or privilege statement (see `accounts::run`).
+    fn run_account_statement(&mut self, stmt: &Statement) -> Result<StatementResult> {
+        let instance = Arc::clone(&self.instance);
+        let Some(grants) = instance.grants() else {
+            return Err(accounts::needs_server(stmt));
+        };
+        let current = self.database().map(str::to_string);
+        let actor = accounts::Actor {
+            instance: &instance,
+            grants: &grants,
+            me: self.account.as_ref(),
+            client_host: &self.client_host,
+            current_db: current.as_deref(),
+        };
+        let session = &mut self.session;
+        let outcome = accounts::run(stmt, &actor, &mut || {
+            if session.in_transaction() {
+                session.execute("COMMIT")?;
+            }
+            Ok(())
+        })?;
+        Ok(match outcome {
+            accounts::Outcome::Done => affected(0),
+            accounts::Outcome::Grants { header, lines } => rows_result(
+                QueryResult::Rows {
+                    columns: vec![header],
+                    rows: lines.into_iter().map(|l| vec![Value::Text(l)]).collect(),
+                },
+                &[DataType::Text],
+            ),
+        })
+    }
+
+    /// ERROR 3552 for a statement that would drop or index a grant table
+    /// while `mysql` is the current database and accounts are enabled.
+    fn guard(&self, stmt: &Statement) -> Result<()> {
+        if !self.is_current("mysql") || self.instance.grants().is_none() {
+            return Ok(());
+        }
+        let hit = match stmt {
+            Statement::DropTable { names, .. } => names.iter().any(|n| is_grant_table(n)),
+            Statement::CreateIndex(c) => is_grant_table(&c.table),
+            Statement::DropIndex { table, .. } => is_grant_table(table),
+            _ => false,
+        };
+        if hit {
+            return Err(system_schema_error());
+        }
+        Ok(())
     }
 
     /// Commits the session's open transaction, as DDL does, before a
@@ -401,6 +572,7 @@ impl Connection {
         let mut scratch = self.instance.scratch_session();
         scratch.apply_settings(&settings);
         scratch.set_connection_id(self.id);
+        scratch.set_user_values(self.user_values());
         drop(std::mem::replace(&mut self.session, scratch));
         (settings, self.lease.take())
     }

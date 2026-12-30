@@ -5,7 +5,8 @@
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustql_engine::{Database, Instance, StorageOptions};
@@ -470,4 +471,99 @@ fn serve_instance(instance: std::sync::Arc<Instance>, cfg: Config) -> SocketAddr
         let _ = rustql_server::serve(instance, listener, &cfg);
     });
     addr
+}
+
+/// A server that can be stopped: its accept thread and connection threads.
+struct Running {
+    stop: Arc<AtomicBool>,
+    addr: SocketAddr,
+    accept: std::thread::JoinHandle<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// A data folder served with accounts enabled. `stop` shuts the server down
+/// and drops its instance, so `serve` can open the folder again, as a
+/// restart does.
+pub struct AccountsServer {
+    dir: TestDir,
+    running: std::sync::Mutex<Option<Running>>,
+}
+
+impl AccountsServer {
+    /// A fresh, empty folder, not yet served.
+    pub fn new() -> AccountsServer {
+        AccountsServer {
+            dir: fresh_dir(),
+            running: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    /// Opens the folder (with `starting` as the starting database), enables
+    /// accounts with `root_password` and serves.
+    pub fn serve(&self, starting: Option<&str>, root_password: Option<&str>) -> SocketAddr {
+        let mut running = self.running.lock().unwrap();
+        assert!(running.is_none(), "stop the running server first");
+        let instance =
+            Instance::open(self.dir.path(), starting, StorageOptions::default()).unwrap();
+        instance.enable_accounts(root_password).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let cfg = Arc::new(Config::default());
+        let accept = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            for stream in listener.incoming() {
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let (instance, cfg) = (Arc::clone(&instance), Arc::clone(&cfg));
+                conns.push(std::thread::spawn(move || {
+                    let _ = rustql_server::conn::handle(instance, stream, &cfg);
+                }));
+            }
+            // `instance` drops here; the connections hold the other handles.
+            conns
+        });
+        *running = Some(Running { stop, addr, accept });
+        addr
+    }
+
+    /// Stops accepting, waits for every connection to end (drop the clients
+    /// first) and so for the instance to drop.
+    pub fn stop(&self) {
+        let Some(r) = self.running.lock().unwrap().take() else {
+            return;
+        };
+        r.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(r.addr); // wakes `accept`
+        for c in r.accept.join().unwrap() {
+            c.join().unwrap();
+        }
+    }
+}
+
+/// Starts a server over a fresh folder with accounts enabled (root's
+/// password `pw`) and no starting database.
+pub fn start_accounts_server() -> (SocketAddr, AccountsServer) {
+    let s = AccountsServer::new();
+    let addr = s.serve(None, Some("pw"));
+    (addr, s)
+}
+
+/// Connects as `user` with default options.
+pub fn login(addr: SocketAddr, user: &str, password: &str, db: Option<&str>) -> Client {
+    Client::connect(addr, user, password, db, ClientOpts::default()).expect("login")
+}
+
+/// The single text cell of a one-row result.
+pub fn cell(replies: &[Reply]) -> Option<String> {
+    match &replies[0] {
+        Reply::Rows { rows, .. } => rows[0][0].clone(),
+        other => panic!("expected rows, got {other:?}"),
+    }
 }

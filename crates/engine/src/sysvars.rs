@@ -43,6 +43,8 @@ pub(crate) struct SessionCtx<'a> {
     /// The database `USE` selected, as written there.
     pub(crate) current_db: Option<&'a str>,
     pub(crate) connection_id: u64,
+    pub(crate) user: &'a str,
+    pub(crate) current_user: &'a str,
     pub(crate) last_insert_id: u64,
     pub(crate) wait_timeout: u64,
     pub(crate) lock_wait_timeout: u64,
@@ -143,7 +145,8 @@ fn session_function(name: &str, ctx: &SessionCtx<'_>) -> Option<Value> {
         "DATABASE" | "SCHEMA" => ctx.current_db.map_or(Value::Null, text),
         "CONNECTION_ID" => int(ctx.connection_id),
         "LAST_INSERT_ID" => int(ctx.last_insert_id),
-        "USER" | "CURRENT_USER" => text(USER),
+        "USER" => text(ctx.user),
+        "CURRENT_USER" => text(ctx.current_user),
         _ => return None,
     })
 }
@@ -355,6 +358,8 @@ impl Exec<'_> {
             isolation: self.st.isolation,
             current_db: self.st.current_db.as_deref(),
             connection_id: self.st.connection_id.unwrap_or(self.st.id),
+            user: self.st.user_values.as_ref().map_or(USER, |v| v.0.as_str()),
+            current_user: self.st.user_values.as_ref().map_or(USER, |v| v.1.as_str()),
             last_insert_id: self.st.last_insert_id,
             wait_timeout: self.st.wait_timeout,
             lock_wait_timeout: self.st.lock_wait_timeout.as_secs(),
@@ -466,6 +471,15 @@ impl Exec<'_> {
             Statement::DropDatabase { .. } => needs_server("DROP DATABASE"),
             Statement::RenameDatabase { .. } => needs_server("RENAME DATABASE"),
             Statement::ShowDatabaseStatus { .. } => needs_server("SHOW DATABASE STATUS"),
+            Statement::CreateUser { .. } => needs_server("CREATE USER"),
+            Statement::DropUser { .. } => needs_server("DROP USER"),
+            Statement::AlterUserPassword { .. } => needs_server("ALTER USER"),
+            Statement::RenameUser { .. } => needs_server("RENAME USER"),
+            Statement::SetPassword { .. } => needs_server("SET PASSWORD"),
+            Statement::Grant { .. } => needs_server("GRANT"),
+            Statement::Revoke { .. } | Statement::RevokeAll { .. } => needs_server("REVOKE"),
+            Statement::ShowGrants { .. } => needs_server("SHOW GRANTS"),
+            Statement::FlushPrivileges => needs_server("FLUSH PRIVILEGES"),
             _ => None,
         }
     }

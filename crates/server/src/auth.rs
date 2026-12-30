@@ -5,7 +5,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::sha1::sha1;
+use rustql_engine::sha1::sha1;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 

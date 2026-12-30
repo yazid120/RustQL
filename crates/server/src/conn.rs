@@ -7,6 +7,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustql_engine::grants::Grants;
+use rustql_engine::password::native_matches_hash;
 use rustql_engine::{
     BatchOutcome, ColumnType, Connection, DataType, Error, Instance, QueryResult,
     is_single_statement,
@@ -247,8 +249,9 @@ fn serve_client(instance: Arc<Instance>, stream: TcpStream, cfg: &Config) -> io:
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let peer = stream.peer_addr()?.ip();
+    let grants = instance.grants();
     let mut connection = new_connection(instance, cfg);
-    let Some(caps) = login(&stream, &mut connection, peer, cfg)? else {
+    let Some(caps) = login(&stream, &mut connection, peer, cfg, grants.as_deref())? else {
         return Ok(());
     };
     let mut io = PacketIo::new(stream);
@@ -271,6 +274,7 @@ fn login(
     conn: &mut Connection,
     peer: std::net::IpAddr,
     cfg: &Config,
+    conn_grants: Option<&Grants>,
 ) -> io::Result<Option<u32>> {
     let mut io = PacketIo::new(Deadline {
         stream,
@@ -302,16 +306,35 @@ fn login(
         };
         auth = answer;
     }
-    let password = cfg.password.as_deref().unwrap_or("");
-    if resp.user != "root" || !native_password_matches(password, &salt, &auth) {
-        let using = if auth.is_empty() { "NO" } else { "YES" };
+    let using = if auth.is_empty() { "NO" } else { "YES" };
+    let deny = |io: &mut PacketIo<Deadline<'_>>, host: &str| -> io::Result<Option<u32>> {
         let msg = format!(
-            "Access denied for user '{}'@'{peer}' (using password: {using})",
+            "Access denied for user '{}'@'{host}' (using password: {using})",
             resp.user
         );
         io.write_packet(&err_packet(1045, "28000", &msg))?;
         io.flush()?;
-        return Ok(None);
+        Ok(None)
+    };
+    if let Some(g) = conn_grants {
+        let peer = peer.to_canonical();
+        let loopback = is_loopback(peer);
+        let host = if loopback {
+            "localhost".to_string()
+        } else {
+            peer.to_string()
+        };
+        match g.login(&resp.user, loopback) {
+            Some(row) if native_matches_hash(&row.auth, &salt, &auth) => {
+                conn.login(row.key.clone(), &host);
+            }
+            _ => return deny(&mut io, &host),
+        }
+    } else {
+        let password = cfg.password.as_deref().unwrap_or("");
+        if resp.user != "root" || !native_password_matches(password, &salt, &auth) {
+            return deny(&mut io, &peer.to_string());
+        }
     }
     if let Some(name) = resp.database.as_deref().filter(|n| !n.is_empty())
         && let Err(e) = conn.select_db(name)
@@ -319,6 +342,9 @@ fn login(
         io.write_packet(&error_packet(&e))?;
         io.flush()?;
         return Ok(None);
+    }
+    if resp.database.as_deref().is_none_or(str::is_empty) {
+        conn.leave_database_if_denied();
     }
     io.write_packet(&ok_packet(0, 0, status_flags(conn), false))?;
     io.flush()?;
@@ -557,5 +583,26 @@ mod tests {
         assert_eq!(e.code(), 1064);
         let msg = e.to_string();
         assert!(msg.contains("near 'SELECT 2' at line 2"), "{msg}");
+    }
+}
+
+/// Whether a peer is this machine; an IPv4-mapped address (a dual-stack
+/// socket's `::ffff:127.0.0.1`) counts by its IPv4 form.
+fn is_loopback(peer: std::net::IpAddr) -> bool {
+    peer.to_canonical().is_loopback()
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::is_loopback;
+
+    #[test]
+    fn mapped_loopback_counts() {
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(is_loopback(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["10.0.0.1", "::ffff:10.0.0.1"] {
+            assert!(!is_loopback(ip.parse().unwrap()), "{ip}");
+        }
     }
 }
