@@ -16,6 +16,7 @@ mod dml;
 pub mod encoding;
 pub mod error;
 pub mod eval;
+pub mod grants;
 mod index;
 #[cfg(test)]
 mod index_tests;
@@ -24,9 +25,11 @@ mod locking_scan;
 mod locks;
 #[cfg(test)]
 mod mvcc_tests;
+pub mod password;
 mod query;
 mod rowlock;
 mod session;
+pub mod sha1;
 mod stats;
 mod sysvars;
 #[cfg(test)]

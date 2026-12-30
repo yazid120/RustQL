@@ -9,7 +9,7 @@ pub mod packet;
 #[doc(hidden)]
 pub mod proto;
 #[doc(hidden)]
-pub mod sha1;
+pub use rustql_engine::sha1;
 
 use std::io;
 use std::net::TcpListener;
