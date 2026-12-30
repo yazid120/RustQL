@@ -82,6 +82,18 @@ pub enum Target {
 /// Opens the instance for `target`, binds `bind:port`, prints the instance's
 /// warnings and then `listening on <addr>` to stderr, serves.
 pub fn run(target: &Target, bind: &str, port: u16, cfg: &Config) -> io::Result<()> {
+    run_with(target, bind, port, cfg, |_| {})
+}
+
+/// As `run`, calling `on_open` with the instance once its accounts are
+/// enabled, before it prints its warnings and binds.
+pub fn run_with(
+    target: &Target,
+    bind: &str,
+    port: u16,
+    cfg: &Config,
+    on_open: impl FnOnce(&Instance),
+) -> io::Result<()> {
     let instance = match target {
         Target::DataDir(dir) => Instance::open(dir, None, StorageOptions::default()),
         Target::File(path) => {
@@ -97,6 +109,10 @@ pub fn run(target: &Target, bind: &str, port: u16, cfg: &Config) -> io::Result<(
         }
     }
     .map_err(io::Error::other)?;
+    instance
+        .enable_accounts(cfg.password.as_deref())
+        .map_err(io::Error::other)?;
+    on_open(&instance);
     for w in instance.warnings() {
         eprintln!("{w}");
     }

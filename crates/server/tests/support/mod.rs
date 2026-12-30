@@ -471,3 +471,49 @@ fn serve_instance(instance: std::sync::Arc<Instance>, cfg: Config) -> SocketAddr
     });
     addr
 }
+
+/// A data folder served with accounts enabled; `serve_again` starts another
+/// server over the same folder, as a restart does.
+pub struct AccountsServer {
+    dir: TestDir,
+}
+
+impl AccountsServer {
+    /// A fresh folder (with the database `db.db` when `starting` names one).
+    pub fn new() -> AccountsServer {
+        AccountsServer { dir: fresh_dir() }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    /// Opens the folder, enables accounts with `root_password` and serves.
+    pub fn serve(&self, starting: Option<&str>, root_password: Option<&str>) -> SocketAddr {
+        let instance =
+            Instance::open(self.dir.path(), starting, StorageOptions::default()).unwrap();
+        instance.enable_accounts(root_password).unwrap();
+        serve_instance(instance, Config::default())
+    }
+}
+
+/// Starts a server over a fresh folder with accounts enabled (root's
+/// password `pw`) and no starting database.
+pub fn start_accounts_server() -> (SocketAddr, AccountsServer) {
+    let s = AccountsServer::new();
+    let addr = s.serve(None, Some("pw"));
+    (addr, s)
+}
+
+/// Connects as `user` with default options.
+pub fn login(addr: SocketAddr, user: &str, password: &str, db: Option<&str>) -> Client {
+    Client::connect(addr, user, password, db, ClientOpts::default()).expect("login")
+}
+
+/// The single text cell of a one-row result.
+pub fn cell(replies: &[Reply]) -> Option<String> {
+    match &replies[0] {
+        Reply::Rows { rows, .. } => rows[0][0].clone(),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}

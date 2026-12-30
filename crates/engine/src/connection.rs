@@ -250,6 +250,19 @@ impl Connection {
         self.enter(lease, &defaults);
     }
 
+    /// After login: leaves the current database for no database when the
+    /// logged-in account has no privilege on it (the server's starting
+    /// database may be one it cannot use).
+    pub fn leave_database_if_denied(&mut self) {
+        let Some(name) = self.database().map(str::to_string) else {
+            return;
+        };
+        if self.check_any_on_db(&name).is_err() {
+            let settings = self.session.settings();
+            self.enter(None, &settings);
+        }
+    }
+
     /// Makes `lease` (or no database) current, with a new session carrying
     /// `settings` and the connection id; the old session, then the old
     /// lease, are dropped after the new ones are made.
