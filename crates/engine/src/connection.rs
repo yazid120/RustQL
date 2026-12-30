@@ -435,14 +435,14 @@ impl Connection {
         let (Some(me), Some(g)) = (self.account.as_ref(), self.instance.grants()) else {
             return Ok(());
         };
-        let needs = [privcheck::Need::AnyOnDb(name.to_lowercase())];
+        let needs = [privcheck::Need::AnyOnDb(name.to_ascii_lowercase())];
         privcheck::check(&g, me, &me.user, &self.client_host, &needs)
     }
 
     /// Whether the connection may list database `name`.
     fn sees_db(&self, name: &str) -> bool {
         match (self.account.as_ref(), self.instance.grants()) {
-            (Some(me), Some(g)) => g.any_on_db(me, &name.to_lowercase()),
+            (Some(me), Some(g)) => g.any_on_db(me, &name.to_ascii_lowercase()),
             _ => true,
         }
     }
@@ -463,8 +463,8 @@ impl Connection {
             self.instance.table_names(&target)?
         };
         if let (Some(me), Some(g)) = (self.account.as_ref(), self.instance.grants()) {
-            let db = stored.to_lowercase();
-            names.retain(|t| g.any_on_table(me, &db, &t.to_lowercase()));
+            let db = stored.to_ascii_lowercase();
+            names.retain(|t| g.any_on_table(me, &db, &t.to_ascii_lowercase()));
         }
         let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
         let result = QueryResult::Rows {

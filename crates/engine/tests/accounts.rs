@@ -502,6 +502,41 @@ fn names_lowercased() {
     );
 }
 
+// ---- final review fixes ----
+
+#[test]
+fn grant_keys_fold_ascii_only_like_the_catalog() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    ok(&mut r, "CREATE DATABASE shop");
+    ok(&mut r, "USE shop");
+    ok(&mut r, "CREATE TABLE `Café` (a INT)");
+    ok(&mut r, "CREATE TABLE `CAFÉ` (a INT)");
+    ok(&mut r, "INSERT INTO `Café` VALUES (1)");
+    ok(&mut r, "INSERT INTO `CAFÉ` VALUES (2)");
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, "GRANT SELECT ON shop.`Café` TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    ok(&mut a, "USE shop");
+    assert_eq!(lines(&mut a, "SELECT a FROM `Café`"), vec!["1"]);
+    assert!(err(&mut a, "SELECT a FROM `CAFÉ`").contains("1142"));
+}
+
+#[test]
+fn reload_returns_each_new_skipped_row_warning_once() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    ok(&mut r, "USE mysql");
+    ok(
+        &mut r,
+        "INSERT INTO user VALUES ('10.0.0.%','far','','N','N','N','N','N','N','N','N','N','N','N','N')",
+    );
+    let first = inst.reload_grants().unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains("far"));
+    assert!(inst.reload_grants().unwrap().is_empty());
+}
+
 // ---- review fix round 1 ----
 
 #[test]

@@ -47,19 +47,19 @@ fn names_column(e: &Expr) -> bool {
 /// current database; without one they need nothing here (the session
 /// refuses them with ERROR 1046).
 pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
-    let db = current_db.map(str::to_lowercase);
+    let db = current_db.map(str::to_ascii_lowercase);
     let table = |p: Priv, t: &str| -> Vec<Need> {
         db.iter()
             .map(|d| Need::Table {
                 privilege: p,
                 db: d.clone(),
-                table: t.to_lowercase(),
+                table: t.to_ascii_lowercase(),
             })
             .collect()
     };
     let database = |p: Priv, name: &str| Need::Database {
         privilege: p,
-        db: name.to_lowercase(),
+        db: name.to_ascii_lowercase(),
     };
     let selects = |s: &rustql_sql::Select| -> Vec<Need> {
         let mut out = Vec::new();
@@ -107,7 +107,7 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
             .iter()
             .map(|d| Need::AnyOnTable {
                 db: d.clone(),
-                table: t.to_lowercase(),
+                table: t.to_ascii_lowercase(),
             })
             .collect(),
         Statement::CreateDatabase { name, .. } => vec![database(Priv::Create, name)],
@@ -118,7 +118,7 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
             database(Priv::Create, to),
         ],
         Statement::Use(name) | Statement::ShowCreateDatabase { name, .. } => {
-            vec![Need::AnyOnDb(name.to_lowercase())]
+            vec![Need::AnyOnDb(name.to_ascii_lowercase())]
         }
         Statement::SetVariables(a) if a.iter().any(|x| x.scope == VarScope::Global) => {
             vec![Need::Global(Priv::Super)]

@@ -255,7 +255,7 @@ pub(crate) fn read_grants(s: &mut Session<'_>) -> Result<(Grants, Vec<String>)> 
             let grant = flag(&r[11]).ok_or("Grant_priv must be 'Y' or 'N'")?;
             Ok(DbRow {
                 key,
-                db: text(&r[1]).ok_or("Db is not text")?.to_lowercase(),
+                db: text(&r[1]).ok_or("Db is not text")?.to_ascii_lowercase(),
                 privs: p,
                 grant,
             })
@@ -273,8 +273,10 @@ pub(crate) fn read_grants(s: &mut Session<'_>) -> Result<(Grants, Vec<String>)> 
             let (set, grant) = parse_table_priv(list)?;
             Ok(TableRow {
                 key,
-                db: text(&r[1]).ok_or("Db is not text")?.to_lowercase(),
-                table: text(&r[3]).ok_or("Table_name is not text")?.to_lowercase(),
+                db: text(&r[1]).ok_or("Db is not text")?.to_ascii_lowercase(),
+                table: text(&r[3])
+                    .ok_or("Table_name is not text")?
+                    .to_ascii_lowercase(),
                 privs: set,
                 grant,
             })
@@ -464,19 +466,19 @@ impl Actor<'_> {
     fn level(&self, l: &PrivLevel) -> Result<Level> {
         let current = || {
             self.current_db
-                .map(str::to_lowercase)
+                .map(str::to_ascii_lowercase)
                 .ok_or_else(|| Error::sql(1046, "No database selected"))
         };
         Ok(match l {
             PrivLevel::Global => Level::Global,
             PrivLevel::CurrentDb => Level::Database(current()?),
-            PrivLevel::Database(d) => Level::Database(d.to_lowercase()),
+            PrivLevel::Database(d) => Level::Database(d.to_ascii_lowercase()),
             PrivLevel::Table { db, table } => Level::Table(
                 match db {
-                    Some(d) => d.to_lowercase(),
+                    Some(d) => d.to_ascii_lowercase(),
                     None => current()?,
                 },
-                table.to_lowercase(),
+                table.to_ascii_lowercase(),
             ),
         })
     }

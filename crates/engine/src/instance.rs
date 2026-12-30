@@ -111,6 +111,8 @@ pub struct Instance {
     changes: Mutex<()>,
     /// Serializes account changes (`with_accounts`).
     account_changes: Mutex<()>,
+    /// True inside `enable_accounts`: its reload leaves printing to the caller.
+    enabling: std::sync::atomic::AtomicBool,
     /// The grants snapshot; `None` until `enable_accounts`.
     grants: Mutex<Option<Arc<Grants>>>,
     /// The instance's own hold on `mysql` once accounts are enabled.
@@ -299,6 +301,7 @@ impl Instance {
             next_id: AtomicU64::new(1),
             changes: Mutex::new(()),
             account_changes: Mutex::new(()),
+            enabling: std::sync::atomic::AtomicBool::new(false),
             grants: Mutex::new(None),
             mysql_lease: Mutex::new(None),
             state: Mutex::new(st),
@@ -338,7 +341,11 @@ impl Instance {
             self.insert("mysql")?;
         }
         *lock(&self.mysql_lease) = Some(self.lease("mysql")?);
+        self.enabling
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let result = self.bootstrap_accounts(root_password);
+        self.enabling
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if result.is_err() {
             *lock(&self.mysql_lease) = None;
             *lock(&self.grants) = None;
@@ -360,22 +367,32 @@ impl Instance {
     }
 
     /// Re-reads the grant tables into a new snapshot; on an error the old
-    /// one stays. Rows that are skipped add a line to `warnings` (once).
-    pub fn reload_grants(&self) -> Result<()> {
+    /// one stays. Rows that are skipped add a line to `warnings` (once). The
+    /// lines that are new are returned, and written to standard error as
+    /// they are found, except while accounts are being enabled (the server
+    /// prints `warnings` itself after that).
+    pub fn reload_grants(&self) -> Result<Vec<String>> {
         let (grants, notes) = {
             let mut s = self.mysql_session()?;
             accounts::read_grants(&mut s)?
         };
+        let mut fresh = Vec::new();
         {
             let mut w = lock(&self.warnings);
             for n in notes {
                 if !w.contains(&n) {
-                    w.push(n);
+                    w.push(n.clone());
+                    fresh.push(n);
                 }
             }
         }
+        if !self.enabling.load(std::sync::atomic::Ordering::SeqCst) {
+            for n in &fresh {
+                eprintln!("{n}");
+            }
+        }
         *lock(&self.grants) = Some(Arc::new(grants));
-        Ok(())
+        Ok(fresh)
     }
 
     /// Runs `f` on a fresh session on `mysql` in one transaction (committed

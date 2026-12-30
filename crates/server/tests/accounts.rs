@@ -154,6 +154,50 @@ fn restart_keeps_accounts_and_recovery() {
 }
 
 #[test]
+fn restart_keeps_database_and_table_grants() {
+    let s = AccountsServer::new();
+    {
+        let addr = s.serve(None, Some("pw"));
+        let mut root = login(addr, "root", "pw", None);
+        ok(&mut root, "CREATE DATABASE shop");
+        ok(&mut root, "USE shop");
+        ok(&mut root, "CREATE TABLE t (a INT)");
+        ok(&mut root, "INSERT INTO t VALUES (7)");
+        ok(&mut root, "CREATE USER ana IDENTIFIED BY 'a1'");
+        ok(&mut root, "GRANT SELECT ON shop.* TO ana");
+        ok(&mut root, "GRANT INSERT ON shop.t TO ana");
+    }
+    s.stop();
+
+    let addr = s.serve(None, None);
+    let mut ana = login(addr, "ana", "a1", Some("shop"));
+    let grants: Vec<String> = match &ana.query(b"SHOW GRANTS FOR ana")[0] {
+        Reply::Rows { rows, .. } => rows.iter().map(|r| r[0].clone().unwrap()).collect(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        grants
+            .iter()
+            .any(|g| g == "GRANT SELECT ON `shop`.* TO `ana`@`%`"),
+        "{grants:?}"
+    );
+    assert!(
+        grants
+            .iter()
+            .any(|g| g == "GRANT INSERT ON `shop`.`t` TO `ana`@`%`"),
+        "{grants:?}"
+    );
+    assert_eq!(cell(&ana.query(b"SELECT a FROM t")).as_deref(), Some("7"));
+    ok(&mut ana, "INSERT INTO t VALUES (8)");
+    match &ana.query(b"DELETE FROM t")[0] {
+        Reply::Err { code, .. } => assert_eq!(*code, 1142),
+        other => panic!("{other:?}"),
+    }
+    drop(ana);
+    s.stop();
+}
+
+#[test]
 fn login_naming_a_missing_database_without_privilege() {
     let (addr, _s) = start_accounts_server();
     let mut root = login(addr, "root", "pw", None);
