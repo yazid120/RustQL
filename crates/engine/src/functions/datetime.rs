@@ -117,21 +117,29 @@ impl Parts {
     }
 }
 
+/// `v` in the relaxed reading (`convert::read_relaxed`): `None` when it
+/// can't be read or falls outside the years 1000 to 9999, so the
+/// arithmetic on what it gives can't overflow.
+fn read(v: &Value) -> Option<(i64, i64, bool)> {
+    read_relaxed(v).filter(|&(days, _, _)| in_range(days))
+}
+
 /// `v`'s parts in the relaxed reading; `None` when it can't be read.
 fn parts(v: &Value) -> Option<Parts> {
-    let (days, secs, _) = read_relaxed(v)?;
+    let (days, secs, _) = read(v)?;
     Some(Parts::of(days, secs))
 }
 
 /// The seconds since the epoch `v` means; `None` when it can't be read.
 fn epoch_secs(v: &Value) -> Option<i64> {
-    let (days, secs, _) = read_relaxed(v)?;
+    let (days, secs, _) = read(v)?;
     Some(days * SECS_PER_DAY + secs)
 }
 
-/// Whether day `days` is in the years `DATE` and `DATETIME` hold.
+/// Whether day `days` is in the years `DATE` and `DATETIME` hold (checked
+/// on a rough bound first, so the calendar arithmetic can't overflow).
 fn in_range(days: i64) -> bool {
-    (1000..=9999).contains(&civil_from_days(days).0)
+    (-400_000..=3_000_000).contains(&days) && (1000..=9999).contains(&civil_from_days(days).0)
 }
 
 fn date_value(days: i64) -> Value {
@@ -276,12 +284,13 @@ pub(crate) fn shift(
     let Some(n) = to_i64(amount)? else {
         return Ok(Value::Null);
     };
-    let Some((days, secs, timed)) = read_relaxed(base) else {
+    let Some((days, secs, timed)) = read(base) else {
         return Ok(Value::Null);
     };
     let n = if subtract { n.checked_neg() } else { Some(n) };
     let moved = n.and_then(|n| shifted(days, secs, n, unit));
     let v = match moved {
+        Some((days, _)) if !in_range(days) => Value::Null,
         None => Value::Null,
         Some((days, secs)) if timed || is_time_unit(unit) => {
             datetime_value(days * SECS_PER_DAY + secs)
@@ -899,6 +908,84 @@ mod tests {
         );
         assert_eq!(
             shift(&day("2024-03-01"), &Value::Null, IntervalUnit::Day, false).unwrap(),
+            Value::Null
+        );
+    }
+
+    /// Values far outside the years 1000 to 9999 (as no SQL stores, but a
+    /// value can hold): NULL from every function, never an overflow.
+    #[test]
+    fn extreme_values_are_null() {
+        let ctx = FnCtx::new();
+        let unit = |u: &str| Value::Text(u.to_string());
+        for (lo, hi) in [
+            (Value::DateTime(i64::MIN), Value::DateTime(i64::MAX)),
+            (Value::DateTime(i64::MAX), Value::DateTime(i64::MIN)),
+            (Value::DateTime(0), Value::DateTime(i64::MAX)),
+        ] {
+            for u in ["second", "week", "month", "year"] {
+                assert_eq!(
+                    timestampdiff(&[unit(u), lo.clone(), hi.clone()], &ctx).unwrap(),
+                    Value::Null,
+                    "{u} {lo:?} {hi:?}"
+                );
+            }
+        }
+        for v in [Value::DateTime(i64::MAX), Value::DateTime(i64::MIN)] {
+            assert_eq!(
+                unix_timestamp(std::slice::from_ref(&v), &ctx).unwrap(),
+                Value::Null
+            );
+            assert_eq!(extract(IntervalUnit::Year, &v), Value::Null);
+            assert_eq!(extract(IntervalUnit::Week, &v), Value::Null);
+            assert_eq!(
+                datediff(&[v.clone(), Value::Date(0)], &ctx).unwrap(),
+                Value::Null
+            );
+            assert_eq!(
+                date_format(&[v.clone(), unit("%Y %j %W")], &ctx).unwrap(),
+                Value::Null
+            );
+            for u in [IntervalUnit::Second, IntervalUnit::Day, IntervalUnit::Month] {
+                for n in [1, -1, i64::MAX, i64::MIN] {
+                    assert_eq!(
+                        shift(&v, &Value::Int(n), u, false).unwrap(),
+                        Value::Null,
+                        "{v:?} {n} {u:?}"
+                    );
+                }
+            }
+        }
+        // Huge amounts on a timed base.
+        for base in [
+            super::super::to_datetime_relaxed(&d("2024-01-01 10:00:00")),
+            d("2024-01-01 10:00:00"),
+        ] {
+            for (n, u) in [
+                (1_000_000_000_000_000, IntervalUnit::Day),
+                (200_000_000_000_000, IntervalUnit::Week),
+                (i64::MAX, IntervalUnit::Day),
+                (i64::MIN, IntervalUnit::Week),
+                (i64::MAX, IntervalUnit::Second),
+                (i64::MIN, IntervalUnit::Hour),
+                (i64::MAX, IntervalUnit::Minute),
+                (i64::MAX, IntervalUnit::Year),
+            ] {
+                for subtract in [false, true] {
+                    assert_eq!(
+                        shift(&base, &Value::Int(n), u, subtract).unwrap(),
+                        Value::Null,
+                        "{base:?} {n} {u:?} {subtract}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            from_unixtime(&[Value::Int(i64::MAX)], &ctx).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            from_unixtime(&[Value::Int(i64::MIN)], &ctx).unwrap(),
             Value::Null
         );
     }

@@ -487,12 +487,23 @@ impl<'a> Exec<'a> {
         work: impl FnOnce(&mut Self) -> T + Send,
         failed: impl FnOnce(Error) -> T,
     ) -> T {
+        #[cfg(test)]
+        let clock = crate::functions::ClockHandoff::from_caller();
         let joined = std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(STATEMENT_STACK)
-                .spawn_scoped(s, || work(&mut self))
+                .spawn_scoped(s, || {
+                    #[cfg(test)]
+                    clock.enter();
+                    let r = work(&mut self);
+                    #[cfg(test)]
+                    clock.leave();
+                    r
+                })
                 .map(|worker| worker.join())
         });
+        #[cfg(test)]
+        clock.back_to_caller();
         match joined {
             Ok(Ok(r)) => r,
             Ok(Err(panic)) => {

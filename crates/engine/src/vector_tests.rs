@@ -958,3 +958,37 @@ fn statements_in_a_transaction_read_their_own_instant() {
     };
     assert!(n(&second) > n(&first), "{first:?} then {second:?}");
 }
+
+/// With a clock that moves on every read, a statement still sees the one
+/// instant read as it started: no row, batch or subquery reads the clock.
+#[test]
+fn now_is_read_once_per_statement() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE ticks (id INT PRIMARY KEY)")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO ticks VALUES {}", vals.join(", ")))
+        .unwrap();
+    let _clock = crate::functions::advancing_clock(1_000_000_000);
+    for on in [1, 0] {
+        db.execute(&format!("SET rustql_vectorized = {on}"))
+            .unwrap();
+        let start = crate::functions::peek_clock();
+        assert_eq!(
+            lines(
+                &mut db,
+                "SELECT COUNT(DISTINCT NOW()), COUNT(DISTINCT UNIX_TIMESTAMP()), \
+                 MIN(UNIX_TIMESTAMP()), MAX(UNIX_TIMESTAMP() = (SELECT UNIX_TIMESTAMP())), \
+                 MIN(CURDATE() = DATE(NOW())) FROM ticks"
+            ),
+            ["1", "1", start.to_string().as_str(), "1", "1"],
+            "rustql_vectorized = {on}"
+        );
+        // That statement read the clock exactly once.
+        assert_eq!(
+            crate::functions::peek_clock(),
+            start + 1,
+            "rustql_vectorized = {on}"
+        );
+    }
+}

@@ -120,9 +120,88 @@ impl Drop for StatementScope {
 
 /// The time now: epoch seconds, UTC.
 fn clock() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = FAKE_CLOCK.with(|c| {
+        let t = c.get();
+        c.set(t.map(|t| t + 1));
+        t
+    }) {
+        return t;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by `advancing_clock`: the next value `clock` gives on this thread.
+    static FAKE_CLOCK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restores the real clock when dropped.
+#[cfg(test)]
+pub(crate) struct FakeClock;
+
+#[cfg(test)]
+impl Drop for FakeClock {
+    fn drop(&mut self) {
+        FAKE_CLOCK.with(|c| c.set(None));
+    }
+}
+
+/// Makes `clock` on this thread give `start`, then one second more on each
+/// read, until the returned guard is dropped.
+#[cfg(test)]
+pub(crate) fn advancing_clock(start: i64) -> FakeClock {
+    FAKE_CLOCK.with(|c| c.set(Some(start)));
+    FakeClock
+}
+
+/// Carries the fake clock of a thread to the worker thread a statement
+/// runs on (`Session::on_worker`) and back.
+#[cfg(test)]
+pub(crate) struct ClockHandoff(std::sync::Mutex<Option<i64>>);
+
+#[cfg(test)]
+impl ClockHandoff {
+    /// The calling thread's fake clock.
+    pub(crate) fn from_caller() -> ClockHandoff {
+        ClockHandoff(std::sync::Mutex::new(FAKE_CLOCK.with(std::cell::Cell::get)))
+    }
+
+    /// Installs it on the worker thread.
+    pub(crate) fn enter(&self) {
+        let t = *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        FAKE_CLOCK.with(|c| c.set(t));
+    }
+
+    /// Takes the worker thread's clock back.
+    pub(crate) fn leave(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            FAKE_CLOCK.with(std::cell::Cell::get);
+    }
+
+    /// Gives the calling thread the clock as the worker left it.
+    pub(crate) fn back_to_caller(self) {
+        let t = self
+            .0
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        FAKE_CLOCK.with(|c| c.set(t));
+    }
+}
+
+/// The value the fake clock gives next.
+#[cfg(test)]
+pub(crate) fn peek_clock() -> i64 {
+    FAKE_CLOCK.with(std::cell::Cell::get).unwrap_or(0)
 }
 
 /// Starts a statement on this thread: its calls share one `FnCtx` until the
