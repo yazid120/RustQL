@@ -1,0 +1,177 @@
+# The three-valued results of IN, NOT IN, ANY and ALL over subqueries (the
+# spec's truth tables, as MySQL):
+# - x IN S: TRUE if some s = x is TRUE; otherwise NULL if x is NULL and S is
+#   not empty, or if S contains a NULL; otherwise FALSE.
+# - x NOT IN S is NOT (x IN S); = ANY is IN; <> ALL is NOT IN.
+# - x op ANY S: TRUE if some x op s is TRUE; otherwise NULL if some is NULL;
+#   otherwise FALSE (so FALSE for an empty S).
+# - x op ALL S: FALSE if some x op s is FALSE; otherwise NULL if some is NULL;
+#   otherwise TRUE (so TRUE for an empty S).
+#
+# Each query below gives one row per left value x (NULL, 1, 2, 3) and one
+# column per set: empty {}, {NULL}, {1, NULL}, {1, 2}.
+
+statement ok
+CREATE TABLE xs (id INT PRIMARY KEY, x INT)
+
+statement ok
+INSERT INTO xs VALUES (1, NULL), (2, 1), (3, 2), (4, 3)
+
+statement ok
+CREATE TABLE s_empty (v INT)
+
+statement ok
+CREATE TABLE s_null (v INT)
+
+statement ok
+INSERT INTO s_null VALUES (NULL)
+
+statement ok
+CREATE TABLE s_mix (v INT)
+
+statement ok
+INSERT INTO s_mix VALUES (1), (NULL)
+
+statement ok
+CREATE TABLE s_vals (v INT)
+
+statement ok
+INSERT INTO s_vals VALUES (1), (2)
+
+query
+SELECT x, x IN (SELECT v FROM s_empty), x IN (SELECT v FROM s_null), x IN (SELECT v FROM s_mix), x IN (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|0|NULL|NULL|NULL
+1|0|NULL|1|1
+2|0|NULL|NULL|1
+3|0|NULL|NULL|0
+
+query
+SELECT x, x NOT IN (SELECT v FROM s_empty), x NOT IN (SELECT v FROM s_null), x NOT IN (SELECT v FROM s_mix), x NOT IN (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|1|NULL|NULL|NULL
+1|1|NULL|0|0
+2|1|NULL|NULL|0
+3|1|NULL|NULL|1
+
+query
+SELECT x, x = ANY (SELECT v FROM s_empty), x = ANY (SELECT v FROM s_null), x = ANY (SELECT v FROM s_mix), x = ANY (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|0|NULL|NULL|NULL
+1|0|NULL|1|1
+2|0|NULL|NULL|1
+3|0|NULL|NULL|0
+
+query
+SELECT x, x <> ALL (SELECT v FROM s_empty), x <> ALL (SELECT v FROM s_null), x <> ALL (SELECT v FROM s_mix), x <> ALL (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|1|NULL|NULL|NULL
+1|1|NULL|0|0
+2|1|NULL|NULL|0
+3|1|NULL|NULL|1
+
+query
+SELECT x, x > ANY (SELECT v FROM s_empty), x > ANY (SELECT v FROM s_null), x > ANY (SELECT v FROM s_mix), x > ANY (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|0|NULL|NULL|NULL
+1|0|NULL|NULL|0
+2|0|NULL|1|1
+3|0|NULL|1|1
+
+query
+SELECT x, x > ALL (SELECT v FROM s_empty), x > ALL (SELECT v FROM s_null), x > ALL (SELECT v FROM s_mix), x > ALL (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|1|NULL|NULL|NULL
+1|1|NULL|0|0
+2|1|NULL|NULL|0
+3|1|NULL|NULL|1
+
+# SOME is ANY.
+query
+SELECT x, x > SOME (SELECT v FROM s_empty), x > SOME (SELECT v FROM s_null), x > SOME (SELECT v FROM s_mix), x > SOME (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|0|NULL|NULL|NULL
+1|0|NULL|NULL|0
+2|0|NULL|1|1
+3|0|NULL|1|1
+
+# The other comparisons, by the same rules.
+query
+SELECT x, x <> ANY (SELECT v FROM s_empty), x <> ANY (SELECT v FROM s_null), x <> ANY (SELECT v FROM s_mix), x <> ANY (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|0|NULL|NULL|NULL
+1|0|NULL|NULL|1
+2|0|NULL|1|1
+3|0|NULL|1|1
+
+query
+SELECT x, x = ALL (SELECT v FROM s_empty), x = ALL (SELECT v FROM s_null), x = ALL (SELECT v FROM s_mix), x = ALL (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|1|NULL|NULL|NULL
+1|1|NULL|NULL|0
+2|1|NULL|0|0
+3|1|NULL|0|0
+
+query
+SELECT x, x < ANY (SELECT v FROM s_empty), x < ANY (SELECT v FROM s_null), x < ANY (SELECT v FROM s_mix), x < ANY (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|0|NULL|NULL|NULL
+1|0|NULL|NULL|1
+2|0|NULL|NULL|0
+3|0|NULL|NULL|0
+
+query
+SELECT x, x >= ANY (SELECT v FROM s_empty), x >= ANY (SELECT v FROM s_null), x >= ANY (SELECT v FROM s_mix), x >= ANY (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|0|NULL|NULL|NULL
+1|0|NULL|1|1
+2|0|NULL|1|1
+3|0|NULL|1|1
+
+query
+SELECT x, x <= ALL (SELECT v FROM s_empty), x <= ALL (SELECT v FROM s_null), x <= ALL (SELECT v FROM s_mix), x <= ALL (SELECT v FROM s_vals) FROM xs ORDER BY id
+----
+NULL|1|NULL|NULL|NULL
+1|1|NULL|NULL|1
+2|1|NULL|0|0
+3|1|NULL|0|0
+
+# In WHERE a NULL result drops the row, as FALSE does: NOT IN over a set
+# with a NULL keeps nothing.
+query
+SELECT id FROM xs WHERE x NOT IN (SELECT v FROM s_mix) ORDER BY id
+----
+
+query
+SELECT id FROM xs WHERE x NOT IN (SELECT v FROM s_vals) ORDER BY id
+----
+4
+
+query
+SELECT id FROM xs WHERE x NOT IN (SELECT v FROM s_empty) ORDER BY id
+----
+1
+2
+3
+4
+
+query
+SELECT id FROM xs WHERE x > ALL (SELECT v FROM s_empty) ORDER BY id
+----
+1
+2
+3
+4
+
+query
+SELECT id FROM xs WHERE (x IN (SELECT v FROM s_mix)) IS NULL ORDER BY id
+----
+1
+3
+4
+
+# A literal NULL on the left, and NULL scalars.
+query
+SELECT NULL IN (SELECT v FROM s_empty), NULL IN (SELECT v FROM s_vals), NULL > ALL (SELECT v FROM s_empty), (SELECT v FROM s_null) IS NULL
+----
+0|NULL|1|1

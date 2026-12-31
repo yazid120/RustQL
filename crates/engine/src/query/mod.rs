@@ -9,6 +9,7 @@ pub(crate) mod explain;
 pub(crate) mod join_order;
 pub(crate) mod keys;
 pub(crate) mod plan;
+pub(crate) mod subquery;
 
 use std::sync::Arc;
 
@@ -19,11 +20,13 @@ use crate::catalog::TableDef;
 use crate::coltype::fill_from_rows;
 use crate::database::{QueryResult, Shared, broken_error};
 use crate::error::{Error, Result};
+use crate::eval::EvalCtx;
 use crate::instance::Lease;
 use crate::names::{self, Target};
 use crate::query::cost::Estimator;
 use crate::query::exec::{NodeCounts, Row, build, build_counted};
-use crate::query::plan::{Plan, Planned, plan_select};
+use crate::query::plan::{Planned, plan_select};
+use crate::query::subquery::SubqueryRun;
 use crate::rowlock::lock_mode;
 use crate::session::{Exec, unsupported};
 use crate::sysvars::rewrite_session_exprs;
@@ -340,17 +343,16 @@ impl Exec<'_> {
         let sel = rewrite_session_exprs(sel, &self.session_ctx())?;
         self.refuse_other_locking(&sel)?;
         self.hold_others(&sel)?;
-        let Planned {
-            plan,
-            headers,
-            visible,
-            mut types,
-        } = plan_select(&Estimator::over(self.databases()), &sel)?;
+        let planned = plan_select(&Estimator::over(self.databases()), &sel)?;
         let mut rows = Vec::new();
-        self.run_read(&sel, &plan, None, |mut row| {
+        let visible = planned.visible;
+        self.run_read(&sel, &planned, None, |mut row| {
             row.truncate(visible);
             rows.push(row);
         })?;
+        let Planned {
+            headers, mut types, ..
+        } = planned;
         fill_from_rows(&mut types, &rows);
         self.st.stmt_types = types;
         Ok(QueryResult::Rows {
@@ -359,19 +361,24 @@ impl Exec<'_> {
         })
     }
 
-    /// Runs `plan` (of `sel`) to the end under `sel`'s read rules, handing
+    /// Runs `planned` (of `sel`) to the end under `sel`'s read rules, handing
     /// each row to `sink`: a consistent read through the transaction's read
     /// view, or for a locking read a current read that locks what it scans.
     /// Tables of other databases are read through those databases' own
     /// snapshots (see `OtherDb`), locking nothing. With `counts`, measures
     /// each plan line into it (`build_counted`).
+    ///
+    /// Subqueries run on first use, through an `EvalCtx` over the same
+    /// sources, without locks; a statement with subqueries runs on row
+    /// operators only.
     pub(crate) fn run_read(
         &mut self,
         sel: &Select,
-        plan: &Plan,
+        planned: &Planned,
         counts: Option<&NodeCounts>,
         mut sink: impl FnMut(Row),
     ) -> Result<()> {
+        let plan = &planned.plan;
         self.snapshot_others(sel)?;
         let mode = match sel.lock {
             Some(_) => ReadMode::Latest,
@@ -381,11 +388,18 @@ impl Exec<'_> {
             Some(l) => Some(self.row_locking(lock_mode(l.mode), l.wait)?),
             None => None,
         };
-        let opts = self.exec_options();
+        let mut opts = self.exec_options();
         let src = self.sources(mode);
+        let subqueries = !planned.subqueries.is_empty();
+        let ctx = EvalCtx {
+            run: SubqueryRun::new(&planned.subqueries),
+            src: &src,
+        };
+        let ctx = subqueries.then_some(&ctx);
+        opts.vectorized &= !subqueries;
         let mut top = match counts {
-            Some(counts) => build_counted(plan, &src, lock.as_ref(), counts, opts)?,
-            None => build(plan, &src, lock.as_ref(), opts)?,
+            Some(counts) => build_counted(plan, &src, lock.as_ref(), counts, opts, ctx)?,
+            None => build(plan, &src, lock.as_ref(), opts, ctx)?,
         };
         while let Some(row) = top.next()? {
             sink(row);

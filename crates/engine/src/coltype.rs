@@ -59,7 +59,8 @@ fn is_integer(ty: &DataType) -> bool {
 }
 
 /// The type of select-list output `e` (qualified over `tables`) when it is
-/// cheap and certain; `ty: None` otherwise.
+/// cheap and certain; `ty: None` otherwise (a scalar subquery's comes from
+/// its values).
 pub(crate) fn expr_type(e: &Expr, tables: &[BoundTable]) -> ColumnType {
     use BinaryOp as B;
     let ty = match e {
@@ -82,6 +83,9 @@ pub(crate) fn expr_type(e: &Expr, tables: &[BoundTable]) -> ColumnType {
         | Expr::Like { .. }
         | Expr::InList { .. }
         | Expr::Between { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. }
         | Expr::Aggregate {
             func: AggFunc::Count,
             ..

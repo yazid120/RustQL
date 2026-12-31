@@ -135,10 +135,14 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             negated: *negated,
         },
         Expr::Aggregate { .. } => CExpr::Error(group_function_misuse()),
+        // Never compiled: `batchable` refuses a plan with a subquery first.
         Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
-        | Expr::Quantified { .. } => CExpr::Error(crate::gate::subqueries_unsupported()),
+        | Expr::Quantified { .. } => CExpr::Error(Error::sql(
+            1105,
+            "Unknown error: subquery in a batch expression",
+        )),
         Expr::Function { name, .. } => CExpr::Error(no_such_function(name)),
         Expr::SysVar { .. } => CExpr::Error(sysvar_unsupported()),
     }

@@ -27,7 +27,7 @@ use crate::catalog::{IndexDef, TableDef};
 use crate::database::Shared;
 use crate::encoding::decode_row;
 use crate::error::{Error, Result};
-use crate::eval::{Scope, eval, is_true};
+use crate::eval::{EvalCtx, Scope, eval_ctx, is_true};
 use crate::index::{KeyRange, entry_row, exact, key_range, open_tree};
 use crate::locking_scan::LockingCursor;
 use crate::query::Sources;
@@ -35,6 +35,7 @@ use crate::query::access::{Access, index_access};
 use crate::query::aggregate::AggState;
 use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::{IndexChoice, Plan, table_scope};
+use crate::query::subquery::has_subquery;
 use crate::rowlock::RowLocking;
 use crate::session::unsupported;
 use crate::value::Value;
@@ -76,7 +77,6 @@ pub(crate) struct ExecOptions {
 
 impl ExecOptions {
     /// Row-at-a-time operators only.
-    #[allow(dead_code)] // Only tests build with it so far.
     pub(crate) const ROW: ExecOptions = ExecOptions {
         vectorized: false,
         batch_size: DEFAULT_BATCH_SIZE,
@@ -88,13 +88,15 @@ impl ExecOptions {
 /// locking read: every table read locks what it scans and reads latest
 /// versions (the modes are then unused). A locking read of a table of
 /// another database is ERROR 1235 (the statement refuses it earlier).
+/// Expressions run their subqueries through `ctx` (see `eval_ctx`).
 pub(crate) fn build<'a>(
     plan: &Plan,
     src: &Sources<'a>,
     lock: Option<&'a RowLocking<'a>>,
     opts: ExecOptions,
+    ctx: Option<&'a EvalCtx<'a>>,
 ) -> Result<Op<'a>> {
-    build_with(plan, src, lock, None, opts)
+    build_with(plan, src, lock, None, opts, ctx)
 }
 
 /// `build` for `EXPLAIN ANALYZE`: the same operators, each node that has an
@@ -107,8 +109,9 @@ pub(crate) fn build_counted<'a>(
     lock: Option<&'a RowLocking<'a>>,
     counts: &'a NodeCounts,
     opts: ExecOptions,
+    ctx: Option<&'a EvalCtx<'a>>,
 ) -> Result<Op<'a>> {
-    build_with(plan, src, lock, Some(counts), opts)
+    build_with(plan, src, lock, Some(counts), opts, ctx)
 }
 
 #[cfg(test)]
@@ -128,6 +131,7 @@ fn build_with<'a>(
     lock: Option<&'a RowLocking<'a>>,
     counts: Option<&'a NodeCounts>,
     opts: ExecOptions,
+    ctx: Option<&'a EvalCtx<'a>>,
 ) -> Result<Op<'a>> {
     if opts.vectorized && lock.is_none() && batchable(plan) {
         #[cfg(test)]
@@ -138,12 +142,12 @@ fn build_with<'a>(
     }
     let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
     let Some(counts) = counts.filter(|_| measured) else {
-        return build_node(plan, src, lock, counts, opts);
+        return build_node(plan, src, lock, counts, opts, ctx);
     };
     // Registered before the children: pre-order.
     let slot = counts.register(plan, Line::Node);
     Ok(Box::new(Counted {
-        input: build_node(plan, src, lock, Some(counts), opts)?,
+        input: build_node(plan, src, lock, Some(counts), opts, ctx)?,
         counts,
         slot,
         state: CountedState::Idle,
@@ -157,8 +161,9 @@ fn build_node<'a>(
     lock: Option<&'a RowLocking<'a>>,
     counts: Option<&'a NodeCounts>,
     opts: ExecOptions,
+    ctx: Option<&'a EvalCtx<'a>>,
 ) -> Result<Op<'a>> {
-    let build = |input: &Plan| build_with(input, src, lock, counts, opts);
+    let build = |input: &Plan| build_with(input, src, lock, counts, opts, ctx);
     if lock.is_some() && leaf_table(plan).is_some_and(|t| t.other_db.is_some()) {
         return Err(unsupported("locking reads of another database"));
     }
@@ -253,12 +258,14 @@ fn build_node<'a>(
                 current: None,
                 locked,
                 measured,
+                ctx,
             })
         }
         Plan::Filter { input, cond } => Box::new(Filter {
             input: build(input)?,
             cond: cond.clone(),
             scope: input.scope(),
+            ctx,
         }),
         Plan::NestedLoopJoin {
             left,
@@ -274,6 +281,7 @@ fn build_node<'a>(
             scope: plan.scope(),
             right_width: right.scope().columns.len(),
             current: None,
+            ctx,
         }),
         Plan::HashJoin {
             left,
@@ -294,11 +302,13 @@ fn build_node<'a>(
             scope: plan.scope(),
             right_width: right.scope().columns.len(),
             current: None,
+            ctx,
         }),
         Plan::Project { input, exprs } => Box::new(Project {
             input: build(input)?,
             exprs: exprs.clone(),
             scope: input.scope(),
+            ctx,
         }),
         Plan::Aggregate { input, group, aggs } => Box::new(Aggregate {
             input: Some(build(input)?),
@@ -306,6 +316,7 @@ fn build_node<'a>(
             aggs: aggs.clone(),
             scope: input.scope(),
             groups: BTreeMap::new().into_iter(),
+            ctx,
         }),
         Plan::Distinct { input } => Box::new(Distinct {
             input: build(input)?,
@@ -316,6 +327,7 @@ fn build_node<'a>(
             keys: keys.clone(),
             scope: input.scope(),
             sorted: Vec::new().into_iter(),
+            ctx,
         }),
         Plan::Limit {
             input,
@@ -382,9 +394,13 @@ fn open_index_scan(plan: &Plan, src: &Sources<'_>) -> Result<(IndexReader, Entri
 }
 
 /// Whether `plan` runs as batch operators: a chain of nodes that have one
-/// over a scan. A node that gets one adds itself here and to
+/// over a scan, none of whose expressions uses a subquery (batch operators
+/// do not run subqueries). A node that gets one adds itself here and to
 /// `build_batch_node`.
 fn batchable(plan: &Plan) -> bool {
+    if node_exprs(plan).into_iter().any(has_subquery) {
+        return false;
+    }
     match plan {
         Plan::TableScan { .. } | Plan::IndexScan { .. } => true,
         Plan::Filter { input, .. }
@@ -393,6 +409,33 @@ fn batchable(plan: &Plan) -> bool {
         // The right (build) side is a row input of its own.
         Plan::HashJoin { left, .. } => batchable(left),
         _ => false,
+    }
+}
+
+/// The expressions `plan`'s own node evaluates (not its inputs').
+pub(crate) fn node_exprs(plan: &Plan) -> Vec<&Expr> {
+    match plan {
+        Plan::SingleRow
+        | Plan::TableScan { .. }
+        | Plan::IndexScan { .. }
+        | Plan::Distinct { .. }
+        | Plan::Limit { .. } => Vec::new(),
+        Plan::Filter { cond, .. } => vec![cond],
+        Plan::NestedLoopJoin { cond, .. } => cond.iter().collect(),
+        Plan::HashJoin { keys, residual, .. } => keys
+            .iter()
+            .flat_map(|(l, r)| [l, r])
+            .chain(residual)
+            .collect(),
+        Plan::IndexNestedLoopJoin {
+            keys,
+            right_filter,
+            cond,
+            ..
+        } => keys.iter().chain(right_filter).chain(cond).collect(),
+        Plan::Aggregate { group, aggs, .. } => group.iter().chain(aggs).collect(),
+        Plan::Project { exprs, .. } => exprs.iter().collect(),
+        Plan::Sort { keys, .. } => keys.iter().map(|(e, _)| e).collect(),
     }
 }
 
@@ -472,7 +515,7 @@ fn build_batch_node<'a>(
             let residual = residual.as_ref().map(|r| compile(r, &plan.scope()));
             // Left before right: the pre-order the row `HashJoin` registers in.
             let left_op = build(left)?;
-            let right_op = build_with(right, src, None, counts, opts)?;
+            let right_op = build_with(right, src, None, counts, opts, None)?;
             Box::new(BatchHashJoin::new(
                 left_op,
                 right_op,
@@ -711,9 +754,14 @@ pub(crate) fn null_extended(mut left: Row, width: usize) -> Row {
 }
 
 /// True when `cond` is absent or evaluates to true on `row`.
-fn passes(cond: Option<&Expr>, scope: &Scope, row: &[Value]) -> Result<bool> {
+fn passes(
+    cond: Option<&Expr>,
+    scope: &Scope,
+    row: &[Value],
+    ctx: Option<&EvalCtx<'_>>,
+) -> Result<bool> {
     match cond {
-        Some(c) => Ok(is_true(&eval(c, scope, row)?)),
+        Some(c) => Ok(is_true(&eval_ctx(c, scope, row, ctx)?)),
         None => Ok(true),
     }
 }
@@ -863,12 +911,13 @@ struct Filter<'a> {
     input: Op<'a>,
     cond: Expr,
     scope: Scope,
+    ctx: Option<&'a EvalCtx<'a>>,
 }
 
 impl Operator for Filter<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         while let Some(row) = self.input.next()? {
-            if is_true(&eval(&self.cond, &self.scope, &row)?) {
+            if is_true(&eval_ctx(&self.cond, &self.scope, &row, self.ctx)?) {
                 return Ok(Some(row));
             }
             self.input.reject_last()?;
@@ -898,6 +947,7 @@ fn probe_next(
     scope: &Scope,
     left_join: bool,
     right_width: usize,
+    ctx: Option<&EvalCtx<'_>>,
 ) -> Result<Option<Row>> {
     let Some(probe) = current.as_mut() else {
         return Ok(None);
@@ -905,7 +955,7 @@ fn probe_next(
     while let Some(r) = candidates.get(probe.pos) {
         probe.pos += 1;
         let row = joined(&probe.row, r);
-        if passes(cond, scope, &row)? {
+        if passes(cond, scope, &row, ctx)? {
             probe.matched = true;
             return Ok(Some(row));
         }
@@ -927,6 +977,7 @@ struct NestedLoopJoin<'a> {
     scope: Scope,
     right_width: usize,
     current: Option<Probe>,
+    ctx: Option<&'a EvalCtx<'a>>,
 }
 
 impl Operator for NestedLoopJoin<'_> {
@@ -955,6 +1006,7 @@ impl Operator for NestedLoopJoin<'_> {
                 &self.scope,
                 self.left_join,
                 self.right_width,
+                self.ctx,
             )?;
             if out.is_some() {
                 return Ok(out);
@@ -979,13 +1031,19 @@ struct HashJoin<'a> {
     scope: Scope,
     right_width: usize,
     current: Option<Probe>,
+    ctx: Option<&'a EvalCtx<'a>>,
 }
 
 /// The key of `row`, or `None` if any key value is NULL (a NULL key never matches).
-fn key_of(exprs: &[Expr], scope: &Scope, row: &[Value]) -> Result<Option<Vec<u8>>> {
+fn key_of(
+    exprs: &[Expr],
+    scope: &Scope,
+    row: &[Value],
+    ctx: Option<&EvalCtx<'_>>,
+) -> Result<Option<Vec<u8>>> {
     let mut values = Vec::with_capacity(exprs.len());
     for e in exprs {
-        let v = eval(e, scope, row)?;
+        let v = eval_ctx(e, scope, row, ctx)?;
         if v == Value::Null {
             return Ok(None);
         }
@@ -1001,10 +1059,11 @@ pub(crate) fn hash_table(
     mut right: Op<'_>,
     keys: &[Expr],
     scope: &Scope,
+    ctx: Option<&EvalCtx<'_>>,
 ) -> Result<HashMap<Vec<u8>, Vec<Row>>> {
     let mut table: HashMap<Vec<u8>, Vec<Row>> = HashMap::new();
     while let Some(row) = right.next()? {
-        if let Some(key) = key_of(keys, scope, &row)? {
+        if let Some(key) = key_of(keys, scope, &row, ctx)? {
             table.entry(key).or_default().push(row);
         }
     }
@@ -1014,14 +1073,14 @@ pub(crate) fn hash_table(
 impl Operator for HashJoin<'_> {
     fn next(&mut self) -> Result<Option<Row>> {
         if let Some(right) = self.right.take() {
-            self.table = hash_table(right, &self.right_keys, &self.right_scope)?;
+            self.table = hash_table(right, &self.right_keys, &self.right_scope, self.ctx)?;
         }
         loop {
             if self.current.is_none() {
                 match self.left.next()? {
                     None => return Ok(None),
                     Some(row) => {
-                        let key = key_of(&self.left_keys, &self.left_scope, &row)?;
+                        let key = key_of(&self.left_keys, &self.left_scope, &row, self.ctx)?;
                         self.current = Some(Probe {
                             row,
                             pos: 0,
@@ -1044,6 +1103,7 @@ impl Operator for HashJoin<'_> {
                 &self.scope,
                 self.left_join,
                 self.right_width,
+                self.ctx,
             )?;
             if out.is_some() {
                 return Ok(out);
@@ -1077,6 +1137,7 @@ struct IndexNestedLoopJoin<'a> {
     locked: Option<LockedLookup<'a>>,
     /// `EXPLAIN ANALYZE`'s: where the lookups are measured.
     measured: Option<LookupCounts<'a>>,
+    ctx: Option<&'a EvalCtx<'a>>,
 }
 
 /// The `NodeCounts` slots of an index nested-loop join's lookup lines: one
@@ -1123,7 +1184,7 @@ impl IndexNestedLoopJoin<'_> {
     fn lookup(&self, left: &[Value]) -> Result<(Vec<Row>, u64)> {
         let mut values = Vec::with_capacity(self.keys.len());
         for (e, ty) in self.keys.iter().zip(&self.key_types) {
-            match exact(&eval(e, &self.left_scope, left)?, ty) {
+            match exact(&eval_ctx(e, &self.left_scope, left, self.ctx)?, ty) {
                 Some(Value::Null) | None => return Ok((Vec::new(), 0)),
                 Some(v) => values.push(v),
             }
@@ -1135,7 +1196,12 @@ impl IndexNestedLoopJoin<'_> {
             let mut cursor = LockingCursor::open(l.db, &l.table, &access)?;
             while let Some((_, row)) = cursor.next(l.lock)? {
                 found += 1;
-                if passes(self.right_filter.as_ref(), &self.right_scope, &row)? {
+                if passes(
+                    self.right_filter.as_ref(),
+                    &self.right_scope,
+                    &row,
+                    self.ctx,
+                )? {
                     rows.push(row);
                 } else {
                     cursor.reject_last(l.lock)?;
@@ -1148,7 +1214,12 @@ impl IndexNestedLoopJoin<'_> {
                 continue;
             };
             found += 1;
-            if passes(self.right_filter.as_ref(), &self.right_scope, &row)? {
+            if passes(
+                self.right_filter.as_ref(),
+                &self.right_scope,
+                &row,
+                self.ctx,
+            )? {
                 rows.push(row);
             }
         }
@@ -1187,6 +1258,7 @@ impl Operator for IndexNestedLoopJoin<'_> {
                 &self.scope,
                 self.left_join,
                 self.right_width,
+                self.ctx,
             )?;
             if out.is_some() {
                 return Ok(out);
@@ -1199,6 +1271,7 @@ struct Project<'a> {
     input: Op<'a>,
     exprs: Vec<Expr>,
     scope: Scope,
+    ctx: Option<&'a EvalCtx<'a>>,
 }
 
 impl Operator for Project<'_> {
@@ -1208,7 +1281,7 @@ impl Operator for Project<'_> {
         };
         let mut out = Vec::with_capacity(self.exprs.len());
         for e in &self.exprs {
-            out.push(eval(e, &self.scope, &row)?);
+            out.push(eval_ctx(e, &self.scope, &row, self.ctx)?);
         }
         Ok(Some(out))
     }
@@ -1226,6 +1299,7 @@ struct Aggregate<'a> {
     /// Scope of the input rows.
     scope: Scope,
     groups: btree_map::IntoIter<Vec<u8>, (Row, AggState)>,
+    ctx: Option<&'a EvalCtx<'a>>,
 }
 
 impl Aggregate<'_> {
@@ -1237,7 +1311,7 @@ impl Aggregate<'_> {
         while let Some(row) = input.next()? {
             let mut values = Vec::with_capacity(self.group.len());
             for e in &self.group {
-                values.push(eval(e, &self.scope, &row)?);
+                values.push(eval_ctx(e, &self.scope, &row, self.ctx)?);
             }
             let key = if self.group.is_empty() {
                 Vec::new()
@@ -1247,7 +1321,7 @@ impl Aggregate<'_> {
             let (_, state) = groups
                 .entry(key)
                 .or_insert_with(|| (values, AggState::new(&self.aggs)));
-            state.update(&self.aggs, &self.scope, &row)?;
+            state.update(&self.aggs, &self.scope, &row, self.ctx)?;
         }
         self.groups = groups.into_iter();
         Ok(())
@@ -1292,6 +1366,7 @@ struct Sort<'a> {
     keys: Vec<(Expr, bool)>,
     scope: Scope,
     sorted: std::vec::IntoIter<Row>,
+    ctx: Option<&'a EvalCtx<'a>>,
 }
 
 /// Compares two rows' key values with `sort_cmp`, reversing descending keys (so NULL
@@ -1314,7 +1389,7 @@ impl Sort<'_> {
         while let Some(row) = input.next()? {
             let mut key = Vec::with_capacity(self.keys.len());
             for (e, _) in &self.keys {
-                key.push(eval(e, &self.scope, &row)?);
+                key.push(eval_ctx(e, &self.scope, &row, self.ctx)?);
             }
             keyed.push((key, row));
         }
@@ -1449,6 +1524,7 @@ mod tests {
             input,
             cond: bin(BinaryOp::Gt, col("t", "a"), Expr::Literal(Literal::Int(1))),
             scope: s.clone(),
+            ctx: None,
         };
         let project = Project {
             input: Box::new(filter),
@@ -1457,6 +1533,7 @@ mod tests {
                 Expr::Literal(Literal::Int(0)),
             ],
             scope: s,
+            ctx: None,
         };
         assert_eq!(collect(Box::new(project)), vec![vec![i(6), i(0)]]);
     }
@@ -1471,6 +1548,7 @@ mod tests {
             scope: scope("l", &["a"]).concat(&scope("r", &["b"])),
             right_width: 1,
             current: None,
+            ctx: None,
         }
     }
 
@@ -1505,6 +1583,7 @@ mod tests {
             scope: scope("l", &["a"]).concat(&scope("r", &["b"])),
             right_width: 1,
             current: None,
+            ctx: None,
         };
         assert_eq!(collect(Box::new(join)).len(), 6);
         // Two rows plus the final `None`.
@@ -1531,6 +1610,7 @@ mod tests {
             right_scope: rs,
             right_width: 2,
             current: None,
+            ctx: None,
         }
     }
 
@@ -1637,6 +1717,7 @@ mod tests {
                 keys,
                 scope: scope("t", &["a", "b"]),
                 sorted: Vec::new().into_iter(),
+                ctx: None,
             };
             collect(Box::new(sort))
                 .into_iter()
@@ -1697,6 +1778,7 @@ mod tests {
             aggs: vec![count, sum],
             scope: scope("t", &["a", "b"]),
             groups: BTreeMap::new().into_iter(),
+            ctx: None,
         })
     }
 
@@ -1833,7 +1915,7 @@ mod tests {
                 let mut rows = 0;
                 let paths = batch_paths(|| {
                     let src = Sources::local(&db.shared, ReadMode::Latest);
-                    let mut op = build(&plan, &src, lock, opts).unwrap();
+                    let mut op = build(&plan, &src, lock, opts, None).unwrap();
                     while op.next().unwrap().is_some() {
                         rows += 1;
                     }

@@ -162,8 +162,10 @@ fn literal(v: Value) -> Expr {
 }
 
 /// `e` with every system variable and session function replaced by its
-/// value; ERROR 1193 for an unknown variable. Any other function is kept.
+/// value, in its subqueries too; ERROR 1193 for an unknown variable. Any
+/// other function is kept.
 fn rewrite_expr(e: &Expr, ctx: &SessionCtx<'_>) -> Result<Expr> {
+    let sub = |s: &Select| rewrite_session_exprs(s, ctx).map(Box::new);
     map_expr(e, &mut |x| match x {
         Expr::SysVar { scope, name } => read_var(*scope, name, ctx)
             .map(|v| Some(literal(v)))
@@ -171,6 +173,31 @@ fn rewrite_expr(e: &Expr, ctx: &SessionCtx<'_>) -> Result<Expr> {
         Expr::Function { name, args } if args.is_empty() => {
             Ok(session_function(name, ctx).map(literal))
         }
+        Expr::Subquery(s) => Ok(Some(Expr::Subquery(sub(s)?))),
+        Expr::Exists { select, negated } => Ok(Some(Expr::Exists {
+            select: sub(select)?,
+            negated: *negated,
+        })),
+        Expr::InSubquery {
+            expr,
+            select,
+            negated,
+        } => Ok(Some(Expr::InSubquery {
+            expr: Box::new(rewrite_expr(expr, ctx)?),
+            select: sub(select)?,
+            negated: *negated,
+        })),
+        Expr::Quantified {
+            op,
+            quantifier,
+            expr,
+            select,
+        } => Ok(Some(Expr::Quantified {
+            op: op.clone(),
+            quantifier: *quantifier,
+            expr: Box::new(rewrite_expr(expr, ctx)?),
+            select: sub(select)?,
+        })),
         _ => Ok(None),
     })
 }

@@ -43,7 +43,7 @@ impl Exec<'_> {
         let est = Estimator::over(self.databases());
         let planned = plan_select(&est, &sel)?;
         let counts = NodeCounts::new();
-        self.run_read(&sel, &planned.plan, Some(&counts), |_| {})?;
+        self.run_read(&sel, &planned, Some(&counts), |_| {})?;
         Ok(QueryResult::Rows {
             columns: vec!["EXPLAIN".to_string()],
             rows: text_rows(explain_analyze_lines(&planned.plan, &est, &counts)?),
@@ -756,6 +756,7 @@ mod tests {
                     None,
                     &counts,
                     crate::query::exec::ExecOptions::ROW,
+                    None,
                 )
                 .unwrap();
             }

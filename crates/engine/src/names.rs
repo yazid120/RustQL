@@ -59,6 +59,8 @@ pub(crate) struct Found<'a> {
     pub tables: Vec<&'a TableName>,
     /// Whether it uses a subquery, derived table or `INSERT ... SELECT`.
     pub subqueries: bool,
+    /// Whether it uses a derived table.
+    pub derived: bool,
 }
 
 /// The tables a statement writes: the target of an INSERT, UPDATE, DELETE,
@@ -109,6 +111,7 @@ impl<'a> Found<'a> {
             TableSource::Named(n) => self.tables.push(n),
             TableSource::Derived(s) => {
                 self.subqueries = true;
+                self.derived = true;
                 self.select(s);
             }
         }

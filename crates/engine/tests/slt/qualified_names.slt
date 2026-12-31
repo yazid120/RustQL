@@ -207,7 +207,27 @@ SELECT * FROM t
 statement error ERROR 1046: No database selected
 SELECT * FROM other.t, t
 
+# A bare table name in a subquery needs a current database too.
+statement error ERROR 1046: No database selected
+SELECT a FROM other.t WHERE a IN (SELECT a FROM t)
+
+query
+SELECT a FROM other.t WHERE a IN (SELECT a FROM qualified_names.t)
+----
+1
+
 connection default
+
+# Subqueries reading another database.
+query
+SELECT a FROM t WHERE a IN (SELECT a FROM other.t) ORDER BY a
+----
+1
+
+query
+SELECT (SELECT MAX(a) FROM other.t), EXISTS (SELECT 1 FROM other.t WHERE a > 4)
+----
+5|1
 
 statement error ERROR 1049: Unknown database 'nope'
 SELECT * FROM nope.t

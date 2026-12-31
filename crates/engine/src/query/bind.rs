@@ -110,6 +110,15 @@ impl Databases<'_> {
         })
     }
 
+    /// The scope of `from`'s tables, without checking any `ON` condition.
+    pub(crate) fn tables_scope(&self, from: &[TableWithJoins]) -> Result<Scope> {
+        let mut bare = from.to_vec();
+        for join in bare.iter_mut().flat_map(|c| c.joins.iter_mut()) {
+            join.on = None;
+        }
+        Ok(self.bind_from(&bare)?.scope)
+    }
+
     fn bind_table(&self, tref: &TableRef, bound: &[BoundTable]) -> Result<BoundTable> {
         let TableSource::Named(name) = &tref.source else {
             return Err(crate::gate::subqueries_unsupported());
@@ -239,10 +248,29 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
             distinct: *distinct,
             arg: arg.as_deref().map(b),
         },
-        Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. }
-        | Expr::Quantified { .. } => expr.clone(),
+        // A subquery is bound as a query of its own (see `query::subquery`);
+        // only the left operand of `IN`/`ANY`/`ALL` is this scope's.
+        Expr::Subquery(_) | Expr::Exists { .. } => expr.clone(),
+        Expr::InSubquery {
+            expr,
+            select,
+            negated,
+        } => Expr::InSubquery {
+            expr: b(expr),
+            select: select.clone(),
+            negated: *negated,
+        },
+        Expr::Quantified {
+            op,
+            quantifier,
+            expr,
+            select,
+        } => Expr::Quantified {
+            op: op.clone(),
+            quantifier: *quantifier,
+            expr: b(expr),
+            select: select.clone(),
+        },
         Expr::Function { name, args } => Expr::Function {
             name: name.clone(),
             args: args.iter().map(|e| label_columns(e, scope)).collect(),

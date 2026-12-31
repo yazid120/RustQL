@@ -15,6 +15,7 @@ use crate::query::aggregate::{contains_aggregate, map_expr};
 use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
 use crate::query::cost::{Estimator, scope_tables};
 use crate::query::join_order::order_tables;
+use crate::query::subquery::{SubqueryPlan, number_subqueries, plan_subqueries};
 use crate::value::Value;
 
 /// The index an `IndexScan` reads.
@@ -259,10 +260,9 @@ fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>
                 collect_columns(a, out);
             }
         }
-        Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. }
-        | Expr::Quantified { .. } => {}
+        // A subquery's own columns are its scope's.
+        Expr::Subquery(_) | Expr::Exists { .. } => {}
+        Expr::InSubquery { expr, .. } | Expr::Quantified { expr, .. } => collect_columns(expr, out),
         Expr::Function { args, .. } => {
             for x in args {
                 collect_columns(x, out);
@@ -754,13 +754,17 @@ pub(crate) fn plan_from(est: &Estimator, from: BoundFrom, selection: Option<Expr
 }
 
 /// A planned `SELECT`: the plan, the column headers, how many leading columns of each
-/// output row are the select list (the rest are hidden helper columns), and the types of
-/// those visible columns as far as the plan knows them (see `coltype::expr_type`).
+/// output row are the select list (the rest are hidden helper columns), the types of
+/// those visible columns as far as the plan knows them (see `coltype::expr_type`), and
+/// the plans of the subqueries its expressions use directly, in text order (each with
+/// its own nested ones; see `query::subquery`).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Planned {
     pub plan: Plan,
     pub headers: Vec<String>,
     pub visible: usize,
     pub types: Vec<ColumnType>,
+    pub subqueries: Vec<SubqueryPlan>,
 }
 
 const ORDER_CLAUSE: &str = "order clause";
@@ -1115,10 +1119,31 @@ fn group_outputs(
 /// the select list are hidden outputs after it. Without grouping or aggregates, `HAVING`
 /// is a `Filter` directly below `Project`. Statistics are read through `est`
 /// (one per statement), so the plan agrees with `EXPLAIN`'s estimates.
+///
+/// Each subquery is planned the same way, as a query of its own over its own scope
+/// (`query::subquery`), and numbered `#2`, `#3`, ... in text order.
 pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
+    if !crate::names::scan_select(sel).subqueries {
+        return plan_level(est, sel, &[], &[]);
+    }
+    let (sel, numbered) = number_subqueries(sel)?;
+    plan_level(est, &sel, &[], &numbered)
+}
+
+/// `plan_select` of one query level whose subqueries are placeholders (see
+/// `number_subqueries`): `numbered` holds the statement's subqueries by number,
+/// `outer` the scopes of the enclosing levels, innermost first.
+pub(crate) fn plan_level(
+    est: &Estimator,
+    sel: &Select,
+    outer: &[&Scope],
+    numbered: &[Select],
+) -> Result<Planned> {
     let dbs = est.databases();
     let db = dbs.local;
     let from = dbs.bind_from(&sel.from)?;
+    // Kept for this level's subqueries, if the statement has any.
+    let scope = (!numbered.is_empty()).then(|| from.scope.clone());
     let outputs = select_outputs(&sel.items, &from)?;
     let selection = sel
         .selection
@@ -1221,11 +1246,16 @@ pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
             offset: sel.offset.unwrap_or(0),
         };
     }
+    let subqueries = match &scope {
+        Some(scope) => plan_subqueries(est, sel, scope, outer, numbered)?,
+        None => Vec::new(),
+    };
     Ok(Planned {
         plan,
         headers,
         visible,
         types,
+        subqueries,
     })
 }
 

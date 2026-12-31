@@ -666,6 +666,23 @@ fn join_names_the_missing_table() {
 }
 
 #[test]
+fn subquery_needs_select() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &["GRANT SELECT ON shop.t TO ana"]);
+    ok(&mut a, "SELECT * FROM t WHERE a IN (SELECT a FROM t)");
+    assert_eq!(
+        err(&mut a, "SELECT * FROM t WHERE a IN (SELECT a FROM u)"),
+        format!("ERROR 1142: SELECT {D1142} 'u'")
+    );
+    assert_eq!(
+        err(&mut a, "SELECT (SELECT COUNT(*) FROM u) FROM t"),
+        format!("ERROR 1142: SELECT {D1142} 'u'")
+    );
+    ok(&mut root(&inst), "GRANT SELECT ON shop.u TO ana");
+    ok(&mut a, "SELECT * FROM t WHERE a IN (SELECT a FROM u)");
+}
+
+#[test]
 fn update_with_where_needs_select() {
     let (_d, inst) = shop_instance();
     let mut a = ana_with(&inst, &["GRANT UPDATE, DELETE ON shop.t TO ana"]);

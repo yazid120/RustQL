@@ -5,6 +5,8 @@ use std::cmp::Ordering;
 use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
+use crate::query::Sources;
+use crate::query::subquery::SubqueryRun;
 use crate::value::{Value, parse_date, parse_datetime};
 
 const SECS_PER_DAY: i64 = 86_400;
@@ -182,10 +184,11 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
         Expr::Aggregate { arg, .. } => arg
             .as_deref()
             .map_or(Ok(()), |a| check_columns(a, scope, clause)),
-        Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. }
-        | Expr::Quantified { .. } => Err(crate::gate::subqueries_unsupported()),
+        // A subquery's own columns are checked when it is planned.
+        Expr::Subquery(_) | Expr::Exists { .. } => Ok(()),
+        Expr::InSubquery { expr, .. } | Expr::Quantified { expr, .. } => {
+            check_columns(expr, scope, clause)
+        }
         Expr::Function { name, .. } => Err(no_such_function(name)),
     }
 }
@@ -704,9 +707,38 @@ pub(crate) fn column_position(
     }
 }
 
+/// What evaluating an expression with subqueries needs: the statement's
+/// subquery plans and their kept results (`SubqueryRun`), and the `Sources`
+/// their tables are read through.
+pub(crate) struct EvalCtx<'a> {
+    pub(crate) run: SubqueryRun<'a>,
+    pub(crate) src: &'a Sources<'a>,
+}
+
+/// The context a subquery needs; reaching one without it is a bug.
+fn need_ctx<'c, 'a>(ctx: Option<&'c EvalCtx<'a>>) -> Result<&'c EvalCtx<'a>> {
+    ctx.ok_or_else(|| {
+        Error::sql(
+            1105,
+            "Unknown error: subquery evaluated without an execution context",
+        )
+    })
+}
+
 /// Evaluates `expr` against one row.
 pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
-    let ev = |e: &Expr| eval(e, scope, row);
+    eval_ctx(expr, scope, row, None)
+}
+
+/// `eval`, with `ctx` to run the subqueries `expr` contains (an internal
+/// error without it). Expressions without subqueries evaluate as `eval`.
+pub(crate) fn eval_ctx(
+    expr: &Expr,
+    scope: &Scope,
+    row: &[Value],
+    ctx: Option<&EvalCtx<'_>>,
+) -> Result<Value> {
+    let ev = |e: &Expr| eval_ctx(e, scope, row, ctx);
     match expr {
         Expr::Literal(l) => Ok(literal_value(l)),
         Expr::Column { db, table, name } => {
@@ -759,10 +791,11 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
         }
         Expr::SysVar { .. } => Err(sysvar_unsupported()),
         Expr::Aggregate { .. } => Err(group_function_misuse()),
-        Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. }
-        | Expr::Quantified { .. } => Err(crate::gate::subqueries_unsupported()),
+        Expr::Subquery(_) | Expr::Exists { .. } => need_ctx(ctx)?.subquery(expr, None),
+        Expr::InSubquery { expr: left, .. } | Expr::Quantified { expr: left, .. } => {
+            let v = ev(left)?;
+            need_ctx(ctx)?.subquery(expr, Some(v))
+        }
         Expr::Function { name, .. } => Err(no_such_function(name)),
     }
 }

@@ -1,41 +1,259 @@
-# Milestone 10: the grammar for subqueries, derived tables, INSERT ... SELECT
-# and database-qualified names is parsed; until later tasks run each form, the
-# engine refuses it with ERROR 1235. These records are replaced as each form
-# starts to work.
+# Milestone 10: subqueries. Uncorrelated subqueries in SELECT statements run
+# (scalar, IN, NOT IN, EXISTS, ANY/SOME/ALL); the forms later tasks run are
+# still refused with ERROR 1235: correlated subqueries, derived tables,
+# subqueries in writes and INSERT ... SELECT, and EXPLAIN of a subquery.
 
 statement ok
 CREATE TABLE t (a INT PRIMARY KEY, b INT)
 
 statement ok
-INSERT INTO t VALUES (1, 10), (2, 20)
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
 
 statement ok
 CREATE TABLE u (a INT PRIMARY KEY, b INT)
 
-# Subquery forms.
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-SELECT (SELECT 1)
+statement ok
+INSERT INTO u VALUES (2, 200), (3, 300), (4, 400)
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-SELECT a FROM t WHERE a IN (SELECT a FROM u)
+statement ok
+CREATE TABLE empty_t (a INT)
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-SELECT a FROM t WHERE a NOT IN (SELECT a FROM u)
+# Scalar subquery in the select list.
+query
+SELECT a, (SELECT MAX(b) FROM u) FROM t ORDER BY a
+----
+1|400
+2|400
+3|400
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+# Without FROM, and with no FROM inside.
+query
+SELECT (SELECT 1), (SELECT a FROM u WHERE a = 3)
+----
+1|3
+
+# In WHERE.
+query
+SELECT a FROM t WHERE b > (SELECT MIN(a) FROM u) * 5 ORDER BY a
+----
+2
+3
+
+# In HAVING.
+query
+SELECT b > 15 AS big, COUNT(*) FROM t GROUP BY big HAVING COUNT(*) > (SELECT COUNT(*) FROM u WHERE a > 3)
+----
+1|2
+
+# In ORDER BY: MIN(u.a) - 3 is -1, so this sorts descending.
+query
+SELECT a FROM t ORDER BY a * (SELECT MIN(a) - 3 FROM u)
+----
+3
+2
+1
+
+# In GROUP BY, through an alias and directly.
+query
+SELECT b > (SELECT MIN(b) FROM t) AS g, COUNT(*) FROM t GROUP BY g
+----
+0|1
+1|2
+
+query
+SELECT COUNT(*) FROM t GROUP BY b > (SELECT MIN(b) FROM t)
+----
+1
+2
+
+# In an ON condition.
+query
+SELECT t.a, u.a FROM t JOIN u ON u.a = t.a AND u.a > (SELECT MIN(a) FROM u)
+----
+3|3
+
+# Beside an aggregate.
+query
+SELECT COUNT(*), (SELECT MAX(a) FROM u) FROM t
+----
+3|4
+
+# A scalar subquery with no rows is NULL.
+query
+SELECT (SELECT a FROM u WHERE a > 100)
+----
+NULL
+
+query
+SELECT a FROM t WHERE b = (SELECT b FROM u WHERE a > 100)
+----
+
+statement error ERROR 1241: Operand should contain 1 column(s)
+SELECT (SELECT a, b FROM u WHERE a = 2)
+
+statement error ERROR 1241: Operand should contain 1 column(s)
+SELECT a FROM t WHERE a IN (SELECT a, b FROM u)
+
+statement error ERROR 1241: Operand should contain 1 column(s)
+SELECT a FROM t WHERE a > ANY (SELECT * FROM u)
+
+statement error ERROR 1242: Subquery returns more than 1 row
+SELECT (SELECT a FROM u)
+
+statement error ERROR 1242: Subquery returns more than 1 row
+SELECT a FROM t WHERE a = (SELECT a FROM u)
+
+# EXISTS takes any number of columns.
+query
+SELECT EXISTS (SELECT * FROM u), EXISTS (SELECT * FROM empty_t)
+----
+1|0
+
+# IN, NOT IN.
+query
+SELECT a FROM t WHERE a IN (SELECT a FROM u) ORDER BY a
+----
+2
+3
+
+query
+SELECT a FROM t WHERE a NOT IN (SELECT a FROM u) ORDER BY a
+----
+1
+
+# EXISTS, NOT EXISTS (`a` inside is u's own column).
+query
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE a > 3) ORDER BY a
+----
+1
+2
+3
+
+query
+SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE a > 3) ORDER BY a
+----
+
+query
+SELECT a FROM t WHERE NOT EXISTS (SELECT * FROM empty_t) ORDER BY a
+----
+1
+2
+3
+
+# ANY, ALL, SOME.
+query
+SELECT a FROM t WHERE a > ANY (SELECT a FROM u) ORDER BY a
+----
+3
+
+query
+SELECT a FROM t WHERE a < ALL (SELECT a FROM u) ORDER BY a
+----
+1
+
+query
+SELECT a FROM t WHERE a = SOME (SELECT a FROM u) ORDER BY a
+----
+2
+3
+
+query
+SELECT a FROM t WHERE b >= ALL (SELECT b FROM t) ORDER BY a
+----
+3
+
+# Comparisons follow the = and < rules across types: 2 = '2', 2 = '2x'.
+query
+SELECT 2 IN (SELECT '2'), 2 IN (SELECT '2x'), 2 IN (SELECT '3'), '10' > ANY (SELECT 9)
+----
+1|1|0|1
+
+# A subquery with its own grouping, DISTINCT and ordering.
+query
+SELECT a FROM t WHERE a IN (SELECT DISTINCT a FROM u GROUP BY a HAVING COUNT(*) = 1 ORDER BY a) ORDER BY a
+----
+2
+3
+
+# LIMIT is refused in IN/ALL/ANY/SOME subqueries, as in MySQL.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'
+SELECT a FROM t WHERE a IN (SELECT a FROM t LIMIT 1)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'
+SELECT a FROM t WHERE a > ALL (SELECT a FROM u LIMIT 2)
+
+# ... and allowed in a scalar and an EXISTS subquery.
+query
+SELECT (SELECT a FROM u ORDER BY a DESC LIMIT 1)
+----
+4
+
+query
+SELECT EXISTS (SELECT a FROM u LIMIT 1), EXISTS (SELECT a FROM u WHERE a > 10 LIMIT 1)
+----
+1|0
+
+query
+SELECT a FROM t WHERE b = (SELECT b FROM t ORDER BY b LIMIT 1 OFFSET 1)
+----
+2
+
+# Nested uncorrelated subqueries, three deep: MAX(u.a) is 4, the largest
+# t.a below it 3, the u.a below that 2. `t` and `u` appear at several
+# levels without aliases; each level reads its own.
+query
+SELECT a FROM t WHERE a IN (SELECT a FROM u WHERE a < (SELECT MAX(a) FROM t WHERE a < (SELECT MAX(a) FROM u)))
+----
+2
+
+# A subquery reading a second table, here `u` (other databases are covered
+# by qualified_names.slt).
+query
+SELECT a, b FROM t WHERE b * 10 IN (SELECT b FROM u) ORDER BY a
+----
+2|20
+3|30
+
+# A subquery runs on first use only: over no outer rows, the two-row
+# subquery never runs, so there is no 1242.
+query
+SELECT (SELECT a FROM u) FROM empty_t
+----
+
+query
+SELECT (SELECT a FROM u) FROM t WHERE a > 100
+----
+
+# Unknown columns inside a subquery.
+statement error ERROR 1054: Unknown column 'nope' in 'field list'
+SELECT (SELECT nope FROM u)
+
+statement error ERROR 1054: Unknown column 'nope' in 'where clause'
+SELECT a FROM t WHERE a IN (SELECT a FROM u WHERE nope = 1)
+
+# Correlated subqueries are not run yet.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'correlated subqueries'
 SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u)
+statement error ERROR 1235: This version of RustQL doesn't yet support 'correlated subqueries'
+SELECT a, (SELECT COUNT(*) FROM u WHERE u.b > t.b) FROM t
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-SELECT a FROM t WHERE a > ANY (SELECT a FROM u)
+statement error ERROR 1235: This version of RustQL doesn't yet support 'correlated subqueries'
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM empty_t WHERE empty_t.a = t.b))
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-SELECT a FROM t WHERE b >= ALL (SELECT b FROM u)
+# EXPLAIN of a subquery is not printed yet.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN of subqueries'
+EXPLAIN SELECT a FROM t WHERE a IN (SELECT a FROM u)
 
+statement error ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN of subqueries'
+EXPLAIN ANALYZE SELECT (SELECT 1)
+
+# Derived tables, INSERT ... SELECT and subqueries in writes are refused.
 statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
 SELECT d.x FROM (SELECT a AS x FROM t) AS d
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+SELECT a FROM t WHERE a IN (SELECT x FROM (SELECT a AS x FROM u) AS d)
 
 statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
 INSERT INTO u SELECT a, b FROM t
@@ -44,13 +262,13 @@ statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueri
 INSERT INTO u (a, b) SELECT a, b FROM t
 
 statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+INSERT INTO u VALUES ((SELECT 9), 9)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
 UPDATE t SET b = (SELECT 1) WHERE a = 1
 
 statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
 DELETE FROM t WHERE a IN (SELECT a FROM u)
-
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-EXPLAIN SELECT a FROM t WHERE a IN (SELECT a FROM u)
 
 # Refused before anything runs: nothing was written.
 query
@@ -58,12 +276,22 @@ SELECT a, b FROM t ORDER BY a
 ----
 1|10
 2|20
+3|30
 
 query
 SELECT COUNT(*) FROM u
 ----
-0
+3
 
 # A derived table needs an alias; the parser says so.
 statement error ERROR 1248: Every derived table must have its own alias
 SELECT 1 FROM (SELECT 1)
+
+# EXISTS does not evaluate its select list.
+query
+SELECT EXISTS (SELECT b * 9223372036854775807 FROM u), EXISTS (SELECT b * 9223372036854775807 FROM u LIMIT 0)
+----
+1|0
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT (SELECT b * 9223372036854775807 FROM u WHERE a = 2)
