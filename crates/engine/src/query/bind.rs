@@ -47,6 +47,7 @@ pub(crate) struct DerivedTable {
 pub(crate) type PlanDerived<'p> = dyn FnMut(&Select) -> Result<DerivedTable> + 'p;
 
 /// A table in the FROM clause under the label its columns are qualified with.
+#[derive(Clone)]
 pub(crate) struct BoundTable {
     /// Its definition; `other_db` set for a table of another database. A derived
     /// table's is made up (`derived_def`).

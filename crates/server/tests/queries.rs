@@ -410,3 +410,22 @@ fn subqueries_and_cross_database_join() {
         r => panic!("{r:?}"),
     }
 }
+
+#[test]
+fn expression_metadata_unchanged() {
+    // The wire types of expressions without functions, as the build before
+    // plan-time typing gave them from their values.
+    let (mut c, _db) = connect(ClientOpts::default());
+    ok(&mut c, "CREATE TABLE t (a INT)");
+    ok(&mut c, "INSERT INTO t VALUES (3)");
+    match c
+        .query(b"SELECT 1+1, 1/2, -a, (SELECT MAX(a) FROM t), @@wait_timeout FROM t")
+        .as_slice()
+    {
+        [Reply::Rows { columns, .. }] => {
+            let types: Vec<u8> = columns.iter().map(|(_, t, _)| *t).collect();
+            assert_eq!(types, [0x08, 0x05, 0x08, 0x08, 0x08]);
+        }
+        r => panic!("{r:?}"),
+    }
+}

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rustql_sql::{BinaryOp, DataType, Expr, JoinKind, Literal, Select, SelectItem};
 
 use crate::catalog::TableDef;
-use crate::coltype::{ColumnType, expr_type};
+use crate::coltype::{ColumnType, Outside, expr_type_in};
 use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::eval::{Frame, Lookup, Scope, ScopeChain, ScopeColumn, WHERE_CLAUSE};
@@ -824,7 +824,7 @@ pub(crate) fn plan_from(est: &Estimator, from: BoundFrom, selection: Option<Expr
 
 /// A planned `SELECT`: the plan, the column headers, how many leading columns of each
 /// output row are the select list (the rest are hidden helper columns), the types of
-/// those visible columns as far as the plan knows them (see `coltype::expr_type`), and
+/// those visible columns as far as the plan knows them (see `coltype::expr_type_in`), and
 /// the plans of the subqueries its expressions use directly, in text order (each with
 /// its own nested ones; see `query::subquery`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1281,6 +1281,30 @@ fn plan_derived(
     Ok(DerivedTable { id, planned })
 }
 
+/// What typing a level's outputs needs from outside it (`coltype::Outside`):
+/// the level's planned subqueries, and the frames of it and its enclosing
+/// levels, innermost first, for the columns its parameters read.
+struct LevelTypes<'a> {
+    levels: &'a [&'a Frame],
+    subqueries: &'a [SubqueryPlan],
+}
+
+impl Outside for LevelTypes<'_> {
+    fn subquery_type(&self, id: usize) -> Option<DataType> {
+        let p = self.subqueries.iter().find(|p| p.id == id)?;
+        p.planned.types.first()?.ty.clone()
+    }
+
+    /// The parameter's source is the column of the level just outside, or
+    /// that level's own parameter for it.
+    fn param_type(&self, id: usize, j: usize) -> Option<DataType> {
+        let k = self.levels.iter().position(|f| f.id == Some(id))?;
+        let source = self.levels.get(k)?.params.borrow().get(j)?.source.clone();
+        let tables = self.levels.get(k + 1)?.tables.borrow();
+        expr_type_in(&source, &tables, self).ty
+    }
+}
+
 /// `plan_level` of the first level of `levels`.
 fn plan_in(
     est: &Estimator,
@@ -1298,6 +1322,7 @@ fn plan_in(
         && let Some(own) = levels.first()
     {
         own.scope.replace(Some(from.scope.clone()));
+        own.tables.replace(from.tables.clone());
     }
     let outputs = select_outputs(&sel.items, &from, names)?;
     let selection = sel
@@ -1343,10 +1368,6 @@ fn plan_in(
         }
         keys.push((output_ref(i), item.desc));
     }
-    let types = outputs
-        .iter()
-        .map(|o| expr_type(&o.expr, &from.tables))
-        .collect();
     let headers = outputs.into_iter().map(|o| o.header).collect();
     if names.has_outer() {
         check_outer_aggregates(exprs.iter().chain(having.as_ref()))?;
@@ -1380,6 +1401,15 @@ fn plan_in(
     } else {
         (selection, group, having, exprs)
     };
+    let outside = LevelTypes {
+        levels,
+        subqueries: &subqueries,
+    };
+    let types = exprs
+        .iter()
+        .take(visible)
+        .map(|e| expr_type_in(e, &from.tables, &outside))
+        .collect();
 
     let aggregate =
         !group.is_empty() || exprs.iter().chain(having.as_ref()).any(contains_aggregate);
@@ -1619,14 +1649,22 @@ mod tests {
             ),
             "INL[Single-row index lookup on u using PRIMARY (u.id = x.uid)|](D2[x])"
         );
-        // Its own conjuncts filter its scan; a key of no certain type
-        // (an expression's) gives a nested-loop join.
+        // Its own conjuncts filter its scan; an expression's key has its
+        // plan-time type (BIGINT here), so it hash-joins too.
         assert_eq!(
             derived_shape(
                 &[],
                 "SELECT 1 FROM u, (SELECT id + 1 AS k FROM o) x WHERE x.k = u.id AND x.k > 2"
             ),
-            "NL[(x.k = u.id)](S[u],F[(x.k > 2)](D2[x]))"
+            "HJ[u.id=x.k](S[u],F[(x.k > 2)](D2[x]))"
+        );
+        // A key of no certain type (text arithmetic) gives a nested-loop join.
+        assert_eq!(
+            derived_shape(
+                &[],
+                "SELECT 1 FROM u, (SELECT name + 1 AS k FROM u) x WHERE x.k = u.id"
+            ),
+            "NL[(x.k = u.id)](S[u],D2[x])"
         );
         // Numbered in text order with the subqueries: the scalar one is #2,
         // the `IN` one #5.
@@ -2060,6 +2098,33 @@ mod tests {
                 other => panic!("unexpected node {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn subquery_and_outer_reference_types() {
+        let (_g, db) = setup();
+        let p = planned(
+            &db.shared,
+            "SELECT (SELECT u.name FROM o LIMIT 1), \
+             (SELECT (SELECT u.id + o.total FROM d LIMIT 1) FROM o LIMIT 1) FROM u",
+        )
+        .unwrap();
+        let ty = |p: &Planned, i: usize| p.types.get(i).and_then(|t| t.ty.clone());
+        // A scalar subquery is typed as its values are; inside it, an outer
+        // reference has its column's type, two levels out too.
+        assert_eq!(ty(&p, 0), Some(DataType::Text));
+        assert_eq!(ty(&p, 1), Some(DataType::BigInt));
+        let inner = |id: usize| {
+            p.subqueries
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| &s.planned)
+                .unwrap()
+        };
+        assert_eq!(ty(inner(2), 0), Some(DataType::Varchar(10)));
+        let two = inner(3);
+        let deepest = &two.subqueries.first().unwrap().planned;
+        assert_eq!(ty(deepest, 0), Some(DataType::BigInt));
     }
 
     #[test]

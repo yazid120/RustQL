@@ -8,6 +8,7 @@ use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
 use crate::query::Sources;
+use crate::query::bind::BoundTable;
 use crate::query::subquery::{OuterRef, SubqueryRun, sources};
 use crate::value::{Value, parse_date, parse_datetime};
 
@@ -754,6 +755,9 @@ pub(crate) struct Frame {
     /// bound, narrowed to the tables an `ON` sees while the subqueries of
     /// that `ON` are planned.
     pub(crate) scope: RefCell<Option<Scope>>,
+    /// The level's FROM tables once bound, for the types of the columns its
+    /// subqueries read (see `coltype::Outside`).
+    pub(crate) tables: RefCell<Vec<BoundTable>>,
     /// The enclosing levels' columns the level reads, its parameters, in
     /// first-use order (`param_marker(id, j)` reads `params[j]`).
     pub(crate) params: RefCell<Vec<OuterRef>>,
@@ -764,6 +768,7 @@ impl Frame {
         Frame {
             id,
             scope: RefCell::new(None),
+            tables: RefCell::new(Vec::new()),
             params: RefCell::new(Vec::new()),
         }
     }

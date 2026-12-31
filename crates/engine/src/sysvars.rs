@@ -7,7 +7,7 @@
 //! see them.
 
 use rustql_sql::{
-    Expr, IsolationLevel, IsolationScope, Join, Literal, OrderItem, Select, SelectItem,
+    DataType, Expr, IsolationLevel, IsolationScope, Join, Literal, OrderItem, Select, SelectItem,
     SetAssignment, Statement, TableRef, TableSource, TableWithJoins, VarScope,
 };
 
@@ -131,6 +131,31 @@ fn read_var(scope: VarScope, name: &str, ctx: &SessionCtx<'_>) -> Option<Value> 
         "auto_increment_increment" => Value::Int(1),
         "license" => text("MIT"),
         _ => return None,
+    })
+}
+
+/// The type of system variable `name` (lowercased) in `scope`: `Text` or
+/// `BigInt`, by the kind of its value; `None` if there is no such variable.
+pub(crate) fn var_type(scope: VarScope, name: &str) -> Option<DataType> {
+    // Only the kind of the value is read: any session's will do.
+    let ctx = SessionCtx {
+        autocommit: true,
+        isolation: IsolationLevel::RepeatableRead,
+        current_db: None,
+        connection_id: 0,
+        user: USER,
+        current_user: USER,
+        last_insert_id: 0,
+        wait_timeout: DEFAULT_WAIT_TIMEOUT,
+        lock_wait_timeout: 0,
+        global_lock_wait_timeout: 0,
+        stats_auto_recalc: true,
+        vectorized: true,
+        batch_size: DEFAULT_BATCH_SIZE,
+    };
+    Some(match read_var(scope, name, &ctx)? {
+        Value::Text(_) => DataType::Text,
+        _ => DataType::BigInt,
     })
 }
 
