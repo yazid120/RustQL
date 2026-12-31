@@ -136,12 +136,31 @@ pub(crate) struct SubqueryPlan {
     pub volatile: bool,
 }
 
-/// Whether `e` calls `RAND` (not entering subqueries).
-fn calls_rand(e: &Expr) -> bool {
+/// Whether `sel` (a numbered subquery's `SELECT`) calls `RAND` in its own
+/// expressions, or in a subquery or derived table inside it, however deep
+/// (`numbered` holds each by its number).
+fn calls_rand(sel: &Select, numbered: &[Select]) -> bool {
+    let inside = |id: usize| {
+        id.checked_sub(FIRST_ID)
+            .and_then(|i| numbered.get(i))
+            .is_some_and(|s| calls_rand(s, numbered))
+    };
     let mut found = false;
-    walk(e, &mut |x| {
-        found |= matches!(x, Expr::Function { name, .. } if name.eq_ignore_ascii_case("RAND"));
-    });
+    for (e, _) in placed_exprs(sel) {
+        walk(e, &mut |x| {
+            found |= matches!(x, Expr::Function { name, .. } if name.eq_ignore_ascii_case("RAND"));
+            found |= subquery_of(x).is_some_and(|(id, _)| inside(id));
+        });
+    }
+    let tables = sel
+        .from
+        .iter()
+        .flat_map(|c| std::iter::once(&c.base).chain(c.joins.iter().map(|j| &j.table)));
+    for t in tables {
+        if let TableSource::Derived(d) = &t.source {
+            found |= placeholder_id(d).is_some_and(inside);
+        }
+    }
     found
 }
 
@@ -596,8 +615,7 @@ pub(crate) fn plan_subqueries(
         if one_column && planned.visible != 1 {
             return Err(Error::sql(1241, "Operand should contain 1 column(s)"));
         }
-        let volatile = placed_exprs(inner).any(|(e, _)| calls_rand(e))
-            || planned.subqueries.iter().any(|p| p.volatile);
+        let volatile = calls_rand(inner, numbered);
         out.push(SubqueryPlan {
             id,
             kind,
@@ -956,6 +974,9 @@ impl<'a> SubqueryRun<'a> {
     /// can be skipped. Each run is one loop of its `EXPLAIN ANALYZE`
     /// heading (`build_inner`).
     fn open<'r>(&'r self, plan: &'r SubqueryPlan, ctx: &'r EvalCtx<'_>) -> Result<Op<'r>> {
+        if plan.volatile {
+            ctx.src.forget_inner_derived();
+        }
         let lock = ctx.src.locking(plan.planned.lock.as_ref())?;
         let exists = plan.kind == SubqueryKind::Exists;
         build_inner(

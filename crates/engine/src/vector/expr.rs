@@ -19,7 +19,8 @@ use crate::eval::{
     special_form_unsupported, sysvar_unsupported, unary_value,
 };
 use crate::functions::{
-    FnDef, Step, case_step, cast, convert_opt, lazy, resolve, trim_values, typed_parts, with_ctx,
+    FnDef, Step, bind_call, case_step, cast, convert_opt, lazy, resolve, trim_values, typed_parts,
+    with_ctx,
 };
 use crate::value::Value;
 use crate::vector::batch::{Batch, Column};
@@ -199,7 +200,7 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             }
             match resolve(name, args.len()) {
                 Ok(def) => CExpr::Call {
-                    def,
+                    def: bind_call(def, args),
                     args: args.iter().map(|e| compile(e, scope)).collect(),
                     ret: None,
                 },

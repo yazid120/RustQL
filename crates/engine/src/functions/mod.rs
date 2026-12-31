@@ -24,6 +24,7 @@ mod numeric;
 mod string;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rustql_sql::{DataType, Expr, Literal};
@@ -69,8 +70,8 @@ pub(crate) struct FnCtx {
     pub now: i64,
     /// `RAND()`'s generator, started on first use.
     pub rand: RefCell<Option<Rand>>,
-    /// `RAND(seed)`'s generator and its seed.
-    pub seeded: RefCell<Option<(i64, Rand)>>,
+    /// The generator of each constant seed `RAND(seed)` has used.
+    pub seeded: RefCell<HashMap<i64, Rand>>,
 }
 
 impl FnCtx {
@@ -82,7 +83,7 @@ impl FnCtx {
         FnCtx {
             now,
             rand: RefCell::new(None),
-            seeded: RefCell::new(None),
+            seeded: RefCell::new(HashMap::new()),
         }
     }
 
@@ -139,6 +140,34 @@ pub(crate) fn lookup(name: &str) -> Option<&'static FnDef> {
     FAMILIES.iter().flat_map(|f| f.iter()).find(|d| {
         d.name.eq_ignore_ascii_case(name) || d.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
     })
+}
+
+/// Whether `e` has no column, outer reference, subquery or aggregate: it
+/// has one value in the whole statement.
+pub(crate) fn is_constant(e: &Expr) -> bool {
+    let mut constant = true;
+    crate::query::subquery::walk(e, &mut |x| {
+        constant &= !matches!(
+            x,
+            Expr::Column { .. }
+                | Expr::Aggregate { .. }
+                | Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+                | Expr::Quantified { .. }
+        );
+    });
+    constant
+}
+
+/// The implementation a call of `def` with argument expressions `args`
+/// runs: `RAND` with a seed that varies per row starts afresh from each
+/// row's seed (`numeric::RAND_PER_ROW`); every other call is `def` itself.
+pub(crate) fn bind_call(def: &'static FnDef, args: &[Expr]) -> &'static FnDef {
+    match args {
+        [seed] if def.name == "RAND" && !is_constant(seed) => &numeric::RAND_PER_ROW,
+        _ => def,
+    }
 }
 
 /// ERROR 1582 unless `n` arguments suit `def`; `written` is the name as the

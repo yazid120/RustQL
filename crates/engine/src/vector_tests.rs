@@ -817,3 +817,21 @@ fn numeric_parity() {
         assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
     }
 }
+
+#[test]
+fn seeded_rand_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE rs (id INT PRIMARY KEY)").unwrap();
+    let vals: Vec<String> = (1..=3036).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO rs VALUES {}", vals.join(", ")))
+        .unwrap();
+    for sql in [
+        "SELECT RAND(1), RAND(2) FROM rs",
+        "SELECT RAND(id DIV 3), RAND(7) FROM rs",
+        "SELECT COUNT(DISTINCT RAND(1) + RAND(2)) FROM rs",
+        "SELECT id FROM rs WHERE RAND(5) < 0.5",
+    ] {
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+}

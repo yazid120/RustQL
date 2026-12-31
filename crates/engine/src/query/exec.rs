@@ -287,7 +287,7 @@ fn build_node<'a>(
         Plan::Derived { id, planned, .. } => Box::new(DerivedScan {
             rows: match src.derived(*id) {
                 Some(rows) => rows,
-                None => src.keep_derived(*id, materialize(planned, src)?),
+                None => src.keep_inner_derived(*id, materialize(planned, src)?),
             },
             next: 0,
         }),

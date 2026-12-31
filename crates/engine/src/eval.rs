@@ -8,7 +8,7 @@ use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
 use crate::functions::{
-    Step, case_step, cast, convert, lazy, resolve, trim_values, typed_parts, with_ctx,
+    Step, bind_call, case_step, cast, convert, lazy, resolve, trim_values, typed_parts, with_ctx,
 };
 use crate::query::Sources;
 use crate::query::bind::BoundTable;
@@ -1065,7 +1065,7 @@ pub(crate) fn eval_ctx(
             if let Some((inner, ty)) = typed_parts(expr) {
                 return Ok(convert(ev(inner)?, &ty));
             }
-            let def = resolve(name, args.len())?;
+            let def = bind_call(resolve(name, args.len())?, args);
             match lazy(def) {
                 Some(step) => {
                     let parts: Vec<&Expr> = args.iter().collect();

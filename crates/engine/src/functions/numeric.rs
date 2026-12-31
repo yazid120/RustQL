@@ -55,10 +55,10 @@ impl Rand {
 }
 
 /// `RAND()` draws from the statement's one generator (seeded from the
-/// clock). `RAND(n)` draws from the statement's generator for seed `n`,
-/// started the first time and advanced by each call; a seed that differs
-/// from the last one (it varies per row) starts a generator again, as MySQL
-/// seeds from each row's value. Never constant-folded.
+/// clock). `RAND(n)` with a constant seed draws from the statement's
+/// generator for seed `n`, started on first use and advanced by each call
+/// (so `RAND(1)` and `RAND(2)` have streams of their own). Never
+/// constant-folded.
 fn rand(args: &[Value], ctx: &FnCtx) -> Result<Value> {
     let Some(seed) = args.first() else {
         let mut gen_ = ctx.rand.borrow_mut();
@@ -67,12 +67,28 @@ fn rand(args: &[Value], ctx: &FnCtx) -> Result<Value> {
     };
     let seed = to_i64(seed)?.unwrap_or(0);
     let mut seeded = ctx.seeded.borrow_mut();
-    let g = match &mut *seeded {
-        Some((s, g)) if *s == seed => g,
-        slot => &mut slot.insert((seed, Rand::seeded(seed as u64))).1,
-    };
+    let g = seeded
+        .entry(seed)
+        .or_insert_with(|| Rand::seeded(seed as u64));
     Ok(Value::Double(g.next_f64()))
 }
+
+/// `RAND(seed)` where the seed varies per row: each row starts a generator
+/// from its own seed, so equal seeds give equal values (as MySQL does).
+fn rand_per_row(args: &[Value], _: &FnCtx) -> Result<Value> {
+    let seed = to_i64(arg(args, 0))?.unwrap_or(0);
+    Ok(Value::Double(Rand::seeded(seed as u64).next_f64()))
+}
+
+/// `RAND` as a call with a non-constant seed runs (see `rand_per_row`).
+pub(super) static RAND_PER_ROW: FnDef = FnDef {
+    name: "RAND",
+    aliases: &[],
+    min_args: 0,
+    max_args: Some(1),
+    ret: double,
+    call: rand_per_row,
+};
 
 // ---------------------------------------------------------------- types
 
@@ -125,11 +141,10 @@ fn number(v: &Value) -> Result<Option<Value>> {
     }
 }
 
-/// A `DOUBLE` result: NaN (outside the domain) is NULL, infinity 1690.
+/// A `DOUBLE` result: NaN or infinity is 1690 (a call outside its domain
+/// is NULL before it gets here).
 fn finite(f: f64) -> Result<Value> {
-    if f.is_nan() {
-        Ok(Value::Null)
-    } else if f.is_infinite() {
+    if !f.is_finite() {
         Err(double_overflow())
     } else {
         Ok(Value::Double(f))
@@ -220,10 +235,10 @@ pub(crate) fn round_half_away(x: f64, digits: i32) -> f64 {
 }
 
 /// An integer cut at `digits < 0` places left of the point.
-fn cut_int(x: i64, digits: i32, half_away: bool) -> i64 {
+fn cut_int(x: i64, digits: i32, half_away: bool) -> Result<i64> {
     let n = digits.unsigned_abs();
     if n > 19 {
-        return 0;
+        return Ok(0);
     }
     let p = 10i128.pow(n);
     let x = i128::from(x);
@@ -232,9 +247,7 @@ fn cut_int(x: i64, digits: i32, half_away: bool) -> i64 {
     if half_away && rem.abs() * 2 >= p {
         r += if x < 0 { -p } else { p };
     }
-    // An overflow past the range is the least or greatest value, as MySQL
-    // would error; saturate.
-    i64::try_from(r).unwrap_or(if r < 0 { i64::MIN } else { i64::MAX })
+    i64::try_from(r).map_err(|_| bigint_overflow())
 }
 
 fn round_like(args: &[Value], half_away: bool) -> Result<Value> {
@@ -250,7 +263,7 @@ fn round_like(args: &[Value], half_away: bool) -> Result<Value> {
     };
     Ok(match x {
         Value::Int(i) if digits >= 0 => Value::Int(i),
-        Value::Int(i) => Value::Int(cut_int(i, digits, half_away)),
+        Value::Int(i) => Value::Int(cut_int(i, digits, half_away)?),
         other => {
             let f = to_f64(&other)?.unwrap_or(0.0);
             Value::Double(if half_away {
@@ -670,6 +683,76 @@ mod tests {
     }
 
     #[test]
+    fn seeded_rand_streams_over_many_rows() {
+        let (_g, mut db) = table(3036);
+        let mut seen = Vec::new();
+        for vectorized in ["OFF", "ON"] {
+            db.execute(&format!("SET rustql_vectorized = {vectorized}"))
+                .unwrap();
+            assert_eq!(
+                count(&mut db, "SELECT COUNT(DISTINCT RAND(1)) FROM t"),
+                3036,
+                "{vectorized}"
+            );
+            assert_eq!(
+                count(&mut db, "SELECT COUNT(DISTINCT RAND(1) + RAND(2)) FROM t"),
+                3036,
+                "{vectorized}"
+            );
+            seen.push(rows(&mut db, "SELECT RAND(1), RAND(2) FROM t ORDER BY id"));
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert_ne!(seen[0][0][0], seen[0][0][1]);
+    }
+
+    #[test]
+    fn rand_with_a_row_seed_reseeds_every_row() {
+        let (_g, mut db) = table(12);
+        for vectorized in ["OFF", "ON"] {
+            db.execute(&format!("SET rustql_vectorized = {vectorized}"))
+                .unwrap();
+            let r = rows(&mut db, "SELECT RAND(id DIV 3) FROM t ORDER BY id");
+            assert_eq!(r[0], r[1], "{vectorized}");
+            assert_eq!(r[3], r[4]);
+            assert_eq!(r[2], r[3]);
+            assert_ne!(r[1], r[2]);
+            assert_eq!(
+                count(&mut db, "SELECT COUNT(DISTINCT RAND(id DIV 3)) FROM t"),
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn rand_in_a_derived_table_of_a_subquery_is_not_cached() {
+        let (_g, mut db) = table(100);
+        let sql = "SELECT COUNT(DISTINCT (SELECT r FROM (SELECT RAND() r) d)) FROM t";
+        assert!(count(&mut db, sql) > 90);
+    }
+
+    #[test]
+    fn overflows_are_1690() {
+        let (_g, mut db) = table(1);
+        for sql in [
+            "SELECT POW(-8, 0.5)",
+            "SELECT ROUND(9223372036854775807, -1)",
+            "SELECT ROUND(-9223372036854775807 - 1, -1)",
+        ] {
+            let e = db.execute(sql).unwrap_err().to_string();
+            assert!(e.starts_with("ERROR 1690"), "{sql}: {e}");
+        }
+        // Toward zero it fits.
+        assert_eq!(
+            rows(&mut db, "SELECT TRUNCATE(-9223372036854775807 - 1, -1)")[0][0],
+            Value::Int(-9_223_372_036_854_775_800)
+        );
+        assert_eq!(
+            rows(&mut db, "SELECT TRUNCATE(9223372036854775807, -1)")[0][0],
+            Value::Int(9_223_372_036_854_775_800)
+        );
+    }
+
+    #[test]
     fn rounding_on_the_decimal_digits() {
         for (x, d, want) in [
             (2.5, 0, 3.0),
@@ -685,7 +768,7 @@ mod tests {
         }
         assert_eq!(cut(-1.999, 1, false), -1.9);
         assert_eq!(cut(1234.5, -2, false), 1200.0);
-        assert_eq!(cut_int(122, -2, false), 100);
-        assert_eq!(cut_int(-155, -1, true), -160);
+        assert_eq!(cut_int(122, -2, false).unwrap(), 100);
+        assert_eq!(cut_int(-155, -1, true).unwrap(), -160);
     }
 }

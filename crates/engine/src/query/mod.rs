@@ -190,6 +190,9 @@ pub(crate) struct Sources<'a> {
     /// statement does not read (it has no snapshot yet).
     modes: Vec<Option<ReadMode>>,
     derived: RefCell<HashMap<usize, Arc<Vec<Row>>>>,
+    /// The numbers of the derived tables a subquery's run materialized
+    /// (see `forget_inner_derived`).
+    inner_derived: RefCell<Vec<usize>>,
     /// `None` only for tests' sources, which lock nothing.
     locks: Option<Locks<'a>>,
     /// Plain `EXPLAIN`'s sources: no query level locks (`unlocked`).
@@ -211,6 +214,7 @@ impl<'a> Sources<'a> {
             mode,
             modes: Vec::new(),
             derived: RefCell::default(),
+            inner_derived: RefCell::default(),
             locks: None,
             unlocked: false,
             counts: None,
@@ -290,6 +294,22 @@ impl<'a> Sources<'a> {
         let rows = Arc::new(rows);
         self.derived.borrow_mut().insert(id, Arc::clone(&rows));
         rows
+    }
+
+    /// Keeps the rows of derived table `id`, materialized by a subquery's
+    /// run (`exec::build`); `forget_inner_derived` drops them.
+    pub(crate) fn keep_inner_derived(&self, id: usize, rows: Vec<Row>) -> Arc<Vec<Row>> {
+        self.inner_derived.borrow_mut().push(id);
+        self.keep_derived(id, rows)
+    }
+
+    /// Drops the derived tables subqueries materialized, so the next run
+    /// of one that calls `RAND` reads them anew.
+    pub(crate) fn forget_inner_derived(&self) {
+        let mut derived = self.derived.borrow_mut();
+        for id in self.inner_derived.borrow_mut().drain(..) {
+            derived.remove(&id);
+        }
     }
 
     /// The own database, `Shared` and its tables' `ReadMode`.
@@ -475,6 +495,7 @@ impl<'a> Exec<'a> {
             mode,
             modes: self.st.others.iter().map(OtherDb::read_mode).collect(),
             derived: RefCell::default(),
+            inner_derived: RefCell::default(),
             locks: Some(self.locks(default)?),
             unlocked: false,
             counts: None,
