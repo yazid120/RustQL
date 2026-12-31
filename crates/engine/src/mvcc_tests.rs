@@ -2938,3 +2938,25 @@ mod subquery_locks {
         run(&mut b, "UPDATE t1 SET a = 2 WHERE a = 1");
     }
 }
+
+/// A derived table over the UPDATE target, inside an explicit REPEATABLE
+/// READ transaction: it is materialized (S-locking the target's rows) while
+/// the same statement X-locks them; the locks are the same transaction's,
+/// so nothing waits.
+#[test]
+fn update_derived_over_target_in_rr_txn() {
+    let (_g, db) = setup_rows();
+    let mut a = db.session();
+    run(
+        &mut a,
+        "BEGIN; UPDATE t SET v = v + 1 WHERE id IN (SELECT id FROM (SELECT id FROM t) d)",
+    );
+    run(
+        &mut a,
+        "UPDATE t SET v = v + 1 WHERE id IN (SELECT id FROM (SELECT id FROM t) d)",
+    );
+    run(&mut a, "COMMIT");
+    assert_eq!(v_of(&mut a, 1), 2);
+    assert_eq!(v_of(&mut a, 2), 2);
+    assert_eq!(db.shared.pool.lock_count(), 0);
+}

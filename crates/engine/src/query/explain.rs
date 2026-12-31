@@ -39,6 +39,8 @@ impl Exec<'_> {
     /// (`actual_text`).
     pub(crate) fn explain_analyze(&mut self, sel: &Select) -> Result<QueryResult> {
         let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
+        // Refused before planning, as `select` does.
+        self.refuse_other_locking(&sel)?;
         self.hold_others(&sel)?;
         let est = Estimator::over(self.databases());
         let planned = plan_select(&est, &sel)?;

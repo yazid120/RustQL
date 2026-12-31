@@ -37,6 +37,7 @@ use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::{IndexChoice, Plan, Planned, table_scope};
 use crate::query::subquery::{SubqueryRun, has_subquery};
 use crate::rowlock::RowLocking;
+use crate::session::unsupported;
 use crate::value::Value;
 use crate::vector::batch::{BOp, Batch, BatchOperator, BatchesToRows};
 use crate::vector::expr::compile;
@@ -85,8 +86,8 @@ impl ExecOptions {
 /// Turns a plan into a tree of operators that read each table through its
 /// database's `Shared` and `ReadMode` in `src`, or, with `lock`, as a
 /// locking read: every table read locks what it scans and reads latest
-/// versions (the modes are then unused), except a table of another
-/// database, always read through its snapshot (see `build_node`).
+/// versions (the modes are then unused); a table of another database is
+/// read through its snapshot (a lock clause over one: 1235, see `build_node`).
 /// Expressions run their subqueries through `ctx` (see `eval_ctx`).
 pub(crate) fn build<'a>(
     plan: &Plan,
@@ -164,9 +165,18 @@ fn build_node<'a>(
 ) -> Result<Op<'a>> {
     let build = |input: &Plan| build_with(input, src, lock, counts, opts, ctx);
     // A table of another database is read through its snapshot, never
-    // locked: a lock clause over one is refused before the statement runs,
-    // so only a write statement's shared locks reach one here.
-    let lock = lock.filter(|_| !leaf_table(plan).is_some_and(|t| t.other_db.is_some()));
+    // locked: a write statement's default shared locks pass it by; a lock
+    // clause over one is refused before the statement runs, and here too
+    // should a caller have skipped that (ERROR 1235).
+    let lock = match lock {
+        Some(l) if leaf_table(plan).is_some_and(|t| t.other_db.is_some()) => {
+            if !src.is_default_locking(l) {
+                return Err(unsupported("locking reads of another database"));
+            }
+            None
+        }
+        l => l,
+    };
     if let Some(lock) = lock {
         let scan = match plan {
             Plan::TableScan { table, .. } => Some((table, Access::Full)),

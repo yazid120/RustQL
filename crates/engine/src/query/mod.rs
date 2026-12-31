@@ -211,6 +211,15 @@ impl<'a> Sources<'a> {
         }
     }
 
+    /// Whether `lock` is the statement's default locking (a write's
+    /// implicit shared locks, see `Locks`), not a lock clause's.
+    pub(crate) fn is_default_locking(&self, lock: &RowLocking<'_>) -> bool {
+        self.locks
+            .as_ref()
+            .and_then(|l| l.default.as_ref())
+            .is_some_and(|d| std::ptr::eq(d, lock))
+    }
+
     /// How a query level whose lock clause is `clause` locks what it reads
     /// of the own database (see `Locks`); `None` for a consistent read
     /// through the own `ReadMode`.
@@ -612,7 +621,9 @@ impl Exec<'_> {
     /// view, or for a locking read a current read that locks what it scans.
     /// Tables of other databases are read through those databases' own
     /// snapshots (see `OtherDb`), locking nothing. With `counts`, measures
-    /// each plan line into it (`build_counted`).
+    /// each plan line into it (`build_counted`). A lock clause over a table
+    /// of another database, at any level, is ERROR 1235
+    /// (`refuse_other_locking`).
     ///
     /// Subqueries run on first use, through an `EvalCtx` over the same
     /// sources, each level locking as `Locks` says; a statement with
@@ -624,6 +635,7 @@ impl Exec<'_> {
         counts: Option<&NodeCounts>,
         sink: impl FnMut(Row),
     ) -> Result<()> {
+        self.refuse_other_locking(sel)?;
         let mode = self.select_reads(sel)?;
         let src = self.sources(mode, None)?;
         self.run_with(sel, planned, &src, counts, sink)
