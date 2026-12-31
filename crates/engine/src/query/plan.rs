@@ -9,13 +9,16 @@ use crate::catalog::TableDef;
 use crate::coltype::{ColumnType, expr_type};
 use crate::database::Shared;
 use crate::error::{Error, Result};
-use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
+use crate::eval::{Frame, Lookup, Scope, ScopeChain, ScopeColumn, WHERE_CLAUSE};
 use crate::query::access::{JoinLookup, choose_access, join_lookup};
 use crate::query::aggregate::{contains_aggregate, map_expr};
-use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
+use crate::query::bind::{BoundFrom, BoundTable, expand_items_in, qualify_in};
 use crate::query::cost::{Estimator, scope_tables};
 use crate::query::join_order::order_tables;
-use crate::query::subquery::{SubqueryPlan, number_subqueries, plan_subqueries};
+use crate::query::subquery::{
+    OuterRef, SubqueryPlan, attach, check_outer_aggregates, number_subqueries, plan_subqueries,
+    sources, subquery_ids,
+};
 use crate::value::Value;
 
 /// The index an `IndexScan` reads.
@@ -260,9 +263,19 @@ fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>
                 collect_columns(a, out);
             }
         }
-        // A subquery's own columns are its scope's.
-        Expr::Subquery(_) | Expr::Exists { .. } => {}
-        Expr::InSubquery { expr, .. } | Expr::Quantified { expr, .. } => collect_columns(expr, out),
+        // A subquery's own columns are its scope's; the sources of its
+        // parameters are this query's.
+        Expr::Subquery(s) | Expr::Exists { select: s, .. } => {
+            for x in sources(s) {
+                collect_columns(x, out);
+            }
+        }
+        Expr::InSubquery { expr, select, .. } | Expr::Quantified { expr, select, .. } => {
+            collect_columns(expr, out);
+            for x in sources(select) {
+                collect_columns(x, out);
+            }
+        }
         Expr::Function { args, .. } => {
             for x in args {
                 collect_columns(x, out);
@@ -795,14 +808,18 @@ impl Output {
 }
 
 /// Expands the select list item by item, remembering which name each output answers to.
-fn select_outputs(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<Output>> {
+fn select_outputs(
+    items: &[SelectItem],
+    from: &BoundFrom,
+    names: ScopeChain<'_>,
+) -> Result<Vec<Output>> {
     let mut out = Vec::new();
     for item in items {
         let alias = match item {
             SelectItem::Expr { alias, .. } => alias.clone(),
             SelectItem::Wildcard { .. } => None,
         };
-        for (expr, header) in expand_items(std::slice::from_ref(item), from)? {
+        for (expr, header) in expand_items_in(std::slice::from_ref(item), from, names)? {
             let order_name = alias.clone().or_else(|| match &expr {
                 Expr::Column { name, .. } => Some(name.clone()),
                 _ => None,
@@ -852,6 +869,7 @@ fn order_target(
     outputs: &[Output],
     exprs: &mut Vec<Expr>,
     scope: &Scope,
+    names: ScopeChain<'_>,
 ) -> Result<(usize, bool)> {
     if let Expr::Literal(Literal::Int(n)) = item {
         return Ok((position(*n, outputs.len(), ORDER_CLAUSE)?, false));
@@ -876,7 +894,7 @@ fn order_target(
             return Ok((first, false));
         }
     }
-    let q = qualify(item, scope, ORDER_CLAUSE)?;
+    let q = qualify_in(item, scope, names, ORDER_CLAUSE)?;
     if let Some(i) = exprs.iter().position(|e| *e == q) {
         return Ok((i, i >= outputs.len()));
     }
@@ -887,7 +905,12 @@ fn order_target(
 /// Resolves one `GROUP BY` item: a 1-based select-list position; a bare name that is a
 /// `FROM` column, else a select alias; else an expression over the `FROM` scope. An
 /// aggregate in the result is 1056.
-fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
+fn group_key(
+    item: &Expr,
+    outputs: &[Output],
+    scope: &Scope,
+    names: ScopeChain<'_>,
+) -> Result<Expr> {
     let alias = match item {
         Expr::Column {
             table: None, name, ..
@@ -905,7 +928,7 @@ fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
     } else if let Some(o) = alias {
         o.expr.clone()
     } else {
-        qualify(item, scope, GROUP_CLAUSE)?
+        qualify_in(item, scope, names, GROUP_CLAUSE)?
     };
     if contains_aggregate(&e) {
         return Err(Error::sql(1056, format!("Can't group on '{e}'")));
@@ -917,24 +940,30 @@ fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
 /// alias by that item's (qualified) expression. As in MySQL, a name that is both an
 /// alias and a `FROM` column used as a `GROUP BY` key (`group`, qualified) means the
 /// column. Aggregate arguments see only `FROM`.
-fn resolve_having(e: &Expr, outputs: &[Output], group: &[Expr], scope: &Scope) -> Result<Expr> {
+fn resolve_having(
+    e: &Expr,
+    outputs: &[Output],
+    group: &[Expr],
+    scope: &Scope,
+    names: ScopeChain<'_>,
+) -> Result<Expr> {
     map_expr(e, &mut |x| match x {
         Expr::Column {
             table: None, name, ..
         } => match outputs.iter().find(|o| o.has_alias(name)) {
             Some(o) => {
                 if matches!(scope.lookup(None, name), Lookup::Found(_)) {
-                    let column = qualify(x, scope, HAVING_CLAUSE)?;
+                    let column = qualify_in(x, scope, names, HAVING_CLAUSE)?;
                     if group.contains(&column) {
                         return Ok(Some(column));
                     }
                 }
                 Ok(Some(o.expr.clone()))
             }
-            None => qualify(x, scope, HAVING_CLAUSE).map(Some),
+            None => qualify_in(x, scope, names, HAVING_CLAUSE).map(Some),
         },
         Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Function { .. } => {
-            qualify(x, scope, HAVING_CLAUSE).map(Some)
+            qualify_in(x, scope, names, HAVING_CLAUSE).map(Some)
         }
         _ => Ok(None),
     })
@@ -1124,45 +1153,72 @@ fn group_outputs(
 /// (`query::subquery`), and numbered `#2`, `#3`, ... in text order.
 pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
     if !crate::names::scan_select(sel).subqueries {
-        return plan_level(est, sel, &[], &[]);
+        return Ok(plan_level(est, sel, None, &[], &[])?.0);
     }
     let (sel, numbered) = number_subqueries(sel)?;
-    plan_level(est, &sel, &[], &numbered)
+    Ok(plan_level(est, &sel, None, &[], &numbered)?.0)
 }
 
 /// `plan_select` of one query level whose subqueries are placeholders (see
 /// `number_subqueries`): `numbered` holds the statement's subqueries by number,
-/// `outer` the scopes of the enclosing levels, innermost first.
+/// `id` is the level's own (`None` for the statement), `outer` the enclosing
+/// levels, innermost first. A column the level's FROM lacks resolves in them
+/// (`ScopeChain`); the level's parameters so made come back with its plan.
 pub(crate) fn plan_level(
     est: &Estimator,
     sel: &Select,
-    outer: &[&Scope],
+    id: Option<usize>,
+    outer: &[&Frame],
+    numbered: &[Select],
+) -> Result<(Planned, Vec<OuterRef>)> {
+    let frame = Frame::new(id);
+    let levels: Vec<&Frame> = std::iter::once(&frame)
+        .chain(outer.iter().copied())
+        .collect();
+    let planned = plan_in(est, sel, &levels, numbered)?;
+    drop(levels);
+    Ok((planned, frame.params.into_inner()))
+}
+
+/// `plan_level` of the first level of `levels`.
+fn plan_in(
+    est: &Estimator,
+    sel: &Select,
+    levels: &[&Frame],
     numbered: &[Select],
 ) -> Result<Planned> {
+    let names = ScopeChain::new(levels);
     let dbs = est.databases();
     let db = dbs.local;
-    let from = dbs.bind_from(&sel.from)?;
+    let mut from = dbs.bind_from_in(&sel.from, names)?;
     // Kept for this level's subqueries, if the statement has any.
-    let scope = (!numbered.is_empty()).then(|| from.scope.clone());
-    let outputs = select_outputs(&sel.items, &from)?;
+    if !numbered.is_empty()
+        && let Some(own) = levels.first()
+    {
+        own.scope.replace(Some(from.scope.clone()));
+    }
+    let outputs = select_outputs(&sel.items, &from, names)?;
     let selection = sel
         .selection
         .as_ref()
-        .map(|c| qualify(c, &from.scope, WHERE_CLAUSE))
+        .map(|c| qualify_in(c, &from.scope, names, WHERE_CLAUSE))
         .transpose()?;
     let ons = from.joins.iter().filter_map(|j| j.on.as_ref());
+    if names.has_outer() {
+        check_outer_aggregates(selection.iter().chain(ons.clone()))?;
+    }
     if selection.iter().chain(ons).any(contains_aggregate) {
         return Err(group_misuse());
     }
     let group = sel
         .group_by
         .iter()
-        .map(|g| group_key(g, &outputs, &from.scope))
+        .map(|g| group_key(g, &outputs, &from.scope, names))
         .collect::<Result<Vec<_>>>()?;
     let having = sel
         .having
         .as_ref()
-        .map(|h| resolve_having(h, &outputs, &group, &from.scope))
+        .map(|h| resolve_having(h, &outputs, &group, &from.scope, names))
         .transpose()?;
     let visible = outputs.len();
     let mut exprs: Vec<Expr> = outputs.iter().map(|o| o.expr.clone()).collect();
@@ -1170,7 +1226,7 @@ pub(crate) fn plan_level(
     // The 1-based ORDER BY item that added each hidden output.
     let mut hidden_from: Vec<usize> = Vec::new();
     for (n, item) in sel.order_by.iter().enumerate() {
-        let (i, hidden) = order_target(&item.expr, &outputs, &mut exprs, &from.scope)?;
+        let (i, hidden) = order_target(&item.expr, &outputs, &mut exprs, &from.scope, names)?;
         if hidden && i.checked_sub(visible) == Some(hidden_from.len()) {
             hidden_from.push(n + 1);
         }
@@ -1190,6 +1246,38 @@ pub(crate) fn plan_level(
         .map(|o| expr_type(&o.expr, &from.tables))
         .collect();
     let headers = outputs.into_iter().map(|o| o.header).collect();
+    if names.has_outer() {
+        check_outer_aggregates(exprs.iter().chain(having.as_ref()))?;
+    }
+    // This level's subqueries, planned inside this level; the placeholders
+    // of the correlated ones then carry their parameters' sources, so
+    // grouping below rewrites (and checks) them as this level's columns.
+    let subqueries = if numbered.is_empty() {
+        Vec::new()
+    } else {
+        // A subquery in an `ON` sees only the tables that `ON` sees.
+        let narrowed: Vec<(usize, &Scope)> = from
+            .joins
+            .iter()
+            .filter_map(|j| Some((j.on.as_ref()?, j.on_scope.as_ref()?)))
+            .flat_map(|(on, scope)| subquery_ids(on).into_iter().map(move |id| (id, scope)))
+            .collect();
+        plan_subqueries(est, sel, levels, numbered, &narrowed)?
+    };
+    let (selection, group, having, exprs) = if subqueries.iter().any(|p| p.correlated) {
+        for j in &mut from.joins {
+            if let Some(on) = &j.on {
+                j.on = Some(attach(on, &subqueries)?);
+            }
+        }
+        let all = |v: Vec<Expr>| -> Result<Vec<Expr>> {
+            v.iter().map(|e| attach(e, &subqueries)).collect()
+        };
+        let one = |e: Option<Expr>| e.map(|e| attach(&e, &subqueries)).transpose();
+        (one(selection)?, all(group)?, one(having)?, all(exprs)?)
+    } else {
+        (selection, group, having, exprs)
+    };
 
     let aggregate =
         !group.is_empty() || exprs.iter().chain(having.as_ref()).any(contains_aggregate);
@@ -1246,10 +1334,6 @@ pub(crate) fn plan_level(
             offset: sel.offset.unwrap_or(0),
         };
     }
-    let subqueries = match &scope {
-        Some(scope) => plan_subqueries(est, sel, scope, outer, numbered)?,
-        None => Vec::new(),
-    };
     Ok(Planned {
         plan,
         headers,

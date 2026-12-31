@@ -6,24 +6,39 @@
 //! and puts a placeholder carrying that number where it was, so a bound
 //! expression names its subquery by number. Each query level then plans the
 //! subqueries its own expressions use (`plan_subqueries`), against their own
-//! scope, with the enclosing levels' scopes kept to recognise a correlated
-//! reference (refused until correlated subqueries run).
+//! scope, inside the chain of the enclosing levels' scopes (`ScopeChain`).
+//!
+//! **Correlation.** A column a subquery's own FROM lacks resolves in the
+//! nearest enclosing level that has it, and becomes a parameter of the
+//! subquery: inside it, a marker (`eval::param_marker`); outside it, the
+//! expression giving the parameter's value, carried by the placeholder after
+//! the number (`attach`, `sources`). The expression is the outer column, or
+//! for a column two or more levels out the enclosing subquery's own
+//! parameter for it, so every subquery in between is correlated too. As the
+//! sources sit in the outer expression, grouping rewrites them like any other
+//! column: an outer column a grouped query does not group by is 1055, and
+//! one it groups by is read from the group's values.
 //!
 //! **Running.** `SubqueryRun` holds a statement's subquery plans and what
-//! each run has kept: a scalar's value, an `EXISTS`'s answer, or the column
-//! an `IN`/`ANY`/`ALL` compares with, kept in the shape its comparison is
-//! decided from (a hash set, or the smallest and largest value).
+//! each run has kept. An uncorrelated subquery runs once, keeping a scalar's
+//! value, an `EXISTS`'s answer, or the column an `IN`/`ANY`/`ALL` compares
+//! with, in the shape its comparison is decided from (a hash set, or the
+//! smallest and largest value). A correlated one runs with its parameters
+//! set from the outer row, stopping as soon as its answer is known, and its
+//! answers are cached by parameter values (and left operand), at most
+//! `CORRELATED_CACHE` per subquery, the oldest evicted first.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rustql_sql::{BinaryOp, Expr, Literal, Quantifier, Select, SelectItem, UnaryOp};
 
+use crate::encoding::encode_key;
 use crate::error::{Error, Result};
-use crate::eval::{EvalCtx, Lookup, Scope, binary_values, is_true, unary_value};
-use crate::query::aggregate::map_expr;
+use crate::eval::{EvalCtx, Frame, Scope, binary_values, is_true, param_of, unary_value};
+use crate::query::aggregate::{Rewriter, map_expr};
 use crate::query::cost::Estimator;
-use crate::query::exec::{ExecOptions, build};
+use crate::query::exec::{ExecOptions, Op, build};
 use crate::query::keys::hash_key;
 use crate::query::plan::{Plan, Planned, plan_level};
 use crate::session::unsupported;
@@ -52,13 +67,19 @@ pub(crate) enum SubqueryKind {
     },
 }
 
+/// The most answers kept per correlated subquery per statement.
+pub(crate) const CORRELATED_CACHE: usize = 1024;
+
 /// A column of an enclosing query a correlated subquery reads: `depth`
-/// levels out, at row position `index` there. Filled once correlated
-/// subqueries run.
+/// levels out, at position `index` of that level's FROM scope. `source` is
+/// the expression of the level just outside the subquery that gives its
+/// value: the column itself (`depth` 1), else that level's own parameter
+/// for it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OuterRef {
     pub depth: usize,
     pub index: usize,
+    pub source: Expr,
 }
 
 /// One planned subquery.
@@ -69,7 +90,7 @@ pub(crate) struct SubqueryPlan {
     pub kind: SubqueryKind,
     /// Its plan, with the plans of the subqueries it uses itself.
     pub planned: Planned,
-    /// Whether it reads columns of an enclosing query (never yet).
+    /// Whether it reads columns of an enclosing query.
     pub correlated: bool,
     /// The outer columns it reads, for a correlated one.
     pub params: Vec<OuterRef>,
@@ -98,16 +119,116 @@ fn placeholder(id: usize) -> Box<Select> {
 
 /// The number of the subquery `sel` stands for, if it is a placeholder.
 pub(crate) fn placeholder_id(sel: &Select) -> Option<usize> {
-    match sel.items.as_slice() {
-        [
-            SelectItem::Expr {
-                expr: Expr::Literal(Literal::Int(n)),
-                alias: Some(a),
-                ..
-            },
-        ] if a == MARK && sel.from.is_empty() => usize::try_from(*n).ok(),
+    match sel.items.first() {
+        Some(SelectItem::Expr {
+            expr: Expr::Literal(Literal::Int(n)),
+            alias: Some(a),
+            ..
+        }) if a == MARK && sel.from.is_empty() => usize::try_from(*n).ok(),
         _ => None,
     }
+}
+
+/// The expressions giving the parameters of the correlated subquery the
+/// placeholder `sel` stands for, in parameter order (none for another
+/// `SELECT`). They belong to the query that uses the subquery.
+pub(crate) fn sources(sel: &Select) -> impl Iterator<Item = &Expr> {
+    let items = match placeholder_id(sel) {
+        Some(_) => sel.items.get(1..).unwrap_or_default(),
+        None => &[],
+    };
+    items.iter().filter_map(|i| match i {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        SelectItem::Wildcard { .. } => None,
+    })
+}
+
+/// `sel` with each parameter source rebuilt by `map_expr` with `f`.
+pub(crate) fn map_sources(sel: &Select, f: &mut Rewriter<'_>) -> Result<Box<Select>> {
+    let mut out = Box::new(sel.clone());
+    if placeholder_id(sel).is_some() {
+        for item in out.items.iter_mut().skip(1) {
+            if let SelectItem::Expr { expr, .. } = item {
+                *expr = map_expr(expr, f)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `e` with the placeholder of each correlated subquery of `plans` carrying
+/// the sources of its parameters (see `sources`).
+pub(crate) fn attach(e: &Expr, plans: &[SubqueryPlan]) -> Result<Expr> {
+    let with = |sel: &Select| -> Box<Select> {
+        let plan = placeholder_id(sel).and_then(|id| plans.iter().find(|p| p.id == id));
+        let mut out = Box::new(sel.clone());
+        if let Some(p) = plan {
+            out.items.truncate(1);
+            out.items.extend(p.params.iter().map(|r| SelectItem::Expr {
+                expr: r.source.clone(),
+                alias: Some(MARK.to_string()),
+                text: String::new(),
+            }));
+        }
+        out
+    };
+    map_expr(e, &mut |x| {
+        Ok(match x {
+            Expr::Subquery(s) => Some(Expr::Subquery(with(s))),
+            Expr::Exists { select, negated } => Some(Expr::Exists {
+                select: with(select),
+                negated: *negated,
+            }),
+            Expr::InSubquery {
+                expr,
+                select,
+                negated,
+            } => Some(Expr::InSubquery {
+                expr: Box::new(attach(expr, plans)?),
+                select: with(select),
+                negated: *negated,
+            }),
+            Expr::Quantified {
+                op,
+                quantifier,
+                expr,
+                select,
+            } => Some(Expr::Quantified {
+                op: op.clone(),
+                quantifier: *quantifier,
+                expr: Box::new(attach(expr, plans)?),
+                select: with(select),
+            }),
+            _ => None,
+        })
+    })
+}
+
+/// 1235 if an aggregate in `exprs` (a subquery level's) has only outer
+/// columns as arguments: MySQL would aggregate it in the outer query.
+pub(crate) fn check_outer_aggregates<'e>(exprs: impl Iterator<Item = &'e Expr>) -> Result<()> {
+    let mut outer_only = false;
+    for e in exprs {
+        walk(e, &mut |x| {
+            let Expr::Aggregate { arg: Some(a), .. } = x else {
+                return;
+            };
+            let (mut columns, mut outer) = (0, 0);
+            walk(a, &mut |y| {
+                if let Expr::Column { table, name, .. } = y {
+                    columns += 1;
+                    if table.is_none() && param_of(name).is_some() {
+                        outer += 1;
+                    }
+                }
+            });
+            outer_only |= columns > 0 && columns == outer;
+        });
+    }
+    if outer_only {
+        return Err(unsupported("aggregate of outer columns in a subquery"));
+    }
+    Ok(())
 }
 
 /// `sel` with each subquery its expressions use replaced by a placeholder,
@@ -286,6 +407,17 @@ fn subquery_of(e: &Expr) -> Option<(usize, SubqueryKind)> {
     Some((placeholder_id(sel)?, kind))
 }
 
+/// The numbers of the subqueries `e` uses directly, in text order.
+pub(crate) fn subquery_ids(e: &Expr) -> Vec<usize> {
+    let mut out = Vec::new();
+    walk(e, &mut |x| {
+        if let Some((id, _)) = subquery_of(x) {
+            out.push(id);
+        }
+    });
+    out
+}
+
 /// The expressions of one query level, in text order (not its subqueries').
 fn level_exprs(sel: &Select) -> impl Iterator<Item = &Expr> {
     let items = sel.items.iter().filter_map(|i| match i {
@@ -304,19 +436,20 @@ fn level_exprs(sel: &Select) -> impl Iterator<Item = &Expr> {
         .chain(sel.order_by.iter().map(|o| &o.expr))
 }
 
-/// Plans the subqueries one query level uses directly (`sel`, whose FROM
-/// scope is `scope`, inside the levels `outer`), each once, in text order:
-/// - each is planned by `plan_level` over its own FROM;
-/// - a reference that resolves only in an enclosing level is ERROR 1235
-///   `correlated subqueries` (not run yet);
+/// Plans the subqueries one query level uses directly (`sel`, the first
+/// level of `chain`, whose FROM scope is set), each once, in text order:
+/// - each is planned by `plan_level` over its own FROM, inside `chain`, so
+///   a column it lacks resolves outward and makes it correlated; a subquery
+///   `narrowed` lists sees only the scope given there of `sel`'s columns
+///   (an `ON`'s);
 /// - `LIMIT` in an `IN`/`ANY`/`ALL` subquery is 1235, as in MySQL;
 /// - a scalar, `IN`, `ANY` or `ALL` subquery of more than one column is 1241.
 pub(crate) fn plan_subqueries(
     est: &Estimator,
     sel: &Select,
-    scope: &Scope,
-    outer: &[&Scope],
+    chain: &[&Frame],
     numbered: &[Select],
+    narrowed: &[(usize, &Scope)],
 ) -> Result<Vec<SubqueryPlan>> {
     let mut found = Vec::new();
     for e in level_exprs(sel) {
@@ -326,12 +459,6 @@ pub(crate) fn plan_subqueries(
             }
         });
     }
-    if found.is_empty() {
-        return Ok(Vec::new());
-    }
-    let chain: Vec<&Scope> = std::iter::once(scope)
-        .chain(outer.iter().copied())
-        .collect();
     let mut out: Vec<SubqueryPlan> = Vec::new();
     for (id, kind) in found {
         if out.iter().any(|p| p.id == id) {
@@ -348,12 +475,16 @@ pub(crate) fn plan_subqueries(
         {
             return Err(unsupported("LIMIT & IN/ALL/ANY/SOME subquery"));
         }
-        let planned = match plan_level(est, inner, &chain, numbered) {
-            Err(e) if e.code() == 1054 && refers_outward(est, inner, &chain) => {
-                return Err(unsupported("correlated subqueries"));
-            }
-            r => r?,
-        };
+        let narrow = narrowed.iter().find(|(n, _)| *n == id);
+        let own = chain
+            .first()
+            .ok_or_else(|| invariant("a level has no frame"))?;
+        let full = narrow.map(|(_, s)| own.scope.replace(Some((*s).clone())));
+        let planned = plan_level(est, inner, Some(id), chain, numbered);
+        if let Some(full) = full {
+            own.scope.replace(full);
+        }
+        let (planned, params) = planned?;
         if one_column && planned.visible != 1 {
             return Err(Error::sql(1241, "Operand should contain 1 column(s)"));
         }
@@ -361,69 +492,11 @@ pub(crate) fn plan_subqueries(
             id,
             kind,
             planned,
-            correlated: false,
-            params: Vec::new(),
+            correlated: !params.is_empty(),
+            params,
         });
     }
     Ok(out)
-}
-
-/// Whether some column `sel`'s own expressions name is missing from its
-/// FROM but found in one of the enclosing scopes `outer` (a bare name in
-/// `GROUP BY`, `HAVING` or `ORDER BY` that is a select alias names that).
-fn refers_outward(est: &Estimator, sel: &Select, outer: &[&Scope]) -> bool {
-    let Ok(scope) = est.databases().tables_scope(&sel.from) else {
-        return false;
-    };
-    let aliases: Vec<&str> = sel
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            SelectItem::Expr { alias, .. } => alias.as_deref(),
-            SelectItem::Wildcard { .. } => None,
-        })
-        .collect();
-    let mut outward = false;
-    let mut check = |e: &Expr, aliases_too: bool| {
-        walk(e, &mut |x| {
-            let Expr::Column { db, table, name } = x else {
-                return;
-            };
-            let (db, table) = (db.as_deref(), table.as_deref());
-            if scope.lookup_in(db, table, name) != Lookup::Missing {
-                return;
-            }
-            if aliases_too
-                && table.is_none()
-                && aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
-            {
-                return;
-            }
-            outward |= outer
-                .iter()
-                .any(|s| s.lookup_in(db, table, name) != Lookup::Missing);
-        });
-    };
-    let items = sel.items.iter().filter_map(|i| match i {
-        SelectItem::Expr { expr, .. } => Some(expr),
-        SelectItem::Wildcard { .. } => None,
-    });
-    let ons = sel
-        .from
-        .iter()
-        .flat_map(|c| c.joins.iter().filter_map(|j| j.on.as_ref()));
-    for e in items.chain(ons).chain(&sel.selection) {
-        check(e, false);
-    }
-    let late = sel
-        .group_by
-        .iter()
-        .chain(&sel.having)
-        .chain(sel.order_by.iter().map(|o| &o.expr));
-    for e in late {
-        check(e, true);
-    }
-    outward
 }
 
 /// An internal error for a broken subquery invariant.
@@ -606,12 +679,53 @@ enum Kept {
     Column(Column),
 }
 
-/// Runs the subquery plans of one statement, each uncorrelated one at most
+/// A correlated subquery's answers by key (its parameter values, then the
+/// left operand of `IN`/`ANY`/`ALL`; NULL is a key value like any other):
+/// at most `CORRELATED_CACHE`, the oldest evicted first.
+#[derive(Default)]
+pub(crate) struct Cache {
+    answers: HashMap<Vec<u8>, Value>,
+    /// The keys, oldest first.
+    order: VecDeque<Vec<u8>>,
+}
+
+impl Cache {
+    pub(crate) fn get(&self, key: &[u8]) -> Option<&Value> {
+        self.answers.get(key)
+    }
+
+    pub(crate) fn insert(&mut self, key: Vec<u8>, answer: Value) {
+        if let Some(a) = self.answers.get_mut(&key) {
+            *a = answer;
+            return;
+        }
+        while self.answers.len() >= CORRELATED_CACHE {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.answers.remove(&old);
+        }
+        self.order.push_back(key.clone());
+        self.answers.insert(key, answer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.answers.len()
+    }
+}
+
+/// Runs the subquery plans of one statement: each uncorrelated one at most
 /// once, on first use, keeping its result (`Kept`) for the rest of the
-/// statement.
+/// statement; each correlated one per set of parameter values, caching its
+/// answers (`Cache`).
 pub(crate) struct SubqueryRun<'a> {
     plans: HashMap<usize, &'a SubqueryPlan>,
+    /// For each `EXISTS` subquery whose select list can be skipped, the plan
+    /// without it (see `unprojected_rows`).
+    exists_plans: HashMap<usize, Plan>,
     kept: RefCell<HashMap<usize, Kept>>,
+    cache: RefCell<HashMap<usize, Cache>>,
 }
 
 impl<'a> SubqueryRun<'a> {
@@ -626,44 +740,46 @@ impl<'a> SubqueryRun<'a> {
         }
         let mut plans = HashMap::new();
         add(&mut plans, subqueries);
+        let exists_plans = plans
+            .values()
+            .filter(|p| p.kind == SubqueryKind::Exists)
+            .filter_map(|p| Some((p.id, unprojected_rows(&p.planned.plan)?)))
+            .collect();
         SubqueryRun {
             plans,
+            exists_plans,
             kept: RefCell::new(HashMap::new()),
+            cache: RefCell::new(HashMap::new()),
         }
     }
 
-    /// Runs subquery `id` unless it has run, keeping what its kind needs.
-    /// Its plan is built with row operators, reading through `ctx`'s
-    /// sources (with `ctx` for its own subqueries).
-    fn ensure(&self, id: usize, ctx: &EvalCtx<'_>) -> Result<()> {
-        if self.kept.borrow().contains_key(&id) {
+    fn plan(&self, id: usize) -> Result<&'a SubqueryPlan> {
+        self.plans
+            .get(&id)
+            .copied()
+            .ok_or_else(|| invariant("a subquery has no plan"))
+    }
+
+    /// The rows of subquery `plan`, built with row operators reading
+    /// through `ctx`'s sources (with `ctx` for its own subqueries); for
+    /// `EXISTS`, without its select list when it can be skipped.
+    fn open<'r>(&'r self, plan: &'r SubqueryPlan, ctx: &'r EvalCtx<'_>) -> Result<Op<'r>> {
+        let to_run = self
+            .exists_plans
+            .get(&plan.id)
+            .unwrap_or(&plan.planned.plan);
+        build(to_run, ctx.src, None, ExecOptions::ROW, Some(ctx))
+    }
+
+    /// Runs uncorrelated subquery `plan` unless it has run, keeping what its
+    /// kind needs.
+    fn ensure(&self, plan: &SubqueryPlan, ctx: &EvalCtx<'_>) -> Result<()> {
+        if self.kept.borrow().contains_key(&plan.id) {
             return Ok(());
         }
-        let plan = self
-            .plans
-            .get(&id)
-            .ok_or_else(|| invariant("a subquery has no plan"))?;
-        let unprojected;
-        let to_run = match &plan.kind {
-            SubqueryKind::Exists => {
-                unprojected = unprojected_rows(&plan.planned.plan);
-                unprojected.as_ref().unwrap_or(&plan.planned.plan)
-            }
-            _ => &plan.planned.plan,
-        };
-        let mut top = build(to_run, ctx.src, None, ExecOptions::ROW, Some(ctx))?;
+        let mut top = self.open(plan, ctx)?;
         let kept = match &plan.kind {
-            SubqueryKind::Scalar => {
-                let first = top.next()?;
-                if first.is_some() && top.next()?.is_some() {
-                    return Err(Error::sql(1242, "Subquery returns more than 1 row"));
-                }
-                Kept::Scalar(
-                    first
-                        .and_then(|r| r.into_iter().next())
-                        .unwrap_or(Value::Null),
-                )
-            }
+            SubqueryKind::Scalar => Kept::Scalar(scalar(&mut top)?),
             SubqueryKind::Exists => Kept::Exists(top.next()?.is_some()),
             SubqueryKind::In => Kept::Column(Column::new(first_column(top)?, true)),
             SubqueryKind::Quantified { op, quantifier } => {
@@ -674,9 +790,94 @@ impl<'a> SubqueryRun<'a> {
                 Kept::Column(Column::new(first_column(top)?, set))
             }
         };
-        self.kept.borrow_mut().insert(id, kept);
+        self.kept.borrow_mut().insert(plan.id, kept);
         Ok(())
     }
+
+    /// The answer of correlated subquery `plan` (before `NOT` of `NOT IN`
+    /// and `NOT EXISTS`) for parameter values `params` and left operand
+    /// `left`: from the cache, else from a run that stops as soon as the
+    /// answer is known (`EXISTS` at the first row, `IN`/`ANY`/`ALL` at the
+    /// first deciding row, a scalar at the second row).
+    fn correlated(
+        &self,
+        plan: &SubqueryPlan,
+        ctx: &EvalCtx<'_>,
+        left: &Value,
+        mut params: Vec<Value>,
+    ) -> Result<Value> {
+        let has_left = !matches!(plan.kind, SubqueryKind::Scalar | SubqueryKind::Exists);
+        if has_left {
+            params.push(left.clone());
+        }
+        let key = encode_key(&params);
+        let cached = self
+            .cache
+            .borrow()
+            .get(&plan.id)
+            .and_then(|c| c.get(&key))
+            .cloned();
+        if let Some(answer) = cached {
+            return Ok(answer);
+        }
+        if has_left {
+            params.pop();
+        }
+        ctx.params.borrow_mut().insert(plan.id, params);
+        let mut top = self.open(plan, ctx)?;
+        let answer = match &plan.kind {
+            SubqueryKind::Scalar => scalar(&mut top)?,
+            SubqueryKind::Exists => truth(top.next()?.is_some()),
+            SubqueryKind::In => stream_quantified(top, left, &BinaryOp::Eq, false)?,
+            SubqueryKind::Quantified { op, quantifier } => {
+                stream_quantified(top, left, op, *quantifier == Quantifier::All)?
+            }
+        };
+        self.cache
+            .borrow_mut()
+            .entry(plan.id)
+            .or_default()
+            .insert(key, answer.clone());
+        Ok(answer)
+    }
+}
+
+/// The one value of a scalar subquery's rows (NULL for none), reading at
+/// most two rows: a second is 1242.
+fn scalar(top: &mut Op<'_>) -> Result<Value> {
+    let first = top.next()?;
+    if first.is_some() && top.next()?.is_some() {
+        return Err(Error::sql(1242, "Subquery returns more than 1 row"));
+    }
+    Ok(first
+        .and_then(|r| r.into_iter().next())
+        .unwrap_or(Value::Null))
+}
+
+/// `x op ANY` (with `all`, `op ALL`) over the first values of `top`'s rows,
+/// three-valued as `Column::quantified`, reading only until the answer is
+/// known: the first row when `x` is NULL, else the first deciding row.
+fn stream_quantified(mut top: Op<'_>, x: &Value, op: &BinaryOp, all: bool) -> Result<Value> {
+    let mut any_row = false;
+    let mut saw_null = false;
+    while let Some(row) = top.next()? {
+        any_row = true;
+        if *x == Value::Null {
+            return Ok(Value::Null);
+        }
+        let s = row.into_iter().next().unwrap_or(Value::Null);
+        let r = binary_values(op, x, &s)?;
+        if r == Value::Null {
+            saw_null = true;
+        } else if is_true(&r) != all {
+            return Ok(truth(!all));
+        }
+    }
+    Ok(if any_row && saw_null {
+        Value::Null
+    } else {
+        truth(all)
+    })
 }
 
 /// `plan` without its select list, when its rows are one-for-one those of
@@ -699,7 +900,7 @@ fn unprojected_rows(plan: &Plan) -> Option<Plan> {
 }
 
 /// The first value of every row `top` gives.
-fn first_column(mut top: crate::query::exec::Op<'_>) -> Result<Vec<Value>> {
+fn first_column(mut top: Op<'_>) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     while let Some(row) = top.next()? {
         out.push(row.into_iter().next().unwrap_or(Value::Null));
@@ -709,31 +910,41 @@ fn first_column(mut top: crate::query::exec::Op<'_>) -> Result<Vec<Value>> {
 
 impl EvalCtx<'_> {
     /// The value of subquery node `e` (a placeholder, see
-    /// `number_subqueries`), running its subquery on first use; `left` is
-    /// the value of the left operand of `IN`/`ANY`/`ALL`.
-    pub(crate) fn subquery(&self, e: &Expr, left: Option<Value>) -> Result<Value> {
+    /// `number_subqueries`); `left` is the value of the left operand of
+    /// `IN`/`ANY`/`ALL`, `params` the values of the placeholder's parameter
+    /// sources. An uncorrelated subquery runs on first use only.
+    pub(crate) fn subquery(
+        &self,
+        e: &Expr,
+        left: Option<Value>,
+        params: Vec<Value>,
+    ) -> Result<Value> {
         let (id, _) = subquery_of(e).ok_or_else(|| invariant("a subquery is no placeholder"))?;
-        self.run.ensure(id, self)?;
-        let kept = self.run.kept.borrow();
-        let kept = kept
-            .get(&id)
-            .ok_or_else(|| invariant("a subquery kept nothing"))?;
+        let plan = self.run.plan(id)?;
         let left = left.unwrap_or(Value::Null);
-        match (e, kept) {
-            (Expr::Subquery(_), Kept::Scalar(v)) => Ok(v.clone()),
-            (Expr::Exists { negated, .. }, Kept::Exists(b)) => Ok(truth(b != negated)),
-            (Expr::InSubquery { negated, .. }, Kept::Column(c)) => {
-                let r = c.quantified(&left, &BinaryOp::Eq, false)?;
-                if *negated {
-                    unary_value(&UnaryOp::Not, r)
-                } else {
-                    Ok(r)
+        let answer = if plan.correlated {
+            self.run.correlated(plan, self, &left, params)?
+        } else {
+            self.run.ensure(plan, self)?;
+            let kept = self.run.kept.borrow();
+            let kept = kept
+                .get(&id)
+                .ok_or_else(|| invariant("a subquery kept nothing"))?;
+            match (&plan.kind, kept) {
+                (SubqueryKind::Scalar, Kept::Scalar(v)) => v.clone(),
+                (SubqueryKind::Exists, Kept::Exists(b)) => truth(*b),
+                (SubqueryKind::In, Kept::Column(c)) => c.quantified(&left, &BinaryOp::Eq, false)?,
+                (SubqueryKind::Quantified { op, quantifier }, Kept::Column(c)) => {
+                    c.quantified(&left, op, *quantifier == Quantifier::All)?
                 }
+                _ => return Err(invariant("a subquery kept the wrong result")),
             }
-            (Expr::Quantified { op, quantifier, .. }, Kept::Column(c)) => {
-                c.quantified(&left, op, *quantifier == Quantifier::All)
+        };
+        match e {
+            Expr::Exists { negated: true, .. } | Expr::InSubquery { negated: true, .. } => {
+                unary_value(&UnaryOp::Not, answer)
             }
-            _ => Err(invariant("a subquery kept the wrong result")),
+            _ => Ok(answer),
         }
     }
 }
@@ -770,5 +981,117 @@ mod tests {
                 .to_string(),
             "ERROR 1242: Subquery returns more than 1 row"
         );
+    }
+
+    fn sorted(mut r: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+        r.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        r
+    }
+
+    /// Review Focus 3: a name the subquery's own FROM has is its own, even
+    /// when the enclosing query has it too.
+    #[test]
+    fn inner_scope_shadows_outer() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (a INT); INSERT INTO t VALUES (1), (2), (3)")
+            .unwrap();
+        let got = sorted(rows(
+            &mut db,
+            "SELECT a FROM t WHERE a IN (SELECT a FROM t WHERE a > 1)",
+        ));
+        assert_eq!(got, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
+    }
+
+    /// Review Focus 1: a NULL outer value is a parameter like any other (a
+    /// cache key of its own), and the comparisons using it are NULL.
+    #[test]
+    fn correlated_null_outer_value() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t1 (a INT); INSERT INTO t1 VALUES (1), (NULL), (2); \
+             CREATE TABLE t2 (a INT); INSERT INTO t2 VALUES (1), (2)",
+        )
+        .unwrap();
+        let got = sorted(rows(
+            &mut db,
+            "SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a)",
+        ));
+        assert_eq!(got, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+        // For the NULL row `t2.a >= t1.a` holds for no row, so the set is
+        // empty and `NULL IN ()` is FALSE (the spec's truth table, as MySQL).
+        let got = rows(
+            &mut db,
+            "SELECT a, a IN (SELECT a FROM t2 WHERE t2.a >= t1.a) FROM t1",
+        );
+        assert_eq!(
+            got,
+            vec![
+                vec![Value::Int(1), Value::Int(1)],
+                vec![Value::Null, Value::Int(0)],
+                vec![Value::Int(2), Value::Int(1)],
+            ]
+        );
+        // Over a set that is not empty, the NULL row's IN is NULL.
+        let got = rows(
+            &mut db,
+            "SELECT a, a IN (SELECT a FROM t2 WHERE t2.a >= t1.a OR t1.a IS NULL) FROM t1",
+        );
+        assert_eq!(
+            got,
+            vec![
+                vec![Value::Int(1), Value::Int(1)],
+                vec![Value::Null, Value::Null],
+                vec![Value::Int(2), Value::Int(1)],
+            ]
+        );
+    }
+
+    /// The correlated cache keeps at most `CORRELATED_CACHE` entries,
+    /// evicting the oldest, and results stay correct past it.
+    #[test]
+    fn cache_is_bounded() {
+        use super::{CORRELATED_CACHE, Cache};
+        let key = |i: i64| crate::encoding::encode_key(&[Value::Int(i)]);
+        let mut cache = Cache::default();
+        for i in 0..2000 {
+            cache.insert(key(i), Value::Int(i * 2));
+            assert!(cache.len() <= CORRELATED_CACHE);
+        }
+        assert_eq!(cache.len(), CORRELATED_CACHE);
+        assert_eq!(cache.get(&key(0)), None);
+        assert_eq!(cache.get(&key(1999)), Some(&Value::Int(3998)));
+        let first_kept = 2000 - i64::try_from(CORRELATED_CACHE).unwrap();
+        assert_eq!(
+            cache.get(&key(first_kept)),
+            Some(&Value::Int(first_kept * 2))
+        );
+        assert_eq!(cache.get(&key(first_kept - 1)), None);
+
+        // 2,000 distinct outer values, each read twice (once per row of
+        // `two`): the second reads find their entries evicted and re-run.
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let values: Vec<String> = (1..=2000).map(|i| format!("({i})")).collect();
+        db.execute(&format!(
+            "CREATE TABLE big (a INT PRIMARY KEY); INSERT INTO big VALUES {}; \
+             CREATE TABLE two (k INT); INSERT INTO two VALUES (1), (2)",
+            values.join(", ")
+        ))
+        .unwrap();
+        let got = rows(
+            &mut db,
+            "SELECT big.a, (SELECT COUNT(*) FROM two WHERE two.k <= big.a), \
+             (SELECT big.a * 2) FROM two, big",
+        );
+        assert_eq!(got.len(), 4000);
+        for r in &got {
+            let Value::Int(a) = r[0] else {
+                panic!("not an int: {r:?}")
+            };
+            assert_eq!(r[1], Value::Int(a.min(2)), "{r:?}");
+            assert_eq!(r[2], Value::Int(a * 2), "{r:?}");
+        }
     }
 }

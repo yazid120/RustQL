@@ -13,9 +13,11 @@ use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableSource, Tab
 
 use crate::catalog::TableDef;
 use crate::error::{Error, Result};
-use crate::eval::{Lookup, Scope, check_columns};
+use crate::eval::{Lookup, Scope, ScopeChain, check_columns, no_such_function};
 use crate::names::{self, Target};
 use crate::query::Databases;
+use crate::query::aggregate::map_expr;
+use crate::query::subquery::has_subquery;
 
 const FIELD_LIST: &str = "field list";
 const ON_CLAUSE: &str = "on clause";
@@ -40,6 +42,8 @@ pub(crate) struct BoundJoin {
     pub kind: JoinKind,
     /// Qualified against the scope of its own chain up to this table.
     pub on: Option<Expr>,
+    /// That scope, when `on` has subqueries: the columns they may use.
+    pub on_scope: Option<Scope>,
 }
 
 pub(crate) struct BoundFrom {
@@ -76,7 +80,18 @@ impl crate::database::Shared {
 
 impl Databases<'_> {
     /// Looks up every table, checks labels are unique and qualifies each `ON`.
+    #[cfg(test)]
     pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
+        self.bind_from_in(from, ScopeChain::default())
+    }
+
+    /// Looks up every table, checks labels are unique and qualifies each `ON`
+    /// (inside `names`, see `qualify_in`).
+    pub(crate) fn bind_from_in(
+        &self,
+        from: &[TableWithJoins],
+        names: ScopeChain<'_>,
+    ) -> Result<BoundFrom> {
         let mut tables: Vec<BoundTable> = Vec::new();
         let mut joins: Vec<BoundJoin> = Vec::new();
         let mut scope = Scope::default();
@@ -97,9 +112,13 @@ impl Databases<'_> {
                 // The first table of the whole FROM has nothing to attach to.
                 if tables.len() > 1 {
                     let on = on
-                        .map(|e| qualify(e, &chain_scope, ON_CLAUSE))
+                        .map(|e| qualify_in(e, &chain_scope, names, ON_CLAUSE))
                         .transpose()?;
-                    joins.push(BoundJoin { kind, on });
+                    let on_scope = on
+                        .as_ref()
+                        .is_some_and(has_subquery)
+                        .then(|| chain_scope.clone());
+                    joins.push(BoundJoin { kind, on, on_scope });
                 }
             }
         }
@@ -108,15 +127,6 @@ impl Databases<'_> {
             joins,
             scope,
         })
-    }
-
-    /// The scope of `from`'s tables, without checking any `ON` condition.
-    pub(crate) fn tables_scope(&self, from: &[TableWithJoins]) -> Result<Scope> {
-        let mut bare = from.to_vec();
-        for join in bare.iter_mut().flat_map(|c| c.joins.iter_mut()) {
-            join.on = None;
-        }
-        Ok(self.bind_from(&bare)?.scope)
     }
 
     fn bind_table(&self, tref: &TableRef, bound: &[BoundTable]) -> Result<BoundTable> {
@@ -165,6 +175,32 @@ impl Databases<'_> {
 pub(crate) fn qualify(expr: &Expr, scope: &Scope, clause: &str) -> Result<Expr> {
     check_columns(expr, scope, clause)?;
     Ok(label_columns(expr, scope))
+}
+
+/// `qualify` for a query level inside `names`: a column `scope` lacks is
+/// looked up in the enclosing levels, innermost first, and becomes a
+/// parameter of the subquery (see `ScopeChain::outer_column`). Without
+/// enclosing levels, exactly `qualify`.
+pub(crate) fn qualify_in(
+    expr: &Expr,
+    scope: &Scope,
+    names: ScopeChain<'_>,
+    clause: &str,
+) -> Result<Expr> {
+    if !names.has_outer() {
+        return qualify(expr, scope, clause);
+    }
+    map_expr(expr, &mut |x| match x {
+        Expr::Column { db, table, name } => {
+            let (db, table) = (db.as_deref(), table.as_deref());
+            match scope.lookup_in(db, table, name) {
+                Lookup::Missing => names.outer_column(db, table, name, clause).map(Some),
+                Lookup::Found(_) | Lookup::Ambiguous => qualify(x, scope, clause).map(Some),
+            }
+        }
+        Expr::Function { name, .. } => Err(no_such_function(name)),
+        _ => Ok(None),
+    })
 }
 
 fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
@@ -292,7 +328,17 @@ pub(crate) fn header(expr: &Expr, alias: Option<&str>, text: &str) -> String {
 
 /// Expands the select list into qualified expressions and their headers. `*` and `t.*`
 /// become one column per table column, headed by the bare column name.
+#[cfg(test)]
 pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<(Expr, String)>> {
+    expand_items_in(items, from, ScopeChain::default())
+}
+
+/// `expand_items` for a query level inside `names` (see `qualify_in`).
+pub(crate) fn expand_items_in(
+    items: &[SelectItem],
+    from: &BoundFrom,
+    names: ScopeChain<'_>,
+) -> Result<Vec<(Expr, String)>> {
     let mut out = Vec::new();
     for item in items {
         match item {
@@ -333,7 +379,7 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
                 }
             }
             SelectItem::Expr { expr, alias, text } => {
-                let q = qualify(expr, &from.scope, FIELD_LIST)?;
+                let q = qualify_in(expr, &from.scope, names, FIELD_LIST)?;
                 out.push((q, header(expr, alias.as_deref(), text)));
             }
         }

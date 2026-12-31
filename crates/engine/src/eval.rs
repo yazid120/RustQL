@@ -1,12 +1,14 @@
 //! Expression evaluation with MySQL NULL semantics.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
 use crate::query::Sources;
-use crate::query::subquery::SubqueryRun;
+use crate::query::subquery::{OuterRef, SubqueryRun, sources};
 use crate::value::{Value, parse_date, parse_datetime};
 
 const SECS_PER_DAY: i64 = 86_400;
@@ -707,12 +709,170 @@ pub(crate) fn column_position(
     }
 }
 
+/// The start of a parameter marker's name: `\0p<id>.<j>` stands for
+/// parameter `j` of subquery `id`. It starts with NUL, so no SQL can spell it.
+const PARAM: &str = "\u{0}p";
+
+/// The column standing for parameter `j` of correlated subquery `id`: the
+/// value of an enclosing query's column, filled at each run.
+pub(crate) fn param_marker(id: usize, j: usize) -> Expr {
+    Expr::Column {
+        db: None,
+        table: None,
+        name: format!("{PARAM}{id}.{j}"),
+    }
+}
+
+/// The subquery and parameter numbers of a parameter marker's name.
+pub(crate) fn param_of(name: &str) -> Option<(usize, usize)> {
+    let (id, j) = name.strip_prefix(PARAM)?.split_once('.')?;
+    Some((id.parse().ok()?, j.parse().ok()?))
+}
+
+/// One query level as the subqueries inside it see it while it is planned.
+pub(crate) struct Frame {
+    /// The level's subquery number; `None` for the statement itself.
+    pub(crate) id: Option<usize>,
+    /// The columns of the level its subqueries see: its FROM scope once
+    /// bound, narrowed to the tables an `ON` sees while the subqueries of
+    /// that `ON` are planned.
+    pub(crate) scope: RefCell<Option<Scope>>,
+    /// The enclosing levels' columns the level reads, its parameters, in
+    /// first-use order (`param_marker(id, j)` reads `params[j]`).
+    pub(crate) params: RefCell<Vec<OuterRef>>,
+}
+
+impl Frame {
+    pub(crate) fn new(id: Option<usize>) -> Frame {
+        Frame {
+            id,
+            scope: RefCell::new(None),
+            params: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+/// The query levels a name may resolve in, innermost first: the level being
+/// bound, then the levels enclosing it. A column the level's own scope lacks
+/// is looked up outward, one level at a time; ambiguity (1052) is judged in
+/// the level that has the name.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScopeChain<'a> {
+    levels: &'a [&'a Frame],
+}
+
+impl<'a> ScopeChain<'a> {
+    pub(crate) fn new(levels: &'a [&'a Frame]) -> ScopeChain<'a> {
+        ScopeChain { levels }
+    }
+
+    /// Whether there are enclosing levels to look names up in.
+    pub(crate) fn has_outer(&self) -> bool {
+        self.levels.len() > 1
+    }
+
+    /// Resolves `[[db.]table.]name`, missing from the own level's scope, in
+    /// the enclosing levels: the marker of the own level's parameter for it,
+    /// else 1054, or 1052 if the first level that has it has it twice.
+    pub(crate) fn outer_column(
+        &self,
+        db: Option<&str>,
+        table: Option<&str>,
+        name: &str,
+        clause: &str,
+    ) -> Result<Expr> {
+        for (k, level) in self.levels.iter().enumerate().skip(1) {
+            let scope = level.scope.borrow();
+            let Some(scope) = scope.as_ref() else {
+                continue;
+            };
+            match scope.lookup_in(db, table, name) {
+                Lookup::Missing => {}
+                Lookup::Ambiguous => return Err(ambiguous_column(name, clause)),
+                Lookup::Found(i) => {
+                    let c = scope
+                        .columns
+                        .get(i)
+                        .ok_or_else(|| chain_invariant("a found column is missing"))?;
+                    let column = Expr::Column {
+                        db: None,
+                        table: c.bound.clone().or_else(|| c.table.clone()),
+                        name: c.name.clone(),
+                    };
+                    return self.param(0, k, i, column);
+                }
+            }
+        }
+        Err(unknown_column(db, table, name, clause))
+    }
+
+    /// The expression of level `level` that reads `column`, the column at
+    /// position `index` of level `target`'s scope: the column itself at
+    /// `target`; else a parameter of `level` whose value is that expression
+    /// one level out. Every level between is so correlated too.
+    fn param(&self, level: usize, target: usize, index: usize, column: Expr) -> Result<Expr> {
+        if level >= target {
+            return Ok(column);
+        }
+        let source = self.param(level + 1, target, index, column)?;
+        let frame = self
+            .levels
+            .get(level)
+            .ok_or_else(|| chain_invariant("a level is missing"))?;
+        let id = frame
+            .id
+            .ok_or_else(|| chain_invariant("the statement has a parameter"))?;
+        let mut params = frame.params.borrow_mut();
+        let j = match params.iter().position(|p| p.source == source) {
+            Some(j) => j,
+            None => {
+                params.push(OuterRef {
+                    depth: target - level,
+                    index,
+                    source,
+                });
+                params.len() - 1
+            }
+        };
+        Ok(param_marker(id, j))
+    }
+}
+
+fn chain_invariant(what: &str) -> Error {
+    Error::sql(
+        1105,
+        format!("Unknown error: scope chain invariant broken: {what}"),
+    )
+}
+
 /// What evaluating an expression with subqueries needs: the statement's
-/// subquery plans and their kept results (`SubqueryRun`), and the `Sources`
-/// their tables are read through.
+/// subquery plans and their kept results (`SubqueryRun`), the `Sources`
+/// their tables are read through, and the parameter values of each
+/// correlated subquery's current run.
 pub(crate) struct EvalCtx<'a> {
     pub(crate) run: SubqueryRun<'a>,
     pub(crate) src: &'a Sources<'a>,
+    pub(crate) params: RefCell<HashMap<usize, Vec<Value>>>,
+}
+
+impl<'a> EvalCtx<'a> {
+    pub(crate) fn new(run: SubqueryRun<'a>, src: &'a Sources<'a>) -> EvalCtx<'a> {
+        EvalCtx {
+            run,
+            src,
+            params: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Parameter `j` of subquery `id`'s current run.
+    fn param(&self, id: usize, j: usize) -> Result<Value> {
+        self.params
+            .borrow()
+            .get(&id)
+            .and_then(|v| v.get(j))
+            .cloned()
+            .ok_or_else(|| chain_invariant("a parameter has no value"))
+    }
 }
 
 /// The context a subquery needs; reaching one without it is a bug.
@@ -741,6 +901,14 @@ pub(crate) fn eval_ctx(
     let ev = |e: &Expr| eval_ctx(e, scope, row, ctx);
     match expr {
         Expr::Literal(l) => Ok(literal_value(l)),
+        Expr::Column {
+            db: None,
+            table: None,
+            name,
+        } if name.starts_with(PARAM) => {
+            let (id, j) = param_of(name).ok_or_else(|| chain_invariant("a bad parameter"))?;
+            need_ctx(ctx)?.param(id, j)
+        }
         Expr::Column { db, table, name } => {
             let i = column_position(scope, db.as_deref(), table.as_deref(), name)?;
             row.get(i)
@@ -791,10 +959,19 @@ pub(crate) fn eval_ctx(
         }
         Expr::SysVar { .. } => Err(sysvar_unsupported()),
         Expr::Aggregate { .. } => Err(group_function_misuse()),
-        Expr::Subquery(_) | Expr::Exists { .. } => need_ctx(ctx)?.subquery(expr, None),
-        Expr::InSubquery { expr: left, .. } | Expr::Quantified { expr: left, .. } => {
+        Expr::Subquery(select) | Expr::Exists { select, .. } => {
+            let params = sources(select).map(ev).collect::<Result<Vec<_>>>()?;
+            need_ctx(ctx)?.subquery(expr, None, params)
+        }
+        Expr::InSubquery {
+            expr: left, select, ..
+        }
+        | Expr::Quantified {
+            expr: left, select, ..
+        } => {
             let v = ev(left)?;
-            need_ctx(ctx)?.subquery(expr, Some(v))
+            let params = sources(select).map(ev).collect::<Result<Vec<_>>>()?;
+            need_ctx(ctx)?.subquery(expr, Some(v), params)
         }
         Expr::Function { name, .. } => Err(no_such_function(name)),
     }

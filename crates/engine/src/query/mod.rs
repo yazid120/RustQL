@@ -391,10 +391,7 @@ impl Exec<'_> {
         let mut opts = self.exec_options();
         let src = self.sources(mode);
         let subqueries = !planned.subqueries.is_empty();
-        let ctx = EvalCtx {
-            run: SubqueryRun::new(&planned.subqueries),
-            src: &src,
-        };
+        let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), &src);
         let ctx = subqueries.then_some(&ctx);
         opts.vectorized &= !subqueries;
         let mut top = match counts {

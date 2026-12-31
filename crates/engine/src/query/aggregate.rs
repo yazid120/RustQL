@@ -9,6 +9,7 @@ use rustql_sql::{AggFunc, Expr};
 use crate::error::{Error, Result};
 use crate::eval::{EvalCtx, Scope, eval_ctx, numeric};
 use crate::query::keys::{hash_key, sort_cmp};
+use crate::query::subquery::map_sources;
 use crate::value::Value;
 
 /// True if `e` contains an aggregate call anywhere.
@@ -44,7 +45,8 @@ fn bx(e: &Expr, f: &mut Rewriter<'_>) -> Result<Box<Expr>> {
 /// Rebuilds `e` top-down: where `f` returns a replacement for a node, that replacement
 /// is used as is (its children are not visited); otherwise the node is copied with its
 /// children rebuilt the same way. A subquery's `SELECT` is not visited (only the left
-/// operand of `IN`/`ANY`/`ALL`): it is a query of its own.
+/// operand of `IN`/`ANY`/`ALL`, and the parameter sources a correlated subquery's
+/// placeholder carries, see `subquery::sources`): it is a query of its own.
 pub(crate) fn map_expr(e: &Expr, f: &mut Rewriter<'_>) -> Result<Expr> {
     if let Some(r) = f(e)? {
         return Ok(r);
@@ -119,14 +121,18 @@ pub(crate) fn map_expr(e: &Expr, f: &mut Rewriter<'_>) -> Result<Expr> {
             arg: arg.as_deref().map(|a| bx(a, f)).transpose()?,
         },
         // The subquery itself is copied as is: it is a query of its own.
-        Expr::Subquery(_) | Expr::Exists { .. } => e.clone(),
+        Expr::Subquery(s) => Expr::Subquery(map_sources(s, f)?),
+        Expr::Exists { select, negated } => Expr::Exists {
+            select: map_sources(select, f)?,
+            negated: *negated,
+        },
         Expr::InSubquery {
             expr,
             select,
             negated,
         } => Expr::InSubquery {
             expr: bx(expr, f)?,
-            select: select.clone(),
+            select: map_sources(select, f)?,
             negated: *negated,
         },
         Expr::Quantified {
@@ -138,7 +144,7 @@ pub(crate) fn map_expr(e: &Expr, f: &mut Rewriter<'_>) -> Result<Expr> {
             op: op.clone(),
             quantifier: *quantifier,
             expr: bx(expr, f)?,
-            select: select.clone(),
+            select: map_sources(select, f)?,
         },
         Expr::Function { name, args } => Expr::Function {
             name: name.clone(),
