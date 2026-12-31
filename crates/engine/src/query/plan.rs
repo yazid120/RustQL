@@ -1186,8 +1186,9 @@ fn group_outputs(
 ///
 /// Each subquery is planned the same way, as a query of its own over its own scope
 /// (`query::subquery`), and numbered `#2`, `#3`, ... in text order. So is each derived
-/// table, numbered with them; it sees no enclosing query, and is materialized as it is
-/// planned (`plan_derived`), so it is a leaf with exactly known rows (`Plan::Derived`).
+/// table, numbered with them; it sees no enclosing query, and one the outer query reads
+/// is materialized as it is planned (`plan_derived`), so it is a leaf with exactly
+/// known rows (`Plan::Derived`).
 pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
     if !crate::names::scan_select(sel).subqueries {
         return Ok(plan_level(est, sel, None, &[], &[])?.0);
@@ -1219,8 +1220,10 @@ pub(crate) fn plan_level(
 
 /// Plans the derived table the placeholder `placeholder` stands for (see
 /// `number_subqueries`) as a query of its own that sees no enclosing query (an outer
-/// column in it is 1054), checks its output names are unique (1060, in any case) and
-/// materializes it (`Estimator::materialize`).
+/// column in it is 1054), checks its output names are unique (1060, in any case) and,
+/// when the outer query reads it, materializes it (`Estimator::materialize`). One
+/// inside an expression subquery is materialized on the subquery's first run instead
+/// (`exec::build`), so a subquery that never runs never reads it.
 fn plan_derived(
     est: &Estimator,
     placeholder: &Select,
@@ -1243,7 +1246,9 @@ fn plan_derived(
             return Err(Error::sql(1060, format!("Duplicate column name '{name}'")));
         }
     }
-    est.materialize(id, &planned)?;
+    if !est.in_subquery() {
+        est.materialize(id, &planned)?;
+    }
     Ok(DerivedTable { id, planned })
 }
 
@@ -1628,6 +1633,50 @@ mod tests {
                 .to_string(),
             "ERROR 1235: This version of RustQL doesn't yet support 'subqueries'"
         );
+    }
+
+    /// A derived table inside a subquery is not materialized when planned
+    /// (its rows are estimated from its plan), but on the subquery's first
+    /// run, once: a correlated subquery's later runs reuse its rows.
+    #[test]
+    fn derived_table_in_subquery_on_first_use() {
+        use crate::eval::EvalCtx;
+        use crate::query::exec::{ExecOptions, build};
+        use crate::query::subquery::SubqueryRun;
+        use crate::value::Value;
+
+        let (_g, mut db) = setup();
+        db.execute("INSERT INTO u VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        db.execute("INSERT INTO o VALUES (10, 1, 5), (11, 1, 6), (12, 3, 7)")
+            .unwrap();
+        let src = crate::query::Sources::local(&db.shared, rustql_storage::ReadMode::Latest);
+        let est = Estimator::reading(&src);
+        let sel = select(
+            "SELECT u.id, (SELECT SUM(x.total) FROM (SELECT uid, total FROM o) x \
+             WHERE x.uid = u.id) FROM u",
+        );
+        let planned = plan_select(&est, &sel).unwrap();
+        // #2 is the scalar subquery, #3 its derived table.
+        assert!(src.derived(3).is_none());
+        assert_eq!(src.materialized(), 0);
+        let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), &src);
+        let mut top = build(&planned.plan, &src, None, ExecOptions::ROW, Some(&ctx)).unwrap();
+        let mut rows = Vec::new();
+        while let Some(r) = top.next().unwrap() {
+            rows.push(r);
+        }
+        let int = Value::Int;
+        assert_eq!(
+            rows,
+            vec![
+                vec![int(1), int(11)],
+                vec![int(2), Value::Null],
+                vec![int(3), int(7)],
+            ]
+        );
+        assert_eq!(src.derived(3).unwrap().len(), 3);
+        assert_eq!(src.materialized(), 1);
     }
 
     fn shape(sql: &str) -> String {

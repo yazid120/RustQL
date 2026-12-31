@@ -147,6 +147,36 @@ SELECT x <=> DATABASE(), y FROM (SELECT DATABASE() AS x, @@autocommit AS y) d
 ----
 1|1
 
+# A derived table inside a subquery is materialized on the subquery's first
+# run: never, over an empty outer table (no 1242 from inside it).
+statement ok
+CREATE TABLE two_rows (a INT)
+
+statement ok
+INSERT INTO two_rows VALUES (1), (2)
+
+statement ok
+CREATE TABLE empty_t (a INT)
+
+query
+SELECT (SELECT x FROM (SELECT (SELECT a FROM two_rows) AS x) d) FROM empty_t
+----
+
+query
+SELECT a FROM t WHERE 0 AND EXISTS (SELECT 1 FROM (SELECT (SELECT a FROM two_rows) AS x) d)
+----
+
+statement error ERROR 1242: Subquery returns more than 1 row
+SELECT (SELECT x FROM (SELECT (SELECT a FROM two_rows) AS x) d) FROM t
+
+# Correlated: one materialization serves every outer row.
+query
+SELECT a, (SELECT SUM(d.v) FROM (SELECT k, v FROM s) d WHERE d.k = t.a) FROM t ORDER BY a
+----
+1|11
+2|7
+3|6
+
 # An empty derived table.
 query
 SELECT COUNT(*) FROM (SELECT a FROM t WHERE a > 10) d

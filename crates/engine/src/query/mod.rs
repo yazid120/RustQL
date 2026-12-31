@@ -155,9 +155,10 @@ impl<'a> Databases<'a> {
 /// always through its own snapshot (`OtherDb`), never with locks. Built
 /// per statement from the session's holds.
 ///
-/// It also holds the statement's materialized derived tables, by number,
-/// put there as the planner materializes each (`Estimator::materialize`)
-/// and read by their scans.
+/// It also holds the statement's materialized derived tables, by number:
+/// those the outer query reads, put there as the planner materializes each
+/// (`Estimator::materialize`); those inside a subquery, by the subquery's
+/// first run (see `exec::build`). Their scans read them from here.
 pub(crate) struct Sources<'a> {
     dbs: Databases<'a>,
     mode: ReadMode,
@@ -165,6 +166,9 @@ pub(crate) struct Sources<'a> {
     /// statement does not read (it has no snapshot yet).
     modes: Vec<Option<ReadMode>>,
     derived: RefCell<HashMap<usize, Arc<Vec<Row>>>>,
+    /// How many derived tables were materialized.
+    #[cfg(test)]
+    materialized: std::cell::Cell<usize>,
 }
 
 impl<'a> Sources<'a> {
@@ -176,7 +180,14 @@ impl<'a> Sources<'a> {
             mode,
             modes: Vec::new(),
             derived: RefCell::default(),
+            materialized: std::cell::Cell::new(0),
         }
+    }
+
+    /// How many derived tables were materialized through these sources.
+    #[cfg(test)]
+    pub(crate) fn materialized(&self) -> usize {
+        self.materialized.get()
     }
 
     /// The rows of derived table `id`, once materialized.
@@ -184,9 +195,13 @@ impl<'a> Sources<'a> {
         self.derived.borrow().get(&id).cloned()
     }
 
-    /// Keeps the materialized rows of derived table `id`.
-    pub(crate) fn keep_derived(&self, id: usize, rows: Vec<Row>) {
-        self.derived.borrow_mut().insert(id, Arc::new(rows));
+    /// Keeps the materialized rows of derived table `id`; they are returned.
+    pub(crate) fn keep_derived(&self, id: usize, rows: Vec<Row>) -> Arc<Vec<Row>> {
+        #[cfg(test)]
+        self.materialized.set(self.materialized.get() + 1);
+        let rows = Arc::new(rows);
+        self.derived.borrow_mut().insert(id, Arc::clone(&rows));
+        rows
     }
 
     /// The own database, `Shared` and its tables' `ReadMode`.
@@ -326,6 +341,8 @@ impl<'a> Exec<'a> {
             mode,
             modes: self.st.others.iter().map(OtherDb::read_mode).collect(),
             derived: RefCell::default(),
+            #[cfg(test)]
+            materialized: std::cell::Cell::new(0),
         }
     }
 

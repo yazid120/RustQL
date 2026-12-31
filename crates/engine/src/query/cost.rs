@@ -90,14 +90,18 @@ type DiveKey = (
 /// lock while diving.
 ///
 /// Made over a statement's `Sources` (`reading`), it also materializes the
-/// statement's derived tables (`materialize`): a derived table's estimated
-/// rows are its materialized rows, exactly.
+/// derived tables the outer query reads (`materialize`): their estimated
+/// rows are their materialized rows, exactly. A derived table inside a
+/// subquery (planned while `in_subquery`) is materialized on the
+/// subquery's first run instead, so it is estimated from its plan.
 pub(crate) struct Estimator<'a> {
     /// Each table's statistics and trees come from its own database.
     dbs: Databases<'a>,
     /// What derived tables are read through and kept in; `None`: the
     /// statement cannot have any.
     src: Option<&'a Sources<'a>>,
+    /// How many expression subqueries enclose the level being planned.
+    subquery_depth: std::cell::Cell<usize>,
     /// By `(other_db, table name)`.
     stats: RefCell<HashMap<TableKey, Option<Arc<TableStats>>>>,
     /// `None`: the dive failed.
@@ -247,6 +251,7 @@ impl<'a> Estimator<'a> {
         Estimator {
             dbs,
             src: None,
+            subquery_depth: std::cell::Cell::new(0),
             stats: RefCell::new(HashMap::new()),
             dives: RefCell::new(HashMap::new()),
         }
@@ -259,6 +264,22 @@ impl<'a> Estimator<'a> {
             src: Some(src),
             ..Estimator::over(src.dbs.clone())
         }
+    }
+
+    /// Runs `f` (the planning of an expression subquery) with the levels it
+    /// plans counted as inside a subquery (`in_subquery`).
+    pub fn within_subquery<R>(&self, f: impl FnOnce() -> R) -> R {
+        let depth = &self.subquery_depth;
+        depth.set(depth.get() + 1);
+        let r = f();
+        depth.set(depth.get().saturating_sub(1));
+        r
+    }
+
+    /// Whether the level being planned is inside an expression subquery
+    /// (at any depth): its derived tables are materialized on first use.
+    pub fn in_subquery(&self) -> bool {
+        self.subquery_depth.get() > 0
     }
 
     /// Runs derived table `id`'s query (`planned`) to the end through the
@@ -458,13 +479,13 @@ impl<'a> Estimator<'a> {
                 rows: 1.0,
                 cost: 0.0,
             },
-            // Materialized when planned: its rows are known exactly, and
-            // read from memory.
-            Plan::Derived { id, .. } => {
-                let rows = self
-                    .src
-                    .and_then(|s| s.derived(*id))
-                    .map_or(DEFAULT_ROWS, |r| r.len() as f64);
+            // Materialized when planned, its rows are known exactly; not yet
+            // (inside a subquery), its query's estimate. Read from memory.
+            Plan::Derived { id, planned, .. } => {
+                let rows = match self.src.and_then(|s| s.derived(*id)) {
+                    Some(r) => r.len() as f64,
+                    None => self.estimate(&planned.plan).rows,
+                };
                 Estimate {
                     rows,
                     cost: rows * ROW_EVALUATE_COST,

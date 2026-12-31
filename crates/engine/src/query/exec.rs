@@ -195,10 +195,13 @@ fn build_node<'a>(
     }
     Ok(match plan {
         Plan::SingleRow => Box::new(SingleRow { done: false }),
-        Plan::Derived { id, .. } => Box::new(DerivedScan {
-            rows: src.derived(*id).ok_or_else(|| {
-                Error::sql(1105, "Unknown error: a derived table was not materialized")
-            })?,
+        // One inside a subquery is materialized here, on the subquery's
+        // first run, and kept for the statement.
+        Plan::Derived { id, planned, .. } => Box::new(DerivedScan {
+            rows: match src.derived(*id) {
+                Some(rows) => rows,
+                None => src.keep_derived(*id, materialize(planned, src)?),
+            },
             next: 0,
         }),
         Plan::TableScan { table, .. } => {

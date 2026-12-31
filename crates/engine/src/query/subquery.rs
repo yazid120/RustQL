@@ -496,7 +496,7 @@ pub(crate) fn plan_subqueries(
             .first()
             .ok_or_else(|| invariant("a level has no frame"))?;
         let full = narrow.map(|(_, s)| own.scope.replace(Some((*s).clone())));
-        let planned = plan_level(est, inner, Some(id), chain, numbered);
+        let planned = est.within_subquery(|| plan_level(est, inner, Some(id), chain, numbered));
         if let Some(full) = full {
             own.scope.replace(full);
         }
