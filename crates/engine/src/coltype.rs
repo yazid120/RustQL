@@ -10,7 +10,9 @@
 use rustql_sql::{AggFunc, BinaryOp, CastType, DataType, Expr, Literal, UnaryOp};
 
 use crate::eval::param_of;
-use crate::functions::{aggregate_types, call_type, is_null_literal, known_types, typed_parts};
+use crate::functions::{
+    aggregate_types, call_type, display_width, is_null_literal, known_types, typed_parts,
+};
 use crate::query::bind::BoundTable;
 use crate::query::subquery::placeholder_id;
 use crate::sysvars::var_type;
@@ -240,6 +242,11 @@ pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outsid
             CastType::Date => DataType::Date,
             CastType::DateTime => DataType::DateTime,
         }),
+        Expr::Trim { expr, .. } => match part(expr) {
+            (None, true) => Some(DataType::Varchar(0)),
+            (None, false) => None,
+            (Some(t), _) => Some(display_width(&t).map_or(DataType::Text, DataType::Varchar)),
+        },
         Expr::Case { whens, else_, .. } => {
             let results: Vec<_> = whens
                 .iter()
@@ -251,8 +258,7 @@ pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outsid
         Expr::Literal(Literal::Null)
         | Expr::Aggregate { arg: None, .. }
         | Expr::Interval { .. }
-        | Expr::Extract { .. }
-        | Expr::Trim { .. } => None,
+        | Expr::Extract { .. } => None,
     };
     ColumnType::of(ty)
 }

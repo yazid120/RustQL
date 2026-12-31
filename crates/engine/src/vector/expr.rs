@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 
 use rustql_sql::DataType;
-use rustql_sql::ast::{BinaryOp, CastType, Expr, Literal, UnaryOp};
+use rustql_sql::ast::{BinaryOp, CastType, Expr, Literal, TrimMode, UnaryOp};
 
 use crate::error::{Error, Result};
 use crate::eval::{
@@ -19,7 +19,7 @@ use crate::eval::{
     special_form_unsupported, sysvar_unsupported, unary_value,
 };
 use crate::functions::{
-    FnCtx, FnDef, Step, case_step, cast, convert_opt, lazy, resolve, typed_parts,
+    FnCtx, FnDef, Step, case_step, cast, convert_opt, lazy, resolve, trim_values, typed_parts,
 };
 use crate::value::Value;
 use crate::vector::batch::{Batch, Column};
@@ -83,6 +83,12 @@ pub(crate) enum CExpr {
     Cast {
         expr: Box<CExpr>,
         target: CastType,
+    },
+    /// `TRIM` (NULL when `remove` or `expr` is).
+    Trim {
+        mode: TrimMode,
+        remove: Option<Box<CExpr>>,
+        expr: Box<CExpr>,
     },
     /// `CASE`, evaluated as lazily as a lazy function (see
     /// `functions::case_step`), its result converted to `ret` when known.
@@ -217,7 +223,12 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             expr: sub(expr),
             target: *target,
         },
-        Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
+        Expr::Trim { mode, remove, expr } => CExpr::Trim {
+            mode: *mode,
+            remove: remove.as_deref().map(sub),
+            expr: sub(expr),
+        },
+        Expr::Interval { .. } | Expr::Extract { .. } => {
             CExpr::Error(special_form_unsupported(expr))
         }
         Expr::SysVar { .. } => CExpr::Error(sysvar_unsupported()),
@@ -467,6 +478,18 @@ impl CExpr {
                 }
             }
             CExpr::Cast { expr, target } => strict(&[expr]).apply(len, |a| cast(&a[0], target)),
+            CExpr::Trim { mode, remove, expr } => {
+                let children: Vec<&CExpr> =
+                    remove.as_deref().into_iter().chain([&**expr]).collect();
+                strict(&children).apply(len, |a| {
+                    let (remove, s) = if remove.is_some() {
+                        (Some(&a[0]), &a[1])
+                    } else {
+                        (None, &a[0])
+                    };
+                    Ok(trim_values(*mode, remove, s))
+                })
+            }
             CExpr::Case {
                 operand,
                 whens,

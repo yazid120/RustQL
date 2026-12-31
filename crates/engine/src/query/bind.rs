@@ -307,9 +307,7 @@ pub(crate) fn qualify_in(
             }
             None => resolve(name, args.len()).map(|_| None),
         },
-        Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
-            Err(special_form_unsupported(x))
-        }
+        Expr::Interval { .. } | Expr::Extract { .. } => Err(special_form_unsupported(x)),
         _ => Ok(None),
     })
 }

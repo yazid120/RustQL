@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
-use crate::functions::{FnCtx, Step, case_step, cast, convert, lazy, resolve, typed_parts};
+use crate::functions::{
+    FnCtx, Step, case_step, cast, convert, lazy, resolve, trim_values, typed_parts,
+};
 use crate::query::Sources;
 use crate::query::bind::BoundTable;
 use crate::query::subquery::{OuterRef, SubqueryRun, sources};
@@ -145,14 +147,13 @@ pub(crate) fn no_such_function(name: &str) -> Error {
     Error::sql(1305, format!("FUNCTION {name} does not exist"))
 }
 
-/// 1305 for a node of special function syntax (`CAST`, `INTERVAL`,
-/// `EXTRACT`, `TRIM`) that is not evaluated yet; an internal error for any
+/// 1305 for a node of special function syntax (`INTERVAL`,
+/// `EXTRACT`) that is not evaluated yet; an internal error for any
 /// other node.
 pub(crate) fn special_form_unsupported(expr: &Expr) -> Error {
     no_such_function(match expr {
         Expr::Interval { .. } => "INTERVAL",
         Expr::Extract { .. } => "EXTRACT",
-        Expr::Trim { .. } => "TRIM",
         other => {
             return Error::sql(
                 1105,
@@ -230,9 +231,13 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
             .chain(else_.as_deref())
             .try_for_each(|e| check_columns(e, scope, clause)),
         Expr::Cast { expr, .. } => check_columns(expr, scope, clause),
-        Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
-            Err(special_form_unsupported(expr))
+        Expr::Trim { remove, expr, .. } => {
+            if let Some(r) = remove {
+                check_columns(r, scope, clause)?;
+            }
+            check_columns(expr, scope, clause)
         }
+        Expr::Interval { .. } | Expr::Extract { .. } => Err(special_form_unsupported(expr)),
     }
 }
 
@@ -1083,9 +1088,11 @@ pub(crate) fn eval_ctx(
             eval_stepped(&parts, step, ev)
         }
         Expr::Cast { expr, target } => cast(&ev(expr)?, target),
-        Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
-            Err(special_form_unsupported(expr))
+        Expr::Trim { mode, remove, expr } => {
+            let remove = remove.as_deref().map(ev).transpose()?;
+            Ok(trim_values(*mode, remove.as_ref(), &ev(expr)?))
         }
+        Expr::Interval { .. } | Expr::Extract { .. } => Err(special_form_unsupported(expr)),
     }
 }
 
@@ -1525,7 +1532,6 @@ mod tests {
         for (sql, name) in [
             ("DATE_ADD(1, INTERVAL 1 DAY)", "DATE_ADD"),
             ("EXTRACT(DAY FROM 1)", "EXTRACT"),
-            ("TRIM(' a ')", "TRIM"),
         ] {
             let stmt = rustql_sql::parse(&format!("SELECT {sql}"))
                 .unwrap()

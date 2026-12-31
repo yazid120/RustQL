@@ -20,6 +20,7 @@
 
 mod control;
 mod convert;
+mod string;
 
 use std::cell::RefCell;
 
@@ -77,7 +78,7 @@ impl FnCtx {
 }
 
 /// Every function family's entries.
-const FAMILIES: &[&[FnDef]] = &[control::FUNCTIONS];
+const FAMILIES: &[&[FnDef]] = &[control::FUNCTIONS, string::FUNCTIONS];
 
 /// The function named `name` (any case), by its name or an alias.
 pub(crate) fn lookup(name: &str) -> Option<&'static FnDef> {
@@ -130,6 +131,7 @@ pub(crate) fn lazy(def: &FnDef) -> Option<Lazy> {
 pub(crate) use control::case_step;
 #[allow(unused_imports)] // The date and numeric functions use the rest.
 pub(crate) use convert::{cast, to_date_relaxed, to_datetime_relaxed, to_f64, to_i64, to_text};
+pub(crate) use string::trim_values;
 
 /// What a type is, for type aggregation.
 enum Kind {
@@ -149,7 +151,7 @@ fn kind(ty: &DataType) -> Kind {
 }
 
 /// The characters a value of type `ty` takes as text (`Text` has none).
-fn display_width(ty: &DataType) -> Option<u32> {
+pub(crate) fn display_width(ty: &DataType) -> Option<u32> {
     match ty {
         DataType::TinyInt | DataType::Boolean | DataType::Int | DataType::BigInt => Some(20),
         DataType::Double => Some(22),

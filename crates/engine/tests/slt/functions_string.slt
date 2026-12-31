@@ -1,0 +1,174 @@
+# String functions.
+
+# ---------------------------------------------------------------- CONCAT
+
+query
+SELECT CONCAT('a', 'b', 'c'), CONCAT('a', NULL), CONCAT('', ''), CONCAT(1, 2), CONCAT('x')
+----
+abc|NULL|(empty)|12|x
+
+query
+SELECT CONCAT_WS(',', 'a', NULL, 'b'), CONCAT_WS(NULL, 'a', 'b'), CONCAT_WS('-', NULL, NULL), CONCAT_WS('', 'a', 'b')
+----
+a,b|NULL|(empty)|ab
+
+# ---------------------------------------------------------------- lengths
+
+query
+SELECT LENGTH('abc'), LENGTH(''), LENGTH(NULL), OCTET_LENGTH('abc'), CHAR_LENGTH('abc'), CHARACTER_LENGTH(''), CHAR_LENGTH(NULL)
+----
+3|0|NULL|3|3|0|NULL
+
+# ---------------------------------------------------------------- case
+
+query
+SELECT UPPER('abC'), UCASE('abc'), LOWER('AbC'), LCASE('ABC'), UPPER(''), LOWER(NULL)
+----
+ABC|ABC|abc|abc|(empty)|NULL
+
+# ---------------------------------------------------------------- SUBSTRING
+
+query
+SELECT SUBSTRING('Quadratically', 5), SUBSTRING('Sakila', -3), SUBSTRING('Sakila', 0), SUBSTRING('Quadratically' FROM 5 FOR 6)
+----
+ratically|ila|(empty)|ratica
+
+query
+SELECT SUBSTR('Sakila', 2, 3), MID('Sakila', -5, 2), SUBSTRING('Sakila', 10), SUBSTRING('Sakila', 2, 0), SUBSTRING('Sakila', 2, -1), SUBSTRING('Sakila', -10)
+----
+aki|ak|(empty)|(empty)|(empty)|(empty)
+
+query
+SELECT SUBSTRING('', 1), SUBSTRING(NULL, 1), SUBSTRING('abc', NULL), SUBSTRING('abc', 1, NULL)
+----
+(empty)|NULL|NULL|NULL
+
+# ---------------------------------------------------------------- LEFT, RIGHT
+
+query
+SELECT LEFT('foobar', 3), RIGHT('foobar', 3), LEFT('abc', 10), RIGHT('abc', 10), LEFT('abc', 0), RIGHT('abc', -1), LEFT(NULL, 1), RIGHT('abc', NULL), LEFT('', 2)
+----
+foo|bar|abc|abc|(empty)|(empty)|NULL|NULL|(empty)
+
+# ---------------------------------------------------------------- TRIM
+
+query
+SELECT TRIM('  bar  '), LTRIM('  bar  '), RTRIM('  bar  '), TRIM(''), TRIM(NULL), LTRIM(NULL)
+----
+bar|bar  |  bar|(empty)|NULL|NULL
+
+query
+SELECT TRIM(LEADING 'x' FROM 'xxbarxx'), TRIM(TRAILING 'x' FROM 'xxbarxx'), TRIM(BOTH 'x' FROM 'xxbarxx'), TRIM('xy' FROM 'xyxybarxy'), TRIM('' FROM 'abc'), TRIM('x' FROM NULL), TRIM(NULL FROM 'abc')
+----
+barxx|xxbar|bar|bar|abc|NULL|NULL
+
+query
+SELECT TRIM(LEADING FROM '  a '), TRIM(TRAILING FROM '  a ')
+----
+a |  a
+
+# ---------------------------------------------------------------- LPAD, RPAD
+
+query
+SELECT LPAD('hi', 4, '??'), LPAD('hi', 1, '??'), RPAD('hi', 5, 'ab'), RPAD('hi', 1, '?'), LPAD('hi', 0, '?'), LPAD('hi', 2, ''), LPAD('hi', 3, ''), RPAD('hi', 3, ''), LPAD('hi', -1, '?')
+----
+??hi|h|hiaba|h|(empty)|hi|NULL|NULL|NULL
+
+query
+SELECT LPAD(NULL, 3, 'x'), LPAD('a', NULL, 'x'), RPAD('a', 3, NULL), LPAD('', 2, 'x')
+----
+NULL|NULL|NULL|xx
+
+# ---------------------------------------------------------------- REPLACE, REVERSE, REPEAT, SPACE
+
+query
+SELECT REPLACE('www.mysql.com', 'w', 'Ww'), REPLACE('abc', '', 'x'), REPLACE('aaa', 'aa', 'b'), REPLACE('abc', 'b', ''), REPLACE(NULL, 'a', 'b'), REPLACE('abc', NULL, 'b'), REPLACE('', 'a', 'b')
+----
+WwWwWw.mysql.com|abc|ba|ac|NULL|NULL|(empty)
+
+query
+SELECT REVERSE('abc'), REVERSE(''), REVERSE(NULL), REPEAT('ab', 3), REPEAT('ab', 0), REPEAT('ab', -1), REPEAT('', 5), REPEAT(NULL, 2), REPEAT('a', NULL)
+----
+cba|(empty)|NULL|ababab|(empty)|(empty)|(empty)|NULL|NULL
+
+query
+SELECT CONCAT('[', SPACE(3), ']'), SPACE(0), SPACE(-2), SPACE(NULL)
+----
+[   ]|(empty)|(empty)|NULL
+
+# ---------------------------------------------------------------- LOCATE, INSTR, POSITION
+
+query
+SELECT LOCATE('bar', 'foobarbar'), LOCATE('bar', 'foobarbar', 5), LOCATE('xx', 'foobar'), LOCATE('', 'abc'), LOCATE('', 'abc', 4), LOCATE('', 'abc', 5), LOCATE('a', 'abc', 0), LOCATE('a', 'abc', -1)
+----
+4|7|0|1|4|0|0|0
+
+query
+SELECT LOCATE(NULL, 'a'), LOCATE('a', NULL), LOCATE('a', 'abc', NULL), INSTR('foobar', 'bar'), INSTR('foobar', 'x'), INSTR(NULL, 'a'), POSITION('bar' IN 'foobar'), POSITION('x' IN 'foobar'), LOCATE('B', 'abc')
+----
+NULL|NULL|NULL|4|0|NULL|4|0|0
+
+# ---------------------------------------------------------------- STRCMP, ASCII
+
+query
+SELECT STRCMP('text', 'text2'), STRCMP('text2', 'text'), STRCMP('text', 'text'), STRCMP('a', 'B'), STRCMP(NULL, 'a'), STRCMP('', '')
+----
+-1|1|0|1|NULL|0
+
+query
+SELECT ASCII('2'), ASCII('dx'), ASCII(''), ASCII(NULL), ASCII('é')
+----
+50|100|0|NULL|195
+
+# ---------------------------------------------------------------- FORMAT
+
+query
+SELECT FORMAT(12332.123456, 4), FORMAT(12332.2, 0), FORMAT(2.675, 2), FORMAT(1234567, 2), FORMAT(-1234.5, 0), FORMAT(0.5, 0), FORMAT(999.999, 2), FORMAT(12, 3)
+----
+12,332.1235|12,332|2.68|1,234,567.00|-1,235|1|1,000.00|12.000
+
+query
+SELECT FORMAT(1.5, -1), FORMAT(1.25, 40), FORMAT(NULL, 2), FORMAT(1, NULL), FORMAT('1234.5', 1), FORMAT(0.004, 2)
+----
+2|1.250000000000000000000000000000|NULL|NULL|1,234.5|0.00
+
+# ---------------------------------------------------------------- characters, not bytes
+
+query
+SELECT LENGTH('é'), CHAR_LENGTH('é'), SUBSTRING('héllo', 2, 3), LEFT('日本語', 2), RIGHT('日本語', 1), REVERSE('añb'), LPAD('é', 3, 'ñ'), LOCATE('l', 'héllo'), UPPER('é'), LOWER('É')
+----
+2|1|éll|日本|語|bña|ññé|3|É|é
+
+# ---------------------------------------------------------------- oversized results are NULL
+
+query
+SELECT REPEAT('a', 1000000000000), SPACE(1000000000000), LPAD('a', 1000000000000, 'b'), RPAD('a', 1000000000000, 'b')
+----
+NULL|NULL|NULL|NULL
+
+query
+SELECT REPEAT('abc', 30000000), REPLACE(REPEAT('a', 40000000), 'a', 'bb')
+----
+NULL|NULL
+
+# ---------------------------------------------------------------- over a table
+
+statement ok
+CREATE TABLE s (id INT PRIMARY KEY, v VARCHAR(20))
+
+statement ok
+INSERT INTO s VALUES (1, 'Hello'), (2, NULL), (3, ''), (4, '  pad  ')
+
+query
+SELECT id, UPPER(v), CHAR_LENGTH(v), TRIM(v), CONCAT(v, '!') FROM s ORDER BY id
+----
+1|HELLO|5|Hello|Hello!
+2|NULL|NULL|NULL|NULL
+3|(empty)|0|(empty)|!
+4|  PAD  |7|pad|  pad  !
+
+query
+SELECT id FROM s WHERE LOCATE('l', v) = 3 OR TRIM(v) = 'pad'
+----
+1
+4

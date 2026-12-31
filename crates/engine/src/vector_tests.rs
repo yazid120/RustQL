@@ -740,3 +740,41 @@ fn cast_parity() {
     assert!(outcome(&mut db, sql).is_err(), "{sql}");
     assert_same(&mut db, sql);
 }
+
+#[test]
+fn string_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, i INT, s VARCHAR(30), t VARCHAR(10))")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11 - 3);
+            let s = (id % 7 != 0).then(|| format!("  Héllo{} wörld{}x ", id % 9, id % 4));
+            let t =
+                (id % 5 != 0).then(|| ["x", "xy", "", "é", "lo"][(id % 5) as usize].to_string());
+            format!("({id}, {}, {}, {})", lit(i), quoted(s), quoted(t))
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO big VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT CONCAT(s, t), CONCAT_WS('-', s, NULL, t), CONCAT(id, i) FROM big",
+        "SELECT LENGTH(s), CHAR_LENGTH(s), UPPER(s), LOWER(s), REVERSE(s) FROM big",
+        "SELECT SUBSTRING(s, i), SUBSTRING(s, i, 4), LEFT(s, i), RIGHT(s, i), MID(s, -3, 2) FROM big",
+        "SELECT TRIM(s), LTRIM(s), RTRIM(s), TRIM(LEADING t FROM s), TRIM(BOTH ' x' FROM s), TRIM(TRAILING FROM s) FROM big",
+        "SELECT LPAD(t, i + 4, '?!'), RPAD(t, i + 4, 'é'), REPLACE(s, 'l', 'LL'), REPLACE(s, t, '_') FROM big",
+        "SELECT REPEAT(t, i), SPACE(i), LOCATE('l', s), LOCATE(t, s, i), INSTR(s, t), POSITION(t IN s) FROM big",
+        "SELECT STRCMP(s, t), ASCII(s), ASCII(t), FORMAT(i * 1234.5678, i + 3), FORMAT(id, 0) FROM big",
+        "SELECT id FROM big WHERE LOCATE('l', s) > 4 AND CHAR_LENGTH(TRIM(s)) < 20",
+        "SELECT UPPER(t), COUNT(*) FROM big GROUP BY UPPER(t)",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+}
