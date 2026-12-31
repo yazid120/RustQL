@@ -127,3 +127,22 @@ SELECT * FROM nope
 
 statement error ERROR 1146: Table 'qualified_names.nope' doesn't exist
 DESCRIBE nope
+
+statement ok
+INSERT INTO t VALUES (3, 30)
+
+statement ok
+UPDATE qualified_names.t SET b = qualified_names.t.b + 1 WHERE qualified_names.t.a = 3
+
+query
+SELECT b FROM t WHERE a = 3
+----
+31
+
+statement ok
+DELETE FROM t WHERE qualified_names.t.a = 3
+
+query
+SELECT COUNT(*) FROM t
+----
+2

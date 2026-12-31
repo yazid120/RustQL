@@ -89,10 +89,7 @@ impl Shared {
         let TableSource::Named(name) = &tref.source else {
             return Err(crate::gate::subqueries_unsupported());
         };
-        let table = match names::target(name, Some(&self.name))? {
-            names::Target::Local(t) => t,
-            names::Target::Other { db, .. } => return Err(names::unknown_database(db)),
-        };
+        let table = names::local(name, &self.name)?;
         let def = self.lookup(table)?;
         let (label, db) = match &tref.alias {
             Some(a) => (a.to_ascii_lowercase(), None),

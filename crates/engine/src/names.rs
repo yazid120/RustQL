@@ -32,6 +32,16 @@ pub(crate) fn target<'n>(name: &'n TableName, current: Option<&str>) -> Result<T
     }
 }
 
+/// The table name inside database `own`, which a name resolves to only if it is
+/// bare or names `own`; ERROR 1049 for another database (a single database
+/// has no other to reach).
+pub(crate) fn local<'n>(name: &'n TableName, own: &str) -> Result<&'n str> {
+    match target(name, Some(own))? {
+        Target::Local(t) => Ok(t),
+        Target::Other { db, .. } => Err(unknown_database(db)),
+    }
+}
+
 /// ERROR 1146 for a table that does not exist in database `db`.
 pub(crate) fn no_such_table(db: &str, table: &str) -> Error {
     Error::sql(1146, format!("Table '{db}.{table}' doesn't exist"))

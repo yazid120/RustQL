@@ -707,6 +707,67 @@ mod tests {
     }
 
     #[test]
+    fn shell_qualified_names() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let own = db.shared.name.clone();
+        db.execute("CREATE TABLE t (a INT PRIMARY KEY, b INT)")
+            .unwrap();
+        db.execute(&format!("INSERT INTO `{own}`.t VALUES (1, 1)"))
+            .unwrap();
+        let r = db
+            .execute(&format!(
+                "SELECT `{}`.t.a FROM `{own}`.t",
+                own.to_ascii_uppercase()
+            ))
+            .unwrap();
+        assert_eq!(rows(r), vec![vec![Value::Int(1)]]);
+        db.execute(&format!(
+            "UPDATE `{own}`.t SET b = `{own}`.t.b + 1 WHERE `{own}`.t.a = 1"
+        ))
+        .unwrap();
+        db.execute(&format!("DELETE FROM t WHERE `{own}`.t.a = 1"))
+            .unwrap();
+        assert!(rows(db.execute("SELECT * FROM t").unwrap()).is_empty());
+        assert_eq!(
+            err(&mut db, "SELECT * FROM elsewhere.t"),
+            "ERROR 1049: Unknown database 'elsewhere'"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO elsewhere.t VALUES (1, 1)"),
+            "ERROR 1049: Unknown database 'elsewhere'"
+        );
+        assert_eq!(
+            err(&mut db, "SELECT * FROM nope"),
+            format!("ERROR 1146: Table '{own}.nope' doesn't exist")
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn explain_with_own_database_qualifier_matches_bare() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let own = db.shared.name.clone();
+        db.execute("CREATE TABLE t (a INT PRIMARY KEY, b INT)")
+            .unwrap();
+        let bare = rows(db.execute("EXPLAIN SELECT b FROM t WHERE a = 3").unwrap());
+        let qualified = rows(
+            db.execute(&format!(
+                "EXPLAIN SELECT `{own}`.t.b FROM `{own}`.t WHERE `{own}`.t.a = 3"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(bare, qualified);
+        let text = format!("{bare:?}");
+        assert!(
+            text.contains("Primary") || text.contains("PRIMARY"),
+            "{text}"
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
     fn default_session_connection_id_is_deterministic() {
         // As before the statistics thread existed: the default session is
         // connection 1 on every open, whatever the thread does. The thread's

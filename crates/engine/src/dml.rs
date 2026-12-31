@@ -32,7 +32,9 @@ use crate::error::{Error, Result};
 use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
 use crate::index::{add_entries, has_null, index_values, leave_entries, unique_violation};
 use crate::locking_scan::{ScanStep, locking_scan};
+use crate::names;
 use crate::query::access::choose_table_access;
+use crate::query::bind::qualify;
 use crate::query::cost::Estimator;
 use crate::session::Exec;
 use crate::types::coerce;
@@ -91,9 +93,9 @@ fn duplicate(def: &TableDef, row: &[Value]) -> Error {
     duplicate_entry(&values, "PRIMARY")
 }
 
-fn table_scope(def: &TableDef) -> Scope {
+fn table_scope(def: &TableDef, db: &str) -> Scope {
     let names: Vec<String> = def.columns.iter().map(|c| c.name.clone()).collect();
-    Scope::single(Some(&def.name), &names)
+    Scope::single_in(Some(db), Some(&def.name), &names)
 }
 
 fn empty_scope() -> Scope {
@@ -272,7 +274,7 @@ impl Exec<'_> {
         let InsertSource::Values(rows) = &ins.source else {
             return Err(crate::gate::subqueries_unsupported());
         };
-        let def = self.lookup(&ins.table.name)?;
+        let def = self.lookup(names::local(&ins.table, &self.name)?)?;
         let targets: Vec<usize> = match &ins.columns {
             None => (0..def.columns.len()).collect(),
             Some(names) => {
@@ -466,8 +468,8 @@ impl Exec<'_> {
     }
 
     pub(crate) fn update(&mut self, upd: &Update) -> Result<QueryResult> {
-        let def = self.lookup(&upd.table.name)?;
-        let scope = table_scope(&def);
+        let def = self.lookup(names::local(&upd.table, &self.name)?)?;
+        let scope = table_scope(&def, &self.name);
         let mut sets = Vec::with_capacity(upd.assignments.len());
         for (name, expr) in &upd.assignments {
             let i = def
@@ -476,16 +478,19 @@ impl Exec<'_> {
             check_columns(expr, &scope, FIELD_LIST)?;
             sets.push((i, expr));
         }
-        if let Some(cond) = &upd.selection {
-            check_columns(cond, &scope, WHERE_CLAUSE)?;
-        }
+        // Qualified: the access path and the scan see the table's label.
+        let cond = upd
+            .selection
+            .as_ref()
+            .map(|c| qualify(c, &scope, WHERE_CLAUSE))
+            .transpose()?;
         let mut tree = self.tree(&def)?;
 
         // Phase 1: compute every changed row; expressions see the old row.
         // Each change is (old key, new key, encoded new row, new row, old
         // row).
         let mut changes = Vec::new();
-        let matches = self.matching(&def, &scope, upd.selection.as_ref())?;
+        let matches = self.matching(&def, &scope, cond.as_ref())?;
         for (r, (key, old)) in matches.into_iter().enumerate() {
             let rownum = r + 1;
             let mut new = old.clone();
@@ -572,13 +577,15 @@ impl Exec<'_> {
     }
 
     pub(crate) fn delete(&mut self, del: &Delete) -> Result<QueryResult> {
-        let def = self.lookup(&del.table.name)?;
-        let scope = table_scope(&def);
-        if let Some(cond) = &del.selection {
-            check_columns(cond, &scope, WHERE_CLAUSE)?;
-        }
+        let def = self.lookup(names::local(&del.table, &self.name)?)?;
+        let scope = table_scope(&def, &self.name);
+        let cond = del
+            .selection
+            .as_ref()
+            .map(|c| qualify(c, &scope, WHERE_CLAUSE))
+            .transpose()?;
         let mut tree = self.tree(&def)?;
-        let doomed = self.matching(&def, &scope, del.selection.as_ref())?;
+        let doomed = self.matching(&def, &scope, cond.as_ref())?;
         let txn = self.txn()?;
         for (key, row) in &doomed {
             delete_mark(&mut tree, txn, key)?;

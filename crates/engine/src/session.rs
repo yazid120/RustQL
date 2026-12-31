@@ -339,9 +339,12 @@ pub(crate) fn unsupported(feature: &str) -> Error {
     )
 }
 
-/// The table names of `names`; `run_checked` refused other databases.
-fn plain(names: &[rustql_sql::TableName]) -> Vec<String> {
-    names.iter().map(|n| n.name.clone()).collect()
+/// The names of `names`'s tables, which must all be in database `own`.
+fn plain(names: &[rustql_sql::TableName], own: &str) -> Result<Vec<String>> {
+    names
+        .iter()
+        .map(|n| crate::names::local(n, own).map(str::to_string))
+        .collect()
 }
 
 /// Refuses (1235) the isolation levels the engine does not run: READ
@@ -957,10 +960,14 @@ impl<'a> Exec<'a> {
         match stmt {
             Statement::CreateTable(ct) => self.create_table(ct),
             Statement::CreateIndex(ci) => self.create_index(ci),
-            Statement::DropIndex { name, table } => self.drop_index(name, &table.name),
-            Statement::ShowIndex(table) => self.show_index(&table.name),
+            Statement::DropIndex { name, table } => {
+                self.drop_index(name, crate::names::local(table, &self.shared.name)?)
+            }
+            Statement::ShowIndex(table) => {
+                self.show_index(crate::names::local(table, &self.shared.name)?)
+            }
             Statement::DropTable { names, if_exists } => {
-                self.drop_tables(&plain(names), *if_exists)
+                self.drop_tables(&plain(names, &self.shared.name)?, *if_exists)
             }
             Statement::ShowTables { from } => match from {
                 Some(db) if !db.eq_ignore_ascii_case(&self.shared.name) => {
@@ -968,7 +975,9 @@ impl<'a> Exec<'a> {
                 }
                 _ => self.show_tables(),
             },
-            Statement::Describe(name) => self.describe(&name.name),
+            Statement::Describe(name) => {
+                self.describe(crate::names::local(name, &self.shared.name)?)
+            }
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
             Statement::Explain {
@@ -980,8 +989,8 @@ impl<'a> Exec<'a> {
                 select,
             } => self.explain_analyze(select),
             Statement::Analyze(a) => match &a.histogram {
-                None => self.analyze_tables(&plain(&a.tables)),
-                Some(op) => self.analyze_histogram(&plain(&a.tables), op),
+                None => self.analyze_tables(&plain(&a.tables, &self.shared.name)?),
+                Some(op) => self.analyze_histogram(&plain(&a.tables, &self.shared.name)?, op),
             },
             Statement::Update(upd) => self.update(upd),
             Statement::Delete(del) => self.delete(del),

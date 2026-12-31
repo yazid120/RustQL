@@ -107,7 +107,8 @@ impl Shared {
 
 impl Exec<'_> {
     pub(crate) fn create_table(&mut self, ct: &CreateTable) -> Result<QueryResult> {
-        check_identifier(&ct.name.name)?;
+        let table = crate::names::local(&ct.name, &self.name)?;
+        check_identifier(table)?;
         for c in &ct.columns {
             check_identifier(&c.name)?;
         }
@@ -233,18 +234,15 @@ impl Exec<'_> {
             });
         }
 
-        if self.catalog().get(&ct.name.name)?.is_some() {
+        if self.catalog().get(table)?.is_some() {
             if ct.if_not_exists {
                 return Ok(QueryResult::Affected { rows: 0 });
             }
-            return Err(Error::sql(
-                1050,
-                format!("Table '{}' already exists", ct.name.name),
-            ));
+            return Err(Error::sql(1050, format!("Table '{table}' already exists")));
         }
 
         let mut def = TableDef {
-            name: ct.name.name.to_ascii_lowercase(),
+            name: table.to_ascii_lowercase(),
             columns,
             primary_key,
             tree_meta: PageId(0),
@@ -291,7 +289,7 @@ impl Exec<'_> {
     }
 
     pub(crate) fn create_index(&mut self, ci: &CreateIndex) -> Result<QueryResult> {
-        let mut def = (*self.lookup(&ci.table.name)?).clone();
+        let mut def = (*self.lookup(crate::names::local(&ci.table, &self.name)?)?).clone();
         let (name, columns) = validate_index(&def, Some(&ci.name), &ci.columns)?;
         let mut idx = IndexDef {
             name,
