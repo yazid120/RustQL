@@ -164,6 +164,24 @@ SELECT * FROM other.t FOR UPDATE
 statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
 SELECT * FROM t JOIN other.t ON other.t.a = t.a FOR SHARE
 
+# A derived table reads another database through its snapshot, also under a
+# locking clause (which covers the query's own tables only).
+query
+SELECT d.a FROM (SELECT a FROM other.t) d ORDER BY d.a
+----
+1
+5
+
+query
+SELECT t.b, d.n FROM t JOIN (SELECT a, a * 10 AS n FROM other.t) d ON d.a = t.a
+----
+10|10
+
+query
+SELECT t.b FROM t JOIN (SELECT a FROM other.t) d ON d.a = t.a FOR SHARE
+----
+10
+
 query
 DESCRIBE other.t
 ----

@@ -379,6 +379,9 @@ impl<'e, 'p> Walk<'e, 'p> {
             Plan::Project { input, .. } => self.walk(input, depth, out),
             Plan::SingleRow => out.push(format!("{pad}-> Rows fetched before execution")),
             Plan::TableScan { label, .. } => out.push(line(format!("Table scan on {label}"))),
+            // Only the scan for now: EXPLAIN of a derived table is refused
+            // (`gate`) until its query's lines are printed under it.
+            Plan::Derived { label, .. } => out.push(line(format!("Table scan on {label}"))),
             Plan::IndexScan {
                 table,
                 label,

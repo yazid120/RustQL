@@ -3,10 +3,10 @@
 //! evaluated; later tasks of the milestone remove them:
 //! - `EXPLAIN [ANALYZE]` of a statement with a subquery or derived table:
 //!   1235 `EXPLAIN of subqueries`;
-//! - a derived table anywhere, or a subquery in a statement other than
-//!   `SELECT` (including `INSERT ... SELECT`): 1235 `subqueries`.
+//! - a subquery or derived table in a statement other than `SELECT`
+//!   (including `INSERT ... SELECT`): 1235 `subqueries`.
 //!
-//! Subqueries inside `SELECT` statements run.
+//! Subqueries and derived tables inside `SELECT` statements run.
 
 use rustql_sql::Statement;
 
@@ -29,7 +29,6 @@ pub(crate) fn refuse_unsupported(stmt: &Statement) -> Result<()> {
     }
     match stmt {
         Statement::Explain { .. } => Err(unsupported("EXPLAIN of subqueries")),
-        _ if found.derived => Err(unsupported(SUBQUERIES)),
         Statement::Select(_) => Ok(()),
         _ => Err(unsupported(SUBQUERIES)),
     }

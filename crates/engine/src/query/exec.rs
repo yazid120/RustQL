@@ -34,8 +34,8 @@ use crate::query::Sources;
 use crate::query::access::{Access, index_access};
 use crate::query::aggregate::AggState;
 use crate::query::keys::{hash_key, sort_cmp};
-use crate::query::plan::{IndexChoice, Plan, table_scope};
-use crate::query::subquery::has_subquery;
+use crate::query::plan::{IndexChoice, Plan, Planned, table_scope};
+use crate::query::subquery::{SubqueryRun, has_subquery};
 use crate::rowlock::RowLocking;
 use crate::session::unsupported;
 use crate::value::Value;
@@ -195,6 +195,12 @@ fn build_node<'a>(
     }
     Ok(match plan {
         Plan::SingleRow => Box::new(SingleRow { done: false }),
+        Plan::Derived { id, .. } => Box::new(DerivedScan {
+            rows: src.derived(*id).ok_or_else(|| {
+                Error::sql(1105, "Unknown error: a derived table was not materialized")
+            })?,
+            next: 0,
+        }),
         Plan::TableScan { table, .. } => {
             let (iter, types) = open_table(src, table)?;
             Box::new(TableScan { iter, types })
@@ -394,11 +400,12 @@ fn open_index_scan(plan: &Plan, src: &Sources<'_>) -> Result<(IndexReader, Entri
 }
 
 /// Whether `plan` runs as batch operators: a chain of nodes that have one
-/// over a scan, none of whose expressions uses a subquery (batch operators
-/// do not run subqueries). A node that gets one adds itself here and to
-/// `build_batch_node`.
+/// over a scan, with no subquery or derived table anywhere in it (batch
+/// operators run neither, and a hash join's build side is built without
+/// the statement's subqueries). A node that gets one adds itself here and
+/// to `build_batch_node`.
 fn batchable(plan: &Plan) -> bool {
-    if node_exprs(plan).into_iter().any(has_subquery) {
+    if needs_rows(plan) {
         return false;
     }
     match plan {
@@ -412,10 +419,33 @@ fn batchable(plan: &Plan) -> bool {
     }
 }
 
+/// Whether `plan` or any node below it reads a derived table or evaluates a
+/// subquery: such a plan is built with row operators only.
+pub(crate) fn needs_rows(plan: &Plan) -> bool {
+    if node_exprs(plan).into_iter().any(has_subquery) {
+        return true;
+    }
+    match plan {
+        Plan::Derived { .. } => true,
+        Plan::SingleRow | Plan::TableScan { .. } | Plan::IndexScan { .. } => false,
+        Plan::Filter { input, .. }
+        | Plan::Project { input, .. }
+        | Plan::Aggregate { input, .. }
+        | Plan::Distinct { input }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::IndexNestedLoopJoin { left: input, .. } => needs_rows(input),
+        Plan::NestedLoopJoin { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+            needs_rows(left) || needs_rows(right)
+        }
+    }
+}
+
 /// The expressions `plan`'s own node evaluates (not its inputs').
 pub(crate) fn node_exprs(plan: &Plan) -> Vec<&Expr> {
     match plan {
         Plan::SingleRow
+        | Plan::Derived { .. }
         | Plan::TableScan { .. }
         | Plan::IndexScan { .. }
         | Plan::Distinct { .. }
@@ -788,6 +818,37 @@ impl Operator for SingleRow {
         self.done = true;
         Ok(Some(Vec::new()))
     }
+}
+
+/// The rows of a materialized derived table, in the order its query gave
+/// them.
+struct DerivedScan {
+    rows: Arc<Vec<Row>>,
+    next: usize,
+}
+
+impl Operator for DerivedScan {
+    fn next(&mut self) -> Result<Option<Row>> {
+        let row = self.rows.get(self.next).cloned();
+        self.next += 1;
+        Ok(row)
+    }
+}
+
+/// The rows of a derived table's query (`planned`), run to the end through
+/// `src` with row operators, its own subqueries run through a context of
+/// their own; only the visible columns are kept (not the hidden `ORDER BY`
+/// ones).
+pub(crate) fn materialize(planned: &Planned, src: &Sources<'_>) -> Result<Vec<Row>> {
+    let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), src);
+    let ctx = (!planned.subqueries.is_empty()).then_some(&ctx);
+    let mut top = build(&planned.plan, src, None, ExecOptions::ROW, ctx)?;
+    let mut rows = Vec::new();
+    while let Some(mut row) = top.next()? {
+        row.truncate(planned.visible);
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 /// Every row of a table in key order, decoded as it is pulled.
@@ -1930,6 +1991,76 @@ mod tests {
             assert_eq!(locked_rows, rows, "{sql}");
         }
         txn.rollback().unwrap();
+    }
+
+    /// A plan reading a derived table anywhere, a hash join's build side
+    /// included, is never built with batch operators.
+    #[test]
+    fn derived_tables_stay_row() {
+        use crate::coltype::ColumnType;
+        use crate::query::plan::Planned;
+
+        let (_g, p) = crate::test_util::tmp();
+        let mut db = crate::database::Database::open(&p).unwrap();
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2)")
+            .unwrap();
+        let table = db.shared.lookup("t").unwrap();
+        let scan = || Plan::TableScan {
+            table: table.clone(),
+            label: "t".to_string(),
+        };
+        let derived = || Plan::Derived {
+            id: 2,
+            label: "d".to_string(),
+            planned: Box::new(Planned {
+                plan: Plan::SingleRow,
+                headers: vec!["x".to_string()],
+                visible: 1,
+                types: vec![ColumnType::of(None)],
+                subqueries: Vec::new(),
+            }),
+        };
+        let key = |t: &str, c: &str| Expr::Column {
+            db: None,
+            table: Some(t.to_string()),
+            name: c.to_string(),
+        };
+        let join = |right: Plan| Plan::HashJoin {
+            left: Box::new(scan()),
+            right: Box::new(right),
+            kind: JoinKind::Inner,
+            keys: vec![(key("t", "id"), key("d", "x"))],
+            residual: None,
+        };
+        assert!(batchable(&join(scan())));
+        assert!(!batchable(&join(derived())));
+        assert!(!batchable(&derived()));
+        let filtered = Plan::Filter {
+            input: Box::new(join(Plan::Limit {
+                input: Box::new(derived()),
+                count: 1,
+                offset: 0,
+            })),
+            cond: Expr::Literal(rustql_sql::Literal::Int(1)),
+        };
+        assert!(!batchable(&filtered));
+        // So a statement reading one runs on row operators only (`run_with`).
+        assert!(needs_rows(&filtered));
+        assert!(!needs_rows(&join(scan())));
+
+        // Built with row operators, the join reads the materialized rows.
+        let src = Sources::local(&db.shared, ReadMode::Latest);
+        src.keep_derived(2, vec![vec![i(2)], vec![i(3)]]);
+        let plan = join(derived());
+        let mut rows = Vec::new();
+        let paths = batch_paths(|| {
+            let mut op = build(&plan, &src, None, ExecOptions::ROW, None).unwrap();
+            while let Some(r) = op.next().unwrap() {
+                rows.push(r);
+            }
+        });
+        assert_eq!(paths, 0);
+        assert_eq!(rows, vec![vec![i(2), i(2)]]);
     }
 
     #[test]

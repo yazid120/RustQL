@@ -14,9 +14,10 @@ use crate::catalog::TableDef;
 use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::index::{KeyRange, exact, key_range, open_tree};
-use crate::query::Databases;
 use crate::query::access::literal_value;
-use crate::query::plan::{Bound1, IndexChoice, Plan};
+use crate::query::exec::materialize;
+use crate::query::plan::{Bound1, IndexChoice, Plan, Planned};
+use crate::query::{Databases, Sources};
 use crate::stats::TableStats;
 use crate::stats::histogram::Histogram;
 use crate::value::Value;
@@ -87,9 +88,16 @@ type DiveKey = (
 /// first time the table is asked about, and the results of its index
 /// dives, so one planning reads each once and never holds the statistics
 /// lock while diving.
+///
+/// Made over a statement's `Sources` (`reading`), it also materializes the
+/// statement's derived tables (`materialize`): a derived table's estimated
+/// rows are its materialized rows, exactly.
 pub(crate) struct Estimator<'a> {
     /// Each table's statistics and trees come from its own database.
     dbs: Databases<'a>,
+    /// What derived tables are read through and kept in; `None`: the
+    /// statement cannot have any.
+    src: Option<&'a Sources<'a>>,
     /// By `(other_db, table name)`.
     stats: RefCell<HashMap<TableKey, Option<Arc<TableStats>>>>,
     /// `None`: the dive failed.
@@ -162,7 +170,9 @@ fn clean(x: f64) -> f64 {
 pub(crate) fn scope_tables(plan: &Plan) -> Vec<(&str, &TableDef)> {
     fn collect<'p>(plan: &'p Plan, out: &mut Vec<(&'p str, &'p TableDef)>) {
         match plan {
-            Plan::SingleRow => {}
+            // A derived table has no statistics: its columns are estimated
+            // by the defaults.
+            Plan::SingleRow | Plan::Derived { .. } => {}
             Plan::TableScan { table, label } | Plan::IndexScan { table, label, .. } => {
                 out.push((label, table));
             }
@@ -236,9 +246,32 @@ impl<'a> Estimator<'a> {
     pub fn over(dbs: Databases<'a>) -> Estimator<'a> {
         Estimator {
             dbs,
+            src: None,
             stats: RefCell::new(HashMap::new()),
             dives: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// `over` the databases of `src`, materializing derived tables through
+    /// it.
+    pub fn reading(src: &'a Sources<'a>) -> Estimator<'a> {
+        Estimator {
+            src: Some(src),
+            ..Estimator::over(src.dbs.clone())
+        }
+    }
+
+    /// Runs derived table `id`'s query (`planned`) to the end through the
+    /// statement's `Sources`, with row operators, and keeps its visible
+    /// columns there for the derived table's scans; its row count. ERROR
+    /// 1235 for an estimator made without `Sources` (statements that do not
+    /// run derived tables yet).
+    pub fn materialize(&self, id: usize, planned: &Planned) -> Result<usize> {
+        let src = self.src.ok_or_else(crate::gate::subqueries_unsupported)?;
+        let rows = materialize(planned, src)?;
+        let n = rows.len();
+        src.keep_derived(id, rows);
+        Ok(n)
     }
 
     /// The databases the estimates are of, which names resolve in.
@@ -425,6 +458,18 @@ impl<'a> Estimator<'a> {
                 rows: 1.0,
                 cost: 0.0,
             },
+            // Materialized when planned: its rows are known exactly, and
+            // read from memory.
+            Plan::Derived { id, .. } => {
+                let rows = self
+                    .src
+                    .and_then(|s| s.derived(*id))
+                    .map_or(DEFAULT_ROWS, |r| r.len() as f64);
+                Estimate {
+                    rows,
+                    cost: rows * ROW_EVALUATE_COST,
+                }
+            }
             Plan::TableScan { table, .. } => {
                 let rows = self.table_rows(table);
                 let leaf_pages = self.index_info(table, IndexChoice::Primary).leaf_pages;
@@ -1228,7 +1273,10 @@ mod tests {
                     each(right, out);
                 }
                 Plan::IndexNestedLoopJoin { left, .. } => each(left, out),
-                Plan::SingleRow | Plan::TableScan { .. } | Plan::IndexScan { .. } => {}
+                Plan::SingleRow
+                | Plan::Derived { .. }
+                | Plan::TableScan { .. }
+                | Plan::IndexScan { .. } => {}
             }
         }
         let mut nodes = Vec::new();

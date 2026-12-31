@@ -8,7 +8,7 @@
 
 use rustql_sql::{
     Expr, IsolationLevel, IsolationScope, Join, Literal, OrderItem, Select, SelectItem,
-    SetAssignment, Statement, TableWithJoins, VarScope,
+    SetAssignment, Statement, TableRef, TableSource, TableWithJoins, VarScope,
 };
 
 use crate::database::QueryResult;
@@ -245,13 +245,13 @@ pub(crate) fn rewrite_session_exprs(sel: &Select, ctx: &SessionCtx<'_>) -> Resul
                 .map(|j| {
                     Ok(Join {
                         kind: j.kind,
-                        table: j.table.clone(),
+                        table: rewrite_table(&j.table, ctx)?,
                         on: rewrite_opt(j.on.as_ref(), ctx)?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(TableWithJoins {
-                base: twj.base.clone(),
+                base: rewrite_table(&twj.base, ctx)?,
                 joins,
             })
         })
@@ -282,6 +282,17 @@ pub(crate) fn rewrite_session_exprs(sel: &Select, ctx: &SessionCtx<'_>) -> Resul
         limit: sel.limit,
         offset: sel.offset,
         lock: sel.lock,
+    })
+}
+
+/// `t` with a derived table's query rewritten by `rewrite_session_exprs`.
+fn rewrite_table(t: &TableRef, ctx: &SessionCtx<'_>) -> Result<TableRef> {
+    Ok(match &t.source {
+        TableSource::Derived(sel) => TableRef {
+            source: TableSource::Derived(Box::new(rewrite_session_exprs(sel, ctx)?)),
+            alias: t.alias.clone(),
+        },
+        TableSource::Named(_) => t.clone(),
     })
 }
 

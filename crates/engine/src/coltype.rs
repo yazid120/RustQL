@@ -34,7 +34,8 @@ impl ColumnType {
 }
 
 /// The declared type and flags of the table column a qualified column
-/// reference names, if it names one.
+/// reference names, if it names one. A derived table's column has its
+/// query's result type, and is never a key.
 fn column_type(table: Option<&str>, name: &str, tables: &[BoundTable]) -> Option<ColumnType> {
     let t = tables.iter().find(|t| Some(t.label.as_str()) == table)?;
     let i = t
@@ -42,6 +43,14 @@ fn column_type(table: Option<&str>, name: &str, tables: &[BoundTable]) -> Option
         .columns
         .iter()
         .position(|c| c.name.eq_ignore_ascii_case(name))?;
+    if let Some(d) = &t.derived {
+        let ty = d.planned.types.get(i)?;
+        return Some(ColumnType {
+            primary_key: false,
+            auto_increment: false,
+            ..ty.clone()
+        });
+    }
     let c = t.def.columns.get(i)?;
     Some(ColumnType {
         ty: Some(c.ty.clone()),

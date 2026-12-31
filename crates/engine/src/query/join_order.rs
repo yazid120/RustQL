@@ -185,9 +185,9 @@ mod tests {
         fn walk(p: &Plan, out: &mut Vec<String>) {
             match p {
                 Plan::SingleRow => {}
-                Plan::TableScan { label, .. } | Plan::IndexScan { label, .. } => {
-                    out.push(label.clone())
-                }
+                Plan::TableScan { label, .. }
+                | Plan::IndexScan { label, .. }
+                | Plan::Derived { label, .. } => out.push(label.clone()),
                 Plan::Filter { input, .. }
                 | Plan::Distinct { input }
                 | Plan::Sort { input, .. }

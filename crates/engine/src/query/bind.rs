@@ -6,25 +6,46 @@
 //! shares a label with a table `t` of the current database: two such tables
 //! may both appear unaliased, `t.c` is then ambiguous (1052) and `db.t.c` is
 //! not.
+//!
+//! A derived table is bound under its alias, with no database. Its columns are
+//! its query's visible output names; the planner plans and materializes the
+//! query (`PlanDerived`), and the table's definition is made from that plan
+//! (`derived_def`): it has no key, no index and no statistics.
 
 use std::sync::Arc;
 
-use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableSource, TableWithJoins};
+use rustql_sql::{
+    DataType, Expr, JoinKind, Literal, Select, SelectItem, TableRef, TableSource, TableWithJoins,
+};
+use rustql_storage::PageId;
 
-use crate::catalog::TableDef;
+use crate::catalog::{Column, TableDef};
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, ScopeChain, check_columns, no_such_function};
 use crate::names::{self, Target};
 use crate::query::Databases;
 use crate::query::aggregate::map_expr;
+use crate::query::plan::Planned;
 use crate::query::subquery::has_subquery;
 
 const FIELD_LIST: &str = "field list";
 const ON_CLAUSE: &str = "on clause";
 
+/// A derived table's query, planned and materialized.
+pub(crate) struct DerivedTable {
+    /// Its number, in the numbering of the statement's subqueries.
+    pub id: usize,
+    pub planned: Planned,
+}
+
+/// What binds a derived table: from the placeholder `SELECT` that stands for
+/// its query (see `number_subqueries`), the query planned and materialized.
+pub(crate) type PlanDerived<'p> = dyn FnMut(&Select) -> Result<DerivedTable> + 'p;
+
 /// A table in the FROM clause under the label its columns are qualified with.
 pub(crate) struct BoundTable {
-    /// Its definition; `other_db` set for a table of another database.
+    /// Its definition; `other_db` set for a table of another database. A derived
+    /// table's is made up (`derived_def`).
     pub def: Arc<TableDef>,
     /// Lowercased name of the table's database; `None` under an alias, which
     /// hides it.
@@ -35,6 +56,8 @@ pub(crate) struct BoundTable {
     pub label: String,
     /// The label as SQL names it: the lowercased alias, else the table name.
     pub written: String,
+    /// For a derived table, its query.
+    pub derived: Option<Arc<DerivedTable>>,
 }
 
 /// How a table is attached to the tables before it.
@@ -82,15 +105,17 @@ impl Databases<'_> {
     /// Looks up every table, checks labels are unique and qualifies each `ON`.
     #[cfg(test)]
     pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
-        self.bind_from_in(from, ScopeChain::default())
+        let mut no_derived = |_: &Select| Err(crate::gate::subqueries_unsupported());
+        self.bind_from_in(from, ScopeChain::default(), &mut no_derived)
     }
 
-    /// Looks up every table, checks labels are unique and qualifies each `ON`
-    /// (inside `names`, see `qualify_in`).
+    /// Looks up every table (a derived table through `derived`), checks labels
+    /// are unique and qualifies each `ON` (inside `names`, see `qualify_in`).
     pub(crate) fn bind_from_in(
         &self,
         from: &[TableWithJoins],
         names: ScopeChain<'_>,
+        derived: &mut PlanDerived<'_>,
     ) -> Result<BoundFrom> {
         let mut tables: Vec<BoundTable> = Vec::new();
         let mut joins: Vec<BoundJoin> = Vec::new();
@@ -104,7 +129,7 @@ impl Databases<'_> {
                     .map(|j| (j.kind, &j.table, j.on.as_ref())),
             );
             for (kind, tref, on) in members {
-                let table = self.bind_table(tref, &tables)?;
+                let table = self.bind_table(tref, &tables, derived)?;
                 let ts = table_scope(&table);
                 chain_scope = chain_scope.concat(&ts);
                 scope = scope.concat(&ts);
@@ -129,9 +154,17 @@ impl Databases<'_> {
         })
     }
 
-    fn bind_table(&self, tref: &TableRef, bound: &[BoundTable]) -> Result<BoundTable> {
-        let TableSource::Named(name) = &tref.source else {
-            return Err(crate::gate::subqueries_unsupported());
+    fn bind_table(
+        &self,
+        tref: &TableRef,
+        bound: &[BoundTable],
+        derived: &mut PlanDerived<'_>,
+    ) -> Result<BoundTable> {
+        let name = match &tref.source {
+            TableSource::Named(name) => name,
+            TableSource::Derived(placeholder) => {
+                return bind_derived(placeholder, tref.alias.as_deref(), bound, derived);
+            }
         };
         let (def, home) = match names::target(name, self.current.as_deref())? {
             Target::Local(table) => (self.local.lookup(table)?, self.local.name.as_str()),
@@ -166,7 +199,69 @@ impl Databases<'_> {
             db,
             label,
             written,
+            derived: None,
         })
+    }
+}
+
+/// Binds a derived table under `alias` (1248 without one; the parser already
+/// refuses that): unique among the labels before it (1066), whatever their
+/// database, as it has none; its query planned and materialized by `derived`.
+fn bind_derived(
+    placeholder: &Select,
+    alias: Option<&str>,
+    bound: &[BoundTable],
+    derived: &mut PlanDerived<'_>,
+) -> Result<BoundTable> {
+    let written = alias
+        .ok_or_else(|| Error::sql(1248, "Every derived table must have its own alias"))?
+        .to_ascii_lowercase();
+    if bound.iter().any(|t| t.written == written) {
+        return Err(not_unique(&written));
+    }
+    let query = derived(placeholder)?;
+    Ok(BoundTable {
+        def: Arc::new(derived_def(&query)),
+        db: None,
+        label: written.clone(),
+        written,
+        derived: Some(Arc::new(query)),
+    })
+}
+
+/// The made-up definition of a derived table: one column per visible output of
+/// its query, by its header, no key and no index. Its name starts with NUL, so it
+/// is never a stored table's (and has no statistics). The column types are the
+/// query's result types where known; where not, the type is a stand-in nothing
+/// reads (a derived table's column types are taken from its query, see
+/// `plan::column_type` and `coltype::expr_type`).
+fn derived_def(query: &DerivedTable) -> TableDef {
+    let p = &query.planned;
+    let columns = p
+        .headers
+        .iter()
+        .take(p.visible)
+        .enumerate()
+        .map(|(i, name)| {
+            let ty = p.types.get(i);
+            Column {
+                name: name.clone(),
+                ty: ty.and_then(|t| t.ty.clone()).unwrap_or(DataType::Text),
+                nullable: !ty.is_some_and(|t| t.not_null),
+                default: None,
+                auto_increment: false,
+            }
+        })
+        .collect();
+    TableDef {
+        name: format!("\u{0}derived{}", query.id),
+        columns,
+        primary_key: Vec::new(),
+        tree_meta: PageId(0),
+        next_auto_inc: 0,
+        next_row_id: 0,
+        indexes: Vec::new(),
+        other_db: None,
     }
 }
 

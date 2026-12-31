@@ -11,6 +11,8 @@ pub(crate) mod keys;
 pub(crate) mod plan;
 pub(crate) mod subquery;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustql_sql::Select;
@@ -24,7 +26,7 @@ use crate::eval::EvalCtx;
 use crate::instance::Lease;
 use crate::names::{self, Target};
 use crate::query::cost::Estimator;
-use crate::query::exec::{NodeCounts, Row, build, build_counted};
+use crate::query::exec::{NodeCounts, Row, build, build_counted, needs_rows};
 use crate::query::plan::{Planned, plan_select};
 use crate::query::subquery::SubqueryRun;
 use crate::rowlock::lock_mode;
@@ -152,12 +154,17 @@ impl<'a> Databases<'a> {
 /// the latest versions in a locking read or a write); another database
 /// always through its own snapshot (`OtherDb`), never with locks. Built
 /// per statement from the session's holds.
+///
+/// It also holds the statement's materialized derived tables, by number,
+/// put there as the planner materializes each (`Estimator::materialize`)
+/// and read by their scans.
 pub(crate) struct Sources<'a> {
     dbs: Databases<'a>,
     mode: ReadMode,
     /// One per `dbs.others`, in the same order; `None` for one this
     /// statement does not read (it has no snapshot yet).
     modes: Vec<Option<ReadMode>>,
+    derived: RefCell<HashMap<usize, Arc<Vec<Row>>>>,
 }
 
 impl<'a> Sources<'a> {
@@ -168,7 +175,18 @@ impl<'a> Sources<'a> {
             dbs: Databases::local(shared),
             mode,
             modes: Vec::new(),
+            derived: RefCell::default(),
         }
+    }
+
+    /// The rows of derived table `id`, once materialized.
+    pub(crate) fn derived(&self, id: usize) -> Option<Arc<Vec<Row>>> {
+        self.derived.borrow().get(&id).cloned()
+    }
+
+    /// Keeps the materialized rows of derived table `id`.
+    pub(crate) fn keep_derived(&self, id: usize, rows: Vec<Row>) {
+        self.derived.borrow_mut().insert(id, Arc::new(rows));
     }
 
     /// The own database, `Shared` and its tables' `ReadMode`.
@@ -307,7 +325,21 @@ impl<'a> Exec<'a> {
             dbs: self.databases(),
             mode,
             modes: self.st.others.iter().map(OtherDb::read_mode).collect(),
+            derived: RefCell::default(),
         }
+    }
+
+    /// The `Sources` `sel` is read through under its read rules: a
+    /// consistent read through the transaction's read view, or for a
+    /// locking read the latest versions; the other databases it reads
+    /// through their snapshots, made now if needed (`snapshot_others`).
+    fn read_sources(&mut self, sel: &Select) -> Result<Sources<'a>> {
+        self.snapshot_others(sel)?;
+        let mode = match sel.lock {
+            Some(_) => ReadMode::Latest,
+            None => self.read_mode(),
+        };
+        Ok(self.sources(mode))
     }
 
     /// ERROR 1235 for a locking clause over a table of another database
@@ -339,14 +371,30 @@ impl Exec<'_> {
     /// the latest versions, without making a read view (see
     /// `exec::build`). System variables and session functions are replaced
     /// by their values first (`rewrite_session_exprs`).
+    ///
+    /// A statement with derived tables reads before it is planned: the
+    /// planner materializes each derived table (through the statement's
+    /// `Sources`) to know its rows.
     pub(crate) fn select(&mut self, sel: &Select) -> Result<QueryResult> {
         let sel = rewrite_session_exprs(sel, &self.session_ctx())?;
         self.refuse_other_locking(&sel)?;
         self.hold_others(&sel)?;
-        let planned = plan_select(&Estimator::over(self.databases()), &sel)?;
+        let early = if names::scan_select(&sel).derived {
+            Some(self.read_sources(&sel)?)
+        } else {
+            None
+        };
+        let planned = match &early {
+            Some(src) => plan_select(&Estimator::reading(src), &sel)?,
+            None => plan_select(&Estimator::over(self.databases()), &sel)?,
+        };
+        let src = match early {
+            Some(src) => src,
+            None => self.read_sources(&sel)?,
+        };
         let mut rows = Vec::new();
         let visible = planned.visible;
-        self.run_read(&sel, &planned, None, |mut row| {
+        self.run_with(&sel, &planned, &src, None, |mut row| {
             row.truncate(visible);
             rows.push(row);
         })?;
@@ -369,34 +417,43 @@ impl Exec<'_> {
     /// each plan line into it (`build_counted`).
     ///
     /// Subqueries run on first use, through an `EvalCtx` over the same
-    /// sources, without locks; a statement with subqueries runs on row
-    /// operators only.
+    /// sources, without locks; a statement with subqueries or derived
+    /// tables runs on row operators only.
     pub(crate) fn run_read(
         &mut self,
         sel: &Select,
         planned: &Planned,
         counts: Option<&NodeCounts>,
+        sink: impl FnMut(Row),
+    ) -> Result<()> {
+        let src = self.read_sources(sel)?;
+        self.run_with(sel, planned, &src, counts, sink)
+    }
+
+    /// `run_read` through `src`, `sel`'s `read_sources` (holding the
+    /// derived tables the planner materialized).
+    fn run_with(
+        &mut self,
+        sel: &Select,
+        planned: &Planned,
+        src: &Sources<'_>,
+        counts: Option<&NodeCounts>,
         mut sink: impl FnMut(Row),
     ) -> Result<()> {
         let plan = &planned.plan;
-        self.snapshot_others(sel)?;
-        let mode = match sel.lock {
-            Some(_) => ReadMode::Latest,
-            None => self.read_mode(),
-        };
         let lock = match &sel.lock {
             Some(l) => Some(self.row_locking(lock_mode(l.mode), l.wait)?),
             None => None,
         };
         let mut opts = self.exec_options();
-        let src = self.sources(mode);
         let subqueries = !planned.subqueries.is_empty();
-        let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), &src);
+        let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), src);
         let ctx = subqueries.then_some(&ctx);
-        opts.vectorized &= !subqueries;
+        // Batch operators run neither subqueries nor derived tables.
+        opts.vectorized &= !subqueries && !needs_rows(plan);
         let mut top = match counts {
-            Some(counts) => build_counted(plan, &src, lock.as_ref(), counts, opts, ctx)?,
-            None => build(plan, &src, lock.as_ref(), opts, ctx)?,
+            Some(counts) => build_counted(plan, src, lock.as_ref(), counts, opts, ctx)?,
+            None => build(plan, src, lock.as_ref(), opts, ctx)?,
         };
         while let Some(row) = top.next()? {
             sink(row);

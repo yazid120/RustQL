@@ -31,7 +31,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rustql_sql::{BinaryOp, Expr, Literal, Quantifier, Select, SelectItem, UnaryOp};
+use rustql_sql::{
+    BinaryOp, Expr, Literal, Quantifier, Select, SelectItem, TableRef, TableSource, UnaryOp,
+};
 
 use crate::encoding::encode_key;
 use crate::error::{Error, Result};
@@ -45,7 +47,7 @@ use crate::session::unsupported;
 use crate::value::Value;
 
 /// The number of a statement's first subquery (the statement itself is #1).
-const FIRST_ID: usize = 2;
+pub(crate) const FIRST_ID: usize = 2;
 
 /// The alias that marks a placeholder's one select item. It starts with
 /// NUL, so no SQL can spell it.
@@ -234,8 +236,9 @@ pub(crate) fn check_outer_aggregates<'e>(exprs: impl Iterator<Item = &'e Expr>) 
 /// `sel` with each subquery its expressions use replaced by a placeholder,
 /// and the subqueries by number (`numbered[id - 2]`), each with its own
 /// subqueries replaced the same way. Numbers follow the text order, an
-/// enclosing subquery before those inside it. Derived tables are left as
-/// they are.
+/// enclosing subquery before those inside it. Derived tables are numbered
+/// the same way, in their place in the text, and their `SELECT` becomes a
+/// placeholder too (see `plan::plan_in`).
 pub(crate) fn number_subqueries(sel: &Select) -> Result<(Select, Vec<Select>)> {
     let mut slots: Vec<Option<Select>> = Vec::new();
     let top = number_select(sel, &mut slots)?;
@@ -253,9 +256,14 @@ fn number_select(sel: &Select, slots: &mut Vec<Option<Select>>) -> Result<Select
             *expr = number_expr(expr, slots)?;
         }
     }
-    for join in s.from.iter_mut().flat_map(|c| c.joins.iter_mut()) {
-        if let Some(on) = &mut join.on {
-            *on = number_expr(on, slots)?;
+    // FROM in text order: each derived table, then its join's `ON`.
+    for chain in &mut s.from {
+        number_table(&mut chain.base, slots)?;
+        for join in &mut chain.joins {
+            number_table(&mut join.table, slots)?;
+            if let Some(on) = &mut join.on {
+                *on = number_expr(on, slots)?;
+            }
         }
     }
     if let Some(e) = &mut s.selection {
@@ -271,6 +279,14 @@ fn number_select(sel: &Select, slots: &mut Vec<Option<Select>>) -> Result<Select
         o.expr = number_expr(&o.expr, slots)?;
     }
     Ok(s)
+}
+
+/// Numbers a derived table: its `SELECT` becomes a placeholder.
+fn number_table(t: &mut TableRef, slots: &mut Vec<Option<Select>>) -> Result<()> {
+    if let TableSource::Derived(sel) = &t.source {
+        t.source = TableSource::Derived(reserve(sel, slots)?);
+    }
+    Ok(())
 }
 
 /// Takes the next number for `sel`, then numbers what is inside it.
