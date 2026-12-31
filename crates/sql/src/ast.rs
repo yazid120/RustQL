@@ -181,6 +181,38 @@ pub enum IntervalUnit {
     Year,
 }
 
+impl IntervalUnit {
+    /// The unit's name, lowercase.
+    pub fn name(self) -> &'static str {
+        match self {
+            IntervalUnit::Second => "second",
+            IntervalUnit::Minute => "minute",
+            IntervalUnit::Hour => "hour",
+            IntervalUnit::Day => "day",
+            IntervalUnit::Week => "week",
+            IntervalUnit::Month => "month",
+            IntervalUnit::Quarter => "quarter",
+            IntervalUnit::Year => "year",
+        }
+    }
+
+    /// The unit named `name` (any case).
+    pub fn from_name(name: &str) -> Option<IntervalUnit> {
+        [
+            IntervalUnit::Second,
+            IntervalUnit::Minute,
+            IntervalUnit::Hour,
+            IntervalUnit::Day,
+            IntervalUnit::Week,
+            IntervalUnit::Month,
+            IntervalUnit::Quarter,
+            IntervalUnit::Year,
+        ]
+        .into_iter()
+        .find(|u| u.name().eq_ignore_ascii_case(name))
+    }
+}
+
 /// Which ends `TRIM` removes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrimMode {

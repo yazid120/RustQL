@@ -38,16 +38,7 @@ fn agg_text(func: AggFunc) -> &'static str {
 }
 
 fn unit_text(unit: IntervalUnit) -> &'static str {
-    match unit {
-        IntervalUnit::Second => "second",
-        IntervalUnit::Minute => "minute",
-        IntervalUnit::Hour => "hour",
-        IntervalUnit::Day => "day",
-        IntervalUnit::Week => "week",
-        IntervalUnit::Month => "month",
-        IntervalUnit::Quarter => "quarter",
-        IntervalUnit::Year => "year",
-    }
+    unit.name()
 }
 
 impl Display for CastType {
@@ -212,6 +203,21 @@ impl Display for Expr {
                 if args.len() == 2 && name.eq_ignore_ascii_case("POSITION") =>
             {
                 write!(f, "{name}({} in {})", args[0], args[1])
+            }
+            // `TIMESTAMPDIFF`'s unit is a bare word.
+            Expr::Function { name, args }
+                if args.len() == 3 && name.eq_ignore_ascii_case("TIMESTAMPDIFF") =>
+            {
+                match &args[0] {
+                    Expr::Literal(Literal::Str(u)) if IntervalUnit::from_name(u).is_some() => {
+                        write!(f, "{name}({u},{},{})", args[1], args[2])
+                    }
+                    _ => {
+                        write!(f, "{name}(")?;
+                        write_list(f, args)?;
+                        f.write_str(")")
+                    }
+                }
             }
             Expr::Function { name, args } => {
                 write!(f, "{name}(")?;

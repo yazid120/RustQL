@@ -1677,12 +1677,14 @@ impl Parser<'_> {
             };
             self.grow()?;
             self.advance();
-            let right = if self.interval_starts() {
-                self.interval()?
+            left = if self.interval_starts() {
+                // The sum ends with the unit, so it is complete: a `*`
+                // after it applies to the whole of it, as in MySQL.
+                let iv = self.interval()?;
+                self.multiplicative_tail(bin(op, left, iv))?
             } else {
-                self.multiplicative()?
+                bin(op, left, self.multiplicative()?)
             };
-            left = bin(op, left, right);
         }
     }
 
@@ -1742,7 +1744,12 @@ impl Parser<'_> {
     }
 
     fn multiplicative(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.unary()?;
+        let left = self.unary()?;
+        self.multiplicative_tail(left)
+    }
+
+    /// The `*`, `/`, `%`, `MOD` and `DIV` operations that follow `left`.
+    fn multiplicative_tail(&mut self, mut left: Expr) -> Result<Expr, ParseError> {
         loop {
             let op = if self.is_punct("*") {
                 BinaryOp::Mul
@@ -1801,6 +1808,7 @@ impl Parser<'_> {
             (None, "EXTRACT") => self.extract_args(),
             (None, "TRIM") => self.trim_args(),
             (None, "POSITION") => self.position_args(name),
+            (None, "TIMESTAMPDIFF") => self.timestampdiff_args(name),
             (None, _) => self.function_args(name),
         };
         self.depth -= 1;
@@ -1917,6 +1925,20 @@ impl Parser<'_> {
         };
         self.advance();
         Ok(target)
+    }
+
+    /// `TIMESTAMPDIFF(unit, a, b)`, after the `(`: the unit becomes a first
+    /// argument holding its name (lowercase), which `Display` prints bare.
+    fn timestampdiff_args(&mut self, name: &str) -> Result<Expr, ParseError> {
+        let unit = self.interval_unit()?;
+        let mut args = vec![Expr::Literal(Literal::Str(unit.name().to_string()))];
+        while self.accept_punct(",") {
+            args.push(self.function_arg()?);
+        }
+        Ok(Expr::Function {
+            name: name.to_string(),
+            args,
+        })
     }
 
     /// `EXTRACT(unit FROM expr)`, after the `(`.
@@ -4139,6 +4161,67 @@ mod tests {
     }
 
     #[test]
+    fn interval_sum_takes_part_in_precedence() {
+        let day1 = interval(int(1), IntervalUnit::Day);
+        // As in MySQL: `(d + INTERVAL 1 DAY) * 2`.
+        assert_eq!(
+            expr_of("d + INTERVAL 1 DAY * 2"),
+            b(
+                BinaryOp::Mul,
+                b(BinaryOp::Add, col("d"), day1.clone()),
+                int(2)
+            )
+        );
+        assert_eq!(
+            expr_of("a * 3 - INTERVAL 1 DAY DIV 2 + 1"),
+            b(
+                BinaryOp::Add,
+                b(
+                    BinaryOp::IntDiv,
+                    b(
+                        BinaryOp::Sub,
+                        b(BinaryOp::Mul, col("a"), int(3)),
+                        day1.clone()
+                    ),
+                    int(2)
+                ),
+                int(1)
+            )
+        );
+        // A product after a plain `+` still binds first.
+        assert_eq!(
+            expr_of("INTERVAL 1 DAY + d * 2"),
+            b(BinaryOp::Add, day1, b(BinaryOp::Mul, col("d"), int(2)))
+        );
+    }
+
+    #[test]
+    fn timestampdiff_takes_a_unit() {
+        assert_eq!(
+            expr_of("TIMESTAMPDIFF(MONTH, a, b)"),
+            func("TIMESTAMPDIFF", vec![s("month"), col("a"), col("b")])
+        );
+        assert_eq!(
+            expr_of("timestampdiff(second, a, b + 1)"),
+            func(
+                "timestampdiff",
+                vec![s("second"), col("a"), b(BinaryOp::Add, col("b"), int(1))]
+            )
+        );
+        for sql in [
+            "SELECT TIMESTAMPDIFF('month', a, b)",
+            "SELECT TIMESTAMPDIFF(MONTHS, a, b)",
+            "SELECT TIMESTAMPDIFF(MONTH a, b)",
+        ] {
+            assert!(is_syntax_error(sql), "{sql}");
+        }
+        assert_eq!(
+            unsupported_of("TIMESTAMPDIFF(MICROSECOND, a, b)"),
+            Some("INTERVAL unit MICROSECOND")
+        );
+    }
+
+    #[test]
     fn interval_elsewhere_is_parse_error() {
         for sql in [
             "SELECT INTERVAL 1 DAY",
@@ -4361,6 +4444,9 @@ mod tests {
             "f(INTERVAL 1 MINUTE + d, INTERVAL 2 HOUR)",
             "EXTRACT(MONTH FROM d)",
             "EXTRACT(year FROM d + INTERVAL 1 DAY)",
+            "d + INTERVAL 1 DAY * 2",
+            "TIMESTAMPDIFF(MONTH, a, b)",
+            "timestampdiff(quarter, a + INTERVAL 1 DAY, b)",
             "TRIM(a)",
             "TRIM(BOTH FROM a)",
             "TRIM('x' FROM a)",
