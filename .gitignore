@@ -1,1 +1,5 @@
 /target
+# Local databases: serve them with  rustql --serve --datadir data
+/data/
+*.db
+*.db.wal
