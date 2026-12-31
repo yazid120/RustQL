@@ -20,6 +20,7 @@
 
 mod control;
 mod convert;
+mod datetime;
 mod numeric;
 mod string;
 
@@ -65,8 +66,8 @@ pub(crate) use numeric::Rand;
 /// shared by every call in it, whichever engine evaluates it, so `RAND`'s
 /// generator goes on from row to row and `now` is one instant.
 pub(crate) struct FnCtx {
-    /// The statement's instant: epoch seconds, UTC.
-    #[allow(dead_code)] // The date functions read it.
+    /// The statement's instant: epoch seconds, UTC. Every current-time
+    /// function reads it.
     pub now: i64,
     /// `RAND()`'s generator, started on first use.
     pub rand: RefCell<Option<Rand>>,
@@ -77,9 +78,11 @@ pub(crate) struct FnCtx {
 impl FnCtx {
     /// The context of a statement starting now.
     pub(crate) fn new() -> FnCtx {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        FnCtx::at(clock())
+    }
+
+    /// The context of a statement whose instant is `now`.
+    fn at(now: i64) -> FnCtx {
         FnCtx {
             now,
             rand: RefCell::new(None),
@@ -115,10 +118,29 @@ impl Drop for StatementScope {
     }
 }
 
+/// The time now: epoch seconds, UTC.
+fn clock() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
 /// Starts a statement on this thread: its calls share one `FnCtx` until the
-/// returned scope is dropped.
+/// returned scope is dropped. The clock is read here, before the statement
+/// is planned; a statement started inside another (while its scope is
+/// live) keeps the outer one's instant.
 pub(crate) fn begin_statement() -> StatementScope {
-    let previous = STATEMENT.with(|s| s.borrow_mut().replace(Rc::new(FnCtx::new())));
+    begin_with(clock)
+}
+
+/// `begin_statement`, reading the clock with `clock` when no statement is
+/// running.
+fn begin_with(clock: impl FnOnce() -> i64) -> StatementScope {
+    let previous = STATEMENT.with(|s| {
+        let mut s = s.borrow_mut();
+        let now = s.as_ref().map_or_else(clock, |outer| outer.now);
+        s.replace(Rc::new(FnCtx::at(now)))
+    });
     StatementScope { previous }
 }
 
@@ -133,7 +155,12 @@ pub(crate) fn with_ctx<R>(f: impl FnOnce(&FnCtx) -> R) -> R {
 }
 
 /// Every function family's entries.
-const FAMILIES: &[&[FnDef]] = &[control::FUNCTIONS, numeric::FUNCTIONS, string::FUNCTIONS];
+const FAMILIES: &[&[FnDef]] = &[
+    control::FUNCTIONS,
+    numeric::FUNCTIONS,
+    string::FUNCTIONS,
+    datetime::FUNCTIONS,
+];
 
 /// The function named `name` (any case), by its name or an alias.
 pub(crate) fn lookup(name: &str) -> Option<&'static FnDef> {
@@ -212,8 +239,9 @@ pub(crate) fn lazy(def: &FnDef) -> Option<Lazy> {
 }
 
 pub(crate) use control::case_step;
-#[allow(unused_imports)] // The date and numeric functions use the rest.
+#[allow(unused_imports)] // Tests use the relaxed readings.
 pub(crate) use convert::{cast, to_date_relaxed, to_datetime_relaxed, to_f64, to_i64, to_text};
+pub(crate) use datetime::{check_interval_use, extract, misplaced, shift, shift_of, special_type};
 pub(crate) use string::trim_values;
 
 /// What a type is, for type aggregation.
@@ -491,6 +519,22 @@ mod tests {
         for (tys, want) in cases {
             assert_eq!(aggregate_types(tys), want, "{tys:?}");
         }
+    }
+
+    #[test]
+    fn nested_statement_keeps_the_outer_instant() {
+        let current = || with_ctx(|c| c.now);
+        let outer = begin_with(|| 5);
+        assert_eq!(current(), 5);
+        {
+            let _inner = begin_with(|| 9);
+            assert_eq!(current(), 5);
+        }
+        assert_eq!(current(), 5);
+        drop(outer);
+        let next = begin_with(|| 9);
+        assert_eq!(current(), 9);
+        drop(next);
     }
 
     #[test]

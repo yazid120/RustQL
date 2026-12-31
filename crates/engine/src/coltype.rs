@@ -11,7 +11,8 @@ use rustql_sql::{AggFunc, BinaryOp, CastType, DataType, Expr, Literal, UnaryOp};
 
 use crate::eval::param_of;
 use crate::functions::{
-    aggregate_types, call_type, display_width, is_null_literal, known_types, typed_parts,
+    aggregate_types, call_type, display_width, is_null_literal, known_types, special_type,
+    typed_parts,
 };
 use crate::query::bind::BoundTable;
 use crate::query::subquery::placeholder_id;
@@ -153,6 +154,9 @@ pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outsid
     let sub = |e: &Expr| expr_type_in(e, tables, outside).ty;
     // Each part's type, with whether it is a NULL literal.
     let part = |e: &Expr| (sub(e), is_null_literal(e));
+    if let Some(ty) = special_type(e, &part) {
+        return ColumnType::of(ty);
+    }
     let ty = match e {
         Expr::Column { table, name, .. } => {
             if let Some(t) = column_type(table.as_deref(), name, tables) {
@@ -176,6 +180,7 @@ pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outsid
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
         | Expr::Quantified { .. }
+        | Expr::Extract { .. }
         | Expr::Aggregate {
             func: AggFunc::Count,
             ..
@@ -257,8 +262,7 @@ pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outsid
         }
         Expr::Literal(Literal::Null)
         | Expr::Aggregate { arg: None, .. }
-        | Expr::Interval { .. }
-        | Expr::Extract { .. } => None,
+        | Expr::Interval { .. } => None,
     };
     ColumnType::of(ty)
 }

@@ -41,6 +41,8 @@ pub(super) fn eval(expr: &CExpr, batch: &Batch, rows: &[u32]) -> Option<(Evaluat
         | CExpr::Call { .. }
         | CExpr::Case { .. }
         | CExpr::Cast { .. }
+        | CExpr::Shift { .. }
+        | CExpr::Extract { .. }
         | CExpr::Trim { .. } => return None,
         CExpr::Binary {
             op: op @ (BinaryOp::And | BinaryOp::Or),

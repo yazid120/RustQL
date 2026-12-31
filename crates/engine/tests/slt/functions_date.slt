@@ -1,0 +1,239 @@
+# Date and time functions, INTERVAL arithmetic and EXTRACT.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, d DATE, e DATETIME, s VARCHAR(30))
+
+statement ok
+INSERT INTO t VALUES (1, '2024-03-15', '2024-03-15 10:20:30', '2024-01-31'), (2, '2023-07-04', '2023-12-31 23:59:59', 'nope'), (3, '2024-11-30', '2024-02-29 00:00:00', '2024-02-29 12:00:00'), (4, NULL, NULL, NULL)
+
+# ---------------------------------------------------------------- INTERVAL arithmetic
+
+query
+SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH), DATE '2024-03-15' + INTERVAL 1 DAY, DATE '2024-03-15' - INTERVAL 1 HOUR, INTERVAL 2 WEEK + DATE '2024-01-01'
+----
+2024-02-29|2024-03-16|2024-03-14 23:00:00|2024-01-15
+
+query
+SELECT DATE '9999-12-31' + INTERVAL 1 DAY, DATE '1000-01-01' - INTERVAL 1 SECOND, DATE '2024-02-29' + INTERVAL 1 YEAR, DATE '2024-05-31' - INTERVAL 1 QUARTER
+----
+NULL|NULL|2025-02-28|2024-02-29
+
+query
+SELECT TIMESTAMP '2024-03-15 10:20:30' + INTERVAL 90 MINUTE, TIMESTAMP '2024-03-15 10:20:30' + INTERVAL 1 DAY, DATE_SUB(TIMESTAMP '2024-01-01 00:00:00', INTERVAL 1 SECOND)
+----
+2024-03-15 11:50:30|2024-03-16 10:20:30|2023-12-31 23:59:59
+
+query
+SELECT ADDDATE('2024-02-28', 2), SUBDATE(DATE '2024-03-01', 1), ADDDATE(DATE '2024-03-01', INTERVAL -1 MONTH), SUBDATE('2024-03-01 10:00:00', INTERVAL 30 MINUTE)
+----
+2024-03-01|2024-02-29|2024-02-01|2024-03-01 09:30:00
+
+query
+SELECT DATE '2024-03-15' + INTERVAL NULL DAY, NULL + INTERVAL 1 DAY, 'nope' + INTERVAL 1 DAY, DATE '2024-03-15' + INTERVAL '2' DAY
+----
+NULL|NULL|NULL|2024-03-17
+
+query
+SELECT id, d + INTERVAL 1 MONTH, e - INTERVAL 1 HOUR, s + INTERVAL 1 MONTH, DATE_ADD(s, INTERVAL 1 HOUR) FROM t ORDER BY id
+----
+1|2024-04-15|2024-03-15 09:20:30|2024-02-29|2024-01-31 01:00:00
+2|2023-08-04|2023-12-31 22:59:59|NULL|NULL
+3|2024-12-30|2024-02-28 23:00:00|2024-03-29 12:00:00|2024-02-29 13:00:00
+4|NULL|NULL|NULL|NULL
+
+# The interval sum is complete before a following `*`: date times number.
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT DATE '2024-01-01' + INTERVAL 1 DAY * 2
+
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT DATE '2024-01-01' + 1
+
+statement error ERROR 1064
+SELECT UPPER(INTERVAL 1 DAY)
+
+statement error ERROR 1064
+SELECT INTERVAL 1 DAY + INTERVAL 1 DAY
+
+statement error ERROR 1064
+SELECT DATE_ADD(DATE '2024-01-01', 1)
+
+statement error ERROR 1064
+SELECT id FROM t WHERE LENGTH(INTERVAL 1 DAY) > 0
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'INTERVAL unit DAY_HOUR'
+SELECT d + INTERVAL 1 DAY_HOUR FROM t
+
+statement error ERROR 1582: Incorrect parameter count in the call to native function 'DATE_ADD'
+SELECT DATE_ADD(DATE '2024-01-01')
+
+# ---------------------------------------------------------------- DATEDIFF, TIMESTAMPDIFF
+
+query
+SELECT DATEDIFF('2024-03-15 23:00:00', '2024-03-14'), DATEDIFF('2024-01-01', '2024-03-01'), DATEDIFF('nope', '2024-01-01'), DATEDIFF(NULL, '2024-01-01')
+----
+1|-60|NULL|NULL
+
+query
+SELECT TIMESTAMPDIFF(MONTH, '2024-01-31', '2024-02-29'), TIMESTAMPDIFF(MONTH, '2024-01-15', '2024-03-15')
+----
+0|2
+
+query
+SELECT TIMESTAMPDIFF(SECOND, '2024-01-01', '2024-01-01 00:01:05'), TIMESTAMPDIFF(MINUTE, '2024-01-01 00:01:05', '2024-01-01'), TIMESTAMPDIFF(HOUR, '2024-01-01', '2024-01-02 05:00:00'), TIMESTAMPDIFF(DAY, '2024-01-02', '2024-01-01 01:00:00')
+----
+65|-1|29|0
+
+query
+SELECT TIMESTAMPDIFF(WEEK, '2024-01-01', '2024-01-15'), TIMESTAMPDIFF(QUARTER, '2024-01-01', '2024-12-31'), TIMESTAMPDIFF(YEAR, '2020-02-29', '2024-02-28'), TIMESTAMPDIFF(MONTH, '2024-03-31', '2024-02-29')
+----
+2|3|3|-1
+
+query
+SELECT TIMESTAMPDIFF(DAY, NULL, '2024-01-01'), TIMESTAMPDIFF(DAY, 'nope', '2024-01-01')
+----
+NULL|NULL
+
+# ---------------------------------------------------------------- parts of a date
+
+query
+SELECT YEAR('2024-03-17'), MONTH('2024-03-17'), DAY('2024-03-17'), DAYOFMONTH('2024-03-17'), HOUR('2024-03-17 14:07:09'), MINUTE('2024-03-17 14:07:09'), SECOND('2024-03-17 14:07:09')
+----
+2024|3|17|17|14|7|9
+
+query
+SELECT DAYOFWEEK('2024-03-17'), WEEKDAY('2024-03-17'), DAYOFYEAR('2024-03-17'), DAYNAME('2024-03-17'), MONTHNAME('2024-03-17'), LAST_DAY('2024-02-10'), DATE('2024-03-17 14:07:09')
+----
+1|6|77|Sunday|March|2024-02-29|2024-03-17
+
+query
+SELECT YEAR('nope'), MONTH(NULL), HOUR(DATE '2024-03-17'), DAYNAME(20240318), LAST_DAY(TIMESTAMP '2023-02-01 10:00:00'), DATE('nope')
+----
+NULL|NULL|0|Monday|2023-02-28|NULL
+
+query
+SELECT id, YEAR(d), MONTH(e), DAYOFWEEK(d), LAST_DAY(e), DATE(e) FROM t ORDER BY id
+----
+1|2024|3|6|2024-03-31|2024-03-15
+2|2023|12|3|2023-12-31|2023-12-31
+3|2024|2|7|2024-02-29|2024-02-29
+4|NULL|NULL|NULL|NULL|NULL
+
+# ---------------------------------------------------------------- EXTRACT
+
+query
+SELECT EXTRACT(QUARTER FROM '2024-05-01'), EXTRACT(YEAR FROM DATE '2024-05-01'), EXTRACT(MONTH FROM '2024-05-01'), EXTRACT(DAY FROM '2024-05-01'), EXTRACT(HOUR FROM '2024-05-01 13:14:15'), EXTRACT(MINUTE FROM '2024-05-01 13:14:15'), EXTRACT(SECOND FROM '2024-05-01 13:14:15')
+----
+2|2024|5|1|13|14|15
+
+query
+SELECT EXTRACT(WEEK FROM '2024-01-06'), EXTRACT(WEEK FROM '2024-01-07'), EXTRACT(WEEK FROM '2024-12-31'), EXTRACT(DAY FROM NULL), EXTRACT(YEAR FROM 'nope')
+----
+0|1|52|NULL|NULL
+
+query
+SELECT id, EXTRACT(YEAR FROM d) + 1, EXTRACT(HOUR FROM e) FROM t ORDER BY id
+----
+1|2025|10
+2|2024|23
+3|2025|0
+4|NULL|NULL
+
+# ---------------------------------------------------------------- DATE_FORMAT, STR_TO_DATE
+
+query
+SELECT DATE_FORMAT('2024-03-05 14:07:09', '%W %M %e %Y %H:%i:%s %p %j')
+----
+Tuesday March 5 2024 14:07:09 PM 065
+
+query
+SELECT DATE_FORMAT('2024-03-05 04:07:09', '%y %m %c %d %k %h %I %l %S %a %b %w %T %r %f %% %q'), DATE_FORMAT(DATE '2024-12-25', '%Y-%m-%d %H'), DATE_FORMAT(NULL, '%Y'), DATE_FORMAT('nope', '%Y'), DATE_FORMAT('2024-01-01', NULL)
+----
+24 03 3 05 4 04 04 4 09 Tue Mar 2 04:07:09 04:07:09 AM 000000 % q|2024-12-25 00|NULL|NULL|NULL
+
+query
+SELECT DATE_FORMAT('2024-03-05 00:30:00', '%h %l %p %r'), DATE_FORMAT('2024-03-05 12:30:00', '%h %p')
+----
+12 12 AM 12:30:00 AM|12 PM
+
+query
+SELECT STR_TO_DATE('05/03/2024', '%d/%m/%Y'), STR_TO_DATE('nope', '%Y'), STR_TO_DATE('2024-03-05 14:07:09', '%Y-%m-%d %H:%i:%s'), STR_TO_DATE('March 5, 2024 2:07 PM', '%M %e, %Y %l:%i %p')
+----
+2024-03-05|NULL|2024-03-05 14:07:09|2024-03-05 14:07:00
+
+query
+SELECT STR_TO_DATE('2024-02-30', '%Y-%m-%d'), STR_TO_DATE('24-3-5', '%y-%c-%e'), STR_TO_DATE('Tue 05 Mar 2024', '%a %d %b %Y'), STR_TO_DATE(NULL, '%Y'), STR_TO_DATE('2024', '%Y-%m')
+----
+NULL|2024-03-05|2024-03-05|NULL|NULL
+
+# ---------------------------------------------------------------- UNIX_TIMESTAMP, FROM_UNIXTIME
+
+query
+SELECT UNIX_TIMESTAMP('1970-01-02 00:00:00'), FROM_UNIXTIME(86400), UNIX_TIMESTAMP(DATE '1970-01-03'), FROM_UNIXTIME(86400, '%Y %j'), UNIX_TIMESTAMP('nope'), FROM_UNIXTIME(NULL)
+----
+86400|1970-01-02 00:00:00|172800|1970 002|NULL|NULL
+
+query
+SELECT UNIX_TIMESTAMP() > 1700000000, FROM_UNIXTIME(UNIX_TIMESTAMP()) = NOW(), FROM_UNIXTIME(-1)
+----
+1|1|NULL
+
+# ---------------------------------------------------------------- the current time
+
+query
+SELECT NOW() = UTC_TIMESTAMP(), NOW() = CURRENT_TIMESTAMP, NOW() = LOCALTIME(), NOW() = LOCALTIMESTAMP, CURDATE() = CURRENT_DATE, CURDATE() = UTC_DATE(), DATE(NOW()) = CURDATE()
+----
+1|1|1|1|1|1|1
+
+query
+SELECT YEAR(NOW()) >= 2024, NOW() + INTERVAL 1 DAY > NOW(), DATEDIFF(NOW() + INTERVAL 1 DAY, NOW())
+----
+1|1|1
+
+# ---------------------------------------------------------------- GROUP BY
+
+query
+SELECT YEAR(d), COUNT(*) FROM t GROUP BY YEAR(d) ORDER BY 1
+----
+NULL|1
+2023|1
+2024|2
+
+query
+SELECT YEAR(d), COUNT(*) FROM t GROUP BY 1 ORDER BY 1
+----
+NULL|1
+2023|1
+2024|2
+
+statement error ERROR 1055: Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'functions_date.t.e'
+SELECT YEAR(d), MONTH(e) FROM t GROUP BY YEAR(d)
+
+# ---------------------------------------------------------------- in WHERE, UPDATE and INSERT
+
+query
+SELECT id FROM t WHERE d + INTERVAL 1 YEAR > '2025-01-01' AND MONTH(d) > 2 ORDER BY id
+----
+1
+3
+
+statement ok
+CREATE TABLE w (id INT PRIMARY KEY, d DATE, e DATETIME)
+
+statement ok
+INSERT INTO w VALUES (1, DATE_ADD('2024-01-31', INTERVAL 1 MONTH), STR_TO_DATE('05/03/2024 10', '%d/%m/%Y %H'))
+
+statement ok
+UPDATE w SET d = d + INTERVAL 1 DAY, e = e - INTERVAL 1 MINUTE WHERE YEAR(d) = 2024
+
+query
+SELECT d, e FROM w
+----
+2024-03-01|2024-03-05 09:59:00
+
+# ---------------------------------------------------------------- EXPLAIN
+
+query
+EXPLAIN SELECT id FROM t WHERE d + INTERVAL 1 DAY > '2024-01-01' AND EXTRACT(YEAR FROM e) = 2024 AND TIMESTAMPDIFF(MONTH, d, e) > 0
+----
+-> Filter: ((((t.d + interval 1 day) > '2024-01-01') and (extract(year from t.e) = 2024)) and (timestampdiff(month,t.d,t.e) > 0))  (cost=110.00 rows=11)
+    -> Table scan on t  (cost=110.00 rows=1000)

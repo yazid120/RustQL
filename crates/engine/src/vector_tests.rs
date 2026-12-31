@@ -835,3 +835,126 @@ fn seeded_rand_parity() {
         assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
     }
 }
+
+#[test]
+fn date_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE dates (id INT PRIMARY KEY, i INT, d DATE, e DATETIME, s VARCHAR(30))")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11 - 5);
+            let d = (id % 7 != 0)
+                .then(|| format!("{}-{:02}-{:02}", 1990 + id % 40, id % 12 + 1, id % 28 + 1));
+            let e = (id % 5 != 0).then(|| {
+                format!(
+                    "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    2000 + id % 30,
+                    id % 12 + 1,
+                    id % 31 % 28 + 1,
+                    id % 24,
+                    (id * 7) % 60,
+                    (id * 13) % 60
+                )
+            });
+            let s = (id % 3 != 0).then(|| {
+                [
+                    "2024-01-31",
+                    "nope",
+                    "2024/2/29 1:2:3",
+                    "20240315",
+                    "",
+                    "9999-12-31",
+                ][(id % 6) as usize]
+                    .to_string()
+            });
+            format!(
+                "({id}, {}, {}, {}, {})",
+                lit(i),
+                quoted(d),
+                quoted(e),
+                quoted(s)
+            )
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO dates VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT d + INTERVAL i MONTH, e - INTERVAL i HOUR, s + INTERVAL 1 DAY, INTERVAL i WEEK + d FROM dates",
+        "SELECT DATE_ADD(d, INTERVAL i QUARTER), DATE_SUB(e, INTERVAL i SECOND), ADDDATE(s, i), SUBDATE(d, INTERVAL i YEAR) FROM dates",
+        "SELECT DATEDIFF(e, d), TIMESTAMPDIFF(MONTH, d, e), TIMESTAMPDIFF(MINUTE, s, e), TIMESTAMPDIFF(YEAR, e, d) FROM dates",
+        "SELECT YEAR(d), MONTH(e), DAY(s), HOUR(e), MINUTE(s), SECOND(e), DATE(e), LAST_DAY(s) FROM dates",
+        "SELECT DAYOFWEEK(d), WEEKDAY(e), DAYOFYEAR(s), DAYNAME(d), MONTHNAME(e) FROM dates",
+        "SELECT EXTRACT(WEEK FROM d), EXTRACT(QUARTER FROM e), EXTRACT(SECOND FROM s) FROM dates",
+        "SELECT DATE_FORMAT(e, '%W %M %e %Y %r %j'), DATE_FORMAT(s, '%y%m%d'), STR_TO_DATE(s, '%Y-%m-%d') FROM dates",
+        "SELECT UNIX_TIMESTAMP(e), FROM_UNIXTIME(id * 86400), FROM_UNIXTIME(i * 1000, '%T') FROM dates",
+        "SELECT id FROM dates WHERE d + INTERVAL 1 YEAR > e AND MONTH(d) > 3",
+        "SELECT YEAR(d), COUNT(*) FROM dates GROUP BY YEAR(d)",
+        "SELECT COUNT(DISTINCT NOW()), MIN(CURDATE() = DATE(NOW())), MAX(NOW() > d) FROM dates",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+    // A date times a number, past the interval sum: the same first error.
+    let sql = "SELECT d + INTERVAL 1 DAY * 2 FROM dates";
+    assert!(outcome(&mut db, sql).is_err(), "{sql}");
+    assert_same(&mut db, sql);
+}
+
+/// `NOW()` is one instant in a statement: on every row, in a subquery, on
+/// both engines.
+#[test]
+fn now_is_one_instant_per_statement() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY)").unwrap();
+    let vals: Vec<String> = (1..=5000).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO big VALUES {}", vals.join(", ")))
+        .unwrap();
+    for on in [1, 0] {
+        db.execute(&format!("SET rustql_vectorized = {on}"))
+            .unwrap();
+        assert_eq!(
+            lines(
+                &mut db,
+                "SELECT COUNT(DISTINCT NOW()), MIN(NOW() = (SELECT NOW())) FROM big"
+            ),
+            ["1", "1"],
+            "rustql_vectorized = {on}"
+        );
+        assert_eq!(
+            lines(
+                &mut db,
+                "SELECT COUNT(*) FROM (SELECT NOW() AS n FROM big) AS x \
+                 WHERE n = (SELECT MAX(NOW()) FROM big)"
+            ),
+            ["5000"],
+            "rustql_vectorized = {on}"
+        );
+    }
+    assert_eq!(lines(&mut db, "SELECT NOW() = UTC_TIMESTAMP()"), ["1"]);
+}
+
+/// Each statement of an explicit transaction reads the clock afresh.
+#[test]
+fn statements_in_a_transaction_read_their_own_instant() {
+    let (_g, mut db) = open();
+    db.execute("BEGIN").unwrap();
+    let first = rows(&mut db, "SELECT UNIX_TIMESTAMP()");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = rows(&mut db, "SELECT UNIX_TIMESTAMP()");
+    db.execute("COMMIT").unwrap();
+    let n = |r: &[Vec<Value>]| match r {
+        [row] => match row.as_slice() {
+            [Value::Int(n)] => *n,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert!(n(&second) > n(&first), "{first:?} then {second:?}");
+}

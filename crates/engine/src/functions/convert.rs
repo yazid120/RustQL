@@ -173,6 +173,28 @@ fn read(v: &Value) -> Option<Moment> {
     }
 }
 
+/// `v` read in the relaxed forms: days since the epoch, seconds of day, and
+/// whether it has a time part (a `DateTime`, or text or a number written
+/// with one); `None` when it can't be read.
+pub(crate) fn read_relaxed(v: &Value) -> Option<(i64, i64, bool)> {
+    let m = read(v)?;
+    let timed = match v {
+        Value::DateTime(_) => true,
+        Value::Text(s) => {
+            let s = s.trim();
+            // A date alone is at most `YYYY-MM-DD` (or `YYYYMMDD`).
+            if s.bytes().all(|c| c.is_ascii_digit()) {
+                s.len() == 14
+            } else {
+                s.len() > 10
+            }
+        }
+        Value::Int(i) => i.to_string().len() == 14,
+        _ => false,
+    };
+    Some((m.days, m.secs, timed))
+}
+
 /// `v` as a `Date` in the relaxed forms (a time is dropped); NULL when it
 /// can't be read.
 pub(crate) fn to_date_relaxed(v: &Value) -> Value {

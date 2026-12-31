@@ -21,8 +21,8 @@ use rustql_storage::PageId;
 
 use crate::catalog::{Column, TableDef};
 use crate::error::{Error, Result};
-use crate::eval::{Lookup, Scope, ScopeChain, check_columns, special_form_unsupported};
-use crate::functions::{resolve, typed, typed_parts};
+use crate::eval::{Lookup, Scope, ScopeChain, check_columns};
+use crate::functions::{check_interval_use, resolve, typed, typed_parts};
 use crate::names::{self, Target};
 use crate::query::Databases;
 use crate::query::aggregate::map_expr;
@@ -291,6 +291,7 @@ pub(crate) fn qualify_in(
     if !names.has_outer() {
         return qualify(expr, scope, clause);
     }
+    check_interval_use(expr)?;
     map_expr(expr, &mut |x| match x {
         Expr::Column { db, table, name } => {
             let (db, table) = (db.as_deref(), table.as_deref());
@@ -307,7 +308,6 @@ pub(crate) fn qualify_in(
             }
             None => resolve(name, args.len()).map(|_| None),
         },
-        Expr::Interval { .. } | Expr::Extract { .. } => Err(special_form_unsupported(x)),
         _ => Ok(None),
     })
 }

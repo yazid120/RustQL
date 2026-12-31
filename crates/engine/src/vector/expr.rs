@@ -10,17 +10,17 @@
 use std::borrow::Cow;
 
 use rustql_sql::DataType;
-use rustql_sql::ast::{BinaryOp, CastType, Expr, Literal, TrimMode, UnaryOp};
+use rustql_sql::ast::{BinaryOp, CastType, Expr, IntervalUnit, Literal, TrimMode, UnaryOp};
 
 use crate::error::{Error, Result};
 use crate::eval::{
     Scope, and_values, between_values, binary_values, column_position, decides_and, decides_or,
     group_function_misuse, in_values, is_bool_value, like_values, literal_value, or_values,
-    special_form_unsupported, sysvar_unsupported, unary_value,
+    sysvar_unsupported, unary_value,
 };
 use crate::functions::{
-    FnDef, Step, bind_call, case_step, cast, convert_opt, lazy, resolve, trim_values, typed_parts,
-    with_ctx,
+    FnDef, Step, bind_call, case_step, cast, convert_opt, extract, lazy, misplaced, resolve, shift,
+    shift_of, trim_values, typed_parts, with_ctx,
 };
 use crate::value::Value;
 use crate::vector::batch::{Batch, Column};
@@ -91,6 +91,19 @@ pub(crate) enum CExpr {
         remove: Option<Box<CExpr>>,
         expr: Box<CExpr>,
     },
+    /// A date shift (`d + INTERVAL n unit`, `DATE_ADD(d, INTERVAL n unit)`,
+    /// see `functions::shift`).
+    Shift {
+        base: Box<CExpr>,
+        amount: Box<CExpr>,
+        unit: IntervalUnit,
+        subtract: bool,
+    },
+    /// `EXTRACT(unit FROM expr)`.
+    Extract {
+        unit: IntervalUnit,
+        expr: Box<CExpr>,
+    },
     /// `CASE`, evaluated as lazily as a lazy function (see
     /// `functions::case_step`), its result converted to `ret` when known.
     Case {
@@ -108,6 +121,14 @@ pub(crate) enum CExpr {
 /// reject while evaluating becomes an `Error` node.
 pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
     let sub = |e: &Expr| Box::new(compile(e, scope));
+    if let Some(s) = shift_of(expr) {
+        return CExpr::Shift {
+            base: sub(s.base),
+            amount: sub(s.amount),
+            unit: s.unit,
+            subtract: s.subtract,
+        };
+    }
     match expr {
         Expr::Literal(l) => CExpr::Literal(l.clone()),
         Expr::Column { db, table, name } => {
@@ -229,9 +250,11 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             remove: remove.as_deref().map(sub),
             expr: sub(expr),
         },
-        Expr::Interval { .. } | Expr::Extract { .. } => {
-            CExpr::Error(special_form_unsupported(expr))
-        }
+        Expr::Interval { .. } => CExpr::Error(misplaced(expr)),
+        Expr::Extract { unit, expr } => CExpr::Extract {
+            unit: *unit,
+            expr: sub(expr),
+        },
         Expr::SysVar { .. } => CExpr::Error(sysvar_unsupported()),
     }
 }
@@ -477,6 +500,15 @@ impl CExpr {
                 }
             }
             CExpr::Cast { expr, target } => strict(&[expr]).apply(len, |a| cast(&a[0], target)),
+            CExpr::Shift {
+                base,
+                amount,
+                unit,
+                subtract,
+            } => strict(&[base, amount]).apply(len, |a| shift(&a[0], &a[1], *unit, *subtract)),
+            CExpr::Extract { unit, expr } => {
+                strict(&[expr]).apply(len, |a| Ok(extract(*unit, &a[0])))
+            }
             CExpr::Trim { mode, remove, expr } => {
                 let children: Vec<&CExpr> =
                     remove.as_deref().into_iter().chain([&**expr]).collect();
