@@ -16,7 +16,8 @@ use crate::error::{Error, Result};
 use crate::eval::{Scope, eval};
 use crate::query::aggregate::map_expr;
 use crate::query::exec::{DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE};
-use crate::session::{Exec, check_isolation};
+use crate::query::subquery::has_subquery;
+use crate::session::{Exec, check_isolation, unsupported};
 use crate::value::Value;
 use std::time::Duration;
 
@@ -441,6 +442,9 @@ impl Exec<'_> {
                         1227,
                         "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
                     ));
+                }
+                if has_subquery(&a.value) {
+                    return Err(unsupported("subqueries in SET"));
                 }
                 let value = match &a.value {
                     // A bare word is the string of its text, as in MySQL

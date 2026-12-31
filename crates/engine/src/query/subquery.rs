@@ -1144,6 +1144,50 @@ mod tests {
     /// Review Focus 1: a NULL outer value is a parameter like any other (a
     /// cache key of its own), and the comparisons using it are NULL.
     #[test]
+    fn correlated_null_cache_hits() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t1 (a INT); \
+             INSERT INTO t1 VALUES (1), (NULL), (2), (NULL), (1); \
+             CREATE TABLE t2 (a INT); INSERT INTO t2 VALUES (1), (2)",
+        )
+        .unwrap();
+        let i = Value::Int;
+        let n = Value::Null;
+        let got = rows(
+            &mut db,
+            "SELECT a, EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a) FROM t1",
+        );
+        assert_eq!(
+            got,
+            vec![
+                vec![i(1), i(1)],
+                vec![n.clone(), i(0)],
+                vec![i(2), i(1)],
+                vec![n.clone(), i(0)],
+                vec![i(1), i(1)],
+            ]
+        );
+        // A non-empty set for the NULL rows: NULL IN (non-empty, no match)
+        // is NULL, on both NULL rows.
+        let got = rows(
+            &mut db,
+            "SELECT a, a IN (SELECT a FROM t2 WHERE t2.a >= t1.a OR t1.a IS NULL) FROM t1",
+        );
+        assert_eq!(
+            got,
+            vec![
+                vec![i(1), i(1)],
+                vec![n.clone(), n.clone()],
+                vec![i(2), i(1)],
+                vec![n.clone(), n],
+                vec![i(1), i(1)],
+            ]
+        );
+    }
+
+    #[test]
     fn correlated_null_outer_value() {
         let (_g, p) = tmp();
         let mut db = Database::open(&p).unwrap();

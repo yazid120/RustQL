@@ -268,6 +268,7 @@ INSERT INTO archive SELECT * FROM orders WHERE total > 100;
 ```
 
 - A subquery may be correlated (refer to columns of an enclosing query) at any depth. Results of a correlated subquery are cached per outer key (up to 1024 keys per subquery per statement). A scalar subquery returning more than one row is an error.
+- A `SET` value cannot be a subquery (`ERROR 1235`).
 - A derived table is always materialized in memory, once per statement (inside an expression subquery, on first use). It needs an alias and cannot refer to outer columns.
 - A subquery in `UPDATE`, `DELETE` or `INSERT ... VALUES` that reads the table being written is refused (`ERROR 1093`); wrapping it in a derived table is allowed. `INSERT INTO t SELECT ... FROM t` is allowed: the source is read in full before any row is inserted.
 - Locking: in `REPEATABLE READ`, a write whose subquery reads a table of the current database takes shared next-key locks on the rows it reads; in `READ COMMITTED` it reads consistently. An outer `FOR UPDATE` / `FOR SHARE` does not reach into subqueries; a subquery's own lock clause is honoured.
