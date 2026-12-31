@@ -19,7 +19,7 @@ use crate::eval::{
     special_form_unsupported, sysvar_unsupported, unary_value,
 };
 use crate::functions::{
-    FnCtx, FnDef, Step, case_step, cast, convert_opt, lazy, resolve, trim_values, typed_parts,
+    FnDef, Step, case_step, cast, convert_opt, lazy, resolve, trim_values, typed_parts, with_ctx,
 };
 use crate::value::Value;
 use crate::vector::batch::{Batch, Column};
@@ -470,11 +470,9 @@ impl CExpr {
                 let parts: Vec<&CExpr> = args.iter().collect();
                 match lazy(def) {
                     Some(step) => eval_stepped(&parts, step, ret.as_ref(), batch, rows),
-                    None => {
-                        let ctx = FnCtx::placeholder();
-                        strict(&parts)
-                            .apply(len, |a| Ok(convert_opt((def.call)(a, &ctx)?, ret.as_ref())))
-                    }
+                    None => strict(&parts).apply(len, |a| {
+                        with_ctx(|ctx| Ok(convert_opt((def.call)(a, ctx)?, ret.as_ref())))
+                    }),
                 }
             }
             CExpr::Cast { expr, target } => strict(&[expr]).apply(len, |a| cast(&a[0], target)),

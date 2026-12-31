@@ -585,7 +585,6 @@ fn ascii(args: &[Value], _: &FnCtx) -> Result<Value> {
 /// `number`, a plain decimal (`-123.456`), rounded half away from zero to
 /// `places` decimals and written with exactly that many (no point for 0).
 /// It rounds the decimal digits as written, not the binary value.
-#[allow(dead_code)] // `ROUND` and `TRUNCATE` reuse it.
 pub(crate) fn round_decimal_str(number: &str, places: usize) -> String {
     let (neg, digits) = match number.strip_prefix('-') {
         Some(rest) => (true, rest),

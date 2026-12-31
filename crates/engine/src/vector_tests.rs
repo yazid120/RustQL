@@ -778,3 +778,42 @@ fn string_parity() {
         assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
     }
 }
+
+#[test]
+fn numeric_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE nums (id INT PRIMARY KEY, i INT, d DOUBLE, s VARCHAR(10))")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11 - 5);
+            let d = (id % 7 != 0).then(|| (id % 23 - 11) as f64 * 1.37 + 0.005);
+            let s = (id % 5 != 0)
+                .then(|| ["x", "12", "-3.5", "7abc", ""][(id % 5) as usize].to_string());
+            format!("({id}, {}, {}, {})", lit(i), lit(d), quoted(s))
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO nums VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT ABS(i), ABS(d), ABS(s), SIGN(i), SIGN(d), SIGN(s) FROM nums",
+        "SELECT ROUND(d), ROUND(d, 1), ROUND(d, i), ROUND(i, -1), ROUND(s, 1) FROM nums",
+        "SELECT TRUNCATE(d, 1), TRUNCATE(d, i), TRUNCATE(i, -1), TRUNCATE(s, 0) FROM nums",
+        "SELECT FLOOR(d), CEIL(d), CEILING(i), FLOOR(s) FROM nums",
+        "SELECT MOD(i, 3), MOD(i, i - 2), MOD(d, 2), MOD(i, d), MOD(s, 4) FROM nums",
+        "SELECT POW(i, 2), POWER(d, 2), SQRT(i), SQRT(d), EXP(i / 10), LN(i), LN(d) FROM nums",
+        "SELECT LOG(i), LOG(2, i), LOG2(d), LOG10(i), LOG(d, d), PI() FROM nums",
+        "SELECT GREATEST(i, d), LEAST(i, d, 1), GREATEST(i, s), LEAST(s, 'm') FROM nums",
+        "SELECT id FROM nums WHERE ABS(i) > 2 AND MOD(id, 4) = 1",
+        "SELECT ROUND(d), COUNT(*) FROM nums GROUP BY ROUND(d)",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+}

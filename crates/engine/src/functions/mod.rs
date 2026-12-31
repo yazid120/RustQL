@@ -20,9 +20,11 @@
 
 mod control;
 mod convert;
+mod numeric;
 mod string;
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use rustql_sql::{DataType, Expr, Literal};
 
@@ -55,30 +57,82 @@ impl std::fmt::Debug for FnDef {
     }
 }
 
-/// The state of `RAND`'s generator (filled in by the numeric functions).
-#[allow(dead_code)] // `RAND` uses it.
-pub(crate) struct Rand {
-    pub(crate) state: u64,
-}
+pub(crate) use numeric::Rand;
 
-/// What a function call may read besides its arguments.
-#[allow(dead_code)] // The date and numeric functions read it.
+/// What a function call may read besides its arguments: the state of one
+/// statement. It is made when the statement starts (`begin_statement`) and
+/// shared by every call in it, whichever engine evaluates it, so `RAND`'s
+/// generator goes on from row to row and `now` is one instant.
 pub(crate) struct FnCtx {
     /// The statement's instant: epoch seconds, UTC.
+    #[allow(dead_code)] // The date functions read it.
     pub now: i64,
-    /// `RAND`'s generator, when the statement calls `RAND`.
-    pub rand: Option<RefCell<Rand>>,
+    /// `RAND()`'s generator, started on first use.
+    pub rand: RefCell<Option<Rand>>,
+    /// `RAND(seed)`'s generator and its seed.
+    pub seeded: RefCell<Option<(i64, Rand)>>,
 }
 
 impl FnCtx {
-    /// The context of a call while statements carry no clock yet.
+    /// The context of a statement starting now.
+    pub(crate) fn new() -> FnCtx {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        FnCtx {
+            now,
+            rand: RefCell::new(None),
+            seeded: RefCell::new(None),
+        }
+    }
+
+    /// A context with no clock, for tests of single functions.
+    #[cfg(test)]
     pub(crate) fn placeholder() -> FnCtx {
-        FnCtx { now: 0, rand: None }
+        FnCtx {
+            now: 0,
+            ..FnCtx::new()
+        }
+    }
+}
+
+thread_local! {
+    /// The running statement's context on this thread.
+    static STATEMENT: RefCell<Option<Rc<FnCtx>>> = const { RefCell::new(None) };
+}
+
+/// Ends the statement `begin_statement` started when dropped, restoring the
+/// context of the one it interrupted, if any.
+pub(crate) struct StatementScope {
+    previous: Option<Rc<FnCtx>>,
+}
+
+impl Drop for StatementScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        STATEMENT.with(|s| *s.borrow_mut() = previous);
+    }
+}
+
+/// Starts a statement on this thread: its calls share one `FnCtx` until the
+/// returned scope is dropped.
+pub(crate) fn begin_statement() -> StatementScope {
+    let previous = STATEMENT.with(|s| s.borrow_mut().replace(Rc::new(FnCtx::new())));
+    StatementScope { previous }
+}
+
+/// Runs `f` with the running statement's context (a fresh one outside any
+/// statement, as in a unit test of the evaluator).
+pub(crate) fn with_ctx<R>(f: impl FnOnce(&FnCtx) -> R) -> R {
+    let ctx = STATEMENT.with(|s| s.borrow().clone());
+    match ctx {
+        Some(ctx) => f(&ctx),
+        None => f(&FnCtx::new()),
     }
 }
 
 /// Every function family's entries.
-const FAMILIES: &[&[FnDef]] = &[control::FUNCTIONS, string::FUNCTIONS];
+const FAMILIES: &[&[FnDef]] = &[control::FUNCTIONS, numeric::FUNCTIONS, string::FUNCTIONS];
 
 /// The function named `name` (any case), by its name or an alias.
 pub(crate) fn lookup(name: &str) -> Option<&'static FnDef> {

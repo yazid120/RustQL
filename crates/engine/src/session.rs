@@ -618,7 +618,9 @@ impl<'a> Exec<'a> {
     fn run_in_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
         self.st.stmt_insert_id = 0;
         self.st.stmt_types.clear();
+        let scope = crate::functions::begin_statement();
         let r = self.run_statement(stmt);
+        drop(scope);
         if std::mem::take(&mut self.st.purge_due) {
             self.purge_step();
         }
