@@ -429,3 +429,29 @@ fn expression_metadata_unchanged() {
         r => panic!("{r:?}"),
     }
 }
+
+#[test]
+fn function_column_metadata() {
+    // Function results have plan-time types; values still arrive as text.
+    let (mut c, _db) = connect(ClientOpts::default());
+    ok(&mut c, "CREATE TABLE t (s VARCHAR(10))");
+    ok(&mut c, "INSERT INTO t VALUES ('abc')");
+    match c
+        .query(
+            b"SELECT LENGTH(s), COALESCE(1, 2), ROUND(1.5, 1), SQRT(2), CONCAT(s, 'x'), \
+              IF(1, 'a', 2), CURDATE(), NOW() FROM t",
+        )
+        .as_slice()
+    {
+        [Reply::Rows { columns, rows, .. }] => {
+            let types: Vec<u8> = columns.iter().map(|(_, t, _)| *t).collect();
+            assert_eq!(
+                types,
+                [0x08, 0x08, 0x05, 0x05, 0xFD, 0xFD, 0x0A, 0x0C],
+                "{columns:?}"
+            );
+            assert_eq!(rows.len(), 1);
+        }
+        r => panic!("{r:?}"),
+    }
+}
