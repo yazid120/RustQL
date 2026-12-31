@@ -559,7 +559,6 @@ impl<'a> Exec<'a> {
         if self.st.instance.is_none() {
             crate::names::require_local(stmt, &self.shared.name)?;
         }
-        crate::gate::refuse_unsupported(stmt)?;
         let r = self.run_in_txn(stmt);
         if let Err(Error::Storage(rustql_storage::Error::WalPoisoned)) = &r {
             self.set_broken();

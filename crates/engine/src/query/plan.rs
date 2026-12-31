@@ -75,7 +75,7 @@ pub(crate) enum Plan {
     Derived {
         id: usize,
         label: String,
-        planned: Box<Planned>,
+        planned: Arc<Planned>,
     },
     TableScan {
         table: Arc<TableDef>,
@@ -462,7 +462,7 @@ fn derived_scan(t: &BoundTable) -> Option<Plan> {
     Some(Plan::Derived {
         id: d.id,
         label: t.label.clone(),
-        planned: Box::new(d.planned.clone()),
+        planned: Arc::clone(&d.planned),
     })
 }
 
@@ -1249,6 +1249,7 @@ fn plan_derived(
             return Err(Error::sql(1060, format!("Duplicate column name '{name}'")));
         }
     }
+    let planned = Arc::new(planned);
     if !est.in_subquery() {
         est.materialize(id, &planned)?;
     }

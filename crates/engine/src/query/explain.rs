@@ -1,17 +1,20 @@
 //! `EXPLAIN`: prints a plan as an indented tree, one line per node; `EXPLAIN
 //! ANALYZE` runs it and adds what each line measured.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 
-use rustql_sql::{Expr, JoinKind, Literal, Select};
+use rustql_sql::{Expr, JoinKind, Literal, Quantifier, Select};
 
 use crate::catalog::TableDef;
 use crate::database::QueryResult;
 use crate::error::{Error, Result};
+use crate::eval::param_of;
 use crate::query::aggregate::map_expr;
 use crate::query::cost::{Estimate, Estimator, PlanEstimates};
-use crate::query::exec::{Actual, Line, NodeCounts};
-use crate::query::plan::{Bound1, IndexChoice, Plan, plan_select};
+use crate::query::exec::{Actual, Line, NodeCounts, node_exprs};
+use crate::query::plan::{Bound1, IndexChoice, Plan, Planned, plan_select};
+use crate::query::subquery::{SubqueryPlan, placeholder_id, subquery_ids};
 use crate::session::Exec;
 use crate::value::Value;
 
@@ -20,35 +23,73 @@ impl Exec<'_> {
     /// A locking clause (`FOR UPDATE`, `FOR SHARE`, ...) is ignored: the plan
     /// is the plain SELECT's (a locking read scans the same access paths),
     /// and EXPLAIN locks nothing.
+    ///
+    /// The derived tables the outer query reads are materialized as it is
+    /// planned, as for the `SELECT`, so their rows are known exactly: they
+    /// read as the `SELECT` would read (`select_reads`), lock clauses
+    /// aside.
     pub(crate) fn explain(&mut self, sel: &Select) -> Result<QueryResult> {
         let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
         self.hold_others(&sel)?;
         // One estimator: the plan and its printed estimates read the same
         // statistics.
-        let est = Estimator::over(self.databases());
-        let planned = plan_select(&est, &sel)?;
+        let lines = if crate::names::scan_select(&sel).derived {
+            let mode = self.select_reads(&sel)?;
+            let mut src = self.sources(mode, None)?;
+            src.unlock();
+            let est = Estimator::reading(&src);
+            let planned = plan_select(&est, &sel)?;
+            lines_of(&planned, &est, None)?
+        } else {
+            let est = Estimator::over(self.databases());
+            let planned = plan_select(&est, &sel)?;
+            lines_of(&planned, &est, None)?
+        };
         Ok(QueryResult::Rows {
             columns: vec!["EXPLAIN".to_string()],
-            rows: text_rows(explain_lines(&planned.plan, &est)),
+            rows: text_rows(lines),
         })
     }
 
     /// `EXPLAIN ANALYZE`: runs the `SELECT` to the end under its read rules
-    /// (see `run_read`; its rows are discarded), measuring each plan line,
+    /// (as `select` does; its rows are discarded), measuring each plan line,
     /// then prints the `EXPLAIN` lines each followed by what was measured
     /// (`actual_text`).
+    ///
+    /// As for the `SELECT` (`read_select`), it is planned before its reads
+    /// are prepared, unless it has derived tables: then the planner
+    /// materializes them through the statement's sources, measured, and
+    /// the run reads them from the same sources.
     pub(crate) fn explain_analyze(&mut self, sel: &Select) -> Result<QueryResult> {
         let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
         // Refused before planning, as `select` does.
         self.refuse_other_locking(&sel)?;
         self.hold_others(&sel)?;
-        let est = Estimator::over(self.databases());
-        let planned = plan_select(&est, &sel)?;
         let counts = NodeCounts::new();
-        self.run_read(&sel, &planned, Some(&counts), |_| {})?;
+        let over = Estimator::over(self.databases());
+        let early = if crate::names::scan_select(&sel).derived {
+            None
+        } else {
+            Some(plan_select(&over, &sel)?)
+        };
+        let mode = self.select_reads(&sel)?;
+        let mut src = self.sources(mode, None)?;
+        src.measure(&counts);
+        let lines = match early {
+            Some(planned) => {
+                self.run_with(&sel, &planned, &src, Some(&counts), |_| {})?;
+                lines_of(&planned, &over, Some(&counts))?
+            }
+            None => {
+                let est = Estimator::reading(&src);
+                let planned = plan_select(&est, &sel)?;
+                self.run_with(&sel, &planned, &src, Some(&counts), |_| {})?;
+                lines_of(&planned, &est, Some(&counts))?
+            }
+        };
         Ok(QueryResult::Rows {
             columns: vec!["EXPLAIN".to_string()],
-            rows: text_rows(explain_analyze_lines(&planned.plan, &est, &counts)?),
+            rows: text_rows(lines),
         })
     }
 }
@@ -60,9 +101,10 @@ fn text_rows(lines: Vec<String>) -> Vec<Vec<Value>> {
 
 /// The lines of the plan tree, four spaces of indent per depth, each node's
 /// line ending in its estimate (`estimate_text`).
+#[cfg(test)]
 pub(crate) fn explain_lines(plan: &Plan, est: &Estimator) -> Vec<String> {
     let mut out = Vec::new();
-    Walk::new(plan, est, None).walk(plan, 0, &mut out);
+    Walk::new(plan, est, None).walk(plan, 0, &mut out, &[], false);
     out
 }
 
@@ -70,24 +112,47 @@ pub(crate) fn explain_lines(plan: &Plan, est: &Estimator) -> Vec<String> {
 /// measured on it (`actual_text`). The walk takes the slots in its print
 /// order and checks each is its own line's; a mismatch is an error, never a
 /// measurement printed on the wrong line.
+#[cfg(test)]
 pub(crate) fn explain_analyze_lines(
     plan: &Plan,
     est: &Estimator,
     counts: &NodeCounts,
 ) -> Result<Vec<String>> {
+    walk_measured(plan, &[], est, Some(counts))
+}
+
+/// The lines of a planned statement, its subqueries' plans under the nodes
+/// that evaluate them (see `Walk::subqueries`); with `counts`, measured as
+/// `explain_analyze_lines`.
+fn lines_of(
+    planned: &Planned,
+    est: &Estimator,
+    counts: Option<&NodeCounts>,
+) -> Result<Vec<String>> {
+    walk_measured(&planned.plan, &planned.subqueries, est, counts)
+}
+
+/// `plan` (with `subqueries`, its level's) walked from depth 0.
+fn walk_measured(
+    plan: &Plan,
+    subqueries: &[SubqueryPlan],
+    est: &Estimator,
+    counts: Option<&NodeCounts>,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let w = Walk::new(
         plan,
         est,
-        Some(Measured {
+        counts.map(|counts| Measured {
             counts,
             next: Cell::new(0),
             in_step: Cell::new(true),
         }),
     );
-    w.walk(plan, 0, &mut out);
+    w.level(plan, subqueries, 0, &mut out, false);
     match &w.measured {
-        Some(m) if m.in_step.get() && m.next.get() == counts.len() => Ok(out),
+        None => Ok(out),
+        Some(m) if m.in_step.get() && m.next.get() == m.counts.len() => Ok(out),
         _ => Err(Error::sql(
             1105,
             "Unknown error: EXPLAIN ANALYZE measurements out of step with the plan",
@@ -96,12 +161,18 @@ pub(crate) fn explain_analyze_lines(
 }
 
 /// What the walk over one plan tree prints estimates from: each node's
-/// estimate, computed once for the whole tree; for `EXPLAIN ANALYZE`, also
+/// estimate, computed once for the whole tree (a subquery's or derived
+/// table's node is estimated as it is printed); for `EXPLAIN ANALYZE`, also
 /// what was measured.
 struct Walk<'e, 'p> {
     est: &'e Estimator<'e>,
     nodes: PlanEstimates<'p>,
     measured: Option<Measured<'e>>,
+    /// What each parameter marker of a correlated subquery prints as, by
+    /// `(subquery, parameter)`: the outer expression it reads.
+    params: RefCell<HashMap<(usize, usize), String>>,
+    /// The subqueries printed so far.
+    printed: RefCell<HashSet<usize>>,
 }
 
 /// `EXPLAIN ANALYZE`'s measurements, taken slot by slot as the walk prints.
@@ -179,9 +250,9 @@ fn substitute(e: &Expr, prefix: char, table: &[Expr]) -> Expr {
     .unwrap_or_else(|_| e.clone())
 }
 
-/// Prints `e` as seen by `node`: synthetic names are replaced by what they stand for,
+/// `e` as seen by `node`: synthetic names are replaced by what they stand for,
 /// found by walking down to the `Project` and `Aggregate` that produce them.
-fn show(e: &Expr, node: &Plan) -> String {
+fn shown(e: &Expr, node: &Plan) -> Expr {
     let mut e = e.clone();
     if let Some(exprs) = find_project(node) {
         e = substitute(&e, 'c', exprs);
@@ -190,7 +261,16 @@ fn show(e: &Expr, node: &Plan) -> String {
         e = substitute(&e, 'g', group);
         e = substitute(&e, 'a', aggs);
     }
-    e.to_string()
+    e
+}
+
+/// A column that prints as `text`.
+fn text_column(text: String) -> Expr {
+    Expr::Column {
+        db: None,
+        table: None,
+        name: text,
+    }
 }
 
 /// `text` in one pair of parentheses; as is when it already is one parenthesized whole.
@@ -320,10 +400,11 @@ fn kind_text(kind: JoinKind) -> &'static str {
     }
 }
 
-/// `Nested loop <kind> join`, then ` (<cond>)` in one pair of parentheses.
-fn nested_loop_text(kind: JoinKind, cond: Option<&Expr>, node: &Plan) -> String {
+/// `Nested loop <kind> join`, then ` (<cond>)` (the condition's text) in one
+/// pair of parentheses.
+fn nested_loop_text(kind: JoinKind, cond: Option<String>) -> String {
     let cond = cond
-        .map(|c| format!(" {}", parenthesized(&show(c, node))))
+        .map(|c| format!(" {}", parenthesized(&c)))
         .unwrap_or_default();
     format!("Nested loop {} join{cond}", kind_text(kind))
 }
@@ -345,15 +426,25 @@ impl<'e, 'p> Walk<'e, 'p> {
             est,
             nodes: est.estimate_tree(plan),
             measured,
+            params: RefCell::new(HashMap::new()),
+            printed: RefCell::new(HashSet::new()),
         }
     }
 
     /// For `EXPLAIN ANALYZE`, the measurement suffix of `line` of `node`:
-    /// takes the next slot, which must be that line's. Empty for `EXPLAIN`.
-    fn actual(&self, node: &Plan, line: Line) -> String {
+    /// takes the next slot, which must be that line's; for a line of a
+    /// subquery's or derived table's plan (`inner`), its keyed slot (see
+    /// `NodeCounts`), none when it never ran. Empty for `EXPLAIN`.
+    fn actual(&self, node: &Plan, line: Line, inner: bool) -> String {
         let Some(m) = &self.measured else {
             return String::new();
         };
+        if inner {
+            return match m.counts.keyed_actual(node, line) {
+                Some(a) => actual_text(a),
+                None => " (never executed)".to_string(),
+            };
+        }
         let i = m.next.get();
         m.next.set(i + 1);
         match m.counts.actual(i, node, line) {
@@ -365,7 +456,160 @@ impl<'e, 'p> Walk<'e, 'p> {
         }
     }
 
-    fn walk(&self, plan: &Plan, depth: usize, out: &mut Vec<String>) {
+    /// `e` as printed: each subquery as `(select #N)` (`exists(select #N)`,
+    /// `x in (select #N)`, `x > any (select #N)`), each parameter marker as
+    /// the outer expression it reads.
+    fn render(&self, e: &Expr) -> Expr {
+        let select = |id: usize| format!("select #{id}");
+        map_expr(e, &mut |x| {
+            Ok(match x {
+                Expr::Column {
+                    table: None, name, ..
+                } => param_of(name)
+                    .and_then(|k| self.params.borrow().get(&k).cloned())
+                    .map(text_column),
+                Expr::Subquery(s) => {
+                    placeholder_id(s).map(|id| text_column(format!("({})", select(id))))
+                }
+                Expr::Exists { select: s, negated } => placeholder_id(s).map(|id| {
+                    let text = format!("exists({})", select(id));
+                    text_column(if *negated {
+                        format!("(not {text})")
+                    } else {
+                        text
+                    })
+                }),
+                Expr::InSubquery {
+                    expr,
+                    select: s,
+                    negated,
+                } => placeholder_id(s).map(|id| Expr::InList {
+                    expr: Box::new(self.render(expr)),
+                    list: vec![text_column(select(id))],
+                    negated: *negated,
+                }),
+                Expr::Quantified {
+                    op,
+                    quantifier,
+                    expr,
+                    select: s,
+                } => placeholder_id(s).map(|id| {
+                    let q = match quantifier {
+                        Quantifier::Any => "any",
+                        Quantifier::All => "all",
+                    };
+                    Expr::Binary {
+                        op: op.clone(),
+                        left: Box::new(self.render(expr)),
+                        right: Box::new(text_column(format!("{q} ({})", select(id)))),
+                    }
+                }),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|_| e.clone())
+    }
+
+    /// The text of `e` as seen by `node` (`shown`), rendered (`render`).
+    fn show(&self, e: &Expr, node: &Plan) -> String {
+        self.render(&shown(e, node)).to_string()
+    }
+
+    /// One query level: `plan` and, under the nodes that evaluate them,
+    /// `subqueries` (the level's own). One no node prints (should a node
+    /// that used it have been planned away) prints after the level's lines.
+    fn level(
+        &self,
+        plan: &Plan,
+        subqueries: &[SubqueryPlan],
+        depth: usize,
+        out: &mut Vec<String>,
+        inner: bool,
+    ) {
+        self.walk(plan, depth, out, subqueries, inner);
+        for sp in subqueries {
+            if !self.printed.borrow().contains(&sp.id) {
+                self.subquery(sp, depth, out);
+            }
+        }
+    }
+
+    /// The subqueries the node `plan` evaluates itself (not its inputs),
+    /// in the order its expressions use them, each at `depth`.
+    fn subqueries(
+        &self,
+        plan: &Plan,
+        subqueries: &[SubqueryPlan],
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        if subqueries.is_empty() {
+            return;
+        }
+        for e in node_exprs(plan) {
+            for id in subquery_ids(e) {
+                let printed = self.printed.borrow().contains(&id);
+                if let Some(sp) = subqueries.iter().find(|p| p.id == id && !printed) {
+                    self.subquery(sp, depth, out);
+                }
+            }
+        }
+    }
+
+    /// The heading `Select #N (<where>; <how>)` of subquery `sp` at
+    /// `depth`, its plan under it. Its parameters print as the outer
+    /// expressions they read.
+    fn subquery(&self, sp: &SubqueryPlan, depth: usize, out: &mut Vec<String>) {
+        self.printed.borrow_mut().insert(sp.id);
+        for (j, r) in sp.params.iter().enumerate() {
+            let text = self.render(&r.source).to_string();
+            self.params.borrow_mut().insert((sp.id, j), text);
+        }
+        let how = if sp.correlated {
+            "dependent"
+        } else {
+            "run only once"
+        };
+        out.push(format!(
+            "{}-> Select #{} ({}; {how}){}",
+            "    ".repeat(depth),
+            sp.id,
+            sp.place.text(),
+            self.actual(&sp.planned.plan, Line::Subquery, true)
+        ));
+        let p = &sp.planned;
+        self.level(&p.plan, &p.subqueries, depth + 1, out, true);
+    }
+
+    /// The lines of `plan` at `depth`, then those of the subqueries its
+    /// node evaluates (from `subqueries`, its level's), one level deeper
+    /// (a `Project`, which has no line, at its own depth). `inner`: `plan`
+    /// is part of a subquery's or derived table's plan.
+    fn walk(
+        &self,
+        plan: &Plan,
+        depth: usize,
+        out: &mut Vec<String>,
+        subqueries: &[SubqueryPlan],
+        inner: bool,
+    ) {
+        self.node(plan, depth, out, subqueries, inner);
+        let at = match plan {
+            Plan::Project { .. } => depth,
+            _ => depth + 1,
+        };
+        self.subqueries(plan, subqueries, at, out);
+    }
+
+    /// `walk`'s lines of `plan` itself and of its inputs.
+    fn node(
+        &self,
+        plan: &Plan,
+        depth: usize,
+        out: &mut Vec<String>,
+        subs: &[SubqueryPlan],
+        inner: bool,
+    ) {
         let est = self.est;
         let pad = "    ".repeat(depth);
         let estimate = self.nodes.get(plan).unwrap_or_else(|| est.estimate(plan));
@@ -374,16 +618,27 @@ impl<'e, 'p> Walk<'e, 'p> {
             format!(
                 "{pad}-> {text}{}{}",
                 estimate_text(estimate),
-                self.actual(plan, Line::Node)
+                self.actual(plan, Line::Node, inner)
             )
         };
         match plan {
-            Plan::Project { input, .. } => self.walk(input, depth, out),
+            Plan::Project { input, .. } => self.walk(input, depth, out, subs, inner),
             Plan::SingleRow => out.push(format!("{pad}-> Rows fetched before execution")),
             Plan::TableScan { label, .. } => out.push(line(format!("Table scan on {label}"))),
-            // Only the scan for now: EXPLAIN of a derived table is refused
-            // (`gate`) until its query's lines are printed under it.
-            Plan::Derived { label, .. } => out.push(line(format!("Table scan on {label}"))),
+            // Its scan over `Materialize`, its query's plan under it.
+            Plan::Derived { label, planned, .. } => {
+                out.push(line(format!("Table scan on {label}")));
+                let materialize = Estimate {
+                    rows: estimate.rows,
+                    cost: est.estimate(&planned.plan).cost,
+                };
+                out.push(format!(
+                    "{pad}    -> Materialize{}{}",
+                    estimate_text(materialize),
+                    self.actual(&planned.plan, Line::Materialize, true)
+                ));
+                self.level(&planned.plan, &planned.subqueries, depth + 2, out, true);
+            }
             Plan::IndexScan {
                 table,
                 label,
@@ -402,8 +657,8 @@ impl<'e, 'p> Walk<'e, 'p> {
                 upper.as_ref(),
             ))),
             Plan::Filter { input, cond } => {
-                out.push(line(format!("Filter: {}", show(cond, input))));
-                self.walk(input, depth + 1, out);
+                out.push(line(format!("Filter: {}", self.show(cond, input))));
+                self.walk(input, depth + 1, out, subs, inner);
             }
             Plan::NestedLoopJoin {
                 left,
@@ -411,9 +666,10 @@ impl<'e, 'p> Walk<'e, 'p> {
                 kind,
                 cond,
             } => {
-                out.push(line(nested_loop_text(*kind, cond.as_ref(), plan)));
-                self.walk(left, depth + 1, out);
-                self.walk(right, depth + 1, out);
+                let cond = cond.as_ref().map(|c| self.show(c, plan));
+                out.push(line(nested_loop_text(*kind, cond)));
+                self.walk(left, depth + 1, out, subs, inner);
+                self.walk(right, depth + 1, out, subs, inner);
             }
             Plan::IndexNestedLoopJoin {
                 left,
@@ -425,28 +681,31 @@ impl<'e, 'p> Walk<'e, 'p> {
                 kind,
                 cond,
             } => {
-                out.push(line(nested_loop_text(*kind, cond.as_ref(), plan)));
-                self.walk(left, depth + 1, out);
+                let cond = cond.as_ref().map(|c| self.show(c, plan));
+                out.push(line(nested_loop_text(*kind, cond)));
+                self.walk(left, depth + 1, out, subs, inner);
                 // The inner lines carry the estimate of one lookup.
                 let lookup = est.index_lookup(table, *index, keys.len());
-                let mut inner = format!("{pad}    ");
+                let mut lookup_pad = format!("{pad}    ");
                 if let Some(f) = right_filter {
                     let filtered = Estimate {
                         rows: lookup.rows * est.selectivity(f, &[(label, table)]),
                         cost: lookup.cost,
                     };
                     out.push(format!(
-                        "{inner}-> Filter: {f}{}{}",
+                        "{lookup_pad}-> Filter: {}{}{}",
+                        self.render(f),
                         estimate_text(filtered),
-                        self.actual(plan, Line::LookupFilter)
+                        self.actual(plan, Line::LookupFilter, inner)
                     ));
-                    inner.push_str("    ");
+                    lookup_pad.push_str("    ");
                 }
+                let keys: Vec<Expr> = keys.iter().map(|k| self.render(k)).collect();
                 out.push(format!(
-                    "{inner}-> {}{}{}",
-                    index_join_text(table, label, *index, keys),
+                    "{lookup_pad}-> {}{}{}",
+                    index_join_text(table, label, *index, &keys),
                     estimate_text(lookup),
-                    self.actual(plan, Line::Lookup)
+                    self.actual(plan, Line::Lookup, inner)
                 ));
             }
             Plan::HashJoin {
@@ -456,24 +715,26 @@ impl<'e, 'p> Walk<'e, 'p> {
                 keys,
                 residual,
             } => {
-                let mut conds: Vec<String> =
-                    keys.iter().map(|(l, r)| format!("({l} = {r})")).collect();
+                let mut conds: Vec<String> = keys
+                    .iter()
+                    .map(|(l, r)| format!("({} = {})", self.render(l), self.render(r)))
+                    .collect();
                 if let Some(r) = residual {
-                    conds.push(format!("extra conditions: {r}"));
+                    conds.push(format!("extra conditions: {}", self.render(r)));
                 }
                 let kind = match kind {
                     JoinKind::Left => "Left",
                     JoinKind::Inner | JoinKind::Cross => "Inner",
                 };
                 out.push(line(format!("{kind} hash join {}", conds.join(", "))));
-                self.walk(left, depth + 1, out);
+                self.walk(left, depth + 1, out, subs, inner);
                 out.push(format!("{pad}    -> Hash"));
-                self.walk(right, depth + 2, out);
+                self.walk(right, depth + 2, out, subs, inner);
             }
             Plan::Aggregate { input, group, aggs } => {
                 let list = aggs
                     .iter()
-                    .map(|a| a.to_string())
+                    .map(|a| self.render(a).to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let name = if group.is_empty() {
@@ -486,23 +747,23 @@ impl<'e, 'p> Walk<'e, 'p> {
                 } else {
                     out.push(line(format!("{name}: {list}")));
                 }
-                self.walk(input, depth + 1, out);
+                self.walk(input, depth + 1, out, subs, inner);
             }
             Plan::Distinct { input } => {
                 out.push(line("Remove duplicates".to_string()));
-                self.walk(input, depth + 1, out);
+                self.walk(input, depth + 1, out, subs, inner);
             }
             Plan::Sort { input, keys } => {
                 let list = keys
                     .iter()
                     .map(|(e, desc)| {
-                        let text = show(e, input);
+                        let text = self.show(e, input);
                         if *desc { format!("{text} DESC") } else { text }
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.push(line(format!("Sort: {list}")));
-                self.walk(input, depth + 1, out);
+                self.walk(input, depth + 1, out, subs, inner);
             }
             Plan::Limit {
                 input,
@@ -514,7 +775,7 @@ impl<'e, 'p> Walk<'e, 'p> {
                 } else {
                     out.push(line(format!("Limit/Offset: {count}/{offset} row(s)")));
                 }
-                self.walk(input, depth + 1, out);
+                self.walk(input, depth + 1, out, subs, inner);
             }
         }
     }
@@ -818,6 +1079,119 @@ mod tests {
                 "{lines:#?}"
             );
         }
+    }
+
+    /// Review Focus 4: an uncorrelated `IN` subquery runs once for the
+    /// statement, whatever the number of outer rows.
+    #[test]
+    fn in_subquery_runs_once() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let values: Vec<String> = (1..=20_000).map(|i| format!("({i})")).collect();
+        db.execute(&format!(
+            "CREATE TABLE big (a INT); INSERT INTO big VALUES {}; \
+             CREATE TABLE t (a INT); INSERT INTO t VALUES (1), (2), (3), (20001)",
+            values.join(", ")
+        ))
+        .unwrap();
+        let sql = "SELECT COUNT(*) FROM t WHERE a IN (SELECT a FROM big)";
+        let plain = text_rows(&mut db, &format!("EXPLAIN {sql}"));
+        assert_eq!(
+            plain[3], "        -> Select #2 (subquery in condition; run only once)",
+            "{plain:#?}"
+        );
+        // Subqueries run on the row path: no `batches=`.
+        analyze(
+            &mut db,
+            sql,
+            &[
+                " (actual time=T..T rows=1 loops=1)",
+                " (actual time=T..T rows=3 loops=1)",
+                " (actual time=T..T rows=4 loops=1)",
+                " (actual time=T..T rows=20000 loops=1)",
+                " (actual time=T..T rows=20000 loops=1)",
+            ],
+        );
+    }
+
+    /// A correlated subquery runs once per distinct outer value (its cache
+    /// answers the repeats): `loops` counts the runs, rows are per run.
+    #[test]
+    fn correlated_loops_are_distinct_outer_values() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t (a INT); INSERT INTO t VALUES (1), (1), (2), (3), (3), (3), (4); \
+             CREATE TABLE u (a INT); INSERT INTO u VALUES (1), (2), (3)",
+        )
+        .unwrap();
+        let sql = "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)";
+        assert_eq!(
+            text_rows(&mut db, &format!("EXPLAIN {sql}")),
+            [
+                "-> Filter: exists(select #2)  (cost=110.00 rows=500)",
+                "    -> Table scan on t  (cost=110.00 rows=1000)",
+                "    -> Select #2 (subquery in condition; dependent)",
+                "        -> Filter: (u.a = t.a)  (cost=110.00 rows=100)",
+                "            -> Table scan on u  (cost=110.00 rows=1000)",
+            ]
+        );
+        // Four distinct values, four runs. EXISTS stops at the first row:
+        // three runs find one (3 / 4 rows per run), after reading 1, 2, 3
+        // and 3 rows of `u` (9 / 4).
+        analyze(
+            &mut db,
+            sql,
+            &[
+                " (actual time=T..T rows=6 loops=1)",
+                " (actual time=T..T rows=7 loops=1)",
+                " (actual time=T..T rows=1 loops=4)",
+                " (actual time=T..T rows=1 loops=4)",
+                " (actual time=T..T rows=2 loops=4)",
+            ],
+        );
+    }
+
+    /// A derived table is measured as it is materialized (when planned); a
+    /// subquery that never runs was never executed.
+    #[test]
+    fn explain_analyze_derived_and_unused_subquery() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE u (a INT); INSERT INTO u VALUES (1), (2), (3); \
+             CREATE TABLE empty_t (a INT)",
+        )
+        .unwrap();
+        let sql = "SELECT d.a FROM (SELECT a FROM u WHERE a > 1) d";
+        assert_eq!(
+            text_rows(&mut db, &format!("EXPLAIN {sql}")),
+            [
+                "-> Table scan on d  (cost=0.20 rows=2)",
+                "    -> Materialize  (cost=110.00 rows=2)",
+                "        -> Filter: (u.a > 1)  (cost=110.00 rows=333)",
+                "            -> Table scan on u  (cost=110.00 rows=1000)",
+            ]
+        );
+        analyze(
+            &mut db,
+            sql,
+            &[
+                " (actual time=T..T rows=2 loops=1)",
+                " (actual time=T..T rows=2 loops=1)",
+                " (actual time=T..T rows=2 loops=1)",
+                " (actual time=T..T rows=3 loops=1)",
+            ],
+        );
+        analyze(
+            &mut db,
+            "SELECT (SELECT a FROM u) FROM empty_t",
+            &[
+                " (actual time=T..T rows=0 loops=1)",
+                " (never executed)",
+                " (never executed)",
+            ],
+        );
     }
 
     #[test]

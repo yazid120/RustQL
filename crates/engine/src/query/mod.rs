@@ -192,6 +192,11 @@ pub(crate) struct Sources<'a> {
     derived: RefCell<HashMap<usize, Arc<Vec<Row>>>>,
     /// `None` only for tests' sources, which lock nothing.
     locks: Option<Locks<'a>>,
+    /// Plain `EXPLAIN`'s sources: no query level locks (`unlocked`).
+    unlocked: bool,
+    /// `EXPLAIN ANALYZE`'s measurements of the plans of subqueries and
+    /// derived tables, which are built as they run (`exec::build_inner`).
+    counts: Option<&'a NodeCounts>,
     /// How many derived tables were materialized.
     #[cfg(test)]
     materialized: std::cell::Cell<usize>,
@@ -207,6 +212,8 @@ impl<'a> Sources<'a> {
             modes: Vec::new(),
             derived: RefCell::default(),
             locks: None,
+            unlocked: false,
+            counts: None,
             materialized: std::cell::Cell::new(0),
         }
     }
@@ -224,6 +231,9 @@ impl<'a> Sources<'a> {
     /// of the own database (see `Locks`); `None` for a consistent read
     /// through the own `ReadMode`.
     pub(crate) fn locking(&self, clause: Option<&LockClause>) -> Result<Option<&RowLocking<'a>>> {
+        if self.unlocked {
+            return Ok(None);
+        }
         let Some(locks) = &self.locks else {
             return match clause {
                 Some(_) => Err(Error::sql(
@@ -242,6 +252,24 @@ impl<'a> Sources<'a> {
                 .map(|(_, l)| Some(l))
                 .ok_or_else(|| Error::sql(1105, "Unknown error: no locking for a lock clause")),
         }
+    }
+
+    /// These sources lock nothing: every query level, lock clause or not,
+    /// is a consistent read (plain `EXPLAIN`, which reads only to
+    /// materialize derived tables).
+    pub(crate) fn unlock(&mut self) {
+        self.unlocked = true;
+    }
+
+    /// Measures the plans of subqueries and derived tables read through
+    /// these sources into `counts` (`EXPLAIN ANALYZE`).
+    pub(crate) fn measure(&mut self, counts: &'a NodeCounts) {
+        self.counts = Some(counts);
+    }
+
+    /// What `measure` set.
+    pub(crate) fn counts(&self) -> Option<&'a NodeCounts> {
+        self.counts
     }
 
     /// How many derived tables were materialized through these sources.
@@ -448,6 +476,8 @@ impl<'a> Exec<'a> {
             modes: self.st.others.iter().map(OtherDb::read_mode).collect(),
             derived: RefCell::default(),
             locks: Some(self.locks(default)?),
+            unlocked: false,
+            counts: None,
             #[cfg(test)]
             materialized: std::cell::Cell::new(0),
         })
@@ -616,33 +646,19 @@ impl Exec<'_> {
         Ok((rows, planned))
     }
 
-    /// Runs `planned` (of `sel`) to the end under `sel`'s read rules, handing
-    /// each row to `sink`: a consistent read through the transaction's read
-    /// view, or for a locking read a current read that locks what it scans.
-    /// Tables of other databases are read through those databases' own
-    /// snapshots (see `OtherDb`), locking nothing. With `counts`, measures
-    /// each plan line into it (`build_counted`). A lock clause over a table
-    /// of another database, at any level, is ERROR 1235
-    /// (`refuse_other_locking`).
+    /// Runs `planned` (of `sel`) to the end through `src`, `sel`'s sources
+    /// (`select_reads`, holding the derived tables the planner
+    /// materialized), handing each row to `sink`: a consistent read through
+    /// the transaction's read view, or for a locking read a current read
+    /// that locks what it scans. Tables of other databases are read through
+    /// those databases' own snapshots (see `OtherDb`), locking nothing. With
+    /// `counts`, measures each plan line into it (`build_counted`). The
+    /// caller has refused a lock clause over a table of another database,
+    /// at any level (`refuse_other_locking`, ERROR 1235).
     ///
     /// Subqueries run on first use, through an `EvalCtx` over the same
     /// sources, each level locking as `Locks` says; a statement with
     /// subqueries or derived tables runs on row operators only.
-    pub(crate) fn run_read(
-        &mut self,
-        sel: &Select,
-        planned: &Planned,
-        counts: Option<&NodeCounts>,
-        sink: impl FnMut(Row),
-    ) -> Result<()> {
-        self.refuse_other_locking(sel)?;
-        let mode = self.select_reads(sel)?;
-        let src = self.sources(mode, None)?;
-        self.run_with(sel, planned, &src, counts, sink)
-    }
-
-    /// `run_read` through `src`, `sel`'s sources (holding the derived
-    /// tables the planner materialized).
     fn run_with(
         &self,
         sel: &Select,

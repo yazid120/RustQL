@@ -273,6 +273,23 @@ SELECT a, c FROM u ORDER BY a
 4|400
 9|9
 
-# EXPLAIN with derived tables is not printed yet.
-statement error ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN of subqueries'
+# EXPLAIN: the derived table's scan over `Materialize`, its query's plan
+# under it. Materialized as it is planned, its rows are known exactly.
+query
 EXPLAIN SELECT * FROM (SELECT a FROM t) d
+----
+-> Table scan on d  (cost=0.10 rows=1)
+    -> Materialize  (cost=110.00 rows=1)
+        -> Table scan on t  (cost=110.00 rows=1000)
+
+# Inside a subquery it is materialized on the subquery's first run, so it is
+# estimated from its plan.
+query
+EXPLAIN SELECT a FROM t WHERE a IN (SELECT d.a FROM (SELECT a FROM u) d)
+----
+-> Filter: (t.a in (select #2))  (cost=110.00 rows=500)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Table scan on d  (cost=100.00 rows=1000)
+            -> Materialize  (cost=110.00 rows=1000)
+                -> Table scan on u  (cost=110.00 rows=1000)

@@ -35,7 +35,9 @@ const ON_CLAUSE: &str = "on clause";
 pub(crate) struct DerivedTable {
     /// Its number, in the numbering of the statement's subqueries.
     pub id: usize,
-    pub planned: Planned,
+    /// Shared with its scans (`Plan::Derived`), so its plan nodes keep
+    /// their addresses, which `EXPLAIN ANALYZE` measures by.
+    pub planned: Arc<Planned>,
 }
 
 /// What binds a derived table: from the placeholder `SELECT` that stands for

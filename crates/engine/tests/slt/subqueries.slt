@@ -1,7 +1,7 @@
 # Milestone 10: subqueries. Subqueries in SELECT statements run (scalar, IN,
 # NOT IN, EXISTS, ANY/SOME/ALL), correlated or not (derived tables: see
 # derived.slt), and so do subqueries in writes (INSERT ... SELECT: see
-# insert_select.slt); EXPLAIN of a subquery is still refused with ERROR 1235.
+# insert_select.slt); EXPLAIN prints their plans.
 
 statement ok
 CREATE TABLE t (a INT PRIMARY KEY, b INT)
@@ -387,12 +387,102 @@ SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM o, o AS o2 WHERE id = 1)
 statement error ERROR 1052: Column 'b' in where clause is ambiguous
 SELECT 1 FROM t, u WHERE EXISTS (SELECT 1 FROM c WHERE b = 1)
 
-# EXPLAIN of a subquery is not printed yet.
-statement error ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN of subqueries'
+# EXPLAIN prints each subquery's plan under the node that evaluates it, one
+# level deeper, after that node's own children. An IN conjunct has the fixed
+# subquery selectivity (one half).
+query
 EXPLAIN SELECT a FROM t WHERE a IN (SELECT a FROM u)
+----
+-> Filter: (t.a in (select #2))  (cost=110.00 rows=500)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Table scan on u  (cost=110.00 rows=1000)
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN of subqueries'
-EXPLAIN ANALYZE SELECT (SELECT 1)
+# The select list's subqueries print after the query's own lines.
+query
+EXPLAIN SELECT (SELECT 1)
+----
+-> Rows fetched before execution
+-> Select #2 (subquery in projection; run only once)
+    -> Rows fetched before execution
+
+# ORDER BY, GROUP BY, HAVING and ON.
+query
+EXPLAIN SELECT a FROM t ORDER BY (SELECT MAX(b) FROM u WHERE u.a > t.a)
+----
+-> Sort: (select #2)  (cost=608.29 rows=1000)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in order by; dependent)
+        -> Aggregate: max(u.b)  (cost=143.33 rows=1)
+            -> Filter: (u.a > t.a)  (cost=110.00 rows=333)
+                -> Table scan on u  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT COUNT(*) FROM t GROUP BY b > (SELECT MIN(b) FROM u)
+----
+-> Group aggregate: count(*)  (cost=210.00 rows=100)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in group by; run only once)
+        -> Aggregate: min(u.b)  (cost=210.00 rows=1)
+            -> Table scan on u  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT b FROM t GROUP BY b HAVING COUNT(*) > (SELECT 1)
+----
+-> Filter: (count(*) > (select #2))  (cost=210.00 rows=33)
+    -> Group aggregate: count(*)  (cost=210.00 rows=100)
+        -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Rows fetched before execution
+
+query
+EXPLAIN SELECT t.a FROM t JOIN u ON u.b = t.b AND u.a > (SELECT 1)
+----
+-> Inner hash join (t.b = u.b)  (cost=403.33 rows=3333)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Hash
+        -> Filter: (u.a > (select #2))  (cost=110.00 rows=333)
+            -> Table scan on u  (cost=110.00 rows=1000)
+            -> Select #2 (subquery in condition; run only once)
+                -> Rows fetched before execution
+
+# A subquery inside a subquery prints under its parent's node; numbers follow
+# the text.
+query
+EXPLAIN SELECT a FROM t WHERE a IN (SELECT a FROM u WHERE b > (SELECT MIN(b) FROM t))
+----
+-> Filter: (t.a in (select #2))  (cost=110.00 rows=500)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Filter: (u.b > (select #3))  (cost=110.00 rows=333)
+            -> Table scan on u  (cost=110.00 rows=1000)
+            -> Select #3 (subquery in condition; run only once)
+                -> Aggregate: min(t.b)  (cost=210.00 rows=1)
+                    -> Table scan on t  (cost=110.00 rows=1000)
+
+# A column two levels out prints as written in the inner subquery too, and
+# both subqueries are dependent.
+query
+EXPLAIN SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM empty_t WHERE empty_t.a = t.a))
+----
+-> Filter: exists(select #2)  (cost=110.00 rows=500)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; dependent)
+        -> Filter: exists(select #3)  (cost=110.00 rows=500)
+            -> Table scan on u  (cost=110.00 rows=1000)
+            -> Select #3 (subquery in condition; dependent)
+                -> Filter: (empty_t.a = t.a)  (cost=110.00 rows=100)
+                    -> Table scan on empty_t  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT a FROM t WHERE a > ANY (SELECT a FROM u) AND a NOT IN (SELECT b FROM u)
+----
+-> Filter: ((t.a > any (select #2)) and (t.a not in (select #3)))  (cost=110.00 rows=250)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Table scan on u  (cost=110.00 rows=1000)
+    -> Select #3 (subquery in condition; run only once)
+        -> Table scan on u  (cost=110.00 rows=1000)
 
 # Subqueries in writes, on a table of their own (`w`), so `t` and `u` keep
 # their rows for the tests after.

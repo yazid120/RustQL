@@ -43,9 +43,9 @@ use crate::eval::{
 use crate::query::aggregate::{Rewriter, map_expr};
 use crate::query::bind::qualify_in;
 use crate::query::cost::Estimator;
-use crate::query::exec::{ExecOptions, Op, build};
+use crate::query::exec::{Line, Op, build_inner};
 use crate::query::keys::hash_key;
-use crate::query::plan::{Plan, Planned, plan_level};
+use crate::query::plan::{Planned, plan_level};
 use crate::session::unsupported;
 use crate::value::Value;
 
@@ -72,6 +72,36 @@ pub(crate) enum SubqueryKind {
     },
 }
 
+/// Where a subquery is used, as `EXPLAIN` names it (`Select #N (subquery
+/// in ...)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// `WHERE`, `HAVING` or `ON`.
+    Condition,
+    /// The select list.
+    Projection,
+    OrderBy,
+    GroupBy,
+    /// `INSERT ... VALUES`.
+    Values,
+    /// `UPDATE ... SET`.
+    Update,
+}
+
+impl Place {
+    /// `EXPLAIN`'s words for it.
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Place::Condition => "subquery in condition",
+            Place::Projection => "subquery in projection",
+            Place::OrderBy => "subquery in order by",
+            Place::GroupBy => "subquery in group by",
+            Place::Values => "subquery in values",
+            Place::Update => "subquery in update",
+        }
+    }
+}
+
 /// The most answers kept per correlated subquery per statement.
 pub(crate) const CORRELATED_CACHE: usize = 1024;
 
@@ -93,6 +123,8 @@ pub(crate) struct SubqueryPlan {
     /// Its number, `#2`, `#3`, ... in the statement's text order.
     pub id: usize,
     pub kind: SubqueryKind,
+    /// Where it is used.
+    pub place: Place,
     /// Its plan, with the plans of the subqueries it uses itself.
     pub planned: Planned,
     /// Whether it reads columns of an enclosing query.
@@ -453,20 +485,26 @@ pub(crate) fn subquery_selects(e: &Expr) -> Vec<&Select> {
 
 /// The expressions of one query level, in text order (not its subqueries').
 pub(crate) fn level_exprs(sel: &Select) -> impl Iterator<Item = &Expr> {
+    placed_exprs(sel).map(|(e, _)| e)
+}
+
+/// `level_exprs`, each with the place its subqueries are used in.
+fn placed_exprs(sel: &Select) -> impl Iterator<Item = (&Expr, Place)> {
     let items = sel.items.iter().filter_map(|i| match i {
-        SelectItem::Expr { expr, .. } => Some(expr),
+        SelectItem::Expr { expr, .. } => Some((expr, Place::Projection)),
         SelectItem::Wildcard { .. } => None,
     });
     let ons = sel
         .from
         .iter()
         .flat_map(|c| c.joins.iter().filter_map(|j| j.on.as_ref()));
+    let at = |place: Place| move |e| (e, place);
     items
-        .chain(ons)
-        .chain(&sel.selection)
-        .chain(&sel.group_by)
-        .chain(&sel.having)
-        .chain(sel.order_by.iter().map(|o| &o.expr))
+        .chain(ons.map(at(Place::Condition)))
+        .chain(sel.selection.iter().map(at(Place::Condition)))
+        .chain(sel.group_by.iter().map(at(Place::GroupBy)))
+        .chain(sel.having.iter().map(at(Place::Condition)))
+        .chain(sel.order_by.iter().map(|o| (&o.expr, Place::OrderBy)))
 }
 
 /// Plans the subqueries one query level uses directly (`sel`, the first
@@ -485,15 +523,15 @@ pub(crate) fn plan_subqueries(
     narrowed: &[(usize, &Scope)],
 ) -> Result<Vec<SubqueryPlan>> {
     let mut found = Vec::new();
-    for e in level_exprs(sel) {
+    for (e, place) in placed_exprs(sel) {
         walk(e, &mut |x| {
-            if let Some(s) = subquery_of(x) {
-                found.push(s);
+            if let Some((id, kind)) = subquery_of(x) {
+                found.push((id, kind, place));
             }
         });
     }
     let mut out: Vec<SubqueryPlan> = Vec::new();
-    for (id, kind) in found {
+    for (id, kind, place) in found {
         if out.iter().any(|p| p.id == id) {
             continue;
         }
@@ -524,6 +562,7 @@ pub(crate) fn plan_subqueries(
         out.push(SubqueryPlan {
             id,
             kind,
+            place,
             planned,
             correlated: !params.is_empty(),
             params,
@@ -584,7 +623,27 @@ pub(crate) fn plan_exprs(
             SelectItem::Wildcard { .. } => Err(invariant("a write expression is a wildcard")),
         })
         .collect::<Result<Vec<_>>>()?;
-    let plans = plan_subqueries(est, &top, &levels, &numbered, &[])?;
+    let mut plans = plan_subqueries(est, &top, &levels, &numbered, &[])?;
+    // A write's places: its `WHERE`, else what it writes (no target row:
+    // the values of an `INSERT`).
+    for p in &mut plans {
+        let clause = top
+            .items
+            .iter()
+            .zip(exprs)
+            .find(|(item, _)| match item {
+                SelectItem::Expr { expr, .. } => subquery_ids(expr).contains(&p.id),
+                SelectItem::Wildcard { .. } => false,
+            })
+            .map(|(_, (_, clause))| *clause);
+        p.place = if clause == Some(crate::eval::WHERE_CLAUSE) {
+            Place::Condition
+        } else if scope.columns.is_empty() {
+            Place::Values
+        } else {
+            Place::Update
+        };
+    }
     let bound = bound
         .iter()
         .map(|e| attach(e, &plans))
@@ -820,9 +879,6 @@ impl Cache {
 /// answers (`Cache`).
 pub(crate) struct SubqueryRun<'a> {
     plans: HashMap<usize, &'a SubqueryPlan>,
-    /// For each `EXISTS` subquery whose select list can be skipped, the plan
-    /// without it (see `unprojected_rows`).
-    exists_plans: HashMap<usize, Plan>,
     kept: RefCell<HashMap<usize, Kept>>,
     cache: RefCell<HashMap<usize, Cache>>,
 }
@@ -839,14 +895,8 @@ impl<'a> SubqueryRun<'a> {
         }
         let mut plans = HashMap::new();
         add(&mut plans, subqueries);
-        let exists_plans = plans
-            .values()
-            .filter(|p| p.kind == SubqueryKind::Exists)
-            .filter_map(|p| Some((p.id, unprojected_rows(&p.planned.plan)?)))
-            .collect();
         SubqueryRun {
             plans,
-            exists_plans,
             kept: RefCell::new(HashMap::new()),
             cache: RefCell::new(HashMap::new()),
         }
@@ -863,14 +913,19 @@ impl<'a> SubqueryRun<'a> {
     /// through `ctx`'s sources (with `ctx` for its own subqueries), locking
     /// as its own lock clause (or the statement's default) says
     /// (`Sources::locking`); for `EXISTS`, without its select list when it
-    /// can be skipped.
+    /// can be skipped. Each run is one loop of its `EXPLAIN ANALYZE`
+    /// heading (`build_inner`).
     fn open<'r>(&'r self, plan: &'r SubqueryPlan, ctx: &'r EvalCtx<'_>) -> Result<Op<'r>> {
-        let to_run = self
-            .exists_plans
-            .get(&plan.id)
-            .unwrap_or(&plan.planned.plan);
         let lock = ctx.src.locking(plan.planned.lock.as_ref())?;
-        build(to_run, ctx.src, lock, ExecOptions::ROW, Some(ctx))
+        let exists = plan.kind == SubqueryKind::Exists;
+        build_inner(
+            &plan.planned.plan,
+            ctx.src,
+            lock,
+            Some(ctx),
+            Line::Subquery,
+            exists,
+        )
     }
 
     /// Runs uncorrelated subquery `plan` unless it has run, keeping what its
@@ -980,25 +1035,6 @@ fn stream_quantified(mut top: Op<'_>, x: &Value, op: &BinaryOp, all: bool) -> Re
     } else {
         truth(all)
     })
-}
-
-/// `plan` without its select list, when its rows are one-for-one those of
-/// the input of its `Project` (a `Project`, under at most a `Limit`): what
-/// `EXISTS` runs, as its select list is not evaluated.
-fn unprojected_rows(plan: &Plan) -> Option<Plan> {
-    match plan {
-        Plan::Project { input, .. } => Some((**input).clone()),
-        Plan::Limit {
-            input,
-            count,
-            offset,
-        } => Some(Plan::Limit {
-            input: Box::new(unprojected_rows(input)?),
-            count: *count,
-            offset: *offset,
-        }),
-        _ => None,
-    }
 }
 
 /// The first value of every row `top` gives.

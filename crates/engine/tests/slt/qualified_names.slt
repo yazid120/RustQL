@@ -171,6 +171,10 @@ EXPLAIN ANALYZE SELECT * FROM other.t FOR UPDATE
 statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
 EXPLAIN ANALYZE SELECT * FROM t JOIN other.t ON other.t.a = t.a FOR SHARE
 
+# So does a lock clause of a subquery's own.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
+EXPLAIN ANALYZE SELECT a FROM t WHERE a IN (SELECT a FROM other.t FOR SHARE)
+
 # A derived table reads another database through its snapshot, also under a
 # locking clause (which covers the query's own tables only).
 query

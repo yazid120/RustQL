@@ -316,7 +316,6 @@ impl Connection {
             if let Err(e) = self
                 .check_privileges(&stmt)
                 .and_then(|()| self.check_names(&stmt))
-                .and_then(|()| crate::gate::refuse_unsupported(&stmt))
             {
                 self.flush(sql, &mut run, results)?;
                 return Err(e);

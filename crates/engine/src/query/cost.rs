@@ -44,6 +44,11 @@ const BETWEEN_SEL: f64 = 1.0 / 9.0;
 const LIKE_SEL: f64 = 1.0 / 9.0;
 const NULL_SEL: f64 = 0.1;
 const IN_MAX_SEL: f64 = 0.5;
+/// The selectivity of an `IN`, `EXISTS`, `ANY` or `ALL` subquery predicate
+/// (negated or not): a fixed guess, as MySQL uses for subqueries it does
+/// not flatten into joins. Nothing is known of a subquery's result when the
+/// outer query is planned, and a correlated one is not costed further.
+pub(crate) const SUBQUERY_SELECTIVITY: f64 = 0.5;
 /// The distinct values of a column nothing knows about, and the groups of a
 /// `GROUP BY` or `DISTINCT` that are not plain columns, as a fraction of
 /// the rows.
@@ -815,6 +820,10 @@ impl<'a> Estimator<'a> {
                 });
                 negated(known.unwrap_or(BETWEEN_SEL), *neg)
             }
+            Expr::Exists { negated: neg, .. } | Expr::InSubquery { negated: neg, .. } => {
+                negated(SUBQUERY_SELECTIVITY, *neg)
+            }
+            Expr::Quantified { .. } => SUBQUERY_SELECTIVITY,
             _ => 1.0,
         }
     }

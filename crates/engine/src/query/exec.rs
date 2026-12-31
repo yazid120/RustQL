@@ -114,6 +114,73 @@ pub(crate) fn build_counted<'a>(
     build_with(plan, src, lock, Some(counts), opts, ctx)
 }
 
+/// The operators of a subquery's or a derived table's query (`plan`), with
+/// row operators: `build`, but measured when `src` measures (`Sources::
+/// counts`), each line into its keyed slot (see `NodeCounts`), the whole
+/// run into the slot of `heading` (`Line::Subquery` or `Line::Materialize`)
+/// of `plan`. With `unprojected` (an `EXISTS`, whose select list is not
+/// evaluated), a `Project` on top (under at most `Limit`s) is skipped.
+pub(crate) fn build_inner<'a>(
+    plan: &Plan,
+    src: &Sources<'a>,
+    lock: Option<&'a RowLocking<'a>>,
+    ctx: Option<&'a EvalCtx<'a>>,
+    heading: Line,
+    unprojected: bool,
+) -> Result<Op<'a>> {
+    let Some(counts) = src.counts() else {
+        return build_rows(plan, src, lock, None, ctx, unprojected);
+    };
+    counts.keyed(|| {
+        let slot = counts.register(plan, heading);
+        Ok(Box::new(Counted {
+            input: build_rows(plan, src, lock, Some(counts), ctx, unprojected)?,
+            counts,
+            slot,
+            state: CountedState::Idle,
+        }) as Op<'a>)
+    })
+}
+
+/// `build_inner`'s operators, without the heading's measurement.
+fn build_rows<'a>(
+    plan: &Plan,
+    src: &Sources<'a>,
+    lock: Option<&'a RowLocking<'a>>,
+    counts: Option<&'a NodeCounts>,
+    ctx: Option<&'a EvalCtx<'a>>,
+    unprojected: bool,
+) -> Result<Op<'a>> {
+    match plan {
+        Plan::Project { input, .. } if unprojected => {
+            build_with(input, src, lock, counts, ExecOptions::ROW, ctx)
+        }
+        Plan::Limit {
+            input,
+            count,
+            offset,
+        } if unprojected => {
+            let slot = counts.map(|c| (c, c.register(plan, Line::Node)));
+            let limit: Op<'a> = Box::new(Limit {
+                input: build_rows(input, src, lock, counts, ctx, true)?,
+                count: *count,
+                offset: *offset,
+                emitted: 0,
+            });
+            Ok(match slot {
+                Some((counts, slot)) => Box::new(Counted {
+                    input: limit,
+                    counts,
+                    slot,
+                    state: CountedState::Idle,
+                }),
+                None => limit,
+            })
+        }
+        _ => build_with(plan, src, lock, counts, ExecOptions::ROW, ctx),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times `build_with` has taken the batch path on this thread.
@@ -589,7 +656,7 @@ fn build_batch_node<'a>(
 }
 
 /// Which `EXPLAIN` line of a plan node a `NodeCounts` slot measures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Line {
     /// The node's own line.
     Node,
@@ -597,6 +664,11 @@ pub(crate) enum Line {
     LookupFilter,
     /// An index nested-loop join's index lookup line.
     Lookup,
+    /// A subquery's `Select #N` heading, keyed by its plan's top node: one
+    /// loop per run, the rows each run returned.
+    Subquery,
+    /// A derived table's `Materialize` line, keyed by its query's top node.
+    Materialize,
 }
 
 /// What `EXPLAIN ANALYZE` measured on one line: the rows returned over all
@@ -633,11 +705,21 @@ impl Slot {
 }
 
 /// The measurements of one `EXPLAIN ANALYZE` run, one slot per measured
-/// line in the pre-order `explain_lines` prints (`build_counted` registers
-/// them in that order).
+/// line. The statement's own plan registers its slots in the pre-order
+/// `explain_lines` prints (`build_counted`), and the walk takes them in
+/// that order. The plans of subqueries and derived tables are built when
+/// they run (a correlated one once per run), so they register keyed by
+/// node and line instead (`keyed`): every build of a node measures into
+/// its one slot, and the walk finds it by its node.
 #[derive(Default)]
 pub(crate) struct NodeCounts {
     slots: RefCell<Vec<Slot>>,
+    /// The slots of the statement's own plan, in registration order.
+    seq: RefCell<Vec<usize>>,
+    /// The keyed slots.
+    keys: RefCell<HashMap<(*const Plan, Line), usize>>,
+    /// Whether slots are registered keyed now.
+    keyed: std::cell::Cell<bool>,
 }
 
 impl NodeCounts {
@@ -645,22 +727,44 @@ impl NodeCounts {
         NodeCounts::default()
     }
 
-    /// The number of slots.
+    /// The number of slots of the statement's own plan.
     pub(crate) fn len(&self) -> usize {
-        self.slots.borrow().len()
+        self.seq.borrow().len()
     }
 
-    /// Adds the slot of `line` of `node`; returns its index.
+    /// Adds the slot of `line` of `node`; returns its index. Keyed (see
+    /// `keyed`), the node's slot if it has one already.
     fn register(&self, node: &Plan, line: Line) -> usize {
+        let key = (std::ptr::from_ref(node), line);
+        if self.keyed.get()
+            && let Some(&i) = self.keys.borrow().get(&key)
+        {
+            return i;
+        }
         let mut slots = self.slots.borrow_mut();
         slots.push(Slot {
-            node: std::ptr::from_ref(node),
+            node: key.0,
             line,
             actual: Actual::default(),
             started: None,
             first_seen: false,
         });
-        slots.len() - 1
+        let i = slots.len() - 1;
+        if self.keyed.get() {
+            self.keys.borrow_mut().insert(key, i);
+        } else {
+            self.seq.borrow_mut().push(i);
+        }
+        i
+    }
+
+    /// Runs `f` (the build of a subquery's or derived table's plan) with
+    /// slots registered keyed.
+    fn keyed<R>(&self, f: impl FnOnce() -> R) -> R {
+        let was = self.keyed.replace(true);
+        let r = f();
+        self.keyed.set(was);
+        r
     }
 
     /// Runs `f` on slot `i`.
@@ -708,9 +812,17 @@ impl NodeCounts {
     /// Slot `i`'s measurement, if it is `line` of `node`; `None` when the
     /// slot measures another line (the caller's walk is out of step).
     pub(crate) fn actual(&self, i: usize, node: &Plan, line: Line) -> Option<Actual> {
+        let i = *self.seq.borrow().get(i)?;
         let slots = self.slots.borrow();
         let s = slots.get(i)?;
         (std::ptr::eq(s.node, node) && s.line == line).then_some(s.actual)
+    }
+
+    /// The measurement of `line` of `node` in a subquery's or derived
+    /// table's plan; `None` when it was never built (never run).
+    pub(crate) fn keyed_actual(&self, node: &Plan, line: Line) -> Option<Actual> {
+        let i = *self.keys.borrow().get(&(std::ptr::from_ref(node), line))?;
+        self.slots.borrow().get(i).map(|s| s.actual)
     }
 }
 
@@ -857,7 +969,7 @@ pub(crate) fn materialize(planned: &Planned, src: &Sources<'_>) -> Result<Vec<Ro
     let lock = src.locking(planned.lock.as_ref())?;
     let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), src);
     let ctx = (!planned.subqueries.is_empty()).then_some(&ctx);
-    let mut top = build(&planned.plan, src, lock, ExecOptions::ROW, ctx)?;
+    let mut top = build_inner(&planned.plan, src, lock, ctx, Line::Materialize, false)?;
     let mut rows = Vec::new();
     while let Some(mut row) = top.next()? {
         row.truncate(planned.visible);
@@ -2027,7 +2139,7 @@ mod tests {
         let derived = || Plan::Derived {
             id: 2,
             label: "d".to_string(),
-            planned: Box::new(Planned {
+            planned: Arc::new(Planned {
                 plan: Plan::SingleRow,
                 headers: vec!["x".to_string()],
                 visible: 1,
