@@ -256,3 +256,112 @@ EXPLAIN SELECT id FROM t WHERE d + INTERVAL 1 DAY > '2024-01-01' AND EXTRACT(YEA
 ----
 -> Filter: ((((t.d + interval 1 day) > '2024-01-01') and (extract(year from t.e) = 2024)) and (timestampdiff(month,t.d,t.e) > 0))  (cost=110.00 rows=11)
     -> Table scan on t  (cost=110.00 rows=1000)
+
+# ---------------------------------------------------------------- DATETIME into a DATE column stores the date part
+
+statement ok
+CREATE TABLE dd (id INT PRIMARY KEY, d DATE)
+
+statement ok
+INSERT INTO dd VALUES (1, NOW())
+
+statement ok
+INSERT INTO dd VALUES (2, '2024-01-01')
+
+statement ok
+UPDATE dd SET d = NOW() WHERE id = 2
+
+statement ok
+INSERT INTO dd SELECT 3, NOW()
+
+statement ok
+INSERT INTO dd SELECT 4, DATE_ADD(d, INTERVAL 1 HOUR) FROM t WHERE id = 1
+
+statement ok
+INSERT INTO dd SELECT 5, e FROM t WHERE id = 1
+
+statement ok
+INSERT INTO dd SELECT 6, e FROM t WHERE id = 2
+
+query
+SELECT id, d = CURDATE() FROM dd WHERE id <= 3 ORDER BY id
+----
+1|1
+2|1
+3|1
+
+query
+SELECT id, d FROM dd WHERE id >= 4 ORDER BY id
+----
+4|2024-03-15
+5|2024-03-15
+6|2023-12-31
+
+# Text keeps the strict reading: a time part is refused.
+statement error ERROR 1292: Incorrect date value: '2024-03-15 10:00:00' for column 'd' at row 1
+INSERT INTO dd VALUES (7, '2024-03-15 10:00:00')
+
+# ---------------------------------------------------------------- function names: case and aliases
+
+query
+SELECT YEAR(d), COUNT(*) FROM t GROUP BY year(d) ORDER BY 1
+----
+NULL|1
+2023|1
+2024|2
+
+query
+SELECT Upper(s), COUNT(*) FROM t GROUP BY UPPER(s) ORDER BY 1
+----
+NULL|1
+2024-01-31|1
+2024-02-29 12:00:00|1
+NOPE|1
+
+query
+SELECT YEAR(d) FROM t GROUP BY YEAR(d) HAVING year(d) > 2023
+----
+2024
+
+query
+SELECT DISTINCT UPPER(s) FROM t ORDER BY upper(s)
+----
+NULL
+2024-01-31
+2024-02-29 12:00:00
+NOPE
+
+query
+SELECT SUBSTR(s, 1, 4), COUNT(*) FROM t GROUP BY SUBSTRING(s, 1, 4) ORDER BY 1
+----
+NULL|1
+2024|2
+nope|1
+
+query
+SELECT NOW() = CURRENT_TIMESTAMP, COUNT(*) FROM t GROUP BY now() HAVING current_timestamp() IS NOT NULL
+----
+1|4
+
+# Headers keep the spelling as written; so do the 1305 and 1582 messages.
+query
+SELECT year(d), Upper(s) FROM t WHERE id = 1
+----
+2024|2024-01-31
+
+statement error ERROR 1582: Incorrect parameter count in the call to native function 'SUBSTR'
+SELECT substr('a')
+
+statement error ERROR 1305: FUNCTION NoSuch does not exist
+SELECT NoSuch(1)
+
+# ---------------------------------------------------------------- 1690 prints function names in lowercase
+
+statement ok
+CREATE TABLE ov (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO ov VALUES (1), (2)
+
+statement error ERROR 1690: BIGINT value is out of range in 'sum(if((ov.id > 0),9223372036854775807,0))'
+SELECT SUM(IF(id > 0, 9223372036854775807, 0)) FROM ov

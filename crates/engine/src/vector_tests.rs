@@ -992,3 +992,21 @@ fn now_is_read_once_per_statement() {
         );
     }
 }
+
+/// A call's name is canonicalised for comparison only: result headers and the
+/// 1305 / 1582 messages keep the spelling the user wrote.
+#[test]
+fn function_headers_keep_the_written_spelling() {
+    let (_g, mut db) = open();
+    let sql = "SELECT Upper(s), substr(s, 1), NoW() FROM t WHERE id = 1";
+    match db.execute(sql).unwrap().pop() {
+        Some(QueryResult::Rows { columns, .. }) => {
+            assert_eq!(columns, ["Upper(s)", "substr(s, 1)", "NoW()"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let e = db.execute("SELECT subSTR('a')").unwrap_err().to_string();
+    assert!(e.contains("'SUBSTR'"), "{e}");
+    let e = db.execute("SELECT NoSuch(1)").unwrap_err().to_string();
+    assert!(e.contains("FUNCTION NoSuch does not"), "{e}");
+}

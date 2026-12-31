@@ -1031,7 +1031,18 @@ fn resolve_having(
             Some((inner, ty)) => {
                 resolve_having(inner, outputs, group, scope, names).map(|q| Some(typed(q, &ty)))
             }
-            None => resolve(name, args.len()).map(|_| None),
+            // The name in its canonical spelling, so equal calls compare equal.
+            None => {
+                let def = resolve(name, args.len())?;
+                let args = args
+                    .iter()
+                    .map(|a| resolve_having(a, outputs, group, scope, names))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Some(Expr::Function {
+                    name: def.name.to_string(),
+                    args,
+                }))
+            }
         },
         _ => Ok(None),
     })

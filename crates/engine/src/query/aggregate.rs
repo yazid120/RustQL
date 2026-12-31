@@ -234,8 +234,20 @@ pub(crate) struct AggState {
     slots: Vec<Slot>,
 }
 
+/// `e` with every function name in lowercase, as MySQL shows an expression.
+fn lower_names(e: &Expr) -> Expr {
+    map_expr(e, &mut |x| match x {
+        Expr::Function { name, args } => Ok(Some(Expr::Function {
+            name: name.to_ascii_lowercase(),
+            args: args.iter().map(lower_names).collect(),
+        })),
+        _ => Ok(None),
+    })
+    .unwrap_or_else(|_| e.clone())
+}
+
 fn out_of_range(kind: &str, agg: &Expr) -> Error {
-    let agg = untyped(agg);
+    let agg = lower_names(&untyped(agg));
     Error::sql(1690, format!("{kind} value is out of range in '{agg}'"))
 }
 

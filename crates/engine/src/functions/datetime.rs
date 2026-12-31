@@ -859,6 +859,39 @@ mod tests {
         Value::Text(s.to_string())
     }
 
+    /// `shifted_type` (what the planner and the vectorized compiler report for
+    /// a typed shift) agrees with the type of the value `shift` gives.
+    #[test]
+    fn shifted_type_matches_shift() {
+        let units = [
+            IntervalUnit::Second,
+            IntervalUnit::Minute,
+            IntervalUnit::Hour,
+            IntervalUnit::Day,
+            IntervalUnit::Week,
+            IntervalUnit::Month,
+            IntervalUnit::Quarter,
+            IntervalUnit::Year,
+        ];
+        let bases = [
+            (DataType::Date, Value::Date(19_000)),
+            (DataType::DateTime, Value::DateTime(1_700_000_000)),
+        ];
+        for (ty, base) in &bases {
+            for unit in units {
+                for sub in [false, true] {
+                    let v = shift(base, &Value::Int(1), unit, sub).unwrap();
+                    let got = match &v {
+                        Value::Date(_) => DataType::Date,
+                        Value::DateTime(_) => DataType::DateTime,
+                        other => panic!("{base:?} {unit:?}: {other:?}"),
+                    };
+                    assert_eq!(got, shifted_type(Some(ty), unit), "{base:?} {unit:?} {sub}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn shifts() {
         let day = |s: &str| super::super::to_date_relaxed(&d(s));

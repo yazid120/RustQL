@@ -248,6 +248,12 @@ pub(crate) fn lookup(name: &str) -> Option<&'static FnDef> {
     })
 }
 
+/// `name` as the function table spells it, so calls written in another case
+/// or by an alias compare equal; a name that is no function stays as written.
+pub(crate) fn canonical_name(name: &str) -> String {
+    lookup(name).map_or_else(|| name.to_string(), |d| d.name.to_string())
+}
+
 /// Whether `e` has no column, outer reference, subquery or aggregate: it
 /// has one value in the whole statement.
 pub(crate) fn is_constant(e: &Expr) -> bool {

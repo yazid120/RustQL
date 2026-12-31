@@ -22,7 +22,7 @@ use rustql_storage::PageId;
 use crate::catalog::{Column, TableDef};
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, ScopeChain, check_columns};
-use crate::functions::{check_interval_use, resolve, typed, typed_parts};
+use crate::functions::{canonical_name, check_interval_use, resolve, typed, typed_parts};
 use crate::names::{self, Target};
 use crate::query::Databases;
 use crate::query::aggregate::map_expr;
@@ -306,7 +306,18 @@ pub(crate) fn qualify_in(
             Some((inner, ty)) => {
                 qualify_in(inner, scope, names, clause).map(|q| Some(typed(q, &ty)))
             }
-            None => resolve(name, args.len()).map(|_| None),
+            // The name in its canonical spelling, so equal calls compare equal.
+            None => {
+                let def = resolve(name, args.len())?;
+                let args = args
+                    .iter()
+                    .map(|a| qualify_in(a, scope, names, clause))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Some(Expr::Function {
+                    name: def.name.to_string(),
+                    args,
+                }))
+            }
         },
         _ => Ok(None),
     })
@@ -417,7 +428,7 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
             select: select.clone(),
         },
         Expr::Function { name, args } => Expr::Function {
-            name: name.clone(),
+            name: canonical_name(name),
             args: args.iter().map(|e| label_columns(e, scope)).collect(),
         },
         Expr::Case {
