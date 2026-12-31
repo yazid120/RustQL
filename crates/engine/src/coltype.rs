@@ -506,6 +506,13 @@ mod tests {
             ("IFNULL(t.s + 1, 0)", None),
             // Unknown function or count: unknown.
             ("NOSUCH(1)", None),
+            // CAST: the target's type.
+            ("CAST(t.i AS CHAR(3))", Some(DataType::Varchar(3))),
+            ("CAST(t.i AS CHAR)", Some(DataType::Text)),
+            ("CAST(t.s AS SIGNED)", Some(DataType::BigInt)),
+            ("CAST(t.s AS DOUBLE)", Some(DataType::Double)),
+            ("CAST(t.s AS DATE)", Some(DataType::Date)),
+            ("CAST(NULL AS DATETIME)", Some(DataType::DateTime)),
             ("IFNULL(1)", None),
         ];
         for (e, want) in cases {

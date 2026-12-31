@@ -79,12 +79,13 @@ pub(crate) enum CExpr {
         args: Vec<CExpr>,
         ret: Option<DataType>,
     },
-    /// `CASE`, evaluated as lazily as a lazy function (see
-    /// `functions::case_step`), its result converted to `ret` when known.
+    /// `CAST(expr AS target)`.
     Cast {
         expr: Box<CExpr>,
         target: CastType,
     },
+    /// `CASE`, evaluated as lazily as a lazy function (see
+    /// `functions::case_step`), its result converted to `ret` when known.
     Case {
         operand: Option<Box<CExpr>>,
         whens: Vec<(CExpr, CExpr)>,

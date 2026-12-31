@@ -204,6 +204,22 @@ fn temporal_number(v: &Value) -> Option<i64> {
     })
 }
 
+/// The leading integer of text (`[+-]?digits` after whitespace, else 0): no
+/// fraction or exponent is read; 1690 when it does not fit `BIGINT`.
+fn integer_prefix(s: &str) -> Result<i64> {
+    let s = s.trim_start();
+    let digits_at = usize::from(s.starts_with(['+', '-']));
+    let n = s
+        .get(digits_at..)
+        .map_or(0, |r| r.bytes().take_while(u8::is_ascii_digit).count());
+    if n == 0 {
+        return Ok(0);
+    }
+    s.get(..digits_at + n)
+        .and_then(|p| p.parse::<i64>().ok())
+        .ok_or_else(bigint_overflow)
+}
+
 /// `CAST(v AS target)`.
 pub(crate) fn cast(v: &Value, target: &CastType) -> Result<Value> {
     if matches!(v, Value::Null) {
@@ -212,6 +228,7 @@ pub(crate) fn cast(v: &Value, target: &CastType) -> Result<Value> {
     Ok(match target {
         CastType::Signed => match temporal_number(v) {
             Some(n) => Value::Int(n),
+            None if let Value::Text(s) = v => Value::Int(integer_prefix(s)?),
             None => to_i64(v)?.map_or(Value::Null, Value::Int),
         },
         CastType::Double => match temporal_number(v) {

@@ -105,3 +105,18 @@ query
 SELECT * FROM u WHERE d = CAST('2024/03/15' AS DATE)
 ----
 2024-03-15
+
+# ---------------------------------------------------------------- SIGNED takes the integer prefix of text
+
+query
+SELECT CAST('2.7' AS SIGNED), CAST('-2.5' AS SIGNED), CAST('1e3' AS SIGNED), CAST('  +42x' AS SIGNED), CAST('9.3e18' AS SIGNED)
+----
+2|-2|1|42|9
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT CAST('99999999999999999999' AS SIGNED)
+
+query
+SELECT CAST(2.7 AS SIGNED), CAST(-2.5 AS SIGNED)
+----
+3|-3
