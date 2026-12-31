@@ -273,6 +273,64 @@ SELECT IF(a > 1, a, 'x') AS v, COUNT(*) FROM m GROUP BY v ORDER BY v
 3|1
 x|1
 
+# Writes see a call's values in its result type, as a SELECT does: here
+# VARCHAR, so '10' < '9' and 'x' > '9' compare as text.
+statement ok
+CREATE TABLE dm (a INT, tag VARCHAR(5))
+
+statement ok
+INSERT INTO dm VALUES (1, ''), (2, ''), (3, ''), (10, '')
+
+query
+SELECT a FROM dm WHERE IF(a > 1, a, 'x') < '9' ORDER BY a
+----
+2
+3
+10
+
+statement ok
+UPDATE dm SET tag = 'hit' WHERE IF(a > 1, a, 'x') < '9'
+
+query
+SELECT a FROM dm WHERE tag = 'hit' ORDER BY a
+----
+2
+3
+10
+
+statement ok
+DELETE FROM dm WHERE IF(a > 1, a, 'x') < '9'
+
+query
+SELECT a FROM dm ORDER BY a
+----
+1
+
+# The value written is the call's value in its result type (here VARCHAR:
+# '2.5', which an INT column reads as 3), whether from VALUES or a SELECT;
+# so is a SET value.
+statement ok
+CREATE TABLE iv (src VARCHAR(10), v INT)
+
+statement ok
+INSERT INTO iv VALUES ('values', IF(1, 2.5, 'x'))
+
+statement ok
+INSERT INTO iv SELECT 'select', IF(1, 2.5, 'x')
+
+statement ok
+INSERT INTO iv VALUES ('update', 0)
+
+statement ok
+UPDATE iv SET v = IF(1, 2.5, 'x') WHERE src = 'update'
+
+query
+SELECT src, v FROM iv ORDER BY src
+----
+select|3
+update|3
+values|3
+
 # ---------------------------------------------------------------- EXPLAIN
 
 statement ok

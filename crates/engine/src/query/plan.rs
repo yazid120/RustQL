@@ -10,7 +10,7 @@ use crate::coltype::{ColumnType, Outside, expr_type_in};
 use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::eval::{Frame, Lookup, Scope, ScopeChain, ScopeColumn, WHERE_CLAUSE};
-use crate::functions::{annotate, resolve};
+use crate::functions::{annotate, resolve, typed, typed_parts};
 use crate::query::access::{JoinLookup, choose_access, join_lookup};
 use crate::query::aggregate::{contains_aggregate, map_expr};
 use crate::query::bind::{BoundFrom, BoundTable, DerivedTable, expand_items_in, qualify_in};
@@ -1025,8 +1025,14 @@ fn resolve_having(
         Expr::Column { .. } | Expr::Aggregate { .. } => {
             qualify_in(x, scope, names, HAVING_CLAUSE).map(Some)
         }
-        // A function's arguments are resolved as `HAVING` itself is.
-        Expr::Function { name, args } => resolve(name, args.len()).map(|_| None),
+        // A function's arguments are resolved as `HAVING` itself is; a
+        // typed node (already resolved) keeps its type.
+        Expr::Function { name, args } => match typed_parts(x) {
+            Some((inner, ty)) => {
+                resolve_having(inner, outputs, group, scope, names).map(|q| Some(typed(q, &ty)))
+            }
+            None => resolve(name, args.len()).map(|_| None),
+        },
         _ => Ok(None),
     })
 }

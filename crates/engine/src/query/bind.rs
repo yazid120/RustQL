@@ -22,7 +22,7 @@ use rustql_storage::PageId;
 use crate::catalog::{Column, TableDef};
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, ScopeChain, check_columns, special_form_unsupported};
-use crate::functions::resolve;
+use crate::functions::{resolve, typed, typed_parts};
 use crate::names::{self, Target};
 use crate::query::Databases;
 use crate::query::aggregate::map_expr;
@@ -300,7 +300,13 @@ pub(crate) fn qualify_in(
             }
         }
         // Resolved here (1305, 1582); its arguments are qualified in turn.
-        Expr::Function { name, args } => resolve(name, args.len()).map(|_| None),
+        // A typed node (already resolved) keeps its type.
+        Expr::Function { name, args } => match typed_parts(x) {
+            Some((inner, ty)) => {
+                qualify_in(inner, scope, names, clause).map(|q| Some(typed(q, &ty)))
+            }
+            None => resolve(name, args.len()).map(|_| None),
+        },
         Expr::Cast { .. } | Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
             Err(special_form_unsupported(x))
         }
@@ -641,6 +647,32 @@ mod tests {
             expand_items(&sel.items, &none).unwrap_err().to_string(),
             "ERROR 1096: No tables used"
         );
+    }
+
+    #[test]
+    fn qualify_keeps_typed_nodes() {
+        use crate::eval::Frame;
+        use crate::functions::{typed, typed_parts};
+        let scope = Scope::single(Some("t"), &["a".to_string()]);
+        let call = select("SELECT IFNULL(a, 0)").items.remove(0);
+        let SelectItem::Expr { expr, .. } = call else {
+            panic!("not an expression");
+        };
+        let e = typed(expr, &DataType::BigInt);
+        let inner = Frame::new(Some(2));
+        let outer = Frame::new(None);
+        outer
+            .scope
+            .replace(Some(Scope::single(Some("o"), &["b".to_string()])));
+        let levels = [&inner, &outer];
+        for q in [
+            qualify(&e, &scope, FIELD_LIST).unwrap(),
+            qualify_in(&e, &scope, ScopeChain::new(&levels), FIELD_LIST).unwrap(),
+        ] {
+            let (call, ty) = typed_parts(&q).expect("still typed");
+            assert_eq!(ty, DataType::BigInt);
+            assert_eq!(call.to_string(), "IFNULL(t.a,0)");
+        }
     }
 
     #[test]

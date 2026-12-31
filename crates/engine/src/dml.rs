@@ -29,15 +29,17 @@ use rustql_sql::{
 use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, ReadMode, TryInsert, Txn};
 
 use crate::catalog::TableDef;
+use crate::coltype::Outside;
 use crate::database::{QueryResult, Shared};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
-use crate::eval::{EvalCtx, Scope, WHERE_CLAUSE, check_columns, eval_ctx, is_true};
+use crate::eval::{EvalCtx, Scope, WHERE_CLAUSE, eval_ctx, is_true};
+use crate::functions::annotate;
 use crate::index::{add_entries, has_null, index_values, leave_entries, unique_violation};
 use crate::locking_scan::{ScanStep, locking_scan};
 use crate::names;
 use crate::query::access::choose_table_access;
-use crate::query::bind::qualify;
+use crate::query::bind::{BoundTable, qualify};
 use crate::query::cost::Estimator;
 use crate::query::subquery::{
     SubqueryPlan, SubqueryRun, has_subquery, plan_exprs, subquery_selects,
@@ -137,6 +139,42 @@ fn table_scope(def: &TableDef, db: &str) -> Scope {
 
 fn empty_scope() -> Scope {
     Scope::default()
+}
+
+/// What typing a write's expressions needs beyond its table: the types of
+/// its subqueries. A write is the outermost query, so it has no parameters.
+struct WriteTypes<'a>(&'a [SubqueryPlan]);
+
+impl Outside for WriteTypes<'_> {
+    fn subquery_type(&self, id: usize) -> Option<DataType> {
+        let p = self.0.iter().find(|p| p.id == id)?;
+        p.planned.types.first()?.ty.clone()
+    }
+
+    fn param_type(&self, _: usize, _: usize) -> Option<DataType> {
+        None
+    }
+}
+
+/// The write's target table under the label its qualified expressions use
+/// (see `table_scope`), for typing them.
+fn target_table(def: &Arc<TableDef>) -> BoundTable {
+    let label = def.name.to_ascii_lowercase();
+    BoundTable {
+        def: Arc::clone(def),
+        db: None,
+        label: label.clone(),
+        written: label,
+        derived: None,
+    }
+}
+
+/// `e` (qualified over `tables`: the target's, or none for `VALUES`) with
+/// its function calls and CASE typed as a SELECT's are, so their values are
+/// converted to their result types (see `functions::annotate`);
+/// `subqueries` are the write's planned subqueries.
+fn typed_write(e: &Expr, tables: &[BoundTable], subqueries: &[SubqueryPlan]) -> Expr {
+    annotate(e, tables, &WriteTypes(subqueries))
 }
 
 /// The clustered key of a row in a table with a primary key.
@@ -339,13 +377,17 @@ impl Exec<'_> {
                 self.prepare_rows(&def, &targets, Supplied::Rows(rows), None)?
             }
             InsertSource::Values(rows) if !rows.iter().flatten().any(has_subquery) => {
-                self.prepare_rows(&def, &targets, Supplied::Exprs(Cow::Borrowed(rows)), None)?
+                let rows: Vec<Vec<Expr>> = rows
+                    .iter()
+                    .map(|r| r.iter().map(|e| typed_write(e, &[], &[])).collect())
+                    .collect();
+                self.prepare_rows(&def, &targets, Supplied::Exprs(Cow::Owned(rows)), None)?
             }
             InsertSource::Values(rows) => {
                 let exprs: Vec<(&Expr, &str)> =
                     rows.iter().flatten().map(|e| (e, FIELD_LIST)).collect();
                 let w = self.plan_write(&ins.table, &def.name, &empty_scope(), &exprs)?;
-                let mut bound = w.exprs.into_iter();
+                let mut bound = w.exprs.iter().map(|e| typed_write(e, &[], &w.subqueries));
                 let rows: Vec<Vec<Expr>> = rows
                     .iter()
                     .map(|r| bound.by_ref().take(r.len()).collect())
@@ -615,15 +657,16 @@ impl Exec<'_> {
         let scope = table_scope(&def, &self.name);
         let with_subqueries = upd.assignments.iter().any(|(_, e)| has_subquery(e))
             || upd.selection.as_ref().is_some_and(has_subquery);
-        // Each target column, its expression checked as it comes unless
+        // Each target column, its expression qualified as it comes unless
         // `plan_write` binds the expressions below.
         let mut columns = Vec::with_capacity(upd.assignments.len());
+        let mut qualified = Vec::with_capacity(upd.assignments.len());
         for (name, expr) in &upd.assignments {
             let i = def
                 .column_index(name)
                 .ok_or_else(|| unknown_column(name, FIELD_LIST))?;
             if !with_subqueries {
-                check_columns(expr, &scope, FIELD_LIST)?;
+                qualified.push(qualify(expr, &scope, FIELD_LIST)?);
             }
             columns.push(i);
         }
@@ -640,14 +683,20 @@ impl Exec<'_> {
             let cond = upd.selection.as_ref().and_then(|_| w.exprs.pop());
             (std::mem::take(&mut w.exprs), cond, Some(w))
         } else {
-            let sets = upd.assignments.iter().map(|(_, e)| e.clone()).collect();
             let cond = upd
                 .selection
                 .as_ref()
                 .map(|c| qualify(c, &scope, WHERE_CLAUSE))
                 .transpose()?;
-            (sets, cond, None)
+            (qualified, cond, None)
         };
+        let tables = [target_table(&def)];
+        let subqueries = write.as_ref().map_or(&[][..], |w| &w.subqueries);
+        let sets: Vec<Expr> = sets
+            .iter()
+            .map(|e| typed_write(e, &tables, subqueries))
+            .collect();
+        let cond = cond.map(|c| typed_write(&c, &tables, subqueries));
         let mut tree = self.tree(&def)?;
 
         // Phase 1: compute every changed row; expressions see the old row.
@@ -761,13 +810,18 @@ impl Exec<'_> {
                 let w = self.plan_write(&del.table, &def.name, &scope, &[(c, WHERE_CLAUSE)])?;
                 let src = self.sources(w.mode, w.default)?;
                 let ctx = EvalCtx::new(SubqueryRun::new(&w.subqueries), &src);
-                self.matching(&def, &scope, w.exprs.first(), Some(&ctx))?
+                let cond = w
+                    .exprs
+                    .first()
+                    .map(|c| typed_write(c, &[target_table(&def)], &w.subqueries));
+                self.matching(&def, &scope, cond.as_ref(), Some(&ctx))?
             }
             selection => {
                 let cond = selection
                     .as_ref()
                     .map(|c| qualify(c, &scope, WHERE_CLAUSE))
-                    .transpose()?;
+                    .transpose()?
+                    .map(|c| typed_write(&c, &[target_table(&def)], &[]));
                 self.matching(&def, &scope, cond.as_ref(), None)?
             }
         };
