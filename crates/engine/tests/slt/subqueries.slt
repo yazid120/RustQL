@@ -1,0 +1,649 @@
+# Milestone 10: subqueries. Subqueries in SELECT statements run (scalar, IN,
+# NOT IN, EXISTS, ANY/SOME/ALL), correlated or not (derived tables: see
+# derived.slt), and so do subqueries in writes (INSERT ... SELECT: see
+# insert_select.slt); EXPLAIN prints their plans.
+
+statement ok
+CREATE TABLE t (a INT PRIMARY KEY, b INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+CREATE TABLE u (a INT PRIMARY KEY, b INT)
+
+statement ok
+INSERT INTO u VALUES (2, 200), (3, 300), (4, 400)
+
+statement ok
+CREATE TABLE empty_t (a INT)
+
+# Scalar subquery in the select list.
+query
+SELECT a, (SELECT MAX(b) FROM u) FROM t ORDER BY a
+----
+1|400
+2|400
+3|400
+
+# Without FROM, and with no FROM inside.
+query
+SELECT (SELECT 1), (SELECT a FROM u WHERE a = 3)
+----
+1|3
+
+# In WHERE.
+query
+SELECT a FROM t WHERE b > (SELECT MIN(a) FROM u) * 5 ORDER BY a
+----
+2
+3
+
+# In HAVING.
+query
+SELECT b > 15 AS big, COUNT(*) FROM t GROUP BY big HAVING COUNT(*) > (SELECT COUNT(*) FROM u WHERE a > 3)
+----
+1|2
+
+# In ORDER BY: MIN(u.a) - 3 is -1, so this sorts descending.
+query
+SELECT a FROM t ORDER BY a * (SELECT MIN(a) - 3 FROM u)
+----
+3
+2
+1
+
+# In GROUP BY, through an alias and directly.
+query
+SELECT b > (SELECT MIN(b) FROM t) AS g, COUNT(*) FROM t GROUP BY g
+----
+0|1
+1|2
+
+query
+SELECT COUNT(*) FROM t GROUP BY b > (SELECT MIN(b) FROM t)
+----
+1
+2
+
+# In an ON condition.
+query
+SELECT t.a, u.a FROM t JOIN u ON u.a = t.a AND u.a > (SELECT MIN(a) FROM u)
+----
+3|3
+
+# Beside an aggregate.
+query
+SELECT COUNT(*), (SELECT MAX(a) FROM u) FROM t
+----
+3|4
+
+# A scalar subquery with no rows is NULL.
+query
+SELECT (SELECT a FROM u WHERE a > 100)
+----
+NULL
+
+query
+SELECT a FROM t WHERE b = (SELECT b FROM u WHERE a > 100)
+----
+
+statement error ERROR 1241: Operand should contain 1 column(s)
+SELECT (SELECT a, b FROM u WHERE a = 2)
+
+statement error ERROR 1241: Operand should contain 1 column(s)
+SELECT a FROM t WHERE a IN (SELECT a, b FROM u)
+
+statement error ERROR 1241: Operand should contain 1 column(s)
+SELECT a FROM t WHERE a > ANY (SELECT * FROM u)
+
+statement error ERROR 1242: Subquery returns more than 1 row
+SELECT (SELECT a FROM u)
+
+statement error ERROR 1242: Subquery returns more than 1 row
+SELECT a FROM t WHERE a = (SELECT a FROM u)
+
+# EXISTS takes any number of columns.
+query
+SELECT EXISTS (SELECT * FROM u), EXISTS (SELECT * FROM empty_t)
+----
+1|0
+
+# IN, NOT IN.
+query
+SELECT a FROM t WHERE a IN (SELECT a FROM u) ORDER BY a
+----
+2
+3
+
+query
+SELECT a FROM t WHERE a NOT IN (SELECT a FROM u) ORDER BY a
+----
+1
+
+# EXISTS, NOT EXISTS (`a` inside is u's own column).
+query
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE a > 3) ORDER BY a
+----
+1
+2
+3
+
+query
+SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE a > 3) ORDER BY a
+----
+
+query
+SELECT a FROM t WHERE NOT EXISTS (SELECT * FROM empty_t) ORDER BY a
+----
+1
+2
+3
+
+# ANY, ALL, SOME.
+query
+SELECT a FROM t WHERE a > ANY (SELECT a FROM u) ORDER BY a
+----
+3
+
+query
+SELECT a FROM t WHERE a < ALL (SELECT a FROM u) ORDER BY a
+----
+1
+
+query
+SELECT a FROM t WHERE a = SOME (SELECT a FROM u) ORDER BY a
+----
+2
+3
+
+query
+SELECT a FROM t WHERE b >= ALL (SELECT b FROM t) ORDER BY a
+----
+3
+
+# Comparisons follow the = and < rules across types: 2 = '2', 2 = '2x'.
+query
+SELECT 2 IN (SELECT '2'), 2 IN (SELECT '2x'), 2 IN (SELECT '3'), '10' > ANY (SELECT 9)
+----
+1|1|0|1
+
+# A subquery with its own grouping, DISTINCT and ordering.
+query
+SELECT a FROM t WHERE a IN (SELECT DISTINCT a FROM u GROUP BY a HAVING COUNT(*) = 1 ORDER BY a) ORDER BY a
+----
+2
+3
+
+# LIMIT is refused in IN/ALL/ANY/SOME subqueries, as in MySQL.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'
+SELECT a FROM t WHERE a IN (SELECT a FROM t LIMIT 1)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'
+SELECT a FROM t WHERE a > ALL (SELECT a FROM u LIMIT 2)
+
+# ... and allowed in a scalar and an EXISTS subquery.
+query
+SELECT (SELECT a FROM u ORDER BY a DESC LIMIT 1)
+----
+4
+
+query
+SELECT EXISTS (SELECT a FROM u LIMIT 1), EXISTS (SELECT a FROM u WHERE a > 10 LIMIT 1)
+----
+1|0
+
+query
+SELECT a FROM t WHERE b = (SELECT b FROM t ORDER BY b LIMIT 1 OFFSET 1)
+----
+2
+
+# Nested uncorrelated subqueries, three deep: MAX(u.a) is 4, the largest
+# t.a below it 3, the u.a below that 2. `t` and `u` appear at several
+# levels without aliases; each level reads its own.
+query
+SELECT a FROM t WHERE a IN (SELECT a FROM u WHERE a < (SELECT MAX(a) FROM t WHERE a < (SELECT MAX(a) FROM u)))
+----
+2
+
+# A subquery reading a second table, here `u` (other databases are covered
+# by qualified_names.slt).
+query
+SELECT a, b FROM t WHERE b * 10 IN (SELECT b FROM u) ORDER BY a
+----
+2|20
+3|30
+
+# A subquery runs on first use only: over no outer rows, the two-row
+# subquery never runs, so there is no 1242.
+query
+SELECT (SELECT a FROM u) FROM empty_t
+----
+
+query
+SELECT (SELECT a FROM u) FROM t WHERE a > 100
+----
+
+# Unknown columns inside a subquery.
+statement error ERROR 1054: Unknown column 'nope' in 'field list'
+SELECT (SELECT nope FROM u)
+
+statement error ERROR 1054: Unknown column 'nope' in 'where clause'
+SELECT a FROM t WHERE a IN (SELECT a FROM u WHERE nope = 1)
+
+# Correlated subqueries: a column a subquery does not have resolves in the
+# enclosing queries, innermost first; the subquery re-runs per outer row.
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, name VARCHAR(10))
+
+statement ok
+INSERT INTO c VALUES (1, 'ann'), (2, 'bob'), (3, 'cy')
+
+statement ok
+CREATE TABLE o (id INT PRIMARY KEY, cid INT, v INT)
+
+statement ok
+INSERT INTO o VALUES (1, 1, 5), (2, 1, 7), (3, 2, 9)
+
+# A correlated EXISTS, and NOT EXISTS.
+query
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY a
+----
+2
+3
+
+query
+SELECT name FROM c WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.cid = c.id)
+----
+cy
+
+# A correlated scalar in the select list.
+query
+SELECT name, (SELECT COUNT(*) FROM o WHERE o.cid = c.id) FROM c ORDER BY id
+----
+ann|2
+bob|1
+cy|0
+
+query
+SELECT a, (SELECT COUNT(*) FROM u WHERE u.b > t.b * 10) FROM t ORDER BY a
+----
+1|3
+2|2
+3|1
+
+# A correlated IN; `name` is only the outer query's.
+query
+SELECT name FROM c WHERE 7 IN (SELECT v FROM o WHERE o.cid = c.id)
+----
+ann
+
+query
+SELECT id FROM c WHERE id IN (SELECT cid FROM o WHERE v > 6 AND name <> 'cy') ORDER BY id
+----
+1
+2
+
+# A correlated ALL (TRUE over no rows).
+query
+SELECT a FROM t WHERE b * 10 > ALL (SELECT b FROM u WHERE u.a <= t.a) ORDER BY a
+----
+1
+
+# Correlation two levels up: the middle subquery is correlated too.
+query
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM c WHERE c.id = t.a)) ORDER BY a
+----
+1
+2
+3
+
+query
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM o WHERE o.cid = t.a AND o.v > u.a * 2)) ORDER BY a
+----
+1
+2
+
+# A correlated subquery in HAVING, over a grouped column.
+query
+SELECT cid, COUNT(*) FROM o GROUP BY cid HAVING COUNT(*) = (SELECT COUNT(*) FROM o AS x WHERE x.cid = o.cid AND x.v > 6)
+----
+2|1
+
+query
+SELECT cid FROM o GROUP BY cid HAVING EXISTS (SELECT 1 FROM c WHERE c.id = o.cid AND c.name = 'bob')
+----
+2
+
+# ... and in the select list of a grouped query, over a grouped column.
+query
+SELECT cid, (SELECT name FROM c WHERE c.id = o.cid) FROM o GROUP BY cid ORDER BY cid
+----
+1|ann
+2|bob
+
+# ONLY_FULL_GROUP_BY reaches into subqueries: an outer column that is not
+# grouped is 1055.
+statement error ERROR 1055: Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column '
+SELECT cid, (SELECT COUNT(*) FROM c WHERE c.id = o.v) FROM o GROUP BY cid
+
+statement error .o.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+SELECT cid, (SELECT COUNT(*) FROM c WHERE c.id = o.v) FROM o GROUP BY cid
+
+# In WHERE, a subquery of a grouped query sees the input rows.
+query
+SELECT cid, COUNT(*) FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.id = o.cid AND o.v > 5) GROUP BY cid ORDER BY cid
+----
+1|1
+2|1
+
+# In an aggregated query without GROUP BY, an outer column is 1140.
+statement error ERROR 1140: In aggregated query without GROUP BY, expression #2 of SELECT list contains nonaggregated column '
+SELECT COUNT(*), (SELECT o.v) FROM o
+
+# In an ON condition, and in ORDER BY.
+query
+SELECT c.id, o.id FROM c JOIN o ON o.cid = c.id AND o.v = (SELECT MAX(v) FROM o AS x WHERE x.cid = c.id) ORDER BY c.id
+----
+1|2
+2|3
+
+query
+SELECT name FROM c ORDER BY (SELECT COUNT(*) FROM o WHERE o.cid = c.id), name
+----
+cy
+bob
+ann
+
+# A subquery in ON sees only the tables that ON sees.
+statement error ERROR 1054: Unknown column 'x.a' in 'where clause'
+SELECT 1 FROM c LEFT JOIN o ON EXISTS (SELECT 1 FROM t WHERE t.a = x.a) LEFT JOIN u AS x ON 1
+
+# An aggregate of outer columns only is refused.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'aggregate of outer columns in a subquery'
+SELECT (SELECT SUM(o.v)) FROM o
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'aggregate of outer columns in a subquery'
+SELECT (SELECT 1 FROM c WHERE MAX(o.v) > c.id LIMIT 1) FROM o
+
+# An aggregate of the subquery's own columns aggregates its rows.
+query
+SELECT name, (SELECT SUM(v) FROM o WHERE o.cid = c.id) FROM c ORDER BY id
+----
+ann|12
+bob|9
+cy|NULL
+
+# The inner scope shadows the outer one: `b` is u's.
+query
+SELECT a FROM t WHERE a IN (SELECT a FROM u WHERE b > 250) ORDER BY a
+----
+3
+
+# Ambiguity is judged in the scope that matched.
+statement error ERROR 1052: Column 'id' in where clause is ambiguous
+SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM o, o AS o2 WHERE id = 1)
+
+statement error ERROR 1052: Column 'b' in where clause is ambiguous
+SELECT 1 FROM t, u WHERE EXISTS (SELECT 1 FROM c WHERE b = 1)
+
+# EXPLAIN prints each subquery's plan under the node that evaluates it, one
+# level deeper, after that node's own children. An IN conjunct has the fixed
+# subquery selectivity (one half).
+query
+EXPLAIN SELECT a FROM t WHERE a IN (SELECT a FROM u)
+----
+-> Filter: (t.a in (select #2))  (cost=110.00 rows=500)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Table scan on u  (cost=110.00 rows=1000)
+
+# The select list's subqueries print after the query's own lines.
+query
+EXPLAIN SELECT (SELECT 1)
+----
+-> Rows fetched before execution
+-> Select #2 (subquery in projection; run only once)
+    -> Rows fetched before execution
+
+# ORDER BY, GROUP BY, HAVING and ON.
+query
+EXPLAIN SELECT a FROM t ORDER BY (SELECT MAX(b) FROM u WHERE u.a > t.a)
+----
+-> Sort: (select #2)  (cost=608.29 rows=1000)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in order by; dependent)
+        -> Aggregate: max(u.b)  (cost=143.33 rows=1)
+            -> Filter: (u.a > t.a)  (cost=110.00 rows=333)
+                -> Table scan on u  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT COUNT(*) FROM t GROUP BY b > (SELECT MIN(b) FROM u)
+----
+-> Group aggregate: count(*)  (cost=210.00 rows=100)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in group by; run only once)
+        -> Aggregate: min(u.b)  (cost=210.00 rows=1)
+            -> Table scan on u  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT b FROM t GROUP BY b HAVING COUNT(*) > (SELECT 1)
+----
+-> Filter: (count(*) > (select #2))  (cost=210.00 rows=33)
+    -> Group aggregate: count(*)  (cost=210.00 rows=100)
+        -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Rows fetched before execution
+
+query
+EXPLAIN SELECT t.a FROM t JOIN u ON u.b = t.b AND u.a > (SELECT 1)
+----
+-> Inner hash join (t.b = u.b)  (cost=403.33 rows=3333)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Hash
+        -> Filter: (u.a > (select #2))  (cost=110.00 rows=333)
+            -> Table scan on u  (cost=110.00 rows=1000)
+            -> Select #2 (subquery in condition; run only once)
+                -> Rows fetched before execution
+
+# A subquery inside a subquery prints under its parent's node; numbers follow
+# the text.
+query
+EXPLAIN SELECT a FROM t WHERE a IN (SELECT a FROM u WHERE b > (SELECT MIN(b) FROM t))
+----
+-> Filter: (t.a in (select #2))  (cost=110.00 rows=500)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Filter: (u.b > (select #3))  (cost=110.00 rows=333)
+            -> Table scan on u  (cost=110.00 rows=1000)
+            -> Select #3 (subquery in condition; run only once)
+                -> Aggregate: min(t.b)  (cost=210.00 rows=1)
+                    -> Table scan on t  (cost=110.00 rows=1000)
+
+# A column two levels out prints as written in the inner subquery too, and
+# both subqueries are dependent.
+query
+EXPLAIN SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT 1 FROM empty_t WHERE empty_t.a = t.a))
+----
+-> Filter: exists(select #2)  (cost=110.00 rows=500)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; dependent)
+        -> Filter: exists(select #3)  (cost=110.00 rows=500)
+            -> Table scan on u  (cost=110.00 rows=1000)
+            -> Select #3 (subquery in condition; dependent)
+                -> Filter: (empty_t.a = t.a)  (cost=110.00 rows=100)
+                    -> Table scan on empty_t  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT a FROM t WHERE a > ANY (SELECT a FROM u) AND a NOT IN (SELECT b FROM u)
+----
+-> Filter: ((t.a > any (select #2)) and (t.a not in (select #3)))  (cost=110.00 rows=250)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Table scan on u  (cost=110.00 rows=1000)
+    -> Select #3 (subquery in condition; run only once)
+        -> Table scan on u  (cost=110.00 rows=1000)
+
+# Subqueries in writes, on a table of their own (`w`), so `t` and `u` keep
+# their rows for the tests after.
+statement ok
+CREATE TABLE w (a INT PRIMARY KEY, b INT)
+
+statement ok
+INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+UPDATE w SET a = (SELECT MAX(b) FROM u) WHERE a = 1
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+2|20
+3|30
+400|10
+
+statement ok
+UPDATE w SET b = (SELECT MAX(b) FROM u)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+2|400
+3|400
+400|400
+
+# Correlated to the target row.
+statement ok
+UPDATE w SET b = (SELECT u.b FROM u WHERE u.a = w.a)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+2|200
+3|300
+400|NULL
+
+statement ok
+DELETE FROM w WHERE a IN (SELECT a FROM u)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+400|NULL
+
+statement ok
+INSERT INTO w VALUES ((SELECT MAX(a) FROM u), 1), (5, (SELECT COUNT(*) FROM u))
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+4|1
+5|3
+400|NULL
+
+statement ok
+DELETE FROM w WHERE EXISTS (SELECT 1 FROM u WHERE u.a = w.a)
+
+query
+SELECT a FROM w ORDER BY a
+----
+5
+400
+
+# A subquery reading the write target is refused, as in MySQL, naming the
+# target as written ...
+statement error ERROR 1093: You can't specify target table 't' for update in FROM clause
+UPDATE t SET a = 1 WHERE a IN (SELECT a FROM t)
+
+statement error ERROR 1093: You can't specify target table 'W' for update in FROM clause
+UPDATE W SET b = (SELECT MAX(b) FROM w)
+
+statement error ERROR 1093: You can't specify target table 'w' for update in FROM clause
+DELETE FROM w WHERE a IN (SELECT a FROM u WHERE EXISTS (SELECT 1 FROM w))
+
+statement error ERROR 1093: You can't specify target table 'w' for update in FROM clause
+INSERT INTO w VALUES ((SELECT MAX(a) + 1 FROM w), 0)
+
+# ... but allowed through a derived table, materialized first.
+statement ok
+UPDATE t SET a = a WHERE a IN (SELECT a FROM (SELECT a FROM t) d)
+
+statement ok
+UPDATE w SET b = 7 WHERE a IN (SELECT a FROM (SELECT a FROM w) d)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+5|7
+400|7
+
+statement ok
+DELETE FROM w WHERE a = (SELECT MAX(x) FROM (SELECT a AS x FROM w) d)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+5|7
+
+statement ok
+INSERT INTO w VALUES ((SELECT MAX(x) + 1 FROM (SELECT a AS x FROM w) d), 0)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+5|7
+6|0
+
+# Errors from a subquery fail the whole statement.
+statement error ERROR 1242: Subquery returns more than 1 row
+UPDATE w SET b = (SELECT a FROM u)
+
+statement error ERROR 1241: Operand should contain 1 column(s)
+DELETE FROM w WHERE a IN (SELECT a, b FROM u)
+
+statement error ERROR 1054: Unknown column 'zz' in 'field list'
+UPDATE w SET b = (SELECT zz FROM u)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+5|7
+6|0
+
+# The tables the subqueries read are unchanged.
+query
+SELECT a, b FROM t ORDER BY a
+----
+1|10
+2|20
+3|30
+
+query
+SELECT COUNT(*) FROM u
+----
+3
+
+# A derived table needs an alias; the parser says so.
+statement error ERROR 1248: Every derived table must have its own alias
+SELECT 1 FROM (SELECT 1)
+
+# EXISTS does not evaluate its select list.
+query
+SELECT EXISTS (SELECT b * 9223372036854775807 FROM u), EXISTS (SELECT b * 9223372036854775807 FROM u LIMIT 0)
+----
+1|0
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT (SELECT b * 9223372036854775807 FROM u WHERE a = 2)
+
+# A SET value cannot be a subquery; the variable is unchanged.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries in SET'
+SET SESSION sql_mode = (SELECT 'ANSI')
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries in SET'
+SET SESSION wait_timeout = (SELECT 5) + 1
+
+query
+SELECT @@wait_timeout
+----
+28800

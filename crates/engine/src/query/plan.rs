@@ -9,12 +9,16 @@ use crate::catalog::TableDef;
 use crate::coltype::{ColumnType, expr_type};
 use crate::database::Shared;
 use crate::error::{Error, Result};
-use crate::eval::{Lookup, Scope, ScopeColumn, WHERE_CLAUSE};
+use crate::eval::{Frame, Lookup, Scope, ScopeChain, ScopeColumn, WHERE_CLAUSE};
 use crate::query::access::{JoinLookup, choose_access, join_lookup};
 use crate::query::aggregate::{contains_aggregate, map_expr};
-use crate::query::bind::{BoundFrom, BoundTable, expand_items, qualify};
+use crate::query::bind::{BoundFrom, BoundTable, DerivedTable, expand_items_in, qualify_in};
 use crate::query::cost::{Estimator, scope_tables};
 use crate::query::join_order::order_tables;
+use crate::query::subquery::{
+    FIRST_ID, OuterRef, SubqueryPlan, attach, check_outer_aggregates, number_subqueries,
+    placeholder_id, plan_subqueries, sources, subquery_ids,
+};
 use crate::value::Value;
 
 /// The index an `IndexScan` reads.
@@ -64,6 +68,15 @@ pub(crate) struct Bound1 {
 pub(crate) enum Plan {
     /// One empty row, for `SELECT` without `FROM`.
     SingleRow,
+    /// The rows of derived table `id` (its number, as a subquery's), read
+    /// under `label` (its alias). Its query (`planned`) is materialized
+    /// once per statement, as it is planned (`Estimator::materialize`); the
+    /// scan reads those rows, the visible columns only.
+    Derived {
+        id: usize,
+        label: String,
+        planned: Arc<Planned>,
+    },
     TableScan {
         table: Arc<TableDef>,
         label: String,
@@ -141,8 +154,10 @@ pub(crate) enum Plan {
 /// Synthetic column names start with NUL so they never collide with user identifiers.
 fn synthetic(prefix: char, n: usize) -> ScopeColumn {
     ScopeColumn {
+        db: None,
         table: None,
         name: format!("\u{0}{prefix}{n}"),
+        bound: None,
     }
 }
 
@@ -157,6 +172,10 @@ impl Plan {
     pub(crate) fn scope(&self) -> Scope {
         match self {
             Plan::SingleRow => Scope::default(),
+            Plan::Derived { label, planned, .. } => Scope::single(
+                Some(label),
+                planned.headers.get(..planned.visible).unwrap_or_default(),
+            ),
             Plan::TableScan { table, label } | Plan::IndexScan { table, label, .. } => {
                 table_scope(table, label)
             }
@@ -227,7 +246,7 @@ fn columns_of(e: &Expr) -> Vec<(&Option<String>, &str)> {
 fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>) {
     match e {
         Expr::Literal(_) | Expr::SysVar { .. } => {}
-        Expr::Column { table, name } => out.push((table, name)),
+        Expr::Column { table, name, .. } => out.push((table, name)),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
             collect_columns(expr, out)
         }
@@ -255,6 +274,19 @@ fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>
         Expr::Aggregate { arg, .. } => {
             if let Some(a) = arg {
                 collect_columns(a, out);
+            }
+        }
+        // A subquery's own columns are its scope's; the sources of its
+        // parameters are this query's.
+        Expr::Subquery(s) | Expr::Exists { select: s, .. } => {
+            for x in sources(s) {
+                collect_columns(x, out);
+            }
+        }
+        Expr::InSubquery { expr, select, .. } | Expr::Quantified { expr, select, .. } => {
+            collect_columns(expr, out);
+            for x in sources(select) {
+                collect_columns(x, out);
             }
         }
         Expr::Function { args, .. } => {
@@ -304,22 +336,23 @@ fn family_of(ty: &DataType) -> Family {
     }
 }
 
-/// The type of a qualified column reference, if it names a column of a bound table.
+/// The type of a qualified column reference, if it names a column of a bound table
+/// (a derived table's: the type its query's output certainly has, if known).
 fn column_type<'a>(e: &Expr, tables: &'a [BoundTable]) -> Option<&'a DataType> {
     let Expr::Column {
         table: Some(label),
         name,
+        ..
     } = e
     else {
         return None;
     };
     let t = tables.iter().find(|t| &t.label == label)?;
-    let c = t
-        .def
-        .columns
-        .iter()
-        .find(|c| c.name.eq_ignore_ascii_case(name))?;
-    Some(&c.ty)
+    let i = t.def.column_index(name)?;
+    match &t.derived {
+        Some(d) => d.planned.types.get(i)?.ty.as_ref(),
+        None => Some(&t.def.columns.get(i)?.ty),
+    }
 }
 
 /// The class of a qualified column reference, if it names a column of a bound table.
@@ -413,10 +446,24 @@ pub(crate) fn filtered(input: Plan, conds: Vec<Expr>) -> Plan {
 }
 
 /// The scan of table `t` with its pushed conjuncts: the chosen access path under a
-/// `Filter` of the conjuncts it does not enforce.
+/// `Filter` of the conjuncts it does not enforce. A derived table has no index: its
+/// scan, under all of them.
 fn access(est: &Estimator, t: &BoundTable, conds: Vec<Expr>) -> Plan {
+    if let Some(scan) = derived_scan(t) {
+        return filtered(scan, conds);
+    }
     let (scan, rest) = choose_access(est, t, conds);
     filtered(scan, rest)
+}
+
+/// The scan of `t` when it is a derived table.
+fn derived_scan(t: &BoundTable) -> Option<Plan> {
+    let d = t.derived.as_ref()?;
+    Some(Plan::Derived {
+        id: d.id,
+        label: t.label.clone(),
+        planned: Arc::clone(&d.planned),
+    })
 }
 
 /// Whether `cost` is cheaper than `best` by more than a relative 1e-9 (so equal
@@ -434,7 +481,8 @@ pub(crate) fn cheaper(cost: f64, best: f64) -> bool {
 /// there are hash keys, else a nested-loop join. Without statistics on any table of
 /// the join, the rule: the index nested-loop join unless `t`'s own conjuncts already
 /// give it a single-row lookup. With statistics, the cheaper estimate; ties keep the
-/// rule's choice.
+/// rule's choice. A derived table has no index: a hash join or a nested-loop join over
+/// its scan.
 fn join_plan(
     est: &Estimator,
     left: Plan,
@@ -444,6 +492,9 @@ fn join_plan(
     kind: JoinKind,
     classified: Vec<(Expr, Option<(Expr, Expr)>)>,
 ) -> Plan {
+    if let Some(scan) = derived_scan(t) {
+        return scan_join(left, filtered(scan, pushed), kind, classified);
+    }
     let costed = est.has_stats(&t.def) || scope_tables(&left).iter().any(|(_, d)| est.has_stats(d));
     let (scan, rest) = choose_access(est, t, pushed.clone());
     let single = matches!(
@@ -747,13 +798,20 @@ pub(crate) fn plan_from(est: &Estimator, from: BoundFrom, selection: Option<Expr
 }
 
 /// A planned `SELECT`: the plan, the column headers, how many leading columns of each
-/// output row are the select list (the rest are hidden helper columns), and the types of
-/// those visible columns as far as the plan knows them (see `coltype::expr_type`).
+/// output row are the select list (the rest are hidden helper columns), the types of
+/// those visible columns as far as the plan knows them (see `coltype::expr_type`), and
+/// the plans of the subqueries its expressions use directly, in text order (each with
+/// its own nested ones; see `query::subquery`).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Planned {
     pub plan: Plan,
     pub headers: Vec<String>,
     pub visible: usize,
     pub types: Vec<ColumnType>,
+    pub subqueries: Vec<SubqueryPlan>,
+    /// The level's own lock clause (`FOR UPDATE`, `FOR SHARE`): it locks the
+    /// tables of this level's `FROM` only (see `query::Locks`).
+    pub lock: Option<rustql_sql::LockClause>,
 }
 
 const ORDER_CLAUSE: &str = "order clause";
@@ -784,14 +842,18 @@ impl Output {
 }
 
 /// Expands the select list item by item, remembering which name each output answers to.
-fn select_outputs(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<Output>> {
+fn select_outputs(
+    items: &[SelectItem],
+    from: &BoundFrom,
+    names: ScopeChain<'_>,
+) -> Result<Vec<Output>> {
     let mut out = Vec::new();
     for item in items {
         let alias = match item {
             SelectItem::Expr { alias, .. } => alias.clone(),
             SelectItem::Wildcard { .. } => None,
         };
-        for (expr, header) in expand_items(std::slice::from_ref(item), from)? {
+        for (expr, header) in expand_items_in(std::slice::from_ref(item), from, names)? {
             let order_name = alias.clone().or_else(|| match &expr {
                 Expr::Column { name, .. } => Some(name.clone()),
                 _ => None,
@@ -810,6 +872,7 @@ fn select_outputs(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<Output>>
 /// A reference to synthetic column `<prefix><i>` (see `synthetic`).
 fn synthetic_ref(prefix: char, i: usize) -> Expr {
     Expr::Column {
+        db: None,
         table: None,
         name: synthetic(prefix, i).name,
     }
@@ -840,11 +903,15 @@ fn order_target(
     outputs: &[Output],
     exprs: &mut Vec<Expr>,
     scope: &Scope,
+    names: ScopeChain<'_>,
 ) -> Result<(usize, bool)> {
     if let Expr::Literal(Literal::Int(n)) = item {
         return Ok((position(*n, outputs.len(), ORDER_CLAUSE)?, false));
     }
-    if let Expr::Column { table: None, name } = item {
+    if let Expr::Column {
+        table: None, name, ..
+    } = item
+    {
         let mut named = outputs.iter().enumerate().filter(|(_, o)| {
             o.order_name
                 .as_deref()
@@ -861,7 +928,7 @@ fn order_target(
             return Ok((first, false));
         }
     }
-    let q = qualify(item, scope, ORDER_CLAUSE)?;
+    let q = qualify_in(item, scope, names, ORDER_CLAUSE)?;
     if let Some(i) = exprs.iter().position(|e| *e == q) {
         return Ok((i, i >= outputs.len()));
     }
@@ -872,9 +939,16 @@ fn order_target(
 /// Resolves one `GROUP BY` item: a 1-based select-list position; a bare name that is a
 /// `FROM` column, else a select alias; else an expression over the `FROM` scope. An
 /// aggregate in the result is 1056.
-fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
+fn group_key(
+    item: &Expr,
+    outputs: &[Output],
+    scope: &Scope,
+    names: ScopeChain<'_>,
+) -> Result<Expr> {
     let alias = match item {
-        Expr::Column { table: None, name } if scope.lookup(None, name) == Lookup::Missing => {
+        Expr::Column {
+            table: None, name, ..
+        } if scope.lookup(None, name) == Lookup::Missing => {
             outputs.iter().find(|o| o.has_alias(name))
         }
         _ => None,
@@ -888,7 +962,7 @@ fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
     } else if let Some(o) = alias {
         o.expr.clone()
     } else {
-        qualify(item, scope, GROUP_CLAUSE)?
+        qualify_in(item, scope, names, GROUP_CLAUSE)?
     };
     if contains_aggregate(&e) {
         return Err(Error::sql(1056, format!("Can't group on '{e}'")));
@@ -900,22 +974,30 @@ fn group_key(item: &Expr, outputs: &[Output], scope: &Scope) -> Result<Expr> {
 /// alias by that item's (qualified) expression. As in MySQL, a name that is both an
 /// alias and a `FROM` column used as a `GROUP BY` key (`group`, qualified) means the
 /// column. Aggregate arguments see only `FROM`.
-fn resolve_having(e: &Expr, outputs: &[Output], group: &[Expr], scope: &Scope) -> Result<Expr> {
+fn resolve_having(
+    e: &Expr,
+    outputs: &[Output],
+    group: &[Expr],
+    scope: &Scope,
+    names: ScopeChain<'_>,
+) -> Result<Expr> {
     map_expr(e, &mut |x| match x {
-        Expr::Column { table: None, name } => match outputs.iter().find(|o| o.has_alias(name)) {
+        Expr::Column {
+            table: None, name, ..
+        } => match outputs.iter().find(|o| o.has_alias(name)) {
             Some(o) => {
                 if matches!(scope.lookup(None, name), Lookup::Found(_)) {
-                    let column = qualify(x, scope, HAVING_CLAUSE)?;
+                    let column = qualify_in(x, scope, names, HAVING_CLAUSE)?;
                     if group.contains(&column) {
                         return Ok(Some(column));
                     }
                 }
                 Ok(Some(o.expr.clone()))
             }
-            None => qualify(x, scope, HAVING_CLAUSE).map(Some),
+            None => qualify_in(x, scope, names, HAVING_CLAUSE).map(Some),
         },
         Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Function { .. } => {
-            qualify(x, scope, HAVING_CLAUSE).map(Some)
+            qualify_in(x, scope, names, HAVING_CLAUSE).map(Some)
         }
         _ => Ok(None),
     })
@@ -952,14 +1034,22 @@ fn rewrite(e: &Expr, group: &[Expr], aggs: &mut Vec<Expr>) -> Result<Expr> {
     })
 }
 
-/// `<db>.<table>.<col>` for a qualified column, `<table>` being the real table name.
+/// `<db>.<table>.<col>` for a qualified column, `<table>` being the real table name
+/// and `<db>` its database (`db`, the own one, unless it is another's); `<alias>.<col>`
+/// for a derived table's, which has no database.
 fn column_text(db: &Shared, label: &Option<String>, name: &str, tables: &[BoundTable]) -> String {
     let t = tables.iter().find(|t| Some(&t.label) == label.as_ref());
+    if let Some(t) = t.filter(|t| t.derived.is_some()) {
+        return format!("{}.{name}", t.label);
+    }
     let table = match t {
         Some(t) => t.def.name.as_str(),
         None => label.as_deref().unwrap_or_default(),
     };
-    format!("{}.{table}.{name}", db.name)
+    let home = t
+        .and_then(|t| t.def.other_db.as_deref())
+        .unwrap_or(&db.name);
+    format!("{home}.{table}.{name}")
 }
 
 /// MySQL's error for hidden `ORDER BY` item `n` (1-based) of a `DISTINCT` query: 3066 if
@@ -982,9 +1072,9 @@ fn not_in_distinct(
         ));
     }
     let (label, name) = columns_of(e).into_iter().find(|(label, name)| {
-        !selected
-            .iter()
-            .any(|s| matches!(s, Expr::Column { table, name: sn } if table == *label && sn == name))
+        !selected.iter().any(
+            |s| matches!(s, Expr::Column { table, name: sn, .. } if table == *label && sn == name),
+        )
     })?;
     Some(Error::sql(
         3065,
@@ -1096,28 +1186,116 @@ fn group_outputs(
 /// the select list are hidden outputs after it. Without grouping or aggregates, `HAVING`
 /// is a `Filter` directly below `Project`. Statistics are read through `est`
 /// (one per statement), so the plan agrees with `EXPLAIN`'s estimates.
+///
+/// Each subquery is planned the same way, as a query of its own over its own scope
+/// (`query::subquery`), and numbered `#2`, `#3`, ... in text order. So is each derived
+/// table, numbered with them; it sees no enclosing query, and one the outer query reads
+/// is materialized as it is planned (`plan_derived`), so it is a leaf with exactly
+/// known rows (`Plan::Derived`).
 pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
-    let db = est.db();
-    let from = db.bind_from(&sel.from)?;
-    let outputs = select_outputs(&sel.items, &from)?;
+    if !crate::names::scan_select(sel).subqueries {
+        return Ok(plan_level(est, sel, None, &[], &[])?.0);
+    }
+    let (sel, numbered) = number_subqueries(sel)?;
+    Ok(plan_level(est, &sel, None, &[], &numbered)?.0)
+}
+
+/// `plan_select` of one query level whose subqueries are placeholders (see
+/// `number_subqueries`): `numbered` holds the statement's subqueries by number,
+/// `id` is the level's own (`None` for the statement), `outer` the enclosing
+/// levels, innermost first. A column the level's FROM lacks resolves in them
+/// (`ScopeChain`); the level's parameters so made come back with its plan.
+pub(crate) fn plan_level(
+    est: &Estimator,
+    sel: &Select,
+    id: Option<usize>,
+    outer: &[&Frame],
+    numbered: &[Select],
+) -> Result<(Planned, Vec<OuterRef>)> {
+    let frame = Frame::new(id);
+    let levels: Vec<&Frame> = std::iter::once(&frame)
+        .chain(outer.iter().copied())
+        .collect();
+    let planned = plan_in(est, sel, &levels, numbered)?;
+    drop(levels);
+    Ok((planned, frame.params.into_inner()))
+}
+
+/// Plans the derived table the placeholder `placeholder` stands for (see
+/// `number_subqueries`) as a query of its own that sees no enclosing query (an outer
+/// column in it is 1054), checks its output names are unique (1060, in any case) and,
+/// when the outer query reads it, materializes it (`Estimator::materialize`). One
+/// inside an expression subquery is materialized on the subquery's first run instead
+/// (`exec::build`), so a subquery that never runs never reads it.
+fn plan_derived(
+    est: &Estimator,
+    placeholder: &Select,
+    numbered: &[Select],
+) -> Result<DerivedTable> {
+    let id = placeholder_id(placeholder)
+        .ok_or_else(|| invariant("a derived table is no placeholder"))?;
+    let inner = id
+        .checked_sub(FIRST_ID)
+        .and_then(|i| numbered.get(i))
+        .ok_or_else(|| invariant("a derived table has no query"))?;
+    let (planned, params) = plan_level(est, inner, Some(id), &[], numbered)?;
+    if !params.is_empty() {
+        return Err(invariant("a derived table reads an enclosing query"));
+    }
+    let names = planned.headers.get(..planned.visible).unwrap_or_default();
+    for (i, name) in names.iter().enumerate() {
+        let earlier = names.get(..i).unwrap_or_default();
+        if earlier.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return Err(Error::sql(1060, format!("Duplicate column name '{name}'")));
+        }
+    }
+    let planned = Arc::new(planned);
+    if !est.in_subquery() {
+        est.materialize(id, &planned)?;
+    }
+    Ok(DerivedTable { id, planned })
+}
+
+/// `plan_level` of the first level of `levels`.
+fn plan_in(
+    est: &Estimator,
+    sel: &Select,
+    levels: &[&Frame],
+    numbered: &[Select],
+) -> Result<Planned> {
+    let names = ScopeChain::new(levels);
+    let dbs = est.databases();
+    let db = dbs.local;
+    let mut derived = |placeholder: &Select| plan_derived(est, placeholder, numbered);
+    let mut from = dbs.bind_from_in(&sel.from, names, &mut derived)?;
+    // Kept for this level's subqueries, if the statement has any.
+    if !numbered.is_empty()
+        && let Some(own) = levels.first()
+    {
+        own.scope.replace(Some(from.scope.clone()));
+    }
+    let outputs = select_outputs(&sel.items, &from, names)?;
     let selection = sel
         .selection
         .as_ref()
-        .map(|c| qualify(c, &from.scope, WHERE_CLAUSE))
+        .map(|c| qualify_in(c, &from.scope, names, WHERE_CLAUSE))
         .transpose()?;
     let ons = from.joins.iter().filter_map(|j| j.on.as_ref());
+    if names.has_outer() {
+        check_outer_aggregates(selection.iter().chain(ons.clone()))?;
+    }
     if selection.iter().chain(ons).any(contains_aggregate) {
         return Err(group_misuse());
     }
     let group = sel
         .group_by
         .iter()
-        .map(|g| group_key(g, &outputs, &from.scope))
+        .map(|g| group_key(g, &outputs, &from.scope, names))
         .collect::<Result<Vec<_>>>()?;
     let having = sel
         .having
         .as_ref()
-        .map(|h| resolve_having(h, &outputs, &group, &from.scope))
+        .map(|h| resolve_having(h, &outputs, &group, &from.scope, names))
         .transpose()?;
     let visible = outputs.len();
     let mut exprs: Vec<Expr> = outputs.iter().map(|o| o.expr.clone()).collect();
@@ -1125,7 +1303,7 @@ pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
     // The 1-based ORDER BY item that added each hidden output.
     let mut hidden_from: Vec<usize> = Vec::new();
     for (n, item) in sel.order_by.iter().enumerate() {
-        let (i, hidden) = order_target(&item.expr, &outputs, &mut exprs, &from.scope)?;
+        let (i, hidden) = order_target(&item.expr, &outputs, &mut exprs, &from.scope, names)?;
         if hidden && i.checked_sub(visible) == Some(hidden_from.len()) {
             hidden_from.push(n + 1);
         }
@@ -1145,6 +1323,38 @@ pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
         .map(|o| expr_type(&o.expr, &from.tables))
         .collect();
     let headers = outputs.into_iter().map(|o| o.header).collect();
+    if names.has_outer() {
+        check_outer_aggregates(exprs.iter().chain(having.as_ref()))?;
+    }
+    // This level's subqueries, planned inside this level; the placeholders
+    // of the correlated ones then carry their parameters' sources, so
+    // grouping below rewrites (and checks) them as this level's columns.
+    let subqueries = if numbered.is_empty() {
+        Vec::new()
+    } else {
+        // A subquery in an `ON` sees only the tables that `ON` sees.
+        let narrowed: Vec<(usize, &Scope)> = from
+            .joins
+            .iter()
+            .filter_map(|j| Some((j.on.as_ref()?, j.on_scope.as_ref()?)))
+            .flat_map(|(on, scope)| subquery_ids(on).into_iter().map(move |id| (id, scope)))
+            .collect();
+        plan_subqueries(est, sel, levels, numbered, &narrowed)?
+    };
+    let (selection, group, having, exprs) = if subqueries.iter().any(|p| p.correlated) {
+        for j in &mut from.joins {
+            if let Some(on) = &j.on {
+                j.on = Some(attach(on, &subqueries)?);
+            }
+        }
+        let all = |v: Vec<Expr>| -> Result<Vec<Expr>> {
+            v.iter().map(|e| attach(e, &subqueries)).collect()
+        };
+        let one = |e: Option<Expr>| e.map(|e| attach(&e, &subqueries)).transpose();
+        (one(selection)?, all(group)?, one(having)?, all(exprs)?)
+    } else {
+        (selection, group, having, exprs)
+    };
 
     let aggregate =
         !group.is_empty() || exprs.iter().chain(having.as_ref()).any(contains_aggregate);
@@ -1206,6 +1416,8 @@ pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
         headers,
         visible,
         types,
+        subqueries,
+        lock: sel.lock,
     })
 }
 
@@ -1338,8 +1550,138 @@ mod tests {
                     render(left)
                 )
             }
+            Plan::Derived { id, label, .. } => format!("D{id}[{label}]"),
             other => format!("{other:?}"),
         }
+    }
+
+    /// The `render` of the join/filter part of `sql`'s plan, planned over
+    /// `Sources` (so derived tables are materialized) after `extra`.
+    fn derived_shape(extra: &[&str], sql: &str) -> String {
+        let (_g, mut db) = setup();
+        for e in extra {
+            db.execute(e).unwrap();
+        }
+        let src = crate::query::Sources::local(&db.shared, rustql_storage::ReadMode::Latest);
+        let planned = plan_select(&Estimator::reading(&src), &select(sql)).unwrap();
+        fn below_project(p: &Plan) -> &Plan {
+            match p {
+                Plan::Project { input, .. }
+                | Plan::Sort { input, .. }
+                | Plan::Limit { input, .. }
+                | Plan::Distinct { input } => below_project(input),
+                other => other,
+            }
+        }
+        render(below_project(&planned.plan))
+    }
+
+    #[test]
+    fn derived_table_joins() {
+        // A hash join with the derived table as the build side.
+        assert_eq!(
+            derived_shape(
+                &[],
+                "SELECT 1 FROM o JOIN (SELECT id FROM u) x ON x.id = o.uid"
+            ),
+            "HJ[o.uid=x.id](S[o],D2[x])"
+        );
+        // Its rows drive an index lookup on a base table.
+        assert_eq!(
+            derived_shape(
+                &[],
+                "SELECT 1 FROM (SELECT uid FROM o) x JOIN u ON u.id = x.uid"
+            ),
+            "INL[Single-row index lookup on u using PRIMARY (u.id = x.uid)|](D2[x])"
+        );
+        // Its own conjuncts filter its scan; a key of no certain type
+        // (an expression's) gives a nested-loop join.
+        assert_eq!(
+            derived_shape(
+                &[],
+                "SELECT 1 FROM u, (SELECT id + 1 AS k FROM o) x WHERE x.k = u.id AND x.k > 2"
+            ),
+            "NL[(x.k = u.id)](S[u],F[(x.k > 2)](D2[x]))"
+        );
+        // Numbered in text order with the subqueries: the scalar one is #2,
+        // the `IN` one #5.
+        assert_eq!(
+            derived_shape(
+                &[],
+                "SELECT (SELECT 1) FROM (SELECT 1 AS a) x JOIN (SELECT 1 AS b) y ON y.b = x.a \
+                 WHERE x.a IN (SELECT 1)"
+            ),
+            "HJ[x.a=y.b](F[(x.a in (SELECT 5 AS `\0subquery`))](D3[x]),D4[y])"
+        );
+    }
+
+    #[test]
+    fn derived_table_rows_are_exact() {
+        let (_g, mut db) = setup();
+        db.execute("INSERT INTO u VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        let src = crate::query::Sources::local(&db.shared, rustql_storage::ReadMode::Latest);
+        let est = Estimator::reading(&src);
+        let sel = select("SELECT * FROM (SELECT id FROM u WHERE id > 1) x");
+        let planned = plan_select(&est, &sel).unwrap();
+        let Plan::Project { input, .. } = &planned.plan else {
+            panic!("{:?}", planned.plan);
+        };
+        assert!(matches!(**input, Plan::Derived { id: 2, .. }), "{input:?}");
+        assert_eq!(est.estimate(input).rows, 2.0);
+        assert_eq!(src.derived(2).unwrap().len(), 2);
+        // Without `Sources` to materialize through, a derived table is not
+        // planned.
+        assert_eq!(
+            plan_select(&Estimator::new(&db.shared), &sel)
+                .unwrap_err()
+                .to_string(),
+            "ERROR 1235: This version of RustQL doesn't yet support 'subqueries'"
+        );
+    }
+
+    /// A derived table inside a subquery is not materialized when planned
+    /// (its rows are estimated from its plan), but on the subquery's first
+    /// run, once: a correlated subquery's later runs reuse its rows.
+    #[test]
+    fn derived_table_in_subquery_on_first_use() {
+        use crate::eval::EvalCtx;
+        use crate::query::exec::{ExecOptions, build};
+        use crate::query::subquery::SubqueryRun;
+        use crate::value::Value;
+
+        let (_g, mut db) = setup();
+        db.execute("INSERT INTO u VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        db.execute("INSERT INTO o VALUES (10, 1, 5), (11, 1, 6), (12, 3, 7)")
+            .unwrap();
+        let src = crate::query::Sources::local(&db.shared, rustql_storage::ReadMode::Latest);
+        let est = Estimator::reading(&src);
+        let sel = select(
+            "SELECT u.id, (SELECT SUM(x.total) FROM (SELECT uid, total FROM o) x \
+             WHERE x.uid = u.id) FROM u",
+        );
+        let planned = plan_select(&est, &sel).unwrap();
+        // #2 is the scalar subquery, #3 its derived table.
+        assert!(src.derived(3).is_none());
+        assert_eq!(src.materialized(), 0);
+        let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), &src);
+        let mut top = build(&planned.plan, &src, None, ExecOptions::ROW, Some(&ctx)).unwrap();
+        let mut rows = Vec::new();
+        while let Some(r) = top.next().unwrap() {
+            rows.push(r);
+        }
+        let int = Value::Int;
+        assert_eq!(
+            rows,
+            vec![
+                vec![int(1), int(11)],
+                vec![int(2), Value::Null],
+                vec![int(3), int(7)],
+            ]
+        );
+        assert_eq!(src.derived(3).unwrap().len(), 3);
+        assert_eq!(src.materialized(), 1);
     }
 
     fn shape(sql: &str) -> String {
@@ -1604,6 +1946,7 @@ mod tests {
             .bind_from(&select("SELECT 1 FROM u").from)
             .unwrap();
         let stray = Expr::Column {
+            db: None,
             table: Some("zz".to_string()),
             name: "x".to_string(),
         };

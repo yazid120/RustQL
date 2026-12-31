@@ -1,8 +1,9 @@
 //! Canonical text of an expression, as printed by `EXPLAIN`.
 
 use crate::ast::{
-    AggFunc, Analyze, BinaryOp, Expr, HistogramOp, Literal, LockClause, LockStrength,
-    LockWaitPolicy, UnaryOp, VarScope,
+    AggFunc, Analyze, BinaryOp, Expr, HistogramOp, JoinKind, Literal, LockClause, LockStrength,
+    LockWaitPolicy, Quantifier, Select, SelectItem, TableName, TableRef, TableSource, UnaryOp,
+    VarScope,
 };
 use std::fmt::{self, Display, Formatter};
 
@@ -81,10 +82,43 @@ impl Display for Expr {
         match self {
             Expr::Literal(l) => write!(f, "{l}"),
             Expr::Column {
+                db: Some(d),
+                table: Some(t),
+                name,
+            } => write!(f, "{d}.{t}.{name}"),
+            Expr::Column {
+                db: _,
                 table: Some(t),
                 name,
             } => write!(f, "{t}.{name}"),
-            Expr::Column { table: None, name } => f.write_str(name),
+            Expr::Column { name, .. } => f.write_str(name),
+            Expr::Subquery(select) => write!(f, "({select})"),
+            Expr::Exists { select, negated } => {
+                if *negated {
+                    write!(f, "(not exists ({select}))")
+                } else {
+                    write!(f, "exists ({select})")
+                }
+            }
+            Expr::InSubquery {
+                expr,
+                select,
+                negated,
+            } => write!(f, "({expr} {}in ({select}))", not_text(*negated)),
+            Expr::Quantified {
+                op,
+                quantifier,
+                expr,
+                select,
+            } => write!(
+                f,
+                "({expr} {} {} ({select}))",
+                op_text(op),
+                match quantifier {
+                    Quantifier::Any => "any",
+                    Quantifier::All => "all",
+                }
+            ),
             Expr::SysVar { scope, name } => match scope {
                 VarScope::Session => write!(f, "@@session.{name}"),
                 VarScope::Global => write!(f, "@@global.{name}"),
@@ -156,20 +190,124 @@ impl Display for Expr {
     }
 }
 
+fn quoted(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
 fn write_idents(f: &mut Formatter<'_>, names: &[String]) -> fmt::Result {
     for (i, n) in names.iter().enumerate() {
         if i > 0 {
             f.write_str(", ")?;
         }
-        write!(f, "`{}`", n.replace('`', "``"))?;
+        f.write_str(&quoted(n))?;
     }
     Ok(())
+}
+
+/// `` `db`.`t` `` or `` `t` ``.
+impl Display for TableName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if let Some(db) = &self.db {
+            write!(f, "{}.", quoted(db))?;
+        }
+        f.write_str(&quoted(&self.name))
+    }
+}
+
+impl Display for TableRef {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match &self.source {
+            TableSource::Named(name) => write!(f, "{name}")?,
+            TableSource::Derived(select) => write!(f, "({select})")?,
+        }
+        match &self.alias {
+            Some(a) => write!(f, " AS {}", quoted(a)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A `SELECT` as SQL text that parses back to the same statement.
+impl Display for Select {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("SELECT ")?;
+        if self.distinct {
+            f.write_str("DISTINCT ")?;
+        }
+        for (i, item) in self.items.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            match item {
+                SelectItem::Wildcard { db, table } => {
+                    if let Some(d) = db {
+                        write!(f, "{}.", quoted(d))?;
+                    }
+                    if let Some(t) = table {
+                        write!(f, "{}.", quoted(t))?;
+                    }
+                    f.write_str("*")?;
+                }
+                SelectItem::Expr { expr, alias, .. } => {
+                    write!(f, "{expr}")?;
+                    if let Some(a) = alias {
+                        write!(f, " AS {}", quoted(a))?;
+                    }
+                }
+            }
+        }
+        for (i, chain) in self.from.iter().enumerate() {
+            f.write_str(if i == 0 { " FROM " } else { ", " })?;
+            write!(f, "{}", chain.base)?;
+            for join in &chain.joins {
+                f.write_str(match join.kind {
+                    JoinKind::Inner => " JOIN ",
+                    JoinKind::Left => " LEFT JOIN ",
+                    JoinKind::Cross => " CROSS JOIN ",
+                })?;
+                write!(f, "{}", join.table)?;
+                if let Some(on) = &join.on {
+                    write!(f, " ON {on}")?;
+                }
+            }
+        }
+        if let Some(w) = &self.selection {
+            write!(f, " WHERE {w}")?;
+        }
+        if !self.group_by.is_empty() {
+            f.write_str(" GROUP BY ")?;
+            write_list(f, &self.group_by)?;
+        }
+        if let Some(h) = &self.having {
+            write!(f, " HAVING {h}")?;
+        }
+        for (i, o) in self.order_by.iter().enumerate() {
+            f.write_str(if i == 0 { " ORDER BY " } else { ", " })?;
+            write!(f, "{}{}", o.expr, if o.desc { " DESC" } else { "" })?;
+        }
+        match (self.limit, self.offset) {
+            (Some(l), Some(o)) => write!(f, " LIMIT {l} OFFSET {o}")?,
+            (Some(l), None) => write!(f, " LIMIT {l}")?,
+            // An offset alone has no SQL form; MySQL's spelling is LIMIT max.
+            (None, Some(o)) => write!(f, " LIMIT 18446744073709551615 OFFSET {o}")?,
+            (None, None) => {}
+        }
+        if let Some(lock) = &self.lock {
+            write!(f, " {lock}")?;
+        }
+        Ok(())
+    }
 }
 
 impl Display for Analyze {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str("ANALYZE TABLE ")?;
-        write_idents(f, &self.tables)?;
+        for (i, t) in self.tables.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{t}")?;
+        }
         match &self.histogram {
             None => Ok(()),
             Some(HistogramOp::Update { columns, buckets }) => {
@@ -239,6 +377,7 @@ mod tests {
         assert_eq!(neg(Expr::Literal(Literal::Int(5))).to_string(), "-5");
         // The printed text parses back to the same expression.
         let e = neg(neg(Expr::Column {
+            db: None,
             table: None,
             name: "a".into(),
         }));

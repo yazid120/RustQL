@@ -1,10 +1,14 @@
 //! Expression evaluation with MySQL NULL semantics.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
+use crate::query::Sources;
+use crate::query::subquery::{OuterRef, SubqueryRun, sources};
 use crate::value::{Value, parse_date, parse_datetime};
 
 const SECS_PER_DAY: i64 = 86_400;
@@ -15,10 +19,17 @@ pub(crate) const WHERE_CLAUSE: &str = "where clause";
 /// One column an expression can refer to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeColumn {
+    /// Lowercased name of the table's database, if known; `None` for an
+    /// aliased table, which hides it.
+    pub db: Option<String>,
     /// Lowercased alias or table name, if any.
     pub table: Option<String>,
     /// Column name as written.
     pub name: String,
+    /// The label bound expressions name the column's table by, when it is
+    /// not `table`: `db.table` for a table of another database read without
+    /// an alias (see `query::bind`). `None` otherwise.
+    pub bound: Option<String>,
 }
 
 /// The columns an expression can refer to: the columns of one or more tables, in row order.
@@ -38,13 +49,21 @@ pub enum Lookup {
 impl Scope {
     /// A scope over one table (or none) with the given column names.
     pub fn single(table: Option<&str>, names: &[String]) -> Scope {
+        Scope::single_in(None, table, names)
+    }
+
+    /// `single`, for a table of database `db`.
+    pub fn single_in(db: Option<&str>, table: Option<&str>, names: &[String]) -> Scope {
+        let db = db.map(str::to_ascii_lowercase);
         let table = table.map(str::to_ascii_lowercase);
         Scope {
             columns: names
                 .iter()
                 .map(|n| ScopeColumn {
+                    db: db.clone(),
                     table: table.clone(),
                     name: n.clone(),
+                    bound: None,
                 })
                 .collect(),
         }
@@ -59,9 +78,23 @@ impl Scope {
 
     /// Looks a column up, matching names and qualifiers case-insensitively.
     pub fn lookup(&self, table: Option<&str>, name: &str) -> Lookup {
+        self.lookup_in(None, table, name)
+    }
+
+    /// `lookup` for `db.table.name` (`db` needs `table`): a column matches
+    /// `db` only if its table is in that database.
+    pub fn lookup_in(&self, db: Option<&str>, table: Option<&str>, name: &str) -> Lookup {
         let mut found = None;
         for (i, c) in self.columns.iter().enumerate() {
             if !c.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if let Some(d) = db
+                && !c
+                    .db
+                    .as_deref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(d))
+            {
                 continue;
             }
             if let Some(t) = table
@@ -89,10 +122,11 @@ impl Scope {
     }
 }
 
-fn unknown_column(table: Option<&str>, name: &str, clause: &str) -> Error {
-    let full = match table {
-        Some(t) => format!("{t}.{name}"),
-        None => name.to_string(),
+fn unknown_column(db: Option<&str>, table: Option<&str>, name: &str, clause: &str) -> Error {
+    let full = match (db, table) {
+        (Some(d), Some(t)) => format!("{d}.{t}.{name}"),
+        (_, Some(t)) => format!("{t}.{name}"),
+        _ => name.to_string(),
     };
     Error::sql(1054, format!("Unknown column '{full}' in '{clause}'"))
 }
@@ -114,11 +148,18 @@ pub(crate) fn no_such_function(name: &str) -> Error {
 pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
     match expr {
         Expr::Literal(_) | Expr::SysVar { .. } => Ok(()),
-        Expr::Column { table, name } => match scope.lookup(table.as_deref(), name) {
-            Lookup::Found(_) => Ok(()),
-            Lookup::Missing => Err(unknown_column(table.as_deref(), name, clause)),
-            Lookup::Ambiguous => Err(ambiguous_column(name, clause)),
-        },
+        Expr::Column { db, table, name } => {
+            match scope.lookup_in(db.as_deref(), table.as_deref(), name) {
+                Lookup::Found(_) => Ok(()),
+                Lookup::Missing => Err(unknown_column(
+                    db.as_deref(),
+                    table.as_deref(),
+                    name,
+                    clause,
+                )),
+                Lookup::Ambiguous => Err(ambiguous_column(name, clause)),
+            }
+        }
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
             check_columns(expr, scope, clause)
         }
@@ -145,6 +186,11 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
         Expr::Aggregate { arg, .. } => arg
             .as_deref()
             .map_or(Ok(()), |a| check_columns(a, scope, clause)),
+        // A subquery's own columns are checked when it is planned.
+        Expr::Subquery(_) | Expr::Exists { .. } => Ok(()),
+        Expr::InSubquery { expr, .. } | Expr::Quantified { expr, .. } => {
+            check_columns(expr, scope, clause)
+        }
         Expr::Function { name, .. } => Err(no_such_function(name)),
     }
 }
@@ -650,24 +696,224 @@ pub(crate) fn sysvar_unsupported() -> Error {
 
 /// The position of a column, or the error evaluating it raises when it does
 /// not resolve uniquely.
-pub(crate) fn column_position(scope: &Scope, table: Option<&str>, name: &str) -> Result<usize> {
-    match scope.lookup(table, name) {
+pub(crate) fn column_position(
+    scope: &Scope,
+    db: Option<&str>,
+    table: Option<&str>,
+    name: &str,
+) -> Result<usize> {
+    match scope.lookup_in(db, table, name) {
         Lookup::Found(i) => Ok(i),
-        Lookup::Missing => Err(unknown_column(table, name, "field list")),
+        Lookup::Missing => Err(unknown_column(db, table, name, "field list")),
         Lookup::Ambiguous => Err(ambiguous_column(name, "field list")),
     }
 }
 
+/// The start of a parameter marker's name: `\0p<id>.<j>` stands for
+/// parameter `j` of subquery `id`. It starts with NUL, so no SQL can spell it.
+const PARAM: &str = "\u{0}p";
+
+/// The column standing for parameter `j` of correlated subquery `id`: the
+/// value of an enclosing query's column, filled at each run.
+pub(crate) fn param_marker(id: usize, j: usize) -> Expr {
+    Expr::Column {
+        db: None,
+        table: None,
+        name: format!("{PARAM}{id}.{j}"),
+    }
+}
+
+/// The subquery and parameter numbers of a parameter marker's name.
+pub(crate) fn param_of(name: &str) -> Option<(usize, usize)> {
+    let (id, j) = name.strip_prefix(PARAM)?.split_once('.')?;
+    Some((id.parse().ok()?, j.parse().ok()?))
+}
+
+/// One query level as the subqueries inside it see it while it is planned.
+pub(crate) struct Frame {
+    /// The level's subquery number; `None` for the statement itself.
+    pub(crate) id: Option<usize>,
+    /// The columns of the level its subqueries see: its FROM scope once
+    /// bound, narrowed to the tables an `ON` sees while the subqueries of
+    /// that `ON` are planned.
+    pub(crate) scope: RefCell<Option<Scope>>,
+    /// The enclosing levels' columns the level reads, its parameters, in
+    /// first-use order (`param_marker(id, j)` reads `params[j]`).
+    pub(crate) params: RefCell<Vec<OuterRef>>,
+}
+
+impl Frame {
+    pub(crate) fn new(id: Option<usize>) -> Frame {
+        Frame {
+            id,
+            scope: RefCell::new(None),
+            params: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+/// The query levels a name may resolve in, innermost first: the level being
+/// bound, then the levels enclosing it. A column the level's own scope lacks
+/// is looked up outward, one level at a time; ambiguity (1052) is judged in
+/// the level that has the name.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScopeChain<'a> {
+    levels: &'a [&'a Frame],
+}
+
+impl<'a> ScopeChain<'a> {
+    pub(crate) fn new(levels: &'a [&'a Frame]) -> ScopeChain<'a> {
+        ScopeChain { levels }
+    }
+
+    /// Whether there are enclosing levels to look names up in.
+    pub(crate) fn has_outer(&self) -> bool {
+        self.levels.len() > 1
+    }
+
+    /// Resolves `[[db.]table.]name`, missing from the own level's scope, in
+    /// the enclosing levels: the marker of the own level's parameter for it,
+    /// else 1054, or 1052 if the first level that has it has it twice.
+    pub(crate) fn outer_column(
+        &self,
+        db: Option<&str>,
+        table: Option<&str>,
+        name: &str,
+        clause: &str,
+    ) -> Result<Expr> {
+        for (k, level) in self.levels.iter().enumerate().skip(1) {
+            let scope = level.scope.borrow();
+            let Some(scope) = scope.as_ref() else {
+                continue;
+            };
+            match scope.lookup_in(db, table, name) {
+                Lookup::Missing => {}
+                Lookup::Ambiguous => return Err(ambiguous_column(name, clause)),
+                Lookup::Found(i) => {
+                    let c = scope
+                        .columns
+                        .get(i)
+                        .ok_or_else(|| chain_invariant("a found column is missing"))?;
+                    let column = Expr::Column {
+                        db: None,
+                        table: c.bound.clone().or_else(|| c.table.clone()),
+                        name: c.name.clone(),
+                    };
+                    return self.param(0, k, i, column);
+                }
+            }
+        }
+        Err(unknown_column(db, table, name, clause))
+    }
+
+    /// The expression of level `level` that reads `column`, the column at
+    /// position `index` of level `target`'s scope: the column itself at
+    /// `target`; else a parameter of `level` whose value is that expression
+    /// one level out. Every level between is so correlated too.
+    fn param(&self, level: usize, target: usize, index: usize, column: Expr) -> Result<Expr> {
+        if level >= target {
+            return Ok(column);
+        }
+        let source = self.param(level + 1, target, index, column)?;
+        let frame = self
+            .levels
+            .get(level)
+            .ok_or_else(|| chain_invariant("a level is missing"))?;
+        let id = frame
+            .id
+            .ok_or_else(|| chain_invariant("the statement has a parameter"))?;
+        let mut params = frame.params.borrow_mut();
+        let j = match params.iter().position(|p| p.source == source) {
+            Some(j) => j,
+            None => {
+                params.push(OuterRef {
+                    depth: target - level,
+                    index,
+                    source,
+                });
+                params.len() - 1
+            }
+        };
+        Ok(param_marker(id, j))
+    }
+}
+
+fn chain_invariant(what: &str) -> Error {
+    Error::sql(
+        1105,
+        format!("Unknown error: scope chain invariant broken: {what}"),
+    )
+}
+
+/// What evaluating an expression with subqueries needs: the statement's
+/// subquery plans and their kept results (`SubqueryRun`), the `Sources`
+/// their tables are read through, and the parameter values of each
+/// correlated subquery's current run.
+pub(crate) struct EvalCtx<'a> {
+    pub(crate) run: SubqueryRun<'a>,
+    pub(crate) src: &'a Sources<'a>,
+    pub(crate) params: RefCell<HashMap<usize, Vec<Value>>>,
+}
+
+impl<'a> EvalCtx<'a> {
+    pub(crate) fn new(run: SubqueryRun<'a>, src: &'a Sources<'a>) -> EvalCtx<'a> {
+        EvalCtx {
+            run,
+            src,
+            params: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Parameter `j` of subquery `id`'s current run.
+    fn param(&self, id: usize, j: usize) -> Result<Value> {
+        self.params
+            .borrow()
+            .get(&id)
+            .and_then(|v| v.get(j))
+            .cloned()
+            .ok_or_else(|| chain_invariant("a parameter has no value"))
+    }
+}
+
+/// The context a subquery needs; reaching one without it is a bug.
+fn need_ctx<'c, 'a>(ctx: Option<&'c EvalCtx<'a>>) -> Result<&'c EvalCtx<'a>> {
+    ctx.ok_or_else(|| {
+        Error::sql(
+            1105,
+            "Unknown error: subquery evaluated without an execution context",
+        )
+    })
+}
+
 /// Evaluates `expr` against one row.
 pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
-    let ev = |e: &Expr| eval(e, scope, row);
+    eval_ctx(expr, scope, row, None)
+}
+
+/// `eval`, with `ctx` to run the subqueries `expr` contains (an internal
+/// error without it). Expressions without subqueries evaluate as `eval`.
+pub(crate) fn eval_ctx(
+    expr: &Expr,
+    scope: &Scope,
+    row: &[Value],
+    ctx: Option<&EvalCtx<'_>>,
+) -> Result<Value> {
+    let ev = |e: &Expr| eval_ctx(e, scope, row, ctx);
     match expr {
         Expr::Literal(l) => Ok(literal_value(l)),
-        Expr::Column { table, name } => {
-            let i = column_position(scope, table.as_deref(), name)?;
+        Expr::Column {
+            db: None,
+            table: None,
+            name,
+        } if name.starts_with(PARAM) => {
+            let (id, j) = param_of(name).ok_or_else(|| chain_invariant("a bad parameter"))?;
+            need_ctx(ctx)?.param(id, j)
+        }
+        Expr::Column { db, table, name } => {
+            let i = column_position(scope, db.as_deref(), table.as_deref(), name)?;
             row.get(i)
                 .cloned()
-                .ok_or_else(|| unknown_column(table.as_deref(), name, "field list"))
+                .ok_or_else(|| unknown_column(db.as_deref(), table.as_deref(), name, "field list"))
         }
         Expr::Unary { op, expr } => unary_value(op, ev(expr)?),
         Expr::Binary { op, left, right } => {
@@ -713,6 +959,20 @@ pub fn eval(expr: &Expr, scope: &Scope, row: &[Value]) -> Result<Value> {
         }
         Expr::SysVar { .. } => Err(sysvar_unsupported()),
         Expr::Aggregate { .. } => Err(group_function_misuse()),
+        Expr::Subquery(select) | Expr::Exists { select, .. } => {
+            let params = sources(select).map(ev).collect::<Result<Vec<_>>>()?;
+            need_ctx(ctx)?.subquery(expr, None, params)
+        }
+        Expr::InSubquery {
+            expr: left, select, ..
+        }
+        | Expr::Quantified {
+            expr: left, select, ..
+        } => {
+            let v = ev(left)?;
+            let params = sources(select).map(ev).collect::<Result<Vec<_>>>()?;
+            need_ctx(ctx)?.subquery(expr, Some(v), params)
+        }
         Expr::Function { name, .. } => Err(no_such_function(name)),
     }
 }
@@ -745,6 +1005,7 @@ mod tests {
     }
     fn col(name: &str) -> Expr {
         Expr::Column {
+            db: None,
             table: None,
             name: name.to_string(),
         }
@@ -985,6 +1246,7 @@ mod tests {
             "ERROR 1054: Unknown column 'x' in 'where clause'"
         );
         let q = Expr::Column {
+            db: None,
             table: Some("t".into()),
             name: "zz".into(),
         };
@@ -993,6 +1255,7 @@ mod tests {
             "ERROR 1054: Unknown column 't.zz' in 'field list'"
         );
         let wrong = Expr::Column {
+            db: None,
             table: Some("u".into()),
             name: "a".into(),
         };
@@ -1001,6 +1264,7 @@ mod tests {
         let nested = bin(BinaryOp::And, and, col("nope"));
         assert!(check_columns(&nested, &sc, "where clause").is_err());
         let ok = Expr::Column {
+            db: None,
             table: Some("T".into()),
             name: "b".into(),
         };

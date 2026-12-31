@@ -26,6 +26,7 @@ mod locking_scan;
 mod locks;
 #[cfg(test)]
 mod mvcc_tests;
+mod names;
 pub mod password;
 mod privcheck;
 mod query;
@@ -49,7 +50,9 @@ pub use error::{Error, Result};
 pub use instance::{DatabaseStatus, Instance, Lease, valid_database_name};
 pub use rustql_sql::DataType;
 pub use rustql_sql::IsolationLevel;
-pub use session::{BatchOutcome, Session, SessionSettings, StatementResult, is_single_statement};
+pub use session::{
+    BatchOutcome, STATEMENT_STACK, Session, SessionSettings, StatementResult, is_single_statement,
+};
 pub use value::Value;
 
 /// Storage types needed to open a database (`Database::open_with` / `open_on`).

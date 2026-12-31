@@ -8,7 +8,7 @@
 
 use rustql_sql::{
     Expr, IsolationLevel, IsolationScope, Join, Literal, OrderItem, Select, SelectItem,
-    SetAssignment, Statement, TableWithJoins, VarScope,
+    SetAssignment, Statement, TableRef, TableSource, TableWithJoins, VarScope,
 };
 
 use crate::database::QueryResult;
@@ -16,7 +16,8 @@ use crate::error::{Error, Result};
 use crate::eval::{Scope, eval};
 use crate::query::aggregate::map_expr;
 use crate::query::exec::{DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE};
-use crate::session::{Exec, check_isolation};
+use crate::query::subquery::has_subquery;
+use crate::session::{Exec, check_isolation, unsupported};
 use crate::value::Value;
 use std::time::Duration;
 
@@ -162,8 +163,10 @@ fn literal(v: Value) -> Expr {
 }
 
 /// `e` with every system variable and session function replaced by its
-/// value; ERROR 1193 for an unknown variable. Any other function is kept.
+/// value, in its subqueries too; ERROR 1193 for an unknown variable. Any
+/// other function is kept.
 fn rewrite_expr(e: &Expr, ctx: &SessionCtx<'_>) -> Result<Expr> {
+    let sub = |s: &Select| rewrite_session_exprs(s, ctx).map(Box::new);
     map_expr(e, &mut |x| match x {
         Expr::SysVar { scope, name } => read_var(*scope, name, ctx)
             .map(|v| Some(literal(v)))
@@ -171,6 +174,31 @@ fn rewrite_expr(e: &Expr, ctx: &SessionCtx<'_>) -> Result<Expr> {
         Expr::Function { name, args } if args.is_empty() => {
             Ok(session_function(name, ctx).map(literal))
         }
+        Expr::Subquery(s) => Ok(Some(Expr::Subquery(sub(s)?))),
+        Expr::Exists { select, negated } => Ok(Some(Expr::Exists {
+            select: sub(select)?,
+            negated: *negated,
+        })),
+        Expr::InSubquery {
+            expr,
+            select,
+            negated,
+        } => Ok(Some(Expr::InSubquery {
+            expr: Box::new(rewrite_expr(expr, ctx)?),
+            select: sub(select)?,
+            negated: *negated,
+        })),
+        Expr::Quantified {
+            op,
+            quantifier,
+            expr,
+            select,
+        } => Ok(Some(Expr::Quantified {
+            op: op.clone(),
+            quantifier: *quantifier,
+            expr: Box::new(rewrite_expr(expr, ctx)?),
+            select: sub(select)?,
+        })),
         _ => Ok(None),
     })
 }
@@ -218,13 +246,13 @@ pub(crate) fn rewrite_session_exprs(sel: &Select, ctx: &SessionCtx<'_>) -> Resul
                 .map(|j| {
                     Ok(Join {
                         kind: j.kind,
-                        table: j.table.clone(),
+                        table: rewrite_table(&j.table, ctx)?,
                         on: rewrite_opt(j.on.as_ref(), ctx)?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(TableWithJoins {
-                base: twj.base.clone(),
+                base: rewrite_table(&twj.base, ctx)?,
                 joins,
             })
         })
@@ -255,6 +283,17 @@ pub(crate) fn rewrite_session_exprs(sel: &Select, ctx: &SessionCtx<'_>) -> Resul
         limit: sel.limit,
         offset: sel.offset,
         lock: sel.lock,
+    })
+}
+
+/// `t` with a derived table's query rewritten by `rewrite_session_exprs`.
+fn rewrite_table(t: &TableRef, ctx: &SessionCtx<'_>) -> Result<TableRef> {
+    Ok(match &t.source {
+        TableSource::Derived(sel) => TableRef {
+            source: TableSource::Derived(Box::new(rewrite_session_exprs(sel, ctx)?)),
+            alias: t.alias.clone(),
+        },
+        TableSource::Named(_) => t.clone(),
     })
 }
 
@@ -404,10 +443,15 @@ impl Exec<'_> {
                         "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
                     ));
                 }
+                if has_subquery(&a.value) {
+                    return Err(unsupported("subqueries in SET"));
+                }
                 let value = match &a.value {
                     // A bare word is the string of its text, as in MySQL
                     // (`SET sql_mode = TRADITIONAL`).
-                    Expr::Column { table: None, name } => Value::Text(name.clone()),
+                    Expr::Column {
+                        table: None, name, ..
+                    } => Value::Text(name.clone()),
                     e => eval(&rewrite_expr(e, &ctx)?, &Scope::default(), &[])?,
                 };
                 let mut action = set_action(&a.name, &value)?;

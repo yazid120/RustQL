@@ -34,7 +34,8 @@ impl ColumnType {
 }
 
 /// The declared type and flags of the table column a qualified column
-/// reference names, if it names one.
+/// reference names, if it names one. A derived table's column has its
+/// query's result type, and is never a key.
 fn column_type(table: Option<&str>, name: &str, tables: &[BoundTable]) -> Option<ColumnType> {
     let t = tables.iter().find(|t| Some(t.label.as_str()) == table)?;
     let i = t
@@ -42,6 +43,14 @@ fn column_type(table: Option<&str>, name: &str, tables: &[BoundTable]) -> Option
         .columns
         .iter()
         .position(|c| c.name.eq_ignore_ascii_case(name))?;
+    if let Some(d) = &t.derived {
+        let ty = d.planned.types.get(i)?;
+        return Some(ColumnType {
+            primary_key: false,
+            auto_increment: false,
+            ..ty.clone()
+        });
+    }
     let c = t.def.columns.get(i)?;
     Some(ColumnType {
         ty: Some(c.ty.clone()),
@@ -59,11 +68,12 @@ fn is_integer(ty: &DataType) -> bool {
 }
 
 /// The type of select-list output `e` (qualified over `tables`) when it is
-/// cheap and certain; `ty: None` otherwise.
+/// cheap and certain; `ty: None` otherwise (a scalar subquery's comes from
+/// its values).
 pub(crate) fn expr_type(e: &Expr, tables: &[BoundTable]) -> ColumnType {
     use BinaryOp as B;
     let ty = match e {
-        Expr::Column { table, name } => {
+        Expr::Column { table, name, .. } => {
             if let Some(t) = column_type(table.as_deref(), name, tables) {
                 return t;
             }
@@ -82,6 +92,9 @@ pub(crate) fn expr_type(e: &Expr, tables: &[BoundTable]) -> ColumnType {
         | Expr::Like { .. }
         | Expr::InList { .. }
         | Expr::Between { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. }
         | Expr::Aggregate {
             func: AggFunc::Count,
             ..
@@ -94,7 +107,7 @@ pub(crate) fn expr_type(e: &Expr, tables: &[BoundTable]) -> ColumnType {
             arg: Some(arg),
             ..
         } => match &**arg {
-            Expr::Column { table, name } => column_type(table.as_deref(), name, tables)
+            Expr::Column { table, name, .. } => column_type(table.as_deref(), name, tables)
                 .and_then(|c| c.ty)
                 .and_then(|ty| match func {
                     AggFunc::Sum if is_integer(&ty) => Some(DataType::BigInt),

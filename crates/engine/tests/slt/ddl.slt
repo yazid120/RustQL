@@ -74,7 +74,7 @@ SHOW TABLES
 ----
 zeta
 
-statement error ERROR 1146: Table 'alpha' doesn't exist
+statement error ERROR 1146: Table 'ddl.alpha' doesn't exist
 SELECT * FROM alpha
 
 # A dropped and recreated table starts empty, with the new definition.
@@ -172,7 +172,7 @@ DESCRIBE ordr
 a|int|NO|PRI|NULL|(empty)
 b|int|YES|(empty)|NULL|(empty)
 
-statement error ERROR 1146: Table 'nope' doesn't exist
+statement error ERROR 1146: Table 'ddl.nope' doesn't exist
 DESCRIBE nope
 
 # ---------------------------------------------------------------- key size limit

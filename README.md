@@ -252,7 +252,40 @@ rustql> INSERT INTO users VALUES (4, 'a@x.com', 50);
 ERROR 1062: Duplicate entry 'a@x.com' for key 'uq_email'
 ```
 
-Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, subqueries, `UNION`, and functions other than the five aggregates. Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
+Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins and functions other than the five aggregates. `UNION`, `INTERSECT`, `EXCEPT` and `WITH` are not part of the grammar, so they give a syntax error (`ERROR 1064`). Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
+
+### Subqueries and qualified names
+
+Since milestone 10, a subquery can appear in a `SELECT` list, `WHERE`, `HAVING`, `ORDER BY` and in the `SET` and `WHERE` of `UPDATE` and `DELETE` and the `VALUES` of `INSERT`:
+
+```sql
+SELECT name, (SELECT MAX(total) FROM orders o WHERE o.user_id = u.id) FROM users u;   -- scalar
+SELECT * FROM users WHERE id [NOT] IN (SELECT user_id FROM orders);
+SELECT * FROM users u WHERE [NOT] EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
+SELECT * FROM orders WHERE total > ALL (SELECT total FROM orders WHERE user_id = 2);   -- also ANY, SOME
+SELECT d.n FROM (SELECT user_id, COUNT(*) AS n FROM orders GROUP BY user_id) AS d;     -- derived table
+INSERT INTO archive SELECT * FROM orders WHERE total > 100;
+```
+
+- A subquery may be correlated (refer to columns of an enclosing query) at any depth. Results of a correlated subquery are cached per outer key (up to 1024 keys per subquery per statement). A scalar subquery returning more than one row is an error.
+- A `SET` value cannot be a subquery (`ERROR 1235`).
+- A derived table is always materialized in memory, once per statement (inside an expression subquery, on first use). It needs an alias and cannot refer to outer columns.
+- A subquery in `UPDATE`, `DELETE` or `INSERT ... VALUES` that reads the table being written is refused (`ERROR 1093`); wrapping it in a derived table is allowed. `INSERT INTO t SELECT ... FROM t` is allowed: the source is read in full before any row is inserted.
+- Locking: in `REPEATABLE READ`, a write whose subquery reads a table of the current database takes shared next-key locks on the rows it reads; in `READ COMMITTED` it reads consistently. An outer `FOR UPDATE` / `FOR SHARE` does not reach into subqueries; a subquery's own lock clause is honoured.
+- `EXPLAIN` and `EXPLAIN ANALYZE` show `-> Select #N (subquery in ...; run only once)` or `dependent`, and a derived table as `Table scan on d` over `Materialize`. `EXPLAIN` is for `SELECT` only.
+- Limits: subqueries are never flattened into joins (no semijoin or antijoin), derived tables are never merged into the outer query, and there is no `LATERAL`. No row subqueries or row constructors (`(a, b) IN (SELECT ...)`), no `UNION`/`WITH` inside a subquery, no column list on a derived table alias (`AS d(x, y)`), no `REPLACE ... SELECT` or `CREATE TABLE ... SELECT`. `LIMIT` inside an `IN`, `ANY` or `ALL` subquery is refused. Subqueries run on the row path only (no vectorized batches).
+
+**Qualified names.** A table can be written `db.table` and a column `db.table.column`:
+
+```sql
+SELECT t.id, u.id FROM a.t JOIN b.u ON t.grp = u.grp;
+INSERT INTO a.t SELECT id + 100, grp, 'n' FROM b.u;
+```
+
+- Reads of other databases work in any query, including joins and subqueries. An unknown database is `ERROR 1049`.
+- Writes and DDL on another database (`INSERT INTO other.t`, `CREATE TABLE other.t`, ...) are refused: `ERROR 1235 ... 'writing to another database'`. So are locking reads of another database (`'locking reads of another database'`). To write there, `USE` it.
+- Each database has its own transaction system, so a transaction holds one snapshot per database it reads. A cross-database read is consistent within each database, not across them.
+- A missing table is reported with its database: `ERROR 1146: Table 'shop.orders' doesn't exist` (before milestone 10 the text named the table only).
 
 ## Cost-based optimizer
 

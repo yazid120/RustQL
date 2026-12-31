@@ -218,6 +218,20 @@ impl Parser<'_> {
         Ok(name)
     }
 
+    /// `ident [. ident]`: a table name, optionally qualified by its database.
+    fn table_name(&mut self) -> Result<TableName, ParseError> {
+        let first = self.ident()?;
+        if self.accept_punct(".") {
+            let name = self.ident()?;
+            Ok(TableName {
+                db: Some(first),
+                name,
+            })
+        } else {
+            Ok(TableName::bare(first))
+        }
+    }
+
     /// Byte offset just past the end of token `i`. Words, numbers and punctuation
     /// have a known source length; for strings and quoted identifiers the end is
     /// taken from the next token's offset (callers trim trailing whitespace, so
@@ -270,7 +284,7 @@ impl Parser<'_> {
             self.expect_kw("PRIVILEGES")?;
             Ok(Statement::FlushPrivileges)
         } else if self.accept_kw("DESCRIBE") || self.accept_kw("DESC") {
-            self.ident().map(Statement::Describe)
+            self.table_name().map(Statement::Describe)
         } else if self.accept_kw("BEGIN") {
             // Not reserved: `BEGIN` is a keyword only as a statement's first word.
             self.accept_kw("WORK");
@@ -300,9 +314,9 @@ impl Parser<'_> {
             self.accept_kw("LOCAL");
         }
         self.expect_kw("TABLE")?;
-        let mut tables = vec![self.ident()?];
+        let mut tables = vec![self.table_name()?];
         while self.accept_punct(",") {
-            tables.push(self.ident()?);
+            tables.push(self.table_name()?);
         }
         let histogram = if self.is_kw("UPDATE") || self.is_kw("DROP") {
             let update = self.is_kw("UPDATE");
@@ -648,14 +662,54 @@ impl Parser<'_> {
         Ok(n)
     }
 
+    /// `( SELECT ... )` at the current `(`: a nested select. It shares the
+    /// nesting depth with parentheses but has its own operator-node budget,
+    /// restored afterwards for the enclosing expression.
+    fn paren_select(&mut self) -> Result<Box<Select>, ParseError> {
+        self.expect_punct("(")?;
+        self.expect_kw("SELECT")?;
+        self.enter()?;
+        let outer_nodes = std::mem::replace(&mut self.nodes, 0);
+        let select = self.select();
+        self.nodes = outer_nodes;
+        self.depth -= 1;
+        let select = select?;
+        self.expect_punct(")")?;
+        Ok(Box::new(select))
+    }
+
     fn table_ref(&mut self) -> Result<TableRef, ParseError> {
-        let name = self.ident()?;
+        if self.is_punct("(") {
+            if !self.is_kw_at(1, "SELECT") {
+                return Err(self.err());
+            }
+            let select = self.paren_select()?;
+            let alias = if self.accept_kw("AS") || self.is_ident_at(0) {
+                self.ident()?
+            } else {
+                let (line, col) = self.here();
+                return Err(ParseError::coded(
+                    1248,
+                    "Every derived table must have its own alias".to_string(),
+                    line,
+                    col,
+                ));
+            };
+            return Ok(TableRef {
+                source: TableSource::Derived(select),
+                alias: Some(alias),
+            });
+        }
+        let name = self.table_name()?;
         let alias = if self.accept_kw("AS") || self.is_ident_at(0) {
             Some(self.ident()?)
         } else {
             None
         };
-        Ok(TableRef { name, alias })
+        Ok(TableRef {
+            source: TableSource::Named(name),
+            alias,
+        })
     }
 
     fn join_chain(&mut self) -> Result<TableWithJoins, ParseError> {
@@ -719,7 +773,10 @@ impl Parser<'_> {
 
     fn select_item(&mut self) -> Result<SelectItem, ParseError> {
         if self.accept_punct("*") {
-            return Ok(SelectItem::Wildcard { table: None });
+            return Ok(SelectItem::Wildcard {
+                db: None,
+                table: None,
+            });
         }
         if self.is_ident_at(0)
             && matches!(self.peek_at(1), Tok::Punct("."))
@@ -728,7 +785,26 @@ impl Parser<'_> {
             let table = self.ident()?;
             self.advance();
             self.advance();
-            return Ok(SelectItem::Wildcard { table: Some(table) });
+            return Ok(SelectItem::Wildcard {
+                db: None,
+                table: Some(table),
+            });
+        }
+        if self.is_ident_at(0)
+            && matches!(self.peek_at(1), Tok::Punct("."))
+            && self.is_ident_at(2)
+            && matches!(self.peek_at(3), Tok::Punct("."))
+            && matches!(self.peek_at(4), Tok::Punct("*"))
+        {
+            let db = self.ident()?;
+            self.advance();
+            let table = self.ident()?;
+            self.advance();
+            self.advance();
+            return Ok(SelectItem::Wildcard {
+                db: Some(db),
+                table: Some(table),
+            });
         }
         let start = self.toks.get(self.pos).map_or(self.sql.len(), |t| t.offset);
         let expr = self.root_expr()?;
@@ -750,14 +826,28 @@ impl Parser<'_> {
 
     fn insert(&mut self) -> Result<Insert, ParseError> {
         self.expect_kw("INTO")?;
-        let table = self.ident()?;
-        let columns = if self.accept_punct("(") {
+        let table = self.table_name()?;
+        // `(SELECT ...)` is the source, not a column list.
+        let columns = if self.is_punct("(") && !self.is_kw_at(1, "SELECT") {
+            self.advance();
             let cols = self.ident_list()?;
             self.expect_punct(")")?;
             Some(cols)
         } else {
             None
         };
+        if self.is_kw("SELECT") || self.is_punct("(") {
+            let select = if self.accept_kw("SELECT") {
+                Box::new(self.select()?)
+            } else {
+                self.paren_select()?
+            };
+            return Ok(Insert {
+                table,
+                columns,
+                source: InsertSource::Select(select),
+            });
+        }
         self.expect_kw("VALUES")?;
         let mut rows = Vec::new();
         loop {
@@ -775,12 +865,12 @@ impl Parser<'_> {
         Ok(Insert {
             table,
             columns,
-            rows,
+            source: InsertSource::Values(rows),
         })
     }
 
     fn update(&mut self) -> Result<Update, ParseError> {
-        let table = self.ident()?;
+        let table = self.table_name()?;
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();
         loop {
@@ -801,7 +891,7 @@ impl Parser<'_> {
 
     fn delete(&mut self) -> Result<Delete, ParseError> {
         self.expect_kw("FROM")?;
-        let table = self.ident()?;
+        let table = self.table_name()?;
         let selection = self.where_clause()?;
         Ok(Delete { table, selection })
     }
@@ -847,7 +937,7 @@ impl Parser<'_> {
             if !self.accept_kw("FROM") {
                 self.expect_kw("IN")?;
             }
-            return self.ident().map(Statement::ShowIndex);
+            return self.table_name().map(Statement::ShowIndex);
         }
         Err(self.err())
     }
@@ -1111,7 +1201,7 @@ impl Parser<'_> {
             self.expect_kw("INDEX")?;
             let name = self.ident()?;
             self.expect_kw("ON")?;
-            let table = self.ident()?;
+            let table = self.table_name()?;
             let columns = self.paren_ident_list()?;
             return Ok(Statement::CreateIndex(CreateIndex {
                 name,
@@ -1151,7 +1241,7 @@ impl Parser<'_> {
                 self.ident()?
             };
             self.expect_kw("ON")?;
-            let table = self.ident()?;
+            let table = self.table_name()?;
             return Ok(Statement::DropIndex { name, table });
         }
         self.drop_table()
@@ -1173,9 +1263,9 @@ impl Parser<'_> {
         } else {
             false
         };
-        let mut names = vec![self.ident()?];
+        let mut names = vec![self.table_name()?];
         while self.accept_punct(",") {
-            names.push(self.ident()?);
+            names.push(self.table_name()?);
         }
         Ok(Statement::DropTable { names, if_exists })
     }
@@ -1189,7 +1279,7 @@ impl Parser<'_> {
         } else {
             false
         };
-        let name = self.ident()?;
+        let name = self.table_name()?;
         self.expect_punct("(")?;
         let mut columns = Vec::new();
         let mut primary_keys = Vec::new();
@@ -1376,12 +1466,23 @@ impl Parser<'_> {
 
     fn not_expr(&mut self) -> Result<Expr, ParseError> {
         if self.accept_kw("NOT") {
+            let exists = self.is_kw("EXISTS");
             self.enter()?;
             let inner = self.not_expr();
             self.depth -= 1;
-            return Ok(Expr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(inner?),
+            return Ok(match inner? {
+                // `NOT EXISTS (...)` is one node; the NOT binds to the EXISTS only.
+                Expr::Exists {
+                    select,
+                    negated: false,
+                } if exists => Expr::Exists {
+                    select,
+                    negated: true,
+                },
+                inner => Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(inner),
+                },
             });
         }
         self.comparison()
@@ -1403,7 +1504,29 @@ impl Parser<'_> {
             if let Some(op) = op {
                 self.grow()?;
                 self.advance();
-                left = bin(op, left, self.additive()?);
+                let quantifier = if op == BinaryOp::NullSafeEq || !self.is_punct_at(1, "(") {
+                    None
+                } else if self.is_kw("ALL") {
+                    Some(Quantifier::All)
+                } else if self.is_kw("ANY") || self.is_kw("SOME") {
+                    Some(Quantifier::Any)
+                } else {
+                    None
+                };
+                if let Some(quantifier) = quantifier
+                    && self.is_kw_at(2, "SELECT")
+                {
+                    self.advance();
+                    let select = self.paren_select()?;
+                    left = Expr::Quantified {
+                        op,
+                        quantifier,
+                        expr: Box::new(left),
+                        select,
+                    };
+                } else {
+                    left = bin(op, left, self.additive()?);
+                }
             } else if self.is_kw("IS") {
                 self.grow()?;
                 self.advance();
@@ -1449,6 +1572,15 @@ impl Parser<'_> {
                         negated,
                     };
                 } else if self.accept_kw("IN") {
+                    if self.is_punct("(") && self.is_kw_at(1, "SELECT") {
+                        let select = self.paren_select()?;
+                        left = Expr::InSubquery {
+                            expr,
+                            select,
+                            negated,
+                        };
+                        continue;
+                    }
                     self.expect_punct("(")?;
                     self.enter()?;
                     let list = self.expr_list();
@@ -1596,6 +1728,9 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Expr::Literal(Literal::Str(s)))
             }
+            Tok::Punct("(") if self.is_kw_at(1, "SELECT") => {
+                self.paren_select().map(Expr::Subquery)
+            }
             Tok::Punct("(") => {
                 self.advance();
                 self.enter()?;
@@ -1622,19 +1757,41 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Expr::Literal(Literal::Bool(false)))
             }
+            Tok::Word(w)
+                if w.eq_ignore_ascii_case("EXISTS")
+                    && self.is_punct_at(1, "(")
+                    && self.is_kw_at(2, "SELECT") =>
+            {
+                self.advance();
+                let select = self.paren_select()?;
+                Ok(Expr::Exists {
+                    select,
+                    negated: false,
+                })
+            }
             Tok::Word(w) if !is_reserved(&w) && matches!(self.peek_at(1), Tok::Punct("(")) => {
                 self.call(&w)
             }
             Tok::Word(_) | Tok::QuotedIdent(_) => {
                 let first = self.ident()?;
                 if self.accept_punct(".") {
-                    let name = self.ident()?;
+                    let second = self.ident()?;
+                    if self.accept_punct(".") {
+                        let name = self.ident()?;
+                        return Ok(Expr::Column {
+                            db: Some(first),
+                            table: Some(second),
+                            name,
+                        });
+                    }
                     Ok(Expr::Column {
+                        db: None,
                         table: Some(first),
-                        name,
+                        name: second,
                     })
                 } else {
                     Ok(Expr::Column {
+                        db: None,
                         table: None,
                         name: first,
                     })
@@ -1680,6 +1837,7 @@ mod tests {
     }
     fn col(n: &str) -> Expr {
         Expr::Column {
+            db: None,
             table: None,
             name: n.into(),
         }
@@ -1710,7 +1868,7 @@ mod tests {
 
     fn tref(name: &str, alias: Option<&str>) -> TableRef {
         TableRef {
-            name: name.into(),
+            source: TableSource::Named(name.into()),
             alias: alias.map(Into::into),
         }
     }
@@ -1964,12 +2122,18 @@ mod tests {
     #[test]
     fn analyze_forms() {
         let a = analyze_of("ANALYZE TABLE t");
-        assert_eq!((a.tables, a.histogram), (vec!["t".to_string()], None));
-        assert_eq!(analyze_of("ANALYZE TABLE a, b").tables, ["a", "b"]);
-        assert_eq!(analyze_of("ANALYZE LOCAL TABLE t").tables, ["t"]);
+        assert_eq!((a.tables, a.histogram), (vec![TableName::bare("t")], None));
+        assert_eq!(
+            analyze_of("ANALYZE TABLE a, b").tables,
+            [TableName::bare("a"), TableName::bare("b")]
+        );
+        assert_eq!(
+            analyze_of("ANALYZE LOCAL TABLE t").tables,
+            [TableName::bare("t")]
+        );
         assert_eq!(
             analyze_of("analyze no_write_to_binlog table t").tables,
-            ["t"]
+            [TableName::bare("t")]
         );
         assert_eq!(
             analyze_of("ANALYZE TABLE t UPDATE HISTOGRAM ON c1, c2 WITH 16 BUCKETS").histogram,
@@ -2280,10 +2444,10 @@ mod tests {
             vec![Statement::Insert(Insert {
                 table: "t".into(),
                 columns: Some(vec!["a".into(), "b".into()]),
-                rows: vec![
+                source: InsertSource::Values(vec![
                     vec![int(1), s("x")],
                     vec![int(2), Expr::Literal(Literal::Null)]
-                ],
+                ]),
             })]
         );
     }
@@ -2295,7 +2459,13 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let st = sel("SELECT * FROM t");
-        assert_eq!(st.items, vec![SelectItem::Wildcard { table: None }]);
+        assert_eq!(
+            st.items,
+            vec![SelectItem::Wildcard {
+                db: None,
+                table: None
+            }]
+        );
         assert_eq!(st.from, vec![from_t()]);
 
         let st = sel("SELECT t.*, a AS x, b y FROM t WHERE a > 1");
@@ -2303,6 +2473,7 @@ mod tests {
             st.items,
             vec![
                 SelectItem::Wildcard {
+                    db: None,
                     table: Some("t".into())
                 },
                 SelectItem::Expr {
@@ -2916,11 +3087,14 @@ mod tests {
 
     #[test]
     fn deep_nesting_is_an_error_not_a_crash() {
-        let sql = format!("SELECT {}1{}", "(".repeat(500), ")".repeat(500));
-        assert!(parse(&sql).is_err());
-        assert!(parse(&format!("SELECT {}1", "-".repeat(500))).is_err());
-        let nested_in = format!("SELECT {}1{}", "1 IN (".repeat(500), ")".repeat(500));
-        assert!(parse(&nested_in).is_err());
+        // The engine parses on a 64 MB worker; the default test stack is too small.
+        on_big_stack(|| {
+            let sql = format!("SELECT {}1{}", "(".repeat(500), ")".repeat(500));
+            assert!(parse(&sql).is_err());
+            assert!(parse(&format!("SELECT {}1", "-".repeat(500))).is_err());
+            let nested_in = format!("SELECT {}1{}", "1 IN (".repeat(500), ")".repeat(500));
+            assert!(parse(&nested_in).is_err());
+        });
     }
 
     #[test]
@@ -2943,5 +3117,408 @@ mod tests {
         assert!(parse(&format!("SELECT {p}, {p} FROM t WHERE {p}")).is_ok());
         assert!(parse(&format!("INSERT INTO t VALUES ({p}, {p}), ({p})")).is_ok());
         assert!(parse(&format!("UPDATE t SET a = {p}, b = {p} WHERE {p}")).is_ok());
+    }
+
+    // ---- subqueries, derived tables, INSERT ... SELECT, qualified names ----
+
+    /// Runs `f` on a thread with a 64 MB stack, as the engine's statement
+    /// worker has; the default 2 MiB test stack is too small for the deepest
+    /// nesting the parser accepts.
+    fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn one() -> Select {
+        select_of("SELECT 1")
+    }
+
+    fn sel_x_from_t() -> Select {
+        select_of("SELECT x FROM t")
+    }
+
+    fn qcol(db: Option<&str>, table: Option<&str>, name: &str) -> Expr {
+        Expr::Column {
+            db: db.map(Into::into),
+            table: table.map(Into::into),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn scalar_subquery_in_select_list() {
+        let sel = select_of("SELECT (SELECT 1), a + (SELECT x FROM t) FROM u");
+        let SelectItem::Expr { expr, text, .. } = &sel.items[0] else {
+            panic!("{:?}", sel.items[0]);
+        };
+        assert_eq!(*expr, Expr::Subquery(Box::new(one())));
+        assert_eq!(text, "(SELECT 1)");
+        let SelectItem::Expr { expr, .. } = &sel.items[1] else {
+            panic!("{:?}", sel.items[1]);
+        };
+        assert_eq!(
+            *expr,
+            b(
+                BinaryOp::Add,
+                col("a"),
+                Expr::Subquery(Box::new(sel_x_from_t()))
+            )
+        );
+        // A parenthesized expression is still just an expression.
+        assert_eq!(expr_of("(1)"), int(1));
+        assert_eq!(expr_of("((SELECT 1))"), Expr::Subquery(Box::new(one())));
+    }
+
+    #[test]
+    fn in_and_not_in_subquery() {
+        assert_eq!(
+            expr_of("a IN (SELECT x FROM t)"),
+            Expr::InSubquery {
+                expr: Box::new(col("a")),
+                select: Box::new(sel_x_from_t()),
+                negated: false,
+            }
+        );
+        assert_eq!(
+            expr_of("a NOT IN (SELECT x FROM t)"),
+            Expr::InSubquery {
+                expr: Box::new(col("a")),
+                select: Box::new(sel_x_from_t()),
+                negated: true,
+            }
+        );
+        assert_eq!(
+            expr_of("a IN (1, 2)"),
+            Expr::InList {
+                expr: Box::new(col("a")),
+                list: vec![int(1), int(2)],
+                negated: false,
+            }
+        );
+        // `(SELECT ...)` as a list element is a scalar subquery.
+        assert_eq!(
+            expr_of("a IN ((SELECT 1), 2)"),
+            Expr::InList {
+                expr: Box::new(col("a")),
+                list: vec![Expr::Subquery(Box::new(one())), int(2)],
+                negated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn exists_is_not_a_function() {
+        assert_eq!(
+            expr_of("EXISTS (SELECT 1)"),
+            Expr::Exists {
+                select: Box::new(one()),
+                negated: false,
+            }
+        );
+        assert_eq!(
+            expr_of("NOT EXISTS (SELECT 1)"),
+            Expr::Exists {
+                select: Box::new(one()),
+                negated: true,
+            }
+        );
+        assert_eq!(
+            expr_of("a AND NOT EXISTS (SELECT 1)"),
+            b(
+                BinaryOp::And,
+                col("a"),
+                Expr::Exists {
+                    select: Box::new(one()),
+                    negated: true,
+                }
+            )
+        );
+        // Not reserved elsewhere.
+        assert_eq!(expr_of("exists"), col("exists"));
+        assert!(matches!(expr_of("exists(1)"), Expr::Function { .. }));
+        assert_eq!(
+            select_of("SELECT any, some, all FROM t").items.len(),
+            3,
+            "ANY/SOME/ALL stay identifiers"
+        );
+    }
+
+    #[test]
+    fn quantified_comparisons() {
+        let q = |op, quantifier| Expr::Quantified {
+            op,
+            quantifier,
+            expr: Box::new(col("a")),
+            select: Box::new(sel_x_from_t()),
+        };
+        assert_eq!(
+            expr_of("a > ANY (SELECT x FROM t)"),
+            q(BinaryOp::Gt, Quantifier::Any)
+        );
+        assert_eq!(
+            expr_of("a = SOME (SELECT x FROM t)"),
+            q(BinaryOp::Eq, Quantifier::Any)
+        );
+        assert_eq!(
+            expr_of("a <> ALL (SELECT x FROM t)"),
+            q(BinaryOp::NotEq, Quantifier::All)
+        );
+        assert_eq!(
+            expr_of("a <= all (SELECT x FROM t)"),
+            q(BinaryOp::LtEq, Quantifier::All)
+        );
+        // Plain comparisons with a subquery operand are unchanged.
+        assert_eq!(
+            expr_of("a > (SELECT 1)"),
+            b(BinaryOp::Gt, col("a"), Expr::Subquery(Box::new(one())))
+        );
+    }
+
+    #[test]
+    fn derived_table_with_alias() {
+        let derived = |alias: &str| TableRef {
+            source: TableSource::Derived(Box::new(select_of("SELECT 1 AS x"))),
+            alias: Some(alias.into()),
+        };
+        let sel = select_of("SELECT d.x FROM (SELECT 1 AS x) AS d");
+        assert_eq!(sel.from[0].base, derived("d"));
+        let sel = select_of("SELECT d.x FROM (SELECT 1 AS x) d");
+        assert_eq!(sel.from[0].base, derived("d"));
+        let sel = select_of("SELECT 1 FROM t JOIN (SELECT 1 AS x) d ON d.x = t.a");
+        assert_eq!(sel.from[0].joins[0].table, derived("d"));
+        let sel = select_of("SELECT 1 FROM t, (SELECT 1 AS x) d");
+        assert_eq!(sel.from[1].base, derived("d"));
+    }
+
+    #[test]
+    fn derived_table_without_alias_is_1248() {
+        for sql in [
+            "SELECT 1 FROM (SELECT 1)",
+            "SELECT 1 FROM (SELECT 1) WHERE 1",
+            "SELECT 1 FROM t JOIN (SELECT 1) ON 1",
+        ] {
+            let e = parse(sql).unwrap_err();
+            assert_eq!(e.code, Some(1248), "{sql}");
+            assert_eq!(e.message, "Every derived table must have its own alias");
+        }
+        // A reserved word is not an alias.
+        assert!(parse("SELECT 1 FROM (SELECT 1) WHERE").is_err());
+    }
+
+    #[test]
+    fn insert_select() {
+        let ins = |sql: &str| match parse(sql).unwrap().remove(0) {
+            Statement::Insert(i) => i,
+            other => panic!("{other:?}"),
+        };
+        let i = ins("INSERT INTO t SELECT x FROM u");
+        assert_eq!(i.table, TableName::bare("t"));
+        assert_eq!(i.columns, None);
+        assert_eq!(
+            i.source,
+            InsertSource::Select(Box::new(select_of("SELECT x FROM u")))
+        );
+        let i = ins("INSERT INTO t (a, b) SELECT x, y FROM u");
+        assert_eq!(i.columns, Some(vec!["a".into(), "b".into()]));
+        assert_eq!(
+            i.source,
+            InsertSource::Select(Box::new(select_of("SELECT x, y FROM u")))
+        );
+        // A parenthesized SELECT is a source, not a column list.
+        let i = ins("INSERT INTO t (SELECT x FROM u)");
+        assert_eq!(i.columns, None);
+        assert_eq!(
+            i.source,
+            InsertSource::Select(Box::new(select_of("SELECT x FROM u")))
+        );
+        let i = ins("INSERT INTO t (a) (SELECT x FROM u)");
+        assert_eq!(i.columns, Some(vec!["a".into()]));
+        assert!(matches!(i.source, InsertSource::Select(_)));
+        let i = ins("INSERT INTO t VALUES (1)");
+        assert_eq!(i.source, InsertSource::Values(vec![vec![int(1)]]));
+        assert!(parse("INSERT INTO t (SELECT 1").is_err());
+        assert!(parse("INSERT INTO t").is_err());
+    }
+
+    #[test]
+    fn qualified_table_names() {
+        let q = |db: &str, name: &str| TableName {
+            db: Some(db.into()),
+            name: name.into(),
+        };
+        let one_stmt = |sql: &str| parse(sql).unwrap().remove(0);
+        let my = || q("my db", "t");
+        assert_eq!(
+            one_stmt("SELECT 1 FROM `my db`.`t` AS x"),
+            Statement::Select(Select {
+                from: vec![TableWithJoins {
+                    base: TableRef {
+                        source: TableSource::Named(my()),
+                        alias: Some("x".into()),
+                    },
+                    joins: vec![],
+                }],
+                ..one()
+            })
+        );
+        let sel = select_of("SELECT 1 FROM a.t JOIN b.u ON 1 = 1");
+        assert_eq!(
+            sel.from[0].joins[0].table.source,
+            TableSource::Named(q("b", "u"))
+        );
+        let Statement::Insert(i) = one_stmt("INSERT INTO `my db`.`t` VALUES (1)") else {
+            panic!()
+        };
+        assert_eq!(i.table, my());
+        let Statement::Update(u) = one_stmt("UPDATE `my db`.`t` SET a = 1") else {
+            panic!()
+        };
+        assert_eq!(u.table, my());
+        let Statement::Delete(d) = one_stmt("DELETE FROM `my db`.`t`") else {
+            panic!()
+        };
+        assert_eq!(d.table, my());
+        let Statement::CreateTable(c) = one_stmt("CREATE TABLE `my db`.`t` (a INT)") else {
+            panic!()
+        };
+        assert_eq!(c.name, my());
+        let Statement::CreateIndex(c) = one_stmt("CREATE INDEX i ON `my db`.`t` (a)") else {
+            panic!()
+        };
+        assert_eq!(c.table, my());
+        assert_eq!(
+            one_stmt("DROP TABLE `my db`.`t`, u"),
+            Statement::DropTable {
+                names: vec![my(), TableName::bare("u")],
+                if_exists: false
+            }
+        );
+        assert_eq!(
+            one_stmt("DROP INDEX i ON `my db`.`t`"),
+            Statement::DropIndex {
+                name: "i".into(),
+                table: my()
+            }
+        );
+        assert_eq!(one_stmt("DESCRIBE `my db`.`t`"), Statement::Describe(my()));
+        assert_eq!(
+            one_stmt("SHOW INDEX FROM `my db`.`t`"),
+            Statement::ShowIndex(my())
+        );
+        let Statement::Analyze(a) = one_stmt("ANALYZE TABLE `my db`.`t`, u") else {
+            panic!()
+        };
+        assert_eq!(a.tables, vec![my(), TableName::bare("u")]);
+        assert!(parse("SELECT 1 FROM a.b.c").is_err());
+        assert!(parse("SELECT 1 FROM a.").is_err());
+    }
+
+    #[test]
+    fn three_part_column_and_wildcard() {
+        assert_eq!(expr_of("shop.t.c"), qcol(Some("shop"), Some("t"), "c"));
+        assert_eq!(expr_of("t.c"), qcol(None, Some("t"), "c"));
+        assert_eq!(expr_of("c"), qcol(None, None, "c"));
+        let sel = select_of("SELECT shop.t.*, t.*, * FROM shop.t");
+        assert_eq!(
+            sel.items,
+            vec![
+                SelectItem::Wildcard {
+                    db: Some("shop".into()),
+                    table: Some("t".into())
+                },
+                SelectItem::Wildcard {
+                    db: None,
+                    table: Some("t".into())
+                },
+                SelectItem::Wildcard {
+                    db: None,
+                    table: None
+                },
+            ]
+        );
+        assert!(parse("SELECT a.b.c.d").is_err());
+    }
+
+    /// `n` nested scalar subqueries around `1`.
+    fn nested(n: usize) -> String {
+        format!("SELECT {}1{}", "(SELECT ".repeat(n), ")".repeat(n))
+    }
+
+    #[test]
+    fn subquery_nesting_shares_depth() {
+        on_big_stack(|| {
+            assert!(parse(&nested(64)).is_ok());
+            assert!(parse(&nested(127)).is_ok());
+            // Subqueries and parentheses draw on the same depth budget.
+            let mixed = format!(
+                "SELECT {}{}1{}{}",
+                "(".repeat(60),
+                "(SELECT ".repeat(60),
+                ")".repeat(60),
+                ")".repeat(60)
+            );
+            assert!(parse(&mixed).is_ok());
+            let too_deep = format!(
+                "SELECT {}{}1{}{}",
+                "(".repeat(70),
+                "(SELECT ".repeat(70),
+                ")".repeat(70),
+                ")".repeat(70)
+            );
+            assert!(parse(&too_deep).is_err());
+            assert!(parse(&nested(500)).is_err());
+            // Derived tables count too.
+            let derived = format!(
+                "SELECT 1 FROM {}t{}",
+                "(SELECT 1 FROM ".repeat(300),
+                ") d".repeat(300)
+            );
+            assert!(parse(&derived).is_err());
+        });
+    }
+
+    #[test]
+    fn subquery_resets_node_budget() {
+        let plus = |n: usize| format!("1{}", "+1".repeat(n));
+        let sql = format!("SELECT {} + (SELECT {})", plus(900), plus(900));
+        assert!(parse(&sql).is_ok(), "900 outer + 900 inner operators");
+        // The outer budget resumes after the subquery.
+        let sql = format!("SELECT (SELECT {}) + {}", plus(900), plus(1000));
+        assert!(parse(&sql).is_err(), "outer exceeds 1000");
+        let sql = format!("SELECT (SELECT {}) + {}", plus(900), plus(900));
+        assert!(parse(&sql).is_ok());
+        // The inner budget is still enforced.
+        let sql = format!("SELECT 1 + (SELECT {})", plus(1001));
+        assert!(parse(&sql).is_err());
+    }
+
+    #[test]
+    fn display_round_trips() {
+        for sql in [
+            "(SELECT 1)",
+            "a + (SELECT x FROM t)",
+            "a IN (SELECT x FROM t)",
+            "a NOT IN (SELECT x FROM t WHERE x > 1)",
+            "EXISTS (SELECT 1)",
+            "NOT EXISTS (SELECT 1 FROM t)",
+            "a > ANY (SELECT x FROM t)",
+            "a = SOME (SELECT x FROM t)",
+            "a <> ALL (SELECT x FROM t)",
+            "shop.t.c",
+            "(SELECT d.x FROM (SELECT 1 AS x) AS d)",
+            "(SELECT shop.t.* FROM `my db`.t AS a JOIN u ON a.x = u.x)",
+            "(SELECT x FROM t WHERE x > 1 GROUP BY x HAVING x > 2 ORDER BY x DESC LIMIT 5 OFFSET 1)",
+            "(SELECT DISTINCT x FROM t, u LEFT JOIN v ON 1 = 1 CROSS JOIN w FOR UPDATE)",
+            "a IN (SELECT x FROM t WHERE EXISTS (SELECT 1 WHERE b = (SELECT 2)))",
+        ] {
+            let e1 = expr_of(sql);
+            let printed = e1.to_string();
+            assert_eq!(expr_of(&printed), e1, "{sql} -> {printed}");
+            assert_eq!(expr_of(&printed).to_string(), printed);
+        }
     }
 }

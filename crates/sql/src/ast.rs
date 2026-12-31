@@ -53,6 +53,7 @@ pub enum BinaryOp {
 pub enum Expr {
     Literal(Literal),
     Column {
+        db: Option<String>,
         table: Option<String>,
         name: String,
     },
@@ -106,6 +107,50 @@ pub enum Expr {
         scope: VarScope,
         name: String,
     },
+    /// A scalar subquery: `(SELECT ...)`.
+    Subquery(Box<Select>),
+    /// `[NOT] EXISTS (SELECT ...)`.
+    Exists {
+        select: Box<Select>,
+        negated: bool,
+    },
+    /// `expr [NOT] IN (SELECT ...)`.
+    InSubquery {
+        expr: Box<Expr>,
+        select: Box<Select>,
+        negated: bool,
+    },
+    /// `expr op {ANY | SOME | ALL} (SELECT ...)`; `SOME` is `Any`.
+    Quantified {
+        op: BinaryOp,
+        quantifier: Quantifier,
+        expr: Box<Expr>,
+        select: Box<Select>,
+    },
+}
+
+/// The quantifier of a quantified comparison (`SOME` is `Any`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantifier {
+    Any,
+    All,
+}
+
+/// A table name, optionally qualified by its database: `[db.]name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableName {
+    pub db: Option<String>,
+    pub name: String,
+}
+
+impl TableName {
+    /// An unqualified table name.
+    pub fn bare(name: impl Into<String>) -> TableName {
+        TableName {
+            db: None,
+            name: name.into(),
+        }
+    }
 }
 
 /// The scope of a system variable (`LOCAL` and no scope mean `Session`).
@@ -144,7 +189,7 @@ pub struct ColumnDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTable {
-    pub name: String,
+    pub name: TableName,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
     /// Columns of each table-level `PRIMARY KEY (...)` clause, in order.
@@ -166,14 +211,16 @@ pub struct IndexClause {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateIndex {
     pub name: String,
-    pub table: String,
+    pub table: TableName,
     pub unique: bool,
     pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
+    /// `*`, `t.*` or `db.t.*`.
     Wildcard {
+        db: Option<String>,
         table: Option<String>,
     },
     Expr {
@@ -186,8 +233,15 @@ pub enum SelectItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRef {
-    pub name: String,
+    pub source: TableSource,
     pub alias: Option<String>,
+}
+
+/// What a `FROM` item reads: a named table or a derived table `(SELECT ...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableSource {
+    Named(TableName),
+    Derived(Box<Select>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,21 +309,28 @@ pub enum LockWaitPolicy {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
-    pub table: String,
+    pub table: TableName,
     pub columns: Option<Vec<String>>,
-    pub rows: Vec<Vec<Expr>>,
+    pub source: InsertSource,
+}
+
+/// The rows an `INSERT` writes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    Values(Vec<Vec<Expr>>),
+    Select(Box<Select>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
-    pub table: String,
+    pub table: TableName,
     pub assignments: Vec<(String, Expr)>,
     pub selection: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Delete {
-    pub table: String,
+    pub table: TableName,
     pub selection: Option<Expr>,
 }
 
@@ -300,7 +361,7 @@ pub enum IsolationScope {
 /// A histogram op takes exactly one table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Analyze {
-    pub tables: Vec<String>,
+    pub tables: Vec<TableName>,
     pub histogram: Option<HistogramOp>,
 }
 
@@ -359,7 +420,7 @@ pub enum Privilege {
 pub enum Statement {
     CreateTable(CreateTable),
     DropTable {
-        names: Vec<String>,
+        names: Vec<TableName>,
         if_exists: bool,
     },
     Insert(Insert),
@@ -456,13 +517,13 @@ pub enum Statement {
     },
     /// `USE db`.
     Use(String),
-    Describe(String),
+    Describe(TableName),
     CreateIndex(CreateIndex),
     DropIndex {
         name: String,
-        table: String,
+        table: TableName,
     },
-    ShowIndex(String),
+    ShowIndex(TableName),
     /// `BEGIN [WORK]` or `START TRANSACTION`.
     Begin,
     /// `COMMIT [WORK]`.
@@ -484,4 +545,10 @@ pub enum Statement {
         charset: String,
         collation: Option<String>,
     },
+}
+
+impl From<&str> for TableName {
+    fn from(name: &str) -> TableName {
+        TableName::bare(name)
+    }
 }

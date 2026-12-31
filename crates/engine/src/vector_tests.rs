@@ -595,3 +595,27 @@ fn explain_hash_join_is_batch() {
     let got = lines(&mut db, &sql);
     assert!(got.iter().all(|l| !l.contains("batches=")), "{got:#?}");
 }
+
+/// Queries with subqueries run on the row path whatever
+/// `rustql_vectorized` says (`batchable` refuses them), with the results
+/// the row executor gives.
+#[test]
+fn subquery_parity() {
+    let (_g, mut db) = open();
+    for sql in [
+        "SELECT id, (SELECT MAX(v) FROM u) FROM t WHERE i > 5",
+        "SELECT id FROM t WHERE i IN (SELECT v FROM u)",
+        "SELECT id, i NOT IN (SELECT tid FROM u) FROM t",
+        "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE v > 3) AND d > 0",
+        "SELECT s, COUNT(*) FROM t WHERE b > ANY (SELECT v FROM u) GROUP BY s \
+         HAVING COUNT(*) >= ALL (SELECT x FROM e)",
+        "SELECT t.id, u.v FROM t JOIN u ON u.tid = t.id WHERE u.v < (SELECT AVG(v) FROM u)",
+    ] {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+    }
+}

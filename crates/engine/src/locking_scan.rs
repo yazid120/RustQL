@@ -75,7 +75,7 @@ pub(crate) enum ScanStep {
 }
 
 /// The row `visit` is called with: its clustered key and decoded values.
-pub(crate) type Visit<'v> = dyn FnMut(&mut Exec<'_>, &[u8], Vec<Value>) -> Result<ScanStep> + 'v;
+pub(crate) type Visit<'v> = dyn FnMut(&[u8], Vec<Value>) -> Result<ScanStep> + 'v;
 
 /// The first key of `tree` at or after `from` read as a range's lower
 /// bound, or `Supremum`. `key_after` reads a bound as a range's end, so the
@@ -392,7 +392,7 @@ impl LockingCursor {
 /// row's clustered key and values; an error from it (or from a lock
 /// request) ends the scan with that error, keeping the locks taken.
 pub(crate) fn locking_scan(
-    exec: &mut Exec<'_>,
+    exec: &Exec<'_>,
     def: &TableDef,
     access: &Access,
     mode: LockMode,
@@ -405,7 +405,7 @@ pub(crate) fn locking_scan(
         let Some((ck, row)) = next else {
             return Ok(());
         };
-        if visit(exec, &ck, row)? == ScanStep::Reject {
+        if visit(&ck, row)? == ScanStep::Reject {
             cursor.reject_last(&exec.row_locking(mode, wait)?)?;
         }
     }

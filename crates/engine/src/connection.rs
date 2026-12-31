@@ -18,8 +18,9 @@ use crate::database::QueryResult;
 use crate::error::{Error, Result};
 use crate::grants::AccountKey;
 use crate::instance::{DatabaseStatus, Instance, Lease};
+use crate::names;
 use crate::privcheck;
-use crate::session::{BatchOutcome, Session, SessionSettings, StatementResult};
+use crate::session::{BatchOutcome, Session, SessionSettings, StatementResult, unsupported};
 use crate::sysvars::create_database_result;
 use crate::value::Value;
 
@@ -51,12 +52,13 @@ fn no_database() -> Error {
 }
 
 /// Whether `stmt` (an ordinary statement, not one the connection handles)
-/// names a table, so that it needs a current database.
+/// needs a current database: a read that names a table without its
+/// database, or any other statement that names a table.
 fn needs_database(stmt: &Statement) -> bool {
     match stmt {
-        // Expressions hold no subqueries: a SELECT names tables only in
-        // its FROM.
-        Statement::Select(s) => !s.from.is_empty(),
+        Statement::Select(_) | Statement::Describe(_) | Statement::ShowIndex(_) => {
+            names::scan(stmt).tables.iter().any(|t| t.db.is_none())
+        }
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
@@ -160,6 +162,7 @@ impl Connection {
         let lease = instance.starting().and_then(|n| instance.lease(&n).ok());
         let mut session = instance.scratch_session();
         session.set_connection_id(id);
+        session.attach_instance(Arc::clone(&instance));
         let mut conn = Connection {
             id,
             session,
@@ -274,6 +277,7 @@ impl Connection {
         session.apply_settings(settings);
         session.set_connection_id(self.id);
         session.set_user_values(self.user_values());
+        session.attach_instance(Arc::clone(&self.instance));
         if let Some(l) = &lease {
             // The database's own name: the lease's spelling always matches.
             let _ = session.select_db(l.name());
@@ -309,7 +313,10 @@ impl Connection {
             };
             let Some((stmt, next)) = parsed else { break };
             any = true;
-            if let Err(e) = self.check_privileges(&stmt) {
+            if let Err(e) = self
+                .check_privileges(&stmt)
+                .and_then(|()| self.check_names(&stmt))
+            {
                 self.flush(sql, &mut run, results)?;
                 return Err(e);
             }
@@ -342,6 +349,33 @@ impl Connection {
         };
         let needs = privcheck::needs(stmt, self.database());
         privcheck::check(&grants, me, &me.user, &self.client_host, &needs)
+    }
+
+    /// The tables a statement names in other databases: a write to one is
+    /// refused (1235), a read of one that does not exist is ERROR 1049.
+    /// (The session reads the others; see `query::OtherDb`.)
+    fn check_names(&self, stmt: &Statement) -> Result<()> {
+        let current = self.database();
+        let other = |t: &rustql_sql::TableName| -> Result<Option<String>> {
+            Ok(match names::target(t, current)? {
+                names::Target::Local(_) => None,
+                names::Target::Other { db, .. } => Some(db.to_string()),
+            })
+        };
+        for t in names::write_targets(stmt) {
+            if other(t)?.is_some() {
+                return Err(unsupported("writing to another database"));
+            }
+        }
+        let open = self.instance.names();
+        for t in names::scan(stmt).tables {
+            if let Some(db) = other(t)?
+                && !open.iter().any(|n| n.eq_ignore_ascii_case(&db))
+            {
+                return Err(names::unknown_database(&db));
+            }
+        }
+        Ok(())
     }
 
     /// Runs the pending run of ordinary statements, if any, on the session.
@@ -543,9 +577,9 @@ impl Connection {
             return Ok(());
         }
         let hit = match stmt {
-            Statement::DropTable { names, .. } => names.iter().any(|n| is_grant_table(n)),
-            Statement::CreateIndex(c) => is_grant_table(&c.table),
-            Statement::DropIndex { table, .. } => is_grant_table(table),
+            Statement::DropTable { names, .. } => names.iter().any(|n| is_grant_table(&n.name)),
+            Statement::CreateIndex(c) => is_grant_table(&c.table.name),
+            Statement::DropIndex { table, .. } => is_grant_table(&table.name),
             _ => false,
         };
         if hit {
@@ -573,6 +607,7 @@ impl Connection {
         scratch.apply_settings(&settings);
         scratch.set_connection_id(self.id);
         scratch.set_user_values(self.user_values());
+        scratch.attach_instance(Arc::clone(&self.instance));
         drop(std::mem::replace(&mut self.session, scratch));
         (settings, self.lease.take())
     }

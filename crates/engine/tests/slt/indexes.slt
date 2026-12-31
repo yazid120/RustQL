@@ -92,7 +92,7 @@ DESCRIBE h
 a|int|YES|MUL|NULL|(empty)
 b|int|YES|MUL|NULL|(empty)
 
-statement error ERROR 1146: Table 'nope' doesn't exist
+statement error ERROR 1146: Table 'indexes.nope' doesn't exist
 SHOW INDEX FROM nope
 
 # Errors.
@@ -111,7 +111,7 @@ CREATE INDEX x ON h (zz)
 statement error ERROR 1060: Duplicate column name 'a'
 CREATE INDEX x ON h (a, a)
 
-statement error ERROR 1146: Table 'nope' doesn't exist
+statement error ERROR 1146: Table 'indexes.nope' doesn't exist
 CREATE INDEX x ON nope (a)
 
 statement error ERROR 1170: BLOB/TEXT column 'tx' used in key specification without a key length
@@ -143,7 +143,7 @@ DROP INDEX `PRIMARY` ON t
 statement error ERROR 1091: Can't DROP 'nope'; check that column/key exists
 DROP INDEX nope ON t
 
-statement error ERROR 1146: Table 'nope' doesn't exist
+statement error ERROR 1146: Table 'indexes.nope' doesn't exist
 DROP INDEX x ON nope
 
 statement ok

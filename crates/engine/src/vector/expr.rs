@@ -77,10 +77,12 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
     let sub = |e: &Expr| Box::new(compile(e, scope));
     match expr {
         Expr::Literal(l) => CExpr::Literal(l.clone()),
-        Expr::Column { table, name } => match column_position(scope, table.as_deref(), name) {
-            Ok(i) => CExpr::Column(i),
-            Err(e) => CExpr::Error(e),
-        },
+        Expr::Column { db, table, name } => {
+            match column_position(scope, db.as_deref(), table.as_deref(), name) {
+                Ok(i) => CExpr::Column(i),
+                Err(e) => CExpr::Error(e),
+            }
+        }
         Expr::Unary { op, expr } => CExpr::Unary {
             op: op.clone(),
             expr: sub(expr),
@@ -133,6 +135,14 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             negated: *negated,
         },
         Expr::Aggregate { .. } => CExpr::Error(group_function_misuse()),
+        // Never compiled: `batchable` refuses a plan with a subquery first.
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => CExpr::Error(Error::sql(
+            1105,
+            "Unknown error: subquery in a batch expression",
+        )),
         Expr::Function { name, .. } => CExpr::Error(no_such_function(name)),
         Expr::SysVar { .. } => CExpr::Error(sysvar_unsupported()),
     }

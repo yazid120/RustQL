@@ -633,3 +633,199 @@ fn show_tables_from_without_accounts() {
         "ERROR 1049: Unknown database 'nope'"
     );
 }
+
+// ---- reads of other databases (milestone 10, task 3) ----
+
+use rustql_engine::Connection;
+use rustql_engine::grants::AccountKey;
+
+fn conn_ok(c: &mut Connection, sql: &str) {
+    let out = c.execute_batch(sql);
+    assert!(out.error.is_none(), "{sql}: {:?}", out.error);
+}
+
+fn conn_err(c: &mut Connection, sql: &str) -> String {
+    match c.execute_batch(sql).error {
+        Some(e) => e.to_string(),
+        None => panic!("{sql}: expected an error"),
+    }
+}
+
+/// The rows of `sql`'s last result, each joined with `|`.
+fn conn_rows(c: &mut Connection, sql: &str) -> Vec<String> {
+    let out = c.execute_batch(sql);
+    assert!(out.error.is_none(), "{sql}: {:?}", out.error);
+    match &out.results.last().unwrap().result {
+        QueryResult::Rows { rows, .. } => rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An instance starting in `main`, with `other.t` holding the row 1, and a
+/// first connection (in `main`).
+fn two_dbs(dir: &TempDir) -> (Arc<Instance>, Connection) {
+    let inst = open(dir, Some("main"));
+    let mut c = Connection::new(Arc::clone(&inst));
+    conn_ok(
+        &mut c,
+        "CREATE TABLE t (a INT); INSERT INTO t VALUES (1); \
+         CREATE DATABASE other; USE other; CREATE TABLE t (a INT); \
+         INSERT INTO t VALUES (1); USE main",
+    );
+    (inst, c)
+}
+
+/// A connection in database `db`.
+fn conn_in(inst: &Arc<Instance>, db: &str) -> Connection {
+    let mut c = Connection::new(Arc::clone(inst));
+    conn_ok(&mut c, &format!("USE {db}"));
+    c
+}
+
+#[test]
+fn other_db_snapshot_stable_in_rr() {
+    let dir = TempDir::new();
+    let (inst, mut a) = two_dbs(&dir);
+    let mut b = conn_in(&inst, "other");
+    conn_ok(
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; BEGIN",
+    );
+    assert_eq!(conn_rows(&mut a, "SELECT a FROM other.t"), ["1"]);
+    conn_ok(&mut b, "INSERT INTO t VALUES (2)");
+    assert_eq!(conn_rows(&mut a, "SELECT a FROM other.t ORDER BY a"), ["1"]);
+    conn_ok(&mut a, "COMMIT");
+    assert_eq!(
+        conn_rows(&mut a, "SELECT a FROM other.t ORDER BY a"),
+        ["1", "2"]
+    );
+}
+
+#[test]
+fn other_db_snapshot_per_statement_in_rc() {
+    let dir = TempDir::new();
+    let (inst, mut a) = two_dbs(&dir);
+    let mut b = conn_in(&inst, "other");
+    conn_ok(
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN",
+    );
+    assert_eq!(conn_rows(&mut a, "SELECT a FROM other.t"), ["1"]);
+    conn_ok(&mut b, "INSERT INTO t VALUES (2)");
+    assert_eq!(
+        conn_rows(&mut a, "SELECT a FROM other.t ORDER BY a"),
+        ["1", "2"]
+    );
+    conn_ok(&mut a, "COMMIT");
+}
+
+#[test]
+fn ddl_waits_for_reader_of_other_db() {
+    let dir = TempDir::new();
+    let (inst, mut a) = two_dbs(&dir);
+    // The current-database case, for the error to match.
+    let mut b_main = conn_in(&inst, "main");
+    conn_ok(&mut b_main, "SET SESSION innodb_lock_wait_timeout = 1");
+    conn_ok(&mut a, "BEGIN");
+    assert_eq!(conn_rows(&mut a, "SELECT a FROM t"), ["1"]);
+    let local = conn_err(&mut b_main, "CREATE INDEX ix ON t (a)");
+    assert_eq!(
+        local,
+        "ERROR 1205: Lock wait timeout exceeded; try restarting transaction"
+    );
+    conn_ok(&mut a, "COMMIT");
+
+    let mut b = conn_in(&inst, "other");
+    conn_ok(&mut b, "SET SESSION innodb_lock_wait_timeout = 1");
+    conn_ok(
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ; BEGIN",
+    );
+    assert_eq!(conn_rows(&mut a, "SELECT a FROM other.t"), ["1"]);
+    assert_eq!(conn_err(&mut b, "CREATE INDEX ix ON t (a)"), local);
+    assert_eq!(conn_err(&mut b, "CREATE TABLE u (a INT)"), local);
+    conn_ok(&mut a, "COMMIT");
+    conn_ok(&mut b, "CREATE INDEX ix ON t (a)");
+    // An autocommit read holds nothing once it has run.
+    assert_eq!(conn_rows(&mut a, "SELECT a FROM other.t"), ["1"]);
+    conn_ok(&mut b, "DROP INDEX ix ON t");
+}
+
+#[test]
+fn drop_waits_for_reader_of_other_db() {
+    let dir = TempDir::new();
+    let (inst, mut a) = two_dbs(&dir);
+    let mut b = conn_in(&inst, "main");
+    conn_ok(&mut a, "BEGIN");
+    assert_eq!(conn_rows(&mut a, "SELECT a FROM other.t"), ["1"]);
+    // As against a database another connection holds a lease on.
+    let in_use = "ERROR 1105: Database 'other' is in use by another connection";
+    assert_eq!(conn_err(&mut b, "DROP DATABASE other"), in_use);
+    assert_eq!(conn_err(&mut b, "RENAME DATABASE other TO renamed"), in_use);
+    conn_ok(&mut a, "COMMIT");
+    // An autocommit read releases it at its end.
+    assert_eq!(conn_rows(&mut a, "SELECT a FROM other.t"), ["1"]);
+    conn_ok(&mut b, "DROP DATABASE other");
+    assert_eq!(
+        conn_err(&mut a, "SELECT a FROM other.t"),
+        "ERROR 1049: Unknown database 'other'"
+    );
+}
+
+fn login(inst: &Arc<Instance>, user: &str) -> Connection {
+    let mut c = Connection::new(Arc::clone(inst));
+    c.login(
+        AccountKey {
+            user: user.to_string(),
+            host: "%".to_string(),
+        },
+        "localhost",
+    );
+    c
+}
+
+#[test]
+fn cross_db_privilege() {
+    let dir = TempDir::new();
+    let inst = open(&dir, None);
+    inst.enable_accounts(Some("pw")).unwrap();
+    let mut root = login(&inst, "root");
+    conn_ok(
+        &mut root,
+        "CREATE DATABASE shop; USE shop; CREATE TABLE t (a INT); \
+         CREATE DATABASE other; USE other; CREATE TABLE t (a INT); INSERT INTO t VALUES (7); \
+         CREATE USER ana; GRANT SELECT ON shop.* TO ana",
+    );
+    let mut ana = login(&inst, "ana");
+    conn_ok(&mut ana, "USE shop");
+    assert_eq!(
+        conn_err(&mut ana, "SELECT * FROM other.t"),
+        "ERROR 1142: SELECT command denied to user 'ana'@'localhost' for table 't'"
+    );
+    conn_ok(&mut root, "GRANT SELECT ON other.t TO ana");
+    assert_eq!(conn_rows(&mut ana, "SELECT * FROM other.t"), ["7"]);
+}
+
+#[test]
+fn mysql_grant_tables_readable() {
+    let dir = TempDir::new();
+    let inst = open(&dir, None);
+    inst.enable_accounts(Some("pw")).unwrap();
+    let mut root = login(&inst, "root");
+    conn_ok(
+        &mut root,
+        "CREATE DATABASE qualified_names; USE qualified_names",
+    );
+    assert_eq!(
+        conn_rows(&mut root, "SELECT User, Host FROM mysql.user"),
+        ["root|%"]
+    );
+}

@@ -707,6 +707,67 @@ mod tests {
     }
 
     #[test]
+    fn shell_qualified_names() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let own = db.shared.name.clone();
+        db.execute("CREATE TABLE t (a INT PRIMARY KEY, b INT)")
+            .unwrap();
+        db.execute(&format!("INSERT INTO `{own}`.t VALUES (1, 1)"))
+            .unwrap();
+        let r = db
+            .execute(&format!(
+                "SELECT `{}`.t.a FROM `{own}`.t",
+                own.to_ascii_uppercase()
+            ))
+            .unwrap();
+        assert_eq!(rows(r), vec![vec![Value::Int(1)]]);
+        db.execute(&format!(
+            "UPDATE `{own}`.t SET b = `{own}`.t.b + 1 WHERE `{own}`.t.a = 1"
+        ))
+        .unwrap();
+        db.execute(&format!("DELETE FROM t WHERE `{own}`.t.a = 1"))
+            .unwrap();
+        assert!(rows(db.execute("SELECT * FROM t").unwrap()).is_empty());
+        assert_eq!(
+            err(&mut db, "SELECT * FROM elsewhere.t"),
+            "ERROR 1049: Unknown database 'elsewhere'"
+        );
+        assert_eq!(
+            err(&mut db, "INSERT INTO elsewhere.t VALUES (1, 1)"),
+            "ERROR 1049: Unknown database 'elsewhere'"
+        );
+        assert_eq!(
+            err(&mut db, "SELECT * FROM nope"),
+            format!("ERROR 1146: Table '{own}.nope' doesn't exist")
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn explain_with_own_database_qualifier_matches_bare() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let own = db.shared.name.clone();
+        db.execute("CREATE TABLE t (a INT PRIMARY KEY, b INT)")
+            .unwrap();
+        let bare = rows(db.execute("EXPLAIN SELECT b FROM t WHERE a = 3").unwrap());
+        let qualified = rows(
+            db.execute(&format!(
+                "EXPLAIN SELECT `{own}`.t.b FROM `{own}`.t WHERE `{own}`.t.a = 3"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(bare, qualified);
+        let text = format!("{bare:?}");
+        assert!(
+            text.contains("Primary") || text.contains("PRIMARY"),
+            "{text}"
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
     fn default_session_connection_id_is_deterministic() {
         // As before the statistics thread existed: the default session is
         // connection 1 on every open, whatever the thread does. The thread's
@@ -754,6 +815,7 @@ mod tests {
             next_auto_inc: 12,
             next_row_id: 99,
             indexes: Vec::new(),
+            other_db: None,
         };
         let bytes = def.encode();
         assert_eq!(TableDef::decode(&bytes).unwrap(), def);
@@ -985,7 +1047,10 @@ mod tests {
         );
         assert_eq!(
             err(&mut db, "DESCRIBE Missing"),
-            "ERROR 1146: Table 'Missing' doesn't exist"
+            format!(
+                "ERROR 1146: Table '{}.Missing' doesn't exist",
+                db.shared.name
+            )
         );
         // Tag + 4n + terminator per VARCHAR column: 511 + 515 = 1026 > 1024.
         assert_eq!(
@@ -1171,10 +1236,7 @@ mod tests {
                 "CREATE INDEX x ON t (tx)",
                 "ERROR 1170: BLOB/TEXT column 'tx' used in key specification without a key length",
             ),
-            (
-                "CREATE INDEX x ON nope (a)",
-                "ERROR 1146: Table 'nope' doesn't exist",
-            ),
+            ("CREATE INDEX x ON nope (a)", "ERROR 1146: Table '"),
             (
                 "DROP INDEX nope ON t",
                 "ERROR 1091: Can't DROP 'nope'; check that column/key exists",
@@ -1183,10 +1245,7 @@ mod tests {
                 "DROP INDEX `PRIMARY` ON t",
                 "ERROR 1091: Can't DROP 'PRIMARY'; check that column/key exists",
             ),
-            (
-                "DROP INDEX named ON nope",
-                "ERROR 1146: Table 'nope' doesn't exist",
-            ),
+            ("DROP INDEX named ON nope", "ERROR 1146: Table '"),
             (
                 "CREATE TABLE d (a INT, INDEX i (a), KEY I (a))",
                 "ERROR 1061: Duplicate key name 'I'",
@@ -1197,6 +1256,9 @@ mod tests {
             let e = err(&mut db, sql);
             assert!(e.starts_with(want), "{sql}: got {e}");
         }
+        let missing = format!("ERROR 1146: Table '{}.nope' doesn't exist", db.shared.name);
+        assert_eq!(err(&mut db, "CREATE INDEX x ON nope (a)"), missing);
+        assert_eq!(err(&mut db, "DROP INDEX named ON nope"), missing);
         // A failed CREATE TABLE leaves nothing behind.
         assert_eq!(rows(db.execute("SHOW TABLES").unwrap()), vec![vec![t("t")]]);
 

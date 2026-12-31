@@ -685,7 +685,7 @@ impl BatchOperator for BatchHashJoin<'_> {
             return Err(e);
         }
         if let Some(right) = self.build.right.take() {
-            self.table = hash_table(right, &self.build.keys, &self.build.scope)?;
+            self.table = hash_table(right, &self.build.keys, &self.build.scope, None)?;
         }
         loop {
             let (slots, gather_error) = self.gather();
@@ -851,6 +851,7 @@ mod tests {
             func: rustql_sql::AggFunc::Sum,
             distinct: false,
             arg: Some(Box::new(Expr::Column {
+                db: None,
                 table: Some("t".into()),
                 name: "x".into(),
             })),
@@ -904,6 +905,7 @@ mod tests {
 
     fn rcol(name: &str) -> Expr {
         Expr::Column {
+            db: None,
             table: Some("r".into()),
             name: name.into(),
         }

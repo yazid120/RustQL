@@ -35,10 +35,6 @@ fn invalid_default(column: &str) -> Error {
     Error::sql(1067, format!("Invalid default value for '{column}'"))
 }
 
-pub(crate) fn no_such_table(name: &str) -> Error {
-    Error::sql(1146, format!("Table '{name}' doesn't exist"))
-}
-
 /// ERROR 1059 if `name` is longer than MySQL allows.
 fn check_identifier(name: &str) -> Result<()> {
     if name.chars().count() > MAX_IDENTIFIER {
@@ -104,13 +100,15 @@ impl Shared {
     /// Table `name`'s definition (cached: see `table_def`), or ERROR 1146.
     /// The caller must hold the schema lock, shared or exclusive.
     pub(crate) fn lookup(&self, name: &str) -> Result<Arc<TableDef>> {
-        self.table_def(name)?.ok_or_else(|| no_such_table(name))
+        self.table_def(name)?
+            .ok_or_else(|| crate::names::no_such_table(&self.name, name))
     }
 }
 
 impl Exec<'_> {
     pub(crate) fn create_table(&mut self, ct: &CreateTable) -> Result<QueryResult> {
-        check_identifier(&ct.name)?;
+        let table = crate::names::local(&ct.name, &self.name)?;
+        check_identifier(table)?;
         for c in &ct.columns {
             check_identifier(&c.name)?;
         }
@@ -236,24 +234,22 @@ impl Exec<'_> {
             });
         }
 
-        if self.catalog().get(&ct.name)?.is_some() {
+        if self.catalog().get(table)?.is_some() {
             if ct.if_not_exists {
                 return Ok(QueryResult::Affected { rows: 0 });
             }
-            return Err(Error::sql(
-                1050,
-                format!("Table '{}' already exists", ct.name),
-            ));
+            return Err(Error::sql(1050, format!("Table '{table}' already exists")));
         }
 
         let mut def = TableDef {
-            name: ct.name.to_ascii_lowercase(),
+            name: table.to_ascii_lowercase(),
             columns,
             primary_key,
             tree_meta: PageId(0),
             next_auto_inc: 1,
             next_row_id: 1,
             indexes: Vec::new(),
+            other_db: None,
         };
         // Validate every index clause, in source order, before any tree exists.
         for clause in &ct.indexes {
@@ -294,7 +290,7 @@ impl Exec<'_> {
     }
 
     pub(crate) fn create_index(&mut self, ci: &CreateIndex) -> Result<QueryResult> {
-        let mut def = (*self.lookup(&ci.table)?).clone();
+        let mut def = (*self.lookup(crate::names::local(&ci.table, &self.name)?)?).clone();
         let (name, columns) = validate_index(&def, Some(&ci.name), &ci.columns)?;
         let mut idx = IndexDef {
             name,

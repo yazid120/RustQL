@@ -1,0 +1,295 @@
+# Milestone 10: derived tables. `FROM (SELECT ...) [AS] alias` is
+# materialized once per statement, then read like a table: its columns are
+# the subquery's visible output names under the alias, it sees no outer
+# query, and it joins by nested loop or hash join.
+
+statement ok
+CREATE TABLE t (a INT PRIMARY KEY, b INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+CREATE TABLE u (a INT PRIMARY KEY, c INT)
+
+statement ok
+INSERT INTO u VALUES (2, 200), (3, 300), (4, 400)
+
+statement ok
+CREATE TABLE s (k INT, v INT)
+
+statement ok
+INSERT INTO s VALUES (1, 5), (1, 6), (2, 7), (3, 1), (3, 2), (3, 3)
+
+query rowsort
+SELECT d.x FROM (SELECT a AS x FROM t) AS d
+----
+1
+2
+3
+
+# Without AS, and unqualified.
+query rowsort
+SELECT x FROM (SELECT a AS x FROM t) d
+----
+1
+2
+3
+
+# Without FROM inside.
+query
+SELECT d.a + 1 FROM (SELECT 1 AS a) d
+----
+2
+
+# Joined to a base table, on either side, inner and left.
+query
+SELECT d.x, u.c FROM (SELECT a AS x FROM t) d JOIN u ON u.a = d.x ORDER BY d.x
+----
+2|200
+3|300
+
+query
+SELECT u.a, d.b FROM u JOIN (SELECT a, b FROM t) d ON d.a = u.a ORDER BY u.a
+----
+2|20
+3|30
+
+query
+SELECT u.a, d.b FROM u LEFT JOIN (SELECT a, b FROM t) d ON d.a = u.a ORDER BY u.a
+----
+2|20
+3|30
+4|NULL
+
+query
+SELECT d.a, u.c FROM (SELECT a FROM t) d, u WHERE d.a < u.a AND u.a = 3 ORDER BY d.a
+----
+1|300
+2|300
+
+# A key of no certain type (an expression) joins by nested loop.
+query
+SELECT u.a, d.y FROM u JOIN (SELECT a + 1 AS y FROM t) d ON d.y = u.a ORDER BY u.a
+----
+2|2
+3|3
+4|4
+
+# GROUP BY inside, filtered outside.
+query
+SELECT k, total FROM (SELECT k, SUM(v) AS total FROM s GROUP BY k) d WHERE total > 6 ORDER BY k
+----
+1|11
+2|7
+
+query
+SELECT g, n FROM (SELECT b > 15 AS g, COUNT(*) AS n FROM t GROUP BY g) d WHERE n > 1
+----
+1|2
+
+# Grouped outside.
+query
+SELECT g, COUNT(*) FROM (SELECT b > 15 AS g FROM t) d GROUP BY g ORDER BY g
+----
+0|1
+1|2
+
+statement error ERROR 1055: Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+SELECT x, COUNT(*) FROM (SELECT a AS x, b FROM t) d GROUP BY b
+
+# Two derived tables joined.
+query
+SELECT d1.k, d1.n, d2.total FROM (SELECT k, COUNT(*) AS n FROM s GROUP BY k) d1 JOIN (SELECT k, SUM(v) AS total FROM s GROUP BY k) d2 ON d1.k = d2.k ORDER BY d1.k
+----
+1|2|11
+2|1|7
+3|3|6
+
+# Nested derived tables.
+query
+SELECT y FROM (SELECT x + 1 AS y FROM (SELECT a AS x FROM t) d1) d2 ORDER BY y
+----
+2
+3
+4
+
+# A derived table with a subquery of its own.
+query
+SELECT * FROM (SELECT a, (SELECT MAX(c) FROM u) AS m FROM t WHERE a > 2) d
+----
+3|400
+
+query
+SELECT * FROM (SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)) d ORDER BY a
+----
+2
+3
+
+# A derived table inside a subquery, uncorrelated and correlated (the outer
+# column is read outside the derived table).
+query
+SELECT a FROM t WHERE a IN (SELECT x FROM (SELECT a AS x FROM u) AS d) ORDER BY a
+----
+2
+3
+
+query
+SELECT a, (SELECT COUNT(*) FROM (SELECT k FROM s) d WHERE d.k = t.a) FROM t ORDER BY a
+----
+1|2
+2|1
+3|3
+
+# Session functions and variables inside are read like anywhere else.
+query
+SELECT x <=> DATABASE(), y FROM (SELECT DATABASE() AS x, @@autocommit AS y) d
+----
+1|1
+
+# A derived table inside a subquery is materialized on the subquery's first
+# run: never, over an empty outer table (no 1242 from inside it).
+statement ok
+CREATE TABLE two_rows (a INT)
+
+statement ok
+INSERT INTO two_rows VALUES (1), (2)
+
+statement ok
+CREATE TABLE empty_t (a INT)
+
+query
+SELECT (SELECT x FROM (SELECT (SELECT a FROM two_rows) AS x) d) FROM empty_t
+----
+
+query
+SELECT a FROM t WHERE 0 AND EXISTS (SELECT 1 FROM (SELECT (SELECT a FROM two_rows) AS x) d)
+----
+
+statement error ERROR 1242: Subquery returns more than 1 row
+SELECT (SELECT x FROM (SELECT (SELECT a FROM two_rows) AS x) d) FROM t
+
+# Correlated: one materialization serves every outer row.
+query
+SELECT a, (SELECT SUM(d.v) FROM (SELECT k, v FROM s) d WHERE d.k = t.a) FROM t ORDER BY a
+----
+1|11
+2|7
+3|6
+
+# An empty derived table.
+query
+SELECT COUNT(*) FROM (SELECT a FROM t WHERE a > 10) d
+----
+0
+
+# Duplicate output names, in any case.
+statement error ERROR 1060: Duplicate column name 'a'
+SELECT * FROM (SELECT 1 AS a, 2 AS a) d
+
+statement error ERROR 1060: Duplicate column name 'A'
+SELECT * FROM (SELECT a, b AS A FROM t) d
+
+statement error ERROR 1060: Duplicate column name 'a'
+SELECT * FROM (SELECT t.a, u.a FROM t, u) d
+
+# A derived table sees no outer query.
+statement error ERROR 1054: Unknown column 't.a' in 'field list'
+SELECT * FROM t WHERE EXISTS (SELECT * FROM (SELECT t.a) d)
+
+statement error ERROR 1054: Unknown column 't.a' in 'where clause'
+SELECT * FROM t, (SELECT a AS x FROM u WHERE u.a = t.a) d
+
+# The hidden ORDER BY columns of the inner query are not columns of it.
+query rowsort
+SELECT * FROM (SELECT a FROM t ORDER BY b DESC) d
+----
+1
+2
+3
+
+query rowsort
+SELECT d.* FROM (SELECT a FROM t ORDER BY b DESC) d
+----
+1
+2
+3
+
+statement error ERROR 1054: Unknown column 'd.b' in 'field list'
+SELECT d.b FROM (SELECT a FROM t ORDER BY b) d
+
+# LIMIT inside is honoured.
+query
+SELECT x FROM (SELECT a AS x FROM t ORDER BY a DESC LIMIT 2) d ORDER BY x
+----
+2
+3
+
+query
+SELECT x FROM (SELECT a AS x FROM t ORDER BY a LIMIT 1 OFFSET 1) d
+----
+2
+
+# Labels: a missing alias, and an alias another table has.
+statement error ERROR 1248: Every derived table must have its own alias
+SELECT * FROM (SELECT 1 AS a)
+
+statement error ERROR 1066: Not unique table/alias: 't'
+SELECT * FROM t, (SELECT 1 AS a) t
+
+statement error ERROR 1051: Unknown table 'derived.d'
+SELECT derived.d.* FROM (SELECT 1 AS a) d
+
+# The same results with row operators only.
+statement ok
+SET rustql_vectorized = OFF
+
+query
+SELECT u.a, d.b FROM u JOIN (SELECT a, b FROM t) d ON d.a = u.a ORDER BY u.a
+----
+2|20
+3|30
+
+statement ok
+SET rustql_vectorized = ON
+
+# Writes with derived tables.
+statement ok
+INSERT INTO u SELECT * FROM (SELECT 9 AS a, 9 AS c) d
+
+statement ok
+DELETE FROM t WHERE a IN (SELECT x FROM (SELECT a AS x FROM u) d)
+
+query
+SELECT a FROM t ORDER BY a
+----
+1
+
+query
+SELECT a, c FROM u ORDER BY a
+----
+2|200
+3|300
+4|400
+9|9
+
+# EXPLAIN: the derived table's scan over `Materialize`, its query's plan
+# under it. Materialized as it is planned, its rows are known exactly.
+query
+EXPLAIN SELECT * FROM (SELECT a FROM t) d
+----
+-> Table scan on d  (cost=0.10 rows=1)
+    -> Materialize  (cost=110.00 rows=1)
+        -> Table scan on t  (cost=110.00 rows=1000)
+
+# Inside a subquery it is materialized on the subquery's first run, so it is
+# estimated from its plan.
+query
+EXPLAIN SELECT a FROM t WHERE a IN (SELECT d.a FROM (SELECT a FROM u) d)
+----
+-> Filter: (t.a in (select #2))  (cost=110.00 rows=500)
+    -> Table scan on t  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Table scan on d  (cost=100.00 rows=1000)
+            -> Materialize  (cost=110.00 rows=1000)
+                -> Table scan on u  (cost=110.00 rows=1000)

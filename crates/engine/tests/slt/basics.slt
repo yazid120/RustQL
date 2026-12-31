@@ -284,8 +284,8 @@ DROP TABLE IF EXISTS `order`
 statement ok
 DROP TABLE log, items
 
-statement error ERROR 1146: Table 'log' doesn't exist
+statement error ERROR 1146: Table 'basics.log' doesn't exist
 SELECT * FROM log
 
-statement error ERROR 1146: Table 'items' doesn't exist
+statement error ERROR 1146: Table 'basics.items' doesn't exist
 SELECT * FROM items

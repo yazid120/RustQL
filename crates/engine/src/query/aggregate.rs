@@ -7,8 +7,9 @@ use std::collections::HashSet;
 use rustql_sql::{AggFunc, Expr};
 
 use crate::error::{Error, Result};
-use crate::eval::{Scope, eval, numeric};
+use crate::eval::{EvalCtx, Scope, eval_ctx, numeric};
 use crate::query::keys::{hash_key, sort_cmp};
+use crate::query::subquery::map_sources;
 use crate::value::Value;
 
 /// True if `e` contains an aggregate call anywhere.
@@ -27,6 +28,9 @@ pub(crate) fn contains_aggregate(e: &Expr) -> bool {
         Expr::Between {
             expr, low, high, ..
         } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
+        // A subquery's own aggregates aggregate its rows, not this query's.
+        Expr::Subquery(_) | Expr::Exists { .. } => false,
+        Expr::InSubquery { expr, .. } | Expr::Quantified { expr, .. } => contains_aggregate(expr),
         Expr::Function { args, .. } => args.iter().any(contains_aggregate),
     }
 }
@@ -40,7 +44,9 @@ fn bx(e: &Expr, f: &mut Rewriter<'_>) -> Result<Box<Expr>> {
 
 /// Rebuilds `e` top-down: where `f` returns a replacement for a node, that replacement
 /// is used as is (its children are not visited); otherwise the node is copied with its
-/// children rebuilt the same way.
+/// children rebuilt the same way. A subquery's `SELECT` is not visited (only the left
+/// operand of `IN`/`ANY`/`ALL`, and the parameter sources a correlated subquery's
+/// placeholder carries, see `subquery::sources`): it is a query of its own.
 pub(crate) fn map_expr(e: &Expr, f: &mut Rewriter<'_>) -> Result<Expr> {
     if let Some(r) = f(e)? {
         return Ok(r);
@@ -113,6 +119,32 @@ pub(crate) fn map_expr(e: &Expr, f: &mut Rewriter<'_>) -> Result<Expr> {
             func: *func,
             distinct: *distinct,
             arg: arg.as_deref().map(|a| bx(a, f)).transpose()?,
+        },
+        // The subquery itself is copied as is: it is a query of its own.
+        Expr::Subquery(s) => Expr::Subquery(map_sources(s, f)?),
+        Expr::Exists { select, negated } => Expr::Exists {
+            select: map_sources(select, f)?,
+            negated: *negated,
+        },
+        Expr::InSubquery {
+            expr,
+            select,
+            negated,
+        } => Expr::InSubquery {
+            expr: bx(expr, f)?,
+            select: map_sources(select, f)?,
+            negated: *negated,
+        },
+        Expr::Quantified {
+            op,
+            quantifier,
+            expr,
+            select,
+        } => Expr::Quantified {
+            op: op.clone(),
+            quantifier: *quantifier,
+            expr: bx(expr, f)?,
+            select: map_sources(select, f)?,
         },
         Expr::Function { name, args } => Expr::Function {
             name: name.clone(),
@@ -206,14 +238,20 @@ impl AggState {
     /// Adds one input row (over `scope`) to every accumulator. Each
     /// argument is evaluated just before its accumulator takes it, so an
     /// error is the one the first failing aggregate raises.
-    pub(crate) fn update(&mut self, aggs: &[Expr], scope: &Scope, row: &[Value]) -> Result<()> {
+    pub(crate) fn update(
+        &mut self,
+        aggs: &[Expr],
+        scope: &Scope,
+        row: &[Value],
+        ctx: Option<&EvalCtx<'_>>,
+    ) -> Result<()> {
         for (k, agg) in aggs.iter().enumerate() {
             let Expr::Aggregate { arg, .. } = agg else {
                 return Err(not_an_aggregate(agg));
             };
             match arg {
                 None => self.add_row(k, agg)?,
-                Some(arg) => self.add_value(k, agg, eval(arg, scope, row)?)?,
+                Some(arg) => self.add_value(k, agg, eval_ctx(arg, scope, row, ctx)?)?,
             }
         }
         Ok(())
@@ -380,6 +418,7 @@ mod tests {
             distinct,
             arg: (!star).then(|| {
                 Box::new(Expr::Column {
+                    db: None,
                     table: Some("t".into()),
                     name: "x".into(),
                 })
@@ -392,7 +431,7 @@ mod tests {
         let scope = Scope::single(Some("t"), &["x".to_string()]);
         let mut st = AggState::new(aggs);
         for v in values {
-            st.update(aggs, &scope, std::slice::from_ref(v))?;
+            st.update(aggs, &scope, std::slice::from_ref(v), None)?;
         }
         st.finish(aggs)
     }

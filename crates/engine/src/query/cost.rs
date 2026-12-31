@@ -15,7 +15,9 @@ use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::index::{KeyRange, exact, key_range, open_tree};
 use crate::query::access::literal_value;
-use crate::query::plan::{Bound1, IndexChoice, Plan};
+use crate::query::exec::materialize;
+use crate::query::plan::{Bound1, IndexChoice, Plan, Planned};
+use crate::query::{Databases, Sources};
 use crate::stats::TableStats;
 use crate::stats::histogram::Histogram;
 use crate::value::Value;
@@ -42,6 +44,11 @@ const BETWEEN_SEL: f64 = 1.0 / 9.0;
 const LIKE_SEL: f64 = 1.0 / 9.0;
 const NULL_SEL: f64 = 0.1;
 const IN_MAX_SEL: f64 = 0.5;
+/// The selectivity of an `IN`, `EXISTS`, `ANY` or `ALL` subquery predicate
+/// (negated or not): a fixed guess, as MySQL uses for subqueries it does
+/// not flatten into joins. Nothing is known of a subquery's result when the
+/// outer query is planned, and a correlated one is not costed further.
+pub(crate) const SUBQUERY_SELECTIVITY: f64 = 0.5;
 /// The distinct values of a column nothing knows about, and the groups of a
 /// `GROUP BY` or `DISTINCT` that are not plain columns, as a fraction of
 /// the rows.
@@ -69,15 +76,39 @@ impl PlanEstimates<'_> {
 }
 
 /// `(table, index, lower, upper)` of one index dive.
-type DiveKey = (String, String, Bound<Vec<u8>>, Bound<Vec<u8>>);
+/// A table across databases: `(other_db, table name)`.
+type TableKey = (Option<String>, String);
+
+/// `(database, table, index, lower, upper)`; the database is the table's
+/// `other_db` (`None`: the own one).
+type DiveKey = (
+    Option<String>,
+    String,
+    String,
+    Bound<Vec<u8>>,
+    Bound<Vec<u8>>,
+);
 
 /// Estimates plans. Holds a snapshot of each table's statistics, taken the
 /// first time the table is asked about, and the results of its index
 /// dives, so one planning reads each once and never holds the statistics
 /// lock while diving.
+///
+/// Made over a statement's `Sources` (`reading`), it also materializes the
+/// derived tables the outer query reads (`materialize`): their estimated
+/// rows are their materialized rows, exactly. A derived table inside a
+/// subquery (planned while `in_subquery`) is materialized on the
+/// subquery's first run instead, so it is estimated from its plan.
 pub(crate) struct Estimator<'a> {
-    db: &'a Shared,
-    stats: RefCell<HashMap<String, Option<Arc<TableStats>>>>,
+    /// Each table's statistics and trees come from its own database.
+    dbs: Databases<'a>,
+    /// What derived tables are read through and kept in; `None`: the
+    /// statement cannot have any.
+    src: Option<&'a Sources<'a>>,
+    /// How many expression subqueries enclose the level being planned.
+    subquery_depth: std::cell::Cell<usize>,
+    /// By `(other_db, table name)`.
+    stats: RefCell<HashMap<TableKey, Option<Arc<TableStats>>>>,
     /// `None`: the dive failed.
     dives: RefCell<HashMap<DiveKey, Option<u64>>>,
 }
@@ -148,7 +179,9 @@ fn clean(x: f64) -> f64 {
 pub(crate) fn scope_tables(plan: &Plan) -> Vec<(&str, &TableDef)> {
     fn collect<'p>(plan: &'p Plan, out: &mut Vec<(&'p str, &'p TableDef)>) {
         match plan {
-            Plan::SingleRow => {}
+            // A derived table has no statistics: its columns are estimated
+            // by the defaults.
+            Plan::SingleRow | Plan::Derived { .. } => {}
             Plan::TableScan { table, label } | Plan::IndexScan { table, label, .. } => {
                 out.push((label, table));
             }
@@ -178,7 +211,7 @@ pub(crate) fn scope_tables(plan: &Plan) -> Vec<(&str, &TableDef)> {
 /// The table and position of column `e` among `tables`: qualified by a
 /// label, or unqualified and in exactly one of them.
 fn column<'t>(e: &Expr, tables: &[(&str, &'t TableDef)]) -> Option<(&'t TableDef, usize)> {
-    let Expr::Column { table, name } = e else {
+    let Expr::Column { table, name, .. } = e else {
         return None;
     };
     match table {
@@ -212,25 +245,80 @@ fn indexes(def: &TableDef) -> impl Iterator<Item = IndexChoice> {
 }
 
 impl<'a> Estimator<'a> {
+    /// Estimates over one database.
     pub fn new(db: &'a Shared) -> Estimator<'a> {
+        Estimator::over(Databases::local(db))
+    }
+
+    /// Estimates over `dbs`: each table is estimated from its own
+    /// database's statistics and trees.
+    pub fn over(dbs: Databases<'a>) -> Estimator<'a> {
         Estimator {
-            db,
+            dbs,
+            src: None,
+            subquery_depth: std::cell::Cell::new(0),
             stats: RefCell::new(HashMap::new()),
             dives: RefCell::new(HashMap::new()),
         }
     }
 
-    /// The database the estimates are of.
-    pub fn db(&self) -> &'a Shared {
-        self.db
+    /// `over` the databases of `src`, materializing derived tables through
+    /// it.
+    pub fn reading(src: &'a Sources<'a>) -> Estimator<'a> {
+        Estimator {
+            src: Some(src),
+            ..Estimator::over(src.dbs.clone())
+        }
     }
 
-    /// `table`'s statistics snapshot (read once per estimator).
+    /// Runs `f` (the planning of an expression subquery) with the levels it
+    /// plans counted as inside a subquery (`in_subquery`).
+    pub fn within_subquery<R>(&self, f: impl FnOnce() -> R) -> R {
+        let depth = &self.subquery_depth;
+        depth.set(depth.get() + 1);
+        let r = f();
+        depth.set(depth.get().saturating_sub(1));
+        r
+    }
+
+    /// Whether the level being planned is inside an expression subquery
+    /// (at any depth): its derived tables are materialized on first use.
+    pub fn in_subquery(&self) -> bool {
+        self.subquery_depth.get() > 0
+    }
+
+    /// Runs derived table `id`'s query (`planned`) to the end through the
+    /// statement's `Sources`, with row operators, and keeps its visible
+    /// columns there for the derived table's scans; its row count. ERROR
+    /// 1235 for an estimator made without `Sources` (statements that do not
+    /// run derived tables yet).
+    pub fn materialize(&self, id: usize, planned: &Planned) -> Result<usize> {
+        let src = self
+            .src
+            .ok_or_else(crate::query::subquery::subqueries_unsupported)?;
+        let rows = materialize(planned, src)?;
+        let n = rows.len();
+        src.keep_derived(id, rows);
+        Ok(n)
+    }
+
+    /// The databases the estimates are of, which names resolve in.
+    pub fn databases(&self) -> &Databases<'a> {
+        &self.dbs
+    }
+
+    /// `table`'s statistics snapshot (read once per estimator), from its
+    /// own database; none if that database is not reachable.
     fn stats(&self, table: &TableDef) -> Option<Arc<TableStats>> {
         self.stats
             .borrow_mut()
-            .entry(table.name.clone())
-            .or_insert_with(|| self.db.table_stats(&table.name))
+            .entry((table.other_db.clone(), table.name.clone()))
+            .or_insert_with(|| {
+                self.dbs
+                    .of_table(table)
+                    .ok()
+                    .and_then(|db| db.table_stats(&table.name))
+            })
             .clone()
     }
 
@@ -284,6 +372,7 @@ impl<'a> Estimator<'a> {
             upper.map(|b| (&b.value, b.inclusive)),
         );
         let key = (
+            table.other_db.clone(),
             table.name.clone(),
             index.name(table)?.to_string(),
             range.lower.clone(),
@@ -298,13 +387,14 @@ impl<'a> Estimator<'a> {
     }
 
     fn dive_tree(&self, table: &TableDef, index: IndexChoice, range: &KeyRange) -> Result<u64> {
+        let db = self.dbs.of_table(table)?;
         let tree = match index {
-            IndexChoice::Primary => self.db.tree(table)?,
+            IndexChoice::Primary => db.tree(table)?,
             IndexChoice::Secondary(i) => {
                 let idx = table.indexes.get(i).ok_or_else(|| {
                     Error::sql(1105, "Unknown error: estimate on a missing index")
                 })?;
-                open_tree(self.db, idx)?
+                open_tree(db, idx)?
             }
         };
         Ok(tree.estimate_range(
@@ -396,6 +486,18 @@ impl<'a> Estimator<'a> {
                 rows: 1.0,
                 cost: 0.0,
             },
+            // Materialized when planned, its rows are known exactly; not yet
+            // (inside a subquery), its query's estimate. Read from memory.
+            Plan::Derived { id, planned, .. } => {
+                let rows = match self.src.and_then(|s| s.derived(*id)) {
+                    Some(r) => r.len() as f64,
+                    None => self.estimate(&planned.plan).rows,
+                };
+                Estimate {
+                    rows,
+                    cost: rows * ROW_EVALUATE_COST,
+                }
+            }
             Plan::TableScan { table, .. } => {
                 let rows = self.table_rows(table);
                 let leaf_pages = self.index_info(table, IndexChoice::Primary).leaf_pages;
@@ -718,6 +820,10 @@ impl<'a> Estimator<'a> {
                 });
                 negated(known.unwrap_or(BETWEEN_SEL), *neg)
             }
+            Expr::Exists { negated: neg, .. } | Expr::InSubquery { negated: neg, .. } => {
+                negated(SUBQUERY_SELECTIVITY, *neg)
+            }
+            Expr::Quantified { .. } => SUBQUERY_SELECTIVITY,
             _ => 1.0,
         }
     }
@@ -1199,7 +1305,10 @@ mod tests {
                     each(right, out);
                 }
                 Plan::IndexNestedLoopJoin { left, .. } => each(left, out),
-                Plan::SingleRow | Plan::TableScan { .. } | Plan::IndexScan { .. } => {}
+                Plan::SingleRow
+                | Plan::Derived { .. }
+                | Plan::TableScan { .. }
+                | Plan::IndexScan { .. } => {}
             }
         }
         let mut nodes = Vec::new();

@@ -1,9 +1,10 @@
 //! What a statement needs, and the check against an account's grants.
 
-use rustql_sql::{Expr, Statement, VarScope};
+use rustql_sql::{Expr, Statement, TableName, VarScope};
 
 use crate::error::{Error, Result};
 use crate::grants::{AccountKey, Grants, Priv};
+use crate::names;
 
 /// One thing a statement needs the account to hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +41,11 @@ fn names_column(e: &Expr) -> bool {
         } => names_column(expr) || names_column(low) || names_column(high),
         Expr::Aggregate { arg, .. } => arg.as_deref().is_some_and(names_column),
         Expr::Function { args, .. } => args.iter().any(names_column),
+        // A subquery may read the target's columns.
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Quantified { .. } => true,
     }
 }
 
@@ -48,37 +54,48 @@ fn names_column(e: &Expr) -> bool {
 /// refuses them with ERROR 1046).
 pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
     let db = current_db.map(str::to_ascii_lowercase);
-    let table = |p: Priv, t: &str| -> Vec<Need> {
-        db.iter()
+    // A name's database: the one it names, else the current one.
+    let db_of = |t: &TableName| -> Option<String> {
+        t.db.as_deref()
+            .map(str::to_ascii_lowercase)
+            .or_else(|| db.clone())
+    };
+    let table = |p: Priv, t: &TableName| -> Vec<Need> {
+        db_of(t)
             .map(|d| Need::Table {
                 privilege: p,
-                db: d.clone(),
-                table: t.to_ascii_lowercase(),
+                db: d,
+                table: t.name.to_ascii_lowercase(),
             })
+            .into_iter()
             .collect()
     };
     let database = |p: Priv, name: &str| Need::Database {
         privilege: p,
         db: name.to_ascii_lowercase(),
     };
-    let selects = |s: &rustql_sql::Select| -> Vec<Need> {
-        let mut out = Vec::new();
-        for from in &s.from {
-            out.extend(table(Priv::Select, &from.base.name));
-            for j in &from.joins {
-                out.extend(table(Priv::Select, &j.table.name));
-            }
-        }
-        out
+    // SELECT on every table read: in FROM, and in subqueries at any depth
+    // (the walk covers expressions), in text order.
+    let reads = |found: &[&TableName]| -> Vec<Need> {
+        found.iter().flat_map(|n| table(Priv::Select, n)).collect()
     };
+    // The tables a write statement reads besides its target (named first).
+    let read_by_write = || reads(names::scan(stmt).tables.get(1..).unwrap_or_default());
     match stmt {
-        Statement::Select(s) | Statement::Explain { select: s, .. } => selects(s),
-        Statement::Insert(i) => table(Priv::Insert, &i.table),
+        Statement::Select(s) | Statement::Explain { select: s, .. } => {
+            reads(&names::scan_select(s).tables)
+        }
+        Statement::Insert(i) => {
+            let mut out = table(Priv::Insert, &i.table);
+            out.extend(read_by_write());
+            out
+        }
         Statement::Update(u) => {
             let mut out = table(Priv::Update, &u.table);
             if u.selection.is_some() || u.assignments.iter().any(|(_, e)| names_column(e)) {
                 out.extend(table(Priv::Select, &u.table));
             }
+            out.extend(read_by_write());
             out
         }
         Statement::Delete(d) => {
@@ -86,6 +103,7 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
             if d.selection.is_some() {
                 out.extend(table(Priv::Select, &d.table));
             }
+            out.extend(read_by_write());
             out
         }
         Statement::CreateTable(c) => table(Priv::Create, &c.name),
@@ -103,12 +121,12 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
                 v
             })
             .collect(),
-        Statement::Describe(t) | Statement::ShowIndex(t) => db
-            .iter()
+        Statement::Describe(t) | Statement::ShowIndex(t) => db_of(t)
             .map(|d| Need::AnyOnTable {
-                db: d.clone(),
-                table: t.to_ascii_lowercase(),
+                db: d,
+                table: t.name.to_ascii_lowercase(),
             })
+            .into_iter()
             .collect(),
         Statement::CreateDatabase { name, .. } => vec![database(Priv::Create, name)],
         Statement::DropDatabase { name, .. } => vec![database(Priv::Drop, name)],

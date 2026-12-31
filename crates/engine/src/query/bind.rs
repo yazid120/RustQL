@@ -1,23 +1,65 @@
 //! Name resolution: binds the FROM clause to table definitions and qualifies column
 //! references with the label of the table they come from.
+//!
+//! A table of another database read without an alias is written `t` (and
+//! `db.t`) but labelled `db.t` in bound expressions and plans, so it never
+//! shares a label with a table `t` of the current database: two such tables
+//! may both appear unaliased, `t.c` is then ambiguous (1052) and `db.t.c` is
+//! not.
+//!
+//! A derived table is bound under its alias, with no database. Its columns are
+//! its query's visible output names; the planner plans and materializes the
+//! query (`PlanDerived`), and the table's definition is made from that plan
+//! (`derived_def`): it has no key, no index and no statistics.
 
 use std::sync::Arc;
 
-use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableWithJoins};
+use rustql_sql::{
+    DataType, Expr, JoinKind, Literal, Select, SelectItem, TableRef, TableSource, TableWithJoins,
+};
+use rustql_storage::PageId;
 
-use crate::catalog::TableDef;
-use crate::database::Shared;
+use crate::catalog::{Column, TableDef};
 use crate::error::{Error, Result};
-use crate::eval::{Scope, check_columns};
+use crate::eval::{Lookup, Scope, ScopeChain, check_columns, no_such_function};
+use crate::names::{self, Target};
+use crate::query::Databases;
+use crate::query::aggregate::map_expr;
+use crate::query::plan::Planned;
+use crate::query::subquery::has_subquery;
 
 const FIELD_LIST: &str = "field list";
 const ON_CLAUSE: &str = "on clause";
 
+/// A derived table's query, planned and materialized.
+pub(crate) struct DerivedTable {
+    /// Its number, in the numbering of the statement's subqueries.
+    pub id: usize,
+    /// Shared with its scans (`Plan::Derived`), so its plan nodes keep
+    /// their addresses, which `EXPLAIN ANALYZE` measures by.
+    pub planned: Arc<Planned>,
+}
+
+/// What binds a derived table: from the placeholder `SELECT` that stands for
+/// its query (see `number_subqueries`), the query planned and materialized.
+pub(crate) type PlanDerived<'p> = dyn FnMut(&Select) -> Result<DerivedTable> + 'p;
+
 /// A table in the FROM clause under the label its columns are qualified with.
 pub(crate) struct BoundTable {
+    /// Its definition; `other_db` set for a table of another database. A derived
+    /// table's is made up (`derived_def`).
     pub def: Arc<TableDef>,
-    /// Lowercased alias, else the table name.
+    /// Lowercased name of the table's database; `None` under an alias, which
+    /// hides it.
+    pub db: Option<String>,
+    /// The label bound expressions and plans use: unique in the FROM. The
+    /// lowercased alias, else the table name, but `db.table` for a table of
+    /// another database without an alias.
     pub label: String,
+    /// The label as SQL names it: the lowercased alias, else the table name.
+    pub written: String,
+    /// For a derived table, its query.
+    pub derived: Option<Arc<DerivedTable>>,
 }
 
 /// How a table is attached to the tables before it.
@@ -25,6 +67,8 @@ pub(crate) struct BoundJoin {
     pub kind: JoinKind,
     /// Qualified against the scope of its own chain up to this table.
     pub on: Option<Expr>,
+    /// That scope, when `on` has subqueries: the columns they may use.
+    pub on_scope: Option<Scope>,
 }
 
 pub(crate) struct BoundFrom {
@@ -38,16 +82,43 @@ pub(crate) struct BoundFrom {
 
 fn table_scope(t: &BoundTable) -> Scope {
     let names: Vec<String> = t.def.columns.iter().map(|c| c.name.clone()).collect();
-    Scope::single(Some(&t.label), &names)
+    let mut scope = Scope::single_in(t.db.as_deref(), Some(&t.written), &names);
+    if t.label != t.written {
+        for c in &mut scope.columns {
+            c.bound = Some(t.label.clone());
+        }
+    }
+    scope
 }
 
 fn not_unique(label: &str) -> Error {
     Error::sql(1066, format!("Not unique table/alias: '{label}'"))
 }
 
-impl Shared {
-    /// Looks up every table, checks labels are unique and qualifies each `ON`.
+#[cfg(test)]
+impl crate::database::Shared {
+    /// `Databases::bind_from` over this database alone.
     pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
+        Databases::local(self).bind_from(from)
+    }
+}
+
+impl Databases<'_> {
+    /// Looks up every table, checks labels are unique and qualifies each `ON`.
+    #[cfg(test)]
+    pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
+        let mut no_derived = |_: &Select| Err(crate::query::subquery::subqueries_unsupported());
+        self.bind_from_in(from, ScopeChain::default(), &mut no_derived)
+    }
+
+    /// Looks up every table (a derived table through `derived`), checks labels
+    /// are unique and qualifies each `ON` (inside `names`, see `qualify_in`).
+    pub(crate) fn bind_from_in(
+        &self,
+        from: &[TableWithJoins],
+        names: ScopeChain<'_>,
+        derived: &mut PlanDerived<'_>,
+    ) -> Result<BoundFrom> {
         let mut tables: Vec<BoundTable> = Vec::new();
         let mut joins: Vec<BoundJoin> = Vec::new();
         let mut scope = Scope::default();
@@ -60,7 +131,7 @@ impl Shared {
                     .map(|j| (j.kind, &j.table, j.on.as_ref())),
             );
             for (kind, tref, on) in members {
-                let table = self.bind_table(tref, &tables)?;
+                let table = self.bind_table(tref, &tables, derived)?;
                 let ts = table_scope(&table);
                 chain_scope = chain_scope.concat(&ts);
                 scope = scope.concat(&ts);
@@ -68,9 +139,13 @@ impl Shared {
                 // The first table of the whole FROM has nothing to attach to.
                 if tables.len() > 1 {
                     let on = on
-                        .map(|e| qualify(e, &chain_scope, ON_CLAUSE))
+                        .map(|e| qualify_in(e, &chain_scope, names, ON_CLAUSE))
                         .transpose()?;
-                    joins.push(BoundJoin { kind, on });
+                    let on_scope = on
+                        .as_ref()
+                        .is_some_and(has_subquery)
+                        .then(|| chain_scope.clone());
+                    joins.push(BoundJoin { kind, on, on_scope });
                 }
             }
         }
@@ -81,16 +156,114 @@ impl Shared {
         })
     }
 
-    fn bind_table(&self, tref: &TableRef, bound: &[BoundTable]) -> Result<BoundTable> {
-        let def = self.lookup(&tref.name)?;
-        let label = match &tref.alias {
-            Some(a) => a.to_ascii_lowercase(),
-            None => def.name.to_ascii_lowercase(),
+    fn bind_table(
+        &self,
+        tref: &TableRef,
+        bound: &[BoundTable],
+        derived: &mut PlanDerived<'_>,
+    ) -> Result<BoundTable> {
+        let name = match &tref.source {
+            TableSource::Named(name) => name,
+            TableSource::Derived(placeholder) => {
+                return bind_derived(placeholder, tref.alias.as_deref(), bound, derived);
+            }
         };
-        if bound.iter().any(|t| t.label == label) {
-            return Err(not_unique(&label));
+        let (def, home) = match names::target(name, self.current.as_deref())? {
+            Target::Local(table) => (self.local.lookup(table)?, self.local.name.as_str()),
+            Target::Other { db, table } => {
+                let shared = self.of(Some(db))?;
+                let mut def = TableDef::clone(&*shared.lookup(table)?);
+                def.other_db = Some(shared.name.to_ascii_lowercase());
+                (Arc::new(def), shared.name.as_str())
+            }
+        };
+        let (written, db) = match &tref.alias {
+            Some(a) => (a.to_ascii_lowercase(), None),
+            None => (
+                def.name.to_ascii_lowercase(),
+                Some(home.to_ascii_lowercase()),
+            ),
+        };
+        // Labels are unique per database: tables of different databases may
+        // share one, but an alias hides its table's database.
+        if bound
+            .iter()
+            .any(|t| t.written == written && (t.db == db || t.db.is_none() || db.is_none()))
+        {
+            return Err(not_unique(&written));
         }
-        Ok(BoundTable { def, label })
+        let label = match (&def.other_db, &db) {
+            (Some(other), Some(_)) => format!("{other}.{written}"),
+            _ => written.clone(),
+        };
+        Ok(BoundTable {
+            def,
+            db,
+            label,
+            written,
+            derived: None,
+        })
+    }
+}
+
+/// Binds a derived table under `alias` (1248 without one; the parser already
+/// refuses that): unique among the labels before it (1066), whatever their
+/// database, as it has none; its query planned and materialized by `derived`.
+fn bind_derived(
+    placeholder: &Select,
+    alias: Option<&str>,
+    bound: &[BoundTable],
+    derived: &mut PlanDerived<'_>,
+) -> Result<BoundTable> {
+    let written = alias
+        .ok_or_else(|| Error::sql(1248, "Every derived table must have its own alias"))?
+        .to_ascii_lowercase();
+    if bound.iter().any(|t| t.written == written) {
+        return Err(not_unique(&written));
+    }
+    let query = derived(placeholder)?;
+    Ok(BoundTable {
+        def: Arc::new(derived_def(&query)),
+        db: None,
+        label: written.clone(),
+        written,
+        derived: Some(Arc::new(query)),
+    })
+}
+
+/// The made-up definition of a derived table: one column per visible output of
+/// its query, by its header, no key and no index. Its name starts with NUL, so it
+/// is never a stored table's (and has no statistics). The column types are the
+/// query's result types where known; where not, the type is a stand-in nothing
+/// reads (a derived table's column types are taken from its query, see
+/// `plan::column_type` and `coltype::expr_type`).
+fn derived_def(query: &DerivedTable) -> TableDef {
+    let p = &query.planned;
+    let columns = p
+        .headers
+        .iter()
+        .take(p.visible)
+        .enumerate()
+        .map(|(i, name)| {
+            let ty = p.types.get(i);
+            Column {
+                name: name.clone(),
+                ty: ty.and_then(|t| t.ty.clone()).unwrap_or(DataType::Text),
+                nullable: !ty.is_some_and(|t| t.not_null),
+                default: None,
+                auto_increment: false,
+            }
+        })
+        .collect();
+    TableDef {
+        name: format!("\u{0}derived{}", query.id),
+        columns,
+        primary_key: Vec::new(),
+        tree_meta: PageId(0),
+        next_auto_inc: 0,
+        next_row_id: 0,
+        indexes: Vec::new(),
+        other_db: None,
     }
 }
 
@@ -101,19 +274,49 @@ pub(crate) fn qualify(expr: &Expr, scope: &Scope, clause: &str) -> Result<Expr> 
     Ok(label_columns(expr, scope))
 }
 
+/// `qualify` for a query level inside `names`: a column `scope` lacks is
+/// looked up in the enclosing levels, innermost first, and becomes a
+/// parameter of the subquery (see `ScopeChain::outer_column`). Without
+/// enclosing levels, exactly `qualify`.
+pub(crate) fn qualify_in(
+    expr: &Expr,
+    scope: &Scope,
+    names: ScopeChain<'_>,
+    clause: &str,
+) -> Result<Expr> {
+    if !names.has_outer() {
+        return qualify(expr, scope, clause);
+    }
+    map_expr(expr, &mut |x| match x {
+        Expr::Column { db, table, name } => {
+            let (db, table) = (db.as_deref(), table.as_deref());
+            match scope.lookup_in(db, table, name) {
+                Lookup::Missing => names.outer_column(db, table, name, clause).map(Some),
+                Lookup::Found(_) | Lookup::Ambiguous => qualify(x, scope, clause).map(Some),
+            }
+        }
+        Expr::Function { name, .. } => Err(no_such_function(name)),
+        _ => Ok(None),
+    })
+}
+
 fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
     let b = |e: &Expr| Box::new(label_columns(e, scope));
     match expr {
         Expr::Literal(_) | Expr::SysVar { .. } => expr.clone(),
-        Expr::Column { table, name } => {
+        Expr::Column { db, table, name } => {
             // The column's own spelling, so equal references compare equal whatever
-            // case they were written in.
-            let found = scope
-                .resolve(table.as_deref(), name)
-                .and_then(|i| scope.columns.get(i));
+            // case they were written in. The database is dropped: the label says
+            // which table it is (`db.t` for another database's, see the module
+            // docs).
+            let found = match scope.lookup_in(db.as_deref(), table.as_deref(), name) {
+                Lookup::Found(i) => scope.columns.get(i),
+                _ => None,
+            };
             Expr::Column {
+                db: None,
                 table: found
-                    .and_then(|c| c.table.clone())
+                    .and_then(|c| c.bound.clone().or_else(|| c.table.clone()))
                     .or_else(|| table.clone()),
                 name: found.map_or_else(|| name.clone(), |c| c.name.clone()),
             }
@@ -178,6 +381,29 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
             distinct: *distinct,
             arg: arg.as_deref().map(b),
         },
+        // A subquery is bound as a query of its own (see `query::subquery`);
+        // only the left operand of `IN`/`ANY`/`ALL` is this scope's.
+        Expr::Subquery(_) | Expr::Exists { .. } => expr.clone(),
+        Expr::InSubquery {
+            expr,
+            select,
+            negated,
+        } => Expr::InSubquery {
+            expr: b(expr),
+            select: select.clone(),
+            negated: *negated,
+        },
+        Expr::Quantified {
+            op,
+            quantifier,
+            expr,
+            select,
+        } => Expr::Quantified {
+            op: op.clone(),
+            quantifier: *quantifier,
+            expr: b(expr),
+            select: select.clone(),
+        },
         Expr::Function { name, args } => Expr::Function {
             name: name.clone(),
             args: args.iter().map(|e| label_columns(e, scope)).collect(),
@@ -199,24 +425,43 @@ pub(crate) fn header(expr: &Expr, alias: Option<&str>, text: &str) -> String {
 
 /// Expands the select list into qualified expressions and their headers. `*` and `t.*`
 /// become one column per table column, headed by the bare column name.
+#[cfg(test)]
 pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec<(Expr, String)>> {
+    expand_items_in(items, from, ScopeChain::default())
+}
+
+/// `expand_items` for a query level inside `names` (see `qualify_in`).
+pub(crate) fn expand_items_in(
+    items: &[SelectItem],
+    from: &BoundFrom,
+    names: ScopeChain<'_>,
+) -> Result<Vec<(Expr, String)>> {
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard { table } => {
+            SelectItem::Wildcard { db, table } => {
                 if from.tables.is_empty() {
                     return Err(Error::sql(1096, "No tables used"));
                 }
                 let mut matched = false;
                 for t in &from.tables {
                     if let Some(q) = table
-                        && !t.label.eq_ignore_ascii_case(q)
+                        && !t.written.eq_ignore_ascii_case(q)
+                    {
+                        continue;
+                    }
+                    if let Some(d) = db
+                        && !t
+                            .db
+                            .as_deref()
+                            .is_some_and(|own| own.eq_ignore_ascii_case(d))
                     {
                         continue;
                     }
                     matched = true;
                     for c in &t.def.columns {
                         let col = Expr::Column {
+                            db: None,
                             table: Some(t.label.clone()),
                             name: c.name.clone(),
                         };
@@ -224,11 +469,14 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
                     }
                 }
                 if !matched && let Some(q) = table {
-                    return Err(Error::sql(1051, format!("Unknown table '{q}'")));
+                    let full = db
+                        .as_ref()
+                        .map_or_else(|| q.clone(), |d| format!("{d}.{q}"));
+                    return Err(Error::sql(1051, format!("Unknown table '{full}'")));
                 }
             }
             SelectItem::Expr { expr, alias, text } => {
-                let q = qualify(expr, &from.scope, FIELD_LIST)?;
+                let q = qualify_in(expr, &from.scope, names, FIELD_LIST)?;
                 out.push((q, header(expr, alias.as_deref(), text)));
             }
         }
@@ -322,7 +570,7 @@ mod tests {
         );
         assert_eq!(
             bind_err(&db, "SELECT 1 FROM nope"),
-            "ERROR 1146: Table 'nope' doesn't exist"
+            format!("ERROR 1146: Table '{}.nope' doesn't exist", db.shared.name)
         );
     }
 

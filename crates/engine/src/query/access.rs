@@ -60,6 +60,7 @@ fn column_of(e: &Expr, t: &BoundTable) -> Option<usize> {
         Expr::Column {
             table: Some(label),
             name,
+            ..
         } if *label == t.label => t.def.column_index(name),
         _ => None,
     }
@@ -416,7 +417,10 @@ pub(crate) fn choose_table_access(
 ) -> Access {
     let t = BoundTable {
         def: Arc::clone(def),
+        db: None,
         label: def.name.to_ascii_lowercase(),
+        written: def.name.to_ascii_lowercase(),
+        derived: None,
     };
     let conds = match selection.map(|e| qualify(e, &table_scope(def, &t.label), WHERE_CLAUSE)) {
         None => Vec::new(),

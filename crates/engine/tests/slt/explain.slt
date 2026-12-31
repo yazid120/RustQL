@@ -113,3 +113,53 @@ EXPLAIN SELECT 1
 
 statement error ERROR 1054: Unknown column 'nope' in 'field list'
 EXPLAIN SELECT nope FROM u
+
+# Subqueries: each plan prints under the node that evaluates it, one level
+# deeper, after that node's own children, headed `Select #N (where; how)`.
+
+query
+EXPLAIN SELECT o.id FROM o WHERE o.total > (SELECT AVG(o2.total) FROM o o2)
+----
+-> Filter: (o.total > (select #2))  (cost=110.00 rows=333)
+    -> Table scan on o  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; run only once)
+        -> Aggregate: avg(o2.total)  (cost=210.00 rows=1)
+            -> Table scan on o2  (cost=110.00 rows=1000)
+
+# A correlated subquery is `dependent`; its outer column prints as written.
+# An EXISTS conjunct has the fixed subquery selectivity (one half).
+
+query
+EXPLAIN SELECT u.name FROM u WHERE EXISTS (SELECT 1 FROM o WHERE o.uid = u.id)
+----
+-> Filter: exists(select #2)  (cost=110.00 rows=500)
+    -> Table scan on u  (cost=110.00 rows=1000)
+    -> Select #2 (subquery in condition; dependent)
+        -> Filter: (o.uid = u.id)  (cost=110.00 rows=100)
+            -> Table scan on o  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT u.name, (SELECT COUNT(*) FROM o WHERE o.uid = u.id) FROM u
+----
+-> Table scan on u  (cost=110.00 rows=1000)
+-> Select #2 (subquery in projection; dependent)
+    -> Aggregate: count(*)  (cost=120.00 rows=1)
+        -> Filter: (o.uid = u.id)  (cost=110.00 rows=100)
+            -> Table scan on o  (cost=110.00 rows=1000)
+
+# A derived table: its scan over `Materialize`, its query's plan under it.
+# Materialized as it is planned, its rows are known exactly.
+
+statement ok
+CREATE TABLE m (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO m VALUES (1, 10), (2, 20), (3, 30)
+
+query
+EXPLAIN SELECT d.v FROM (SELECT v FROM m WHERE v > 10) AS d
+----
+-> Table scan on d  (cost=0.20 rows=2)
+    -> Materialize  (cost=110.00 rows=2)
+        -> Filter: (m.v > 10)  (cost=110.00 rows=333)
+            -> Table scan on m  (cost=110.00 rows=1000)

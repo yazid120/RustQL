@@ -1,0 +1,290 @@
+# mode: instance
+
+statement ok
+CREATE TABLE t (a INT PRIMARY KEY, b INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE DATABASE other; USE other; CREATE TABLE t (a INT); INSERT INTO t VALUES (5), (1); USE qualified_names
+
+query
+SELECT qualified_names.t.a FROM qualified_names.t ORDER BY a
+----
+1
+2
+
+query
+SELECT QUALIFIED_NAMES.T.b, t.a FROM qualified_names.t WHERE qualified_names.t.a = 2
+----
+20|2
+
+query
+SELECT qualified_names.t.* FROM qualified_names.t
+----
+1|10
+2|20
+
+query
+SELECT x.a FROM qualified_names.t x
+----
+1
+2
+
+statement error ERROR 1054: Unknown column 'qualified_names.t.a' in 'field list'
+SELECT qualified_names.t.a FROM qualified_names.t x
+
+statement error ERROR 1051: Unknown table 'qualified_names.z'
+SELECT qualified_names.z.* FROM qualified_names.t
+
+statement ok
+INSERT INTO QUALIFIED_NAMES.t VALUES (3, 30)
+
+statement ok
+UPDATE qualified_names.t SET b = 31 WHERE a = 3
+
+query
+SELECT b FROM t WHERE a = 3
+----
+31
+
+statement ok
+DELETE FROM qualified_names.t WHERE a = 3
+
+query
+SELECT COUNT(*) FROM t
+----
+2
+
+query
+DESCRIBE qualified_names.t
+----
+a|int|NO|PRI|NULL|(empty)
+b|int|YES|(empty)|NULL|(empty)
+
+query
+SHOW INDEX FROM qualified_names.t
+----
+t|0|PRIMARY|1|a|(empty)|BTREE
+
+statement ok
+CREATE TABLE qualified_names.made (a INT)
+
+statement ok
+CREATE INDEX ix ON qualified_names.made (a)
+
+statement ok
+DROP INDEX ix ON qualified_names.made
+
+statement ok
+ANALYZE TABLE qualified_names.made
+
+statement ok
+DROP TABLE qualified_names.made
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+INSERT INTO other.t VALUES (1)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+UPDATE other.t SET a = 2
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+DELETE FROM other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+CREATE TABLE other.u (a INT)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+DROP TABLE other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+DROP TABLE t, other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+CREATE INDEX ix ON other.t (a)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+DROP INDEX ix ON other.t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+ANALYZE TABLE other.t
+
+query
+SELECT a FROM other.t ORDER BY a
+----
+1
+5
+
+query
+SELECT Other.T.a FROM OTHER.t WHERE other.t.a > 1
+----
+5
+
+query
+SELECT o.a FROM other.t o ORDER BY o.a DESC
+----
+5
+1
+
+query
+SELECT qualified_names.t.b, other.t.a FROM qualified_names.t JOIN other.t ON other.t.a = qualified_names.t.a
+----
+10|1
+
+query
+SELECT COUNT(*) FROM other.t, t
+----
+4
+
+statement error ERROR 1052: Column 'a' in field list is ambiguous
+SELECT t.a FROM t, other.t
+
+statement error ERROR 1052: Column 'a' in field list is ambiguous
+SELECT a FROM t, other.t
+
+query
+SELECT other.t.a, qualified_names.t.b FROM t, other.t WHERE other.t.a = 5 ORDER BY qualified_names.t.b
+----
+5|10
+5|20
+
+query
+SELECT other.t.* FROM t, other.t WHERE qualified_names.t.a = 2 ORDER BY 1
+----
+1
+5
+
+statement error ERROR 1066: Not unique table/alias: 't'
+SELECT 1 FROM t, other.t t
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
+SELECT * FROM other.t FOR UPDATE
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
+SELECT * FROM t JOIN other.t ON other.t.a = t.a FOR SHARE
+
+# EXPLAIN ANALYZE runs the read, so it refuses the same.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
+EXPLAIN ANALYZE SELECT * FROM other.t FOR UPDATE
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
+EXPLAIN ANALYZE SELECT * FROM t JOIN other.t ON other.t.a = t.a FOR SHARE
+
+# So does a lock clause of a subquery's own.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
+EXPLAIN ANALYZE SELECT a FROM t WHERE a IN (SELECT a FROM other.t FOR SHARE)
+
+# A derived table reads another database through its snapshot, also under a
+# locking clause (which covers the query's own tables only).
+query
+SELECT d.a FROM (SELECT a FROM other.t) d ORDER BY d.a
+----
+1
+5
+
+query
+SELECT t.b, d.n FROM t JOIN (SELECT a, a * 10 AS n FROM other.t) d ON d.a = t.a
+----
+10|10
+
+query
+SELECT t.b FROM t JOIN (SELECT a FROM other.t) d ON d.a = t.a FOR SHARE
+----
+10
+
+query
+DESCRIBE other.t
+----
+a|int|YES|(empty)|NULL|(empty)
+
+statement error ERROR 1146: Table 'other.nope' doesn't exist
+SELECT * FROM other.nope
+
+statement error ERROR 1146: Table 'other.nope' doesn't exist
+DESCRIBE other.nope
+
+connection nodb
+
+statement ok
+CREATE DATABASE gone; USE gone; DROP DATABASE gone
+
+query
+SELECT DATABASE()
+----
+NULL
+
+query
+SELECT a FROM other.t ORDER BY a
+----
+1
+5
+
+query
+SELECT other.t.a, qualified_names.t.b FROM qualified_names.t, other.t WHERE other.t.a = qualified_names.t.a
+----
+1|10
+
+query
+DESCRIBE other.t
+----
+a|int|YES|(empty)|NULL|(empty)
+
+statement error ERROR 1046: No database selected
+SELECT * FROM t
+
+statement error ERROR 1046: No database selected
+SELECT * FROM other.t, t
+
+# A bare table name in a subquery needs a current database too.
+statement error ERROR 1046: No database selected
+SELECT a FROM other.t WHERE a IN (SELECT a FROM t)
+
+query
+SELECT a FROM other.t WHERE a IN (SELECT a FROM qualified_names.t)
+----
+1
+
+connection default
+
+# Subqueries reading another database.
+query
+SELECT a FROM t WHERE a IN (SELECT a FROM other.t) ORDER BY a
+----
+1
+
+query
+SELECT (SELECT MAX(a) FROM other.t), EXISTS (SELECT 1 FROM other.t WHERE a > 4)
+----
+5|1
+
+statement error ERROR 1049: Unknown database 'nope'
+SELECT * FROM nope.t
+
+statement error ERROR 1146: Table 'qualified_names.nope' doesn't exist
+SELECT * FROM qualified_names.nope
+
+statement error ERROR 1146: Table 'qualified_names.nope' doesn't exist
+SELECT * FROM nope
+
+statement error ERROR 1146: Table 'qualified_names.nope' doesn't exist
+DESCRIBE nope
+
+statement ok
+INSERT INTO t VALUES (3, 30)
+
+statement ok
+UPDATE qualified_names.t SET b = qualified_names.t.b + 1 WHERE qualified_names.t.a = 3
+
+query
+SELECT b FROM t WHERE a = 3
+----
+31
+
+statement ok
+DELETE FROM t WHERE qualified_names.t.a = 3
+
+query
+SELECT COUNT(*) FROM t
+----
+2
