@@ -19,6 +19,7 @@
 //! evaluated so far, which one to evaluate next or what the result is.
 
 mod control;
+mod convert;
 
 use std::cell::RefCell;
 
@@ -127,6 +128,8 @@ pub(crate) fn lazy(def: &FnDef) -> Option<Lazy> {
 }
 
 pub(crate) use control::case_step;
+#[allow(unused_imports)] // The date and numeric functions use the rest.
+pub(crate) use convert::{cast, to_date_relaxed, to_datetime_relaxed, to_f64, to_i64, to_text};
 
 /// What a type is, for type aggregation.
 enum Kind {
@@ -327,7 +330,7 @@ pub(crate) fn convert(v: Value, ty: &DataType) -> Value {
         (Kind::Double, Value::Int(i)) => Value::Double(i as f64),
         (Kind::Double, Value::Text(s)) => convert(numeric(&Value::Text(s)), ty),
         (Kind::Text, v @ Value::Text(_)) => v,
-        (Kind::Text, v) => Value::Text(v.to_string()),
+        (Kind::Text, v) => to_text(&v).map_or(Value::Null, Value::Text),
         (Kind::Temporal, Value::Text(s)) => match ty {
             DataType::Date => parse_date(&s)
                 .map(Value::Date)

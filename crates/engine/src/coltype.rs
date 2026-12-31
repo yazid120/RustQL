@@ -7,7 +7,7 @@
 //! first non-NULL value (`fill_from_rows`); results not made by a `SELECT`
 //! (SHOW, DESCRIBE, EXPLAIN) are typed from their values only.
 
-use rustql_sql::{AggFunc, BinaryOp, DataType, Expr, Literal, UnaryOp};
+use rustql_sql::{AggFunc, BinaryOp, CastType, DataType, Expr, Literal, UnaryOp};
 
 use crate::eval::param_of;
 use crate::functions::{aggregate_types, call_type, is_null_literal, known_types, typed_parts};
@@ -232,6 +232,14 @@ pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outsid
             let args: Vec<_> = args.iter().map(part).collect();
             call_type(name, &args)
         }
+        Expr::Cast { target, .. } => Some(match target {
+            CastType::Signed => DataType::BigInt,
+            CastType::Double => DataType::Double,
+            CastType::Char(Some(n)) => DataType::Varchar(*n),
+            CastType::Char(None) => DataType::Text,
+            CastType::Date => DataType::Date,
+            CastType::DateTime => DataType::DateTime,
+        }),
         Expr::Case { whens, else_, .. } => {
             let results: Vec<_> = whens
                 .iter()
@@ -242,7 +250,6 @@ pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outsid
         }
         Expr::Literal(Literal::Null)
         | Expr::Aggregate { arg: None, .. }
-        | Expr::Cast { .. }
         | Expr::Interval { .. }
         | Expr::Extract { .. }
         | Expr::Trim { .. } => None,

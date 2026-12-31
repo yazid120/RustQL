@@ -695,3 +695,48 @@ fn control_flow_parity() {
         assert_same(&mut db, sql);
     }
 }
+
+/// `CAST` gives the row engine's values and errors on the batch path.
+#[test]
+fn cast_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, i INT, s VARCHAR(20), d DATE)")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11);
+            let s =
+                (id % 7 != 0).then(|| format!("{}-0{}-1{}x", 2000 + id % 20, id % 9 + 1, id % 9));
+            let d = (id % 5 != 0).then(|| format!("'2024-0{}-1{}'", id % 9 + 1, id % 9));
+            format!(
+                "({id}, {}, {}, {})",
+                lit(i),
+                quoted(s),
+                d.unwrap_or("NULL".into())
+            )
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO big VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT CAST(i AS SIGNED), CAST(s AS SIGNED), CAST(d AS SIGNED), CAST(i AS DOUBLE) FROM big",
+        "SELECT CAST(i AS CHAR), CAST(s AS CHAR(4)), CAST(d AS CHAR), CONVERT(id, CHAR(2)) FROM big",
+        "SELECT CAST(s AS DATE), CAST(s AS DATETIME), CAST(d AS DATETIME), CAST(i AS DATE) FROM big",
+        "SELECT id FROM big WHERE CAST(s AS DATE) > '2010-01-01' AND CAST(i AS SIGNED) < 5",
+        "SELECT CAST(i AS SIGNED) + 1, CAST(IF(i > 5, i, 'x') AS DOUBLE) FROM big",
+        "SELECT CAST(i AS CHAR), COUNT(*) FROM big GROUP BY CAST(i AS CHAR)",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+    // An overflow at one row: the same first error.
+    let sql = "SELECT CAST(IF(id > 2990, 9.3e18, id) AS SIGNED) FROM big";
+    assert!(outcome(&mut db, sql).is_err(), "{sql}");
+    assert_same(&mut db, sql);
+}

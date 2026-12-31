@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
-use crate::functions::{FnCtx, Step, case_step, convert, lazy, resolve, typed_parts};
+use crate::functions::{FnCtx, Step, case_step, cast, convert, lazy, resolve, typed_parts};
 use crate::query::Sources;
 use crate::query::bind::BoundTable;
 use crate::query::subquery::{OuterRef, SubqueryRun, sources};
@@ -150,7 +150,6 @@ pub(crate) fn no_such_function(name: &str) -> Error {
 /// other node.
 pub(crate) fn special_form_unsupported(expr: &Expr) -> Error {
     no_such_function(match expr {
-        Expr::Cast { .. } => "CAST",
         Expr::Interval { .. } => "INTERVAL",
         Expr::Extract { .. } => "EXTRACT",
         Expr::Trim { .. } => "TRIM",
@@ -230,7 +229,8 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
             .chain(whens.iter().flat_map(|(w, t)| [w, t]))
             .chain(else_.as_deref())
             .try_for_each(|e| check_columns(e, scope, clause)),
-        Expr::Cast { .. } | Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
+        Expr::Cast { expr, .. } => check_columns(expr, scope, clause),
+        Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
             Err(special_form_unsupported(expr))
         }
     }
@@ -351,7 +351,7 @@ fn text_to_num(s: &str) -> Num {
     Num::F(prefix.parse::<f64>().unwrap_or(0.0))
 }
 
-fn date_arith_error() -> Error {
+pub(crate) fn date_arith_error() -> Error {
     Error::sql(1210, "Incorrect arguments to date arithmetic")
 }
 
@@ -1082,7 +1082,8 @@ pub(crate) fn eval_ctx(
             let step = |v: &[Option<Value>]| case_step(has_operand, whens.len(), has_else, v);
             eval_stepped(&parts, step, ev)
         }
-        Expr::Cast { .. } | Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
+        Expr::Cast { expr, target } => cast(&ev(expr)?, target),
+        Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
             Err(special_form_unsupported(expr))
         }
     }
@@ -1522,8 +1523,6 @@ mod tests {
     #[test]
     fn special_forms_are_1305_until_implemented() {
         for (sql, name) in [
-            ("CAST(1 AS CHAR)", "CAST"),
-            ("DATE '2024-01-01'", "CAST"),
             ("DATE_ADD(1, INTERVAL 1 DAY)", "DATE_ADD"),
             ("EXTRACT(DAY FROM 1)", "EXTRACT"),
             ("TRIM(' a ')", "TRIM"),

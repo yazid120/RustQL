@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 
 use rustql_sql::DataType;
-use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
+use rustql_sql::ast::{BinaryOp, CastType, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
 use crate::eval::{
@@ -18,7 +18,9 @@ use crate::eval::{
     group_function_misuse, in_values, is_bool_value, like_values, literal_value, or_values,
     special_form_unsupported, sysvar_unsupported, unary_value,
 };
-use crate::functions::{FnCtx, FnDef, Step, case_step, convert_opt, lazy, resolve, typed_parts};
+use crate::functions::{
+    FnCtx, FnDef, Step, case_step, cast, convert_opt, lazy, resolve, typed_parts,
+};
 use crate::value::Value;
 use crate::vector::batch::{Batch, Column};
 use crate::vector::kernels;
@@ -79,6 +81,10 @@ pub(crate) enum CExpr {
     },
     /// `CASE`, evaluated as lazily as a lazy function (see
     /// `functions::case_step`), its result converted to `ret` when known.
+    Cast {
+        expr: Box<CExpr>,
+        target: CastType,
+    },
     Case {
         operand: Option<Box<CExpr>>,
         whens: Vec<(CExpr, CExpr)>,
@@ -206,7 +212,11 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             else_: else_.as_deref().map(sub),
             ret: None,
         },
-        Expr::Cast { .. } | Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
+        Expr::Cast { expr, target } => CExpr::Cast {
+            expr: sub(expr),
+            target: *target,
+        },
+        Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
             CExpr::Error(special_form_unsupported(expr))
         }
         Expr::SysVar { .. } => CExpr::Error(sysvar_unsupported()),
@@ -455,6 +465,7 @@ impl CExpr {
                     }
                 }
             }
+            CExpr::Cast { expr, target } => strict(&[expr]).apply(len, |a| cast(&a[0], target)),
             CExpr::Case {
                 operand,
                 whens,
