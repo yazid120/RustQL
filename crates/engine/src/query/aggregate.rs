@@ -8,6 +8,7 @@ use rustql_sql::{AggFunc, Expr};
 
 use crate::error::{Error, Result};
 use crate::eval::{EvalCtx, Scope, eval_ctx, numeric};
+use crate::functions::untyped;
 use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::subquery::map_sources;
 use crate::value::Value;
@@ -234,6 +235,7 @@ pub(crate) struct AggState {
 }
 
 fn out_of_range(kind: &str, agg: &Expr) -> Error {
+    let agg = untyped(agg);
     Error::sql(1690, format!("{kind} value is out of range in '{agg}'"))
 }
 

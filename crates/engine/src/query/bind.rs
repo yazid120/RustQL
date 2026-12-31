@@ -21,9 +21,8 @@ use rustql_storage::PageId;
 
 use crate::catalog::{Column, TableDef};
 use crate::error::{Error, Result};
-use crate::eval::{
-    Lookup, Scope, ScopeChain, check_columns, no_such_function, special_form_unsupported,
-};
+use crate::eval::{Lookup, Scope, ScopeChain, check_columns, special_form_unsupported};
+use crate::functions::resolve;
 use crate::names::{self, Target};
 use crate::query::Databases;
 use crate::query::aggregate::map_expr;
@@ -270,8 +269,10 @@ fn derived_def(query: &DerivedTable) -> TableDef {
     }
 }
 
-/// Checks the columns of `expr` (1052/1054) and returns a copy in which every column
-/// carries the label of the table it resolves to and the column's defined spelling.
+/// Checks the columns of `expr` (1052/1054) and its function calls (1305 for
+/// an unknown function, 1582 for a wrong argument count; see
+/// `functions::resolve`), and returns a copy in which every column carries
+/// the label of the table it resolves to and the column's defined spelling.
 pub(crate) fn qualify(expr: &Expr, scope: &Scope, clause: &str) -> Result<Expr> {
     check_columns(expr, scope, clause)?;
     Ok(label_columns(expr, scope))
@@ -298,12 +299,11 @@ pub(crate) fn qualify_in(
                 Lookup::Found(_) | Lookup::Ambiguous => qualify(x, scope, clause).map(Some),
             }
         }
-        Expr::Function { name, .. } => Err(no_such_function(name)),
-        Expr::Case { .. }
-        | Expr::Cast { .. }
-        | Expr::Interval { .. }
-        | Expr::Extract { .. }
-        | Expr::Trim { .. } => Err(special_form_unsupported(x)),
+        // Resolved here (1305, 1582); its arguments are qualified in turn.
+        Expr::Function { name, args } => resolve(name, args.len()).map(|_| None),
+        Expr::Cast { .. } | Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
+            Err(special_form_unsupported(x))
+        }
         _ => Ok(None),
     })
 }

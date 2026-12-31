@@ -10,6 +10,7 @@
 use rustql_sql::{AggFunc, BinaryOp, DataType, Expr, Literal, UnaryOp};
 
 use crate::eval::param_of;
+use crate::functions::{aggregate_types, call_type, is_null_literal, known_types, typed_parts};
 use crate::query::bind::BoundTable;
 use crate::query::subquery::placeholder_id;
 use crate::sysvars::var_type;
@@ -136,13 +137,20 @@ fn arithmetic_type(op: &BinaryOp, l: Option<DataType>, r: Option<DataType>) -> O
 
 /// The type of select-list output `e` (qualified over `tables`, its level's
 /// FROM), known when the plan is made: a column has its table column's type
-/// and flags; a computed result the type its values have; `ty: None` for a
-/// NULL, an unknown type (a text operand of arithmetic), and the expressions
-/// not typed yet (function calls, `CASE`, `CAST`...). The types of scalar
-/// subqueries and outer references come from `outside`.
+/// and flags; a computed result the type its values have; a function call
+/// or `CASE` the type its type rule gives its arguments' types (see
+/// `functions`); `ty: None` for a NULL, an unknown type (a text operand of
+/// arithmetic, or a call with an argument of unknown type), and the
+/// expressions not typed yet (`CAST`...). The types of scalar subqueries
+/// and outer references come from `outside`.
 pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outside) -> ColumnType {
     use BinaryOp as B;
+    if let Some((_, ty)) = typed_parts(e) {
+        return ColumnType::of(Some(ty));
+    }
     let sub = |e: &Expr| expr_type_in(e, tables, outside).ty;
+    // Each part's type, with whether it is a NULL literal.
+    let part = |e: &Expr| (sub(e), is_null_literal(e));
     let ty = match e {
         Expr::Column { table, name, .. } => {
             if let Some(t) = column_type(table.as_deref(), name, tables) {
@@ -220,10 +228,20 @@ pub(crate) fn expr_type_in(e: &Expr, tables: &[BoundTable], outside: &dyn Outsid
         )),
         Expr::Literal(Literal::Int(_) | Literal::Bool(_)) => Some(DataType::BigInt),
         Expr::Literal(Literal::Double(_)) => Some(DataType::Double),
+        Expr::Function { name, args } => {
+            let args: Vec<_> = args.iter().map(part).collect();
+            call_type(name, &args)
+        }
+        Expr::Case { whens, else_, .. } => {
+            let results: Vec<_> = whens
+                .iter()
+                .map(|(_, then)| part(then))
+                .chain(else_.as_deref().map(part))
+                .collect();
+            known_types(&results).and_then(|tys| aggregate_types(&tys))
+        }
         Expr::Literal(Literal::Null)
         | Expr::Aggregate { arg: None, .. }
-        | Expr::Function { .. }
-        | Expr::Case { .. }
         | Expr::Cast { .. }
         | Expr::Interval { .. }
         | Expr::Extract { .. }
@@ -451,6 +469,47 @@ mod tests {
         for (e, want) in cases {
             assert_eq!(expr_type(&e, &tables()).ty, want, "{e:?}");
         }
+    }
+
+    #[test]
+    fn function_and_case_types() {
+        let cases = [
+            // The branches' types aggregated; a NULL takes no part.
+            ("IF(t.i > 1, t.i, t.b)", Some(DataType::BigInt)),
+            ("IF(t.i > 1, t.i, 'x')", Some(DataType::Varchar(20))),
+            ("IF(1, t.s, t.x)", Some(DataType::Varchar(22))),
+            ("IFNULL(t.i, t.x)", Some(DataType::Double)),
+            ("COALESCE(NULL, t.d)", Some(DataType::Date)),
+            ("COALESCE(NULL, NULL)", Some(DataType::Varchar(0))),
+            ("CASE WHEN t.i THEN t.d ELSE NULL END", Some(DataType::Date)),
+            (
+                "CASE t.i WHEN 1 THEN 'ab' WHEN 2 THEN 'abc' END",
+                Some(DataType::Varchar(3)),
+            ),
+            ("CASE WHEN t.s THEN 1 END", Some(DataType::BigInt)),
+            // NULLIF: the first argument's type; ISNULL: BIGINT.
+            ("NULLIF(t.i, 0)", Some(DataType::Int)),
+            ("NULLIF(NULL, 0)", None),
+            ("ISNULL(t.s)", Some(DataType::BigInt)),
+            // Nested calls, and calls inside other expressions.
+            ("IFNULL(IF(t.i, t.i, NULL), 0)", Some(DataType::BigInt)),
+            ("IFNULL(t.i, 0) + 1", Some(DataType::BigInt)),
+            ("SUM(IF(t.i > 1, 1, 0))", Some(DataType::BigInt)),
+            // An argument of unknown type: unknown.
+            ("IFNULL(t.s + 1, 0)", None),
+            // Unknown function or count: unknown.
+            ("NOSUCH(1)", None),
+            ("IFNULL(1)", None),
+        ];
+        for (e, want) in cases {
+            assert_eq!(ty(e), want, "{e}");
+        }
+    }
+
+    #[test]
+    fn typed_node_has_its_type() {
+        let e = crate::functions::typed(Expr::Literal(Literal::Int(1)), &DataType::Text);
+        assert_eq!(expr_type(&e, &tables()).ty, Some(DataType::Text));
     }
 
     #[test]

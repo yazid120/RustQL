@@ -619,3 +619,79 @@ fn subquery_parity() {
         assert_same(&mut db, sql);
     }
 }
+
+/// Whether running `sql` with `rustql_vectorized` on takes the batch path
+/// (built here, on this thread, where `exec::batch_paths` counts).
+fn takes_batch_path(db: &Database, sql: &str) -> bool {
+    use crate::query::Sources;
+    use crate::query::cost::Estimator;
+    use crate::query::exec::{ExecOptions, batch_paths, build};
+    use crate::query::plan::plan_select;
+    use rustql_sql::{Statement, parse};
+    use rustql_storage::ReadMode;
+
+    let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
+        panic!("{sql}: not a select");
+    };
+    let plan = plan_select(&Estimator::new(&db.shared), &sel).unwrap().plan;
+    let opts = ExecOptions {
+        vectorized: true,
+        batch_size: 1024,
+    };
+    let paths = batch_paths(|| {
+        let src = Sources::local(&db.shared, ReadMode::Latest);
+        let mut op = build(&plan, &src, None, opts, None).unwrap();
+        while op.next().unwrap().is_some() {}
+    });
+    paths > 0
+}
+
+/// Control-flow functions give the row path's values and errors on the
+/// batch path, which they keep; a branch is evaluated only on the rows that
+/// take it.
+#[test]
+fn control_flow_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, i INT, s VARCHAR(10))")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11);
+            let s = (id % 7 != 0).then(|| format!("s{}", id % 5));
+            format!("({id}, {}, {})", lit(i), quoted(s))
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO big VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT id, IF(i > 5, i, 'x') FROM big",
+        "SELECT IFNULL(i, -1), COALESCE(s, i, 0), NULLIF(i, 3), ISNULL(s) FROM big",
+        "SELECT CASE WHEN i < 3 THEN 'lo' WHEN i < 8 THEN 'mid' ELSE 'hi' END FROM big",
+        "SELECT CASE i WHEN 1 THEN 'one' WHEN NULL THEN 'null' WHEN 2 THEN i ELSE s END FROM big",
+        "SELECT id FROM big WHERE IF(i IS NULL, 0, i) > 6 AND COALESCE(s, 's0') <> 's1'",
+        // The overflowing branch is never taken.
+        "SELECT IF(id > 0, id, id + 9223372036854775807), \
+         COALESCE(i, id + 9223372036854775807 * 0, id + 9223372036854775807) FROM big",
+        "SELECT ISNULL(i), COUNT(*), SUM(IF(i > 5, 1, 0)), IFNULL(MAX(s), 'none') \
+         FROM big GROUP BY ISNULL(i)",
+        "SELECT DISTINCT CASE WHEN i > 8 THEN i ELSE 'small' END FROM big",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+    // A branch error at a row that takes it: the same first error.
+    for sql in [
+        "SELECT IF(id > 2990, id + 9223372036854775807, id) FROM big",
+        "SELECT CASE WHEN id < 5 THEN 0 WHEN i = 3 THEN i + 9223372036854775807 END FROM big",
+        "SELECT COALESCE(s, i + 9223372036854775807) FROM big",
+    ] {
+        assert!(outcome(&mut db, sql).is_err(), "{sql}");
+        assert_same(&mut db, sql);
+    }
+}

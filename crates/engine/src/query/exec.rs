@@ -187,6 +187,16 @@ thread_local! {
     static BATCH_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How many times `build_with` took the batch path while `f` ran (on this
+/// thread: call `build` directly in `f`, not through a session, whose
+/// statements run on a worker thread).
+#[cfg(test)]
+pub(crate) fn batch_paths(f: impl FnOnce()) -> usize {
+    let before = BATCH_PATHS.with(std::cell::Cell::get);
+    f();
+    BATCH_PATHS.with(std::cell::Cell::get) - before
+}
+
 /// `build`, measuring into `counts` when given (`build_counted`). Without
 /// `counts` the operators are exactly the uncounted ones. A batchable plan
 /// of a read that locks nothing, with `opts.vectorized`, is built as batch
@@ -2053,15 +2063,6 @@ mod tests {
                 vec![i(5), n],
             ]
         );
-    }
-
-    /// How many times `build_with` took the batch path while `f` ran (on
-    /// this thread: `build` is called here directly, not through a session,
-    /// whose statements run on a worker thread).
-    fn batch_paths(f: impl FnOnce()) -> usize {
-        let before = BATCH_PATHS.with(std::cell::Cell::get);
-        f();
-        BATCH_PATHS.with(std::cell::Cell::get) - before
     }
 
     #[test]

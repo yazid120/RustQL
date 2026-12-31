@@ -10,6 +10,7 @@ use crate::catalog::TableDef;
 use crate::database::QueryResult;
 use crate::error::{Error, Result};
 use crate::eval::param_of;
+use crate::functions::typed_parts;
 use crate::query::aggregate::map_expr;
 use crate::query::cost::{Estimate, Estimator, PlanEstimates};
 use crate::query::exec::{Actual, Line, NodeCounts, node_exprs};
@@ -458,11 +459,20 @@ impl<'e, 'p> Walk<'e, 'p> {
 
     /// `e` as printed: each subquery as `(select #N)` (`exists(select #N)`,
     /// `x in (select #N)`, `x > any (select #N)`), each parameter marker as
-    /// the outer expression it reads.
+    /// the outer expression it reads, each function call as `name(arg,arg)`
+    /// with its name in lowercase (and without the typed node that converts
+    /// its values, see `functions`).
     fn render(&self, e: &Expr) -> Expr {
         let select = |id: usize| format!("select #{id}");
         map_expr(e, &mut |x| {
             Ok(match x {
+                Expr::Function { name, args } => Some(match typed_parts(x) {
+                    Some((inner, _)) => self.render(inner),
+                    None => Expr::Function {
+                        name: name.to_ascii_lowercase(),
+                        args: args.iter().map(|a| self.render(a)).collect(),
+                    },
+                }),
                 Expr::Column {
                     table: None, name, ..
                 } => param_of(name)

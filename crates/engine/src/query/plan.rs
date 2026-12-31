@@ -10,6 +10,7 @@ use crate::coltype::{ColumnType, Outside, expr_type_in};
 use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::eval::{Frame, Lookup, Scope, ScopeChain, ScopeColumn, WHERE_CLAUSE};
+use crate::functions::{annotate, resolve};
 use crate::query::access::{JoinLookup, choose_access, join_lookup};
 use crate::query::aggregate::{contains_aggregate, map_expr};
 use crate::query::bind::{BoundFrom, BoundTable, DerivedTable, expand_items_in, qualify_in};
@@ -1021,9 +1022,11 @@ fn resolve_having(
             }
             None => qualify_in(x, scope, names, HAVING_CLAUSE).map(Some),
         },
-        Expr::Column { .. } | Expr::Aggregate { .. } | Expr::Function { .. } => {
+        Expr::Column { .. } | Expr::Aggregate { .. } => {
             qualify_in(x, scope, names, HAVING_CLAUSE).map(Some)
         }
+        // A function's arguments are resolved as `HAVING` itself is.
+        Expr::Function { name, args } => resolve(name, args.len()).map(|_| None),
         _ => Ok(None),
     })
 }
@@ -1405,6 +1408,16 @@ fn plan_in(
         levels,
         subqueries: &subqueries,
     };
+    // Each function call and CASE wrapped in its result type, which its
+    // values are converted to (see `functions`).
+    let typed = |e: &Expr| annotate(e, &from.tables, &outside);
+    let selection = selection.as_ref().map(typed);
+    for j in &mut from.joins {
+        j.on = j.on.as_ref().map(typed);
+    }
+    let group: Vec<Expr> = group.iter().map(typed).collect();
+    let having = having.as_ref().map(typed);
+    let exprs: Vec<Expr> = exprs.iter().map(typed).collect();
     let types = exprs
         .iter()
         .take(visible)

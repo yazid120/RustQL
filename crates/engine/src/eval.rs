@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
 
 use crate::error::{Error, Result};
+use crate::functions::{FnCtx, Step, case_step, convert, lazy, resolve, typed_parts};
 use crate::query::Sources;
 use crate::query::bind::BoundTable;
 use crate::query::subquery::{OuterRef, SubqueryRun, sources};
@@ -144,20 +145,27 @@ pub(crate) fn no_such_function(name: &str) -> Error {
     Error::sql(1305, format!("FUNCTION {name} does not exist"))
 }
 
-/// 1305 for a node of special function syntax (`CASE`, `CAST`, `INTERVAL`,
-/// `EXTRACT`, `TRIM`) that is not evaluated yet.
+/// 1305 for a node of special function syntax (`CAST`, `INTERVAL`,
+/// `EXTRACT`, `TRIM`) that is not evaluated yet; an internal error for any
+/// other node.
 pub(crate) fn special_form_unsupported(expr: &Expr) -> Error {
     no_such_function(match expr {
-        Expr::Case { .. } => "CASE",
         Expr::Cast { .. } => "CAST",
         Expr::Interval { .. } => "INTERVAL",
         Expr::Extract { .. } => "EXTRACT",
-        _ => "TRIM",
+        Expr::Trim { .. } => "TRIM",
+        other => {
+            return Error::sql(
+                1105,
+                format!("Unknown error: '{other}' is not special function syntax"),
+            );
+        }
     })
 }
 
 /// Fails with ERROR 1054 or 1052 if any column in `expr` does not resolve uniquely in
-/// `scope`, and with 1305 on a function call.
+/// `scope`, with 1305 on a call of an unknown function and 1582 on a call
+/// with the wrong number of arguments.
 pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
     match expr {
         Expr::Literal(_) | Expr::SysVar { .. } => Ok(()),
@@ -204,12 +212,65 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
         Expr::InSubquery { expr, .. } | Expr::Quantified { expr, .. } => {
             check_columns(expr, scope, clause)
         }
-        Expr::Function { name, .. } => Err(no_such_function(name)),
-        Expr::Case { .. }
-        | Expr::Cast { .. }
-        | Expr::Interval { .. }
-        | Expr::Extract { .. }
-        | Expr::Trim { .. } => Err(special_form_unsupported(expr)),
+        Expr::Function { name, args } => {
+            if let Some((inner, _)) = typed_parts(expr) {
+                return check_columns(inner, scope, clause);
+            }
+            resolve(name, args.len())?;
+            args.iter()
+                .try_for_each(|e| check_columns(e, scope, clause))
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => operand
+            .iter()
+            .map(|o| &**o)
+            .chain(whens.iter().flat_map(|(w, t)| [w, t]))
+            .chain(else_.as_deref())
+            .try_for_each(|e| check_columns(e, scope, clause)),
+        Expr::Cast { .. } | Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
+            Err(special_form_unsupported(expr))
+        }
+    }
+}
+
+/// The parts of a `CASE` in evaluation order (see `functions::case_step`):
+/// the operand, each arm's `WHEN` and `THEN`, the `ELSE`.
+pub(crate) fn case_parts<'e>(
+    operand: Option<&'e Expr>,
+    whens: &'e [(Expr, Expr)],
+    else_: Option<&'e Expr>,
+) -> Vec<&'e Expr> {
+    operand
+        .into_iter()
+        .chain(whens.iter().flat_map(|(w, t)| [w, t]))
+        .chain(else_)
+        .collect()
+}
+
+/// Runs a lazy rule (`step`) over `parts`, evaluating each part it asks
+/// for with `ev`.
+fn eval_stepped(
+    parts: &[&Expr],
+    step: impl Fn(&[Option<Value>]) -> Step,
+    ev: impl Fn(&Expr) -> Result<Value>,
+) -> Result<Value> {
+    let mut vals = vec![None; parts.len()];
+    loop {
+        match step(&vals) {
+            Step::Done(v) => return Ok(v),
+            Step::Eval(i) => {
+                let part = parts
+                    .get(i)
+                    .ok_or_else(|| chain_invariant("a lazy rule asked for a missing part"))?;
+                let v = ev(part)?;
+                if let Some(slot) = vals.get_mut(i) {
+                    *slot = Some(v);
+                }
+            }
+        }
     }
 }
 
@@ -995,12 +1056,35 @@ pub(crate) fn eval_ctx(
             let params = sources(select).map(ev).collect::<Result<Vec<_>>>()?;
             need_ctx(ctx)?.subquery(expr, Some(v), params)
         }
-        Expr::Function { name, .. } => Err(no_such_function(name)),
-        Expr::Case { .. }
-        | Expr::Cast { .. }
-        | Expr::Interval { .. }
-        | Expr::Extract { .. }
-        | Expr::Trim { .. } => Err(special_form_unsupported(expr)),
+        Expr::Function { name, args } => {
+            if let Some((inner, ty)) = typed_parts(expr) {
+                return Ok(convert(ev(inner)?, &ty));
+            }
+            let def = resolve(name, args.len())?;
+            match lazy(def) {
+                Some(step) => {
+                    let parts: Vec<&Expr> = args.iter().collect();
+                    eval_stepped(&parts, step, ev)
+                }
+                None => {
+                    let vals = args.iter().map(ev).collect::<Result<Vec<_>>>()?;
+                    (def.call)(&vals, &FnCtx::placeholder())
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            let parts = case_parts(operand.as_deref(), whens, else_.as_deref());
+            let (has_operand, has_else) = (operand.is_some(), else_.is_some());
+            let step = |v: &[Option<Value>]| case_step(has_operand, whens.len(), has_else, v);
+            eval_stepped(&parts, step, ev)
+        }
+        Expr::Cast { .. } | Expr::Interval { .. } | Expr::Extract { .. } | Expr::Trim { .. } => {
+            Err(special_form_unsupported(expr))
+        }
     }
 }
 
@@ -1362,10 +1446,82 @@ mod tests {
         );
     }
 
+    /// `expr` of `SELECT expr`.
+    fn parsed(sql: &str) -> Expr {
+        let stmt = rustql_sql::parse(&format!("SELECT {sql}"))
+            .unwrap()
+            .remove(0);
+        let rustql_sql::Statement::Select(mut sel) = stmt else {
+            panic!("{sql}");
+        };
+        let rustql_sql::SelectItem::Expr { expr, .. } = sel.items.remove(0) else {
+            panic!("{sql}");
+        };
+        expr
+    }
+
+    #[test]
+    fn control_flow_evaluates_lazily() {
+        let cases = [
+            ("IF(1, 2, 3)", Value::Int(2)),
+            ("IF(NULL, 2, 3)", Value::Int(3)),
+            ("IFNULL(NULL, 'b')", Value::Text("b".into())),
+            ("NULLIF(2, 2)", Value::Null),
+            ("COALESCE(NULL, NULL, 4)", Value::Int(4)),
+            ("ISNULL(NULL)", Value::Int(1)),
+            ("CASE WHEN 0 THEN 1 WHEN 2 THEN 3 END", Value::Int(3)),
+            ("CASE WHEN 0 THEN 1 END", Value::Null),
+            (
+                "CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END",
+                txt_v("b"),
+            ),
+            ("CASE NULL WHEN NULL THEN 1 ELSE 2 END", Value::Int(2)),
+            // The branch not taken would overflow.
+            ("IF(0, 9223372036854775807 + 1, 5)", Value::Int(5)),
+            ("COALESCE(1, 9223372036854775807 + 1)", Value::Int(1)),
+            (
+                "CASE WHEN 1 THEN 1 ELSE 9223372036854775807 + 1 END",
+                Value::Int(1),
+            ),
+            // Without a plan there is no result type: values as they come.
+            ("IF(1, 1, 'x')", Value::Int(1)),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(ev(&parsed(sql)).unwrap(), want, "{sql}");
+        }
+        assert_eq!(
+            code(ev(&parsed("NULLIF(1, 9223372036854775807 + 1)"))),
+            1690
+        );
+        assert_eq!(code(ev(&parsed("IFNULL(1)"))), 1582);
+        assert_eq!(
+            check_columns(&parsed("IF(1, 2)"), &scope(), "field list")
+                .unwrap_err()
+                .to_string(),
+            "ERROR 1582: Incorrect parameter count in the call to native function 'IF'"
+        );
+        assert_eq!(
+            check_columns(&parsed("CASE WHEN zz THEN 1 END"), &scope(), "field list")
+                .unwrap_err()
+                .to_string(),
+            "ERROR 1054: Unknown column 'zz' in 'field list'"
+        );
+        // A typed node converts its values.
+        let typed = crate::functions::typed(parsed("IF(1, 1, 'x')"), &rustql_sql::DataType::Text);
+        assert_eq!(ev(&typed).unwrap(), txt_v("1"));
+        assert_eq!(
+            special_form_unsupported(&parsed("CASE WHEN 1 THEN 2 END")).code(),
+            1105
+        );
+    }
+
+    fn txt_v(s: &str) -> Value {
+        Value::Text(s.to_string())
+    }
+
     #[test]
     fn special_forms_are_1305_until_implemented() {
         for (sql, name) in [
-            ("CASE WHEN 1 THEN 2 END", "CASE"),
             ("CAST(1 AS CHAR)", "CAST"),
             ("DATE '2024-01-01'", "CAST"),
             ("DATE_ADD(1, INTERVAL 1 DAY)", "DATE_ADD"),
