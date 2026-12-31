@@ -288,7 +288,9 @@ impl<'a> Estimator<'a> {
     /// 1235 for an estimator made without `Sources` (statements that do not
     /// run derived tables yet).
     pub fn materialize(&self, id: usize, planned: &Planned) -> Result<usize> {
-        let src = self.src.ok_or_else(crate::gate::subqueries_unsupported)?;
+        let src = self
+            .src
+            .ok_or_else(crate::query::subquery::subqueries_unsupported)?;
         let rows = materialize(planned, src)?;
         let n = rows.len();
         src.keep_derived(id, rows);

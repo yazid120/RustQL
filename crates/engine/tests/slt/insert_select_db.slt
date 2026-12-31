@@ -1,0 +1,58 @@
+# mode: instance
+# INSERT ... SELECT from a table of another database (read with a
+# consistent read); writing into another database stays refused.
+
+statement ok
+CREATE TABLE t (a INT PRIMARY KEY, b INT)
+
+statement ok
+CREATE DATABASE other; USE other; CREATE TABLE t (a INT, b INT); INSERT INTO t VALUES (5, 50), (1, 10); USE insert_select_db
+
+statement ok
+INSERT INTO t SELECT a, b FROM other.t
+
+query
+SELECT a, b FROM t ORDER BY a
+----
+1|10
+5|50
+
+statement ok
+INSERT INTO t (a) SELECT o.a + 100 FROM other.t o WHERE o.b IN (SELECT b FROM other.t WHERE a = 5)
+
+query
+SELECT a, b FROM t ORDER BY a
+----
+1|10
+5|50
+105|NULL
+
+# Subqueries in writes may read another database too.
+statement ok
+UPDATE t SET b = (SELECT MAX(b) FROM other.t) WHERE a IN (SELECT a FROM other.t)
+
+query
+SELECT a, b FROM t ORDER BY a
+----
+1|50
+5|50
+105|NULL
+
+statement ok
+DELETE FROM t WHERE a NOT IN (SELECT a FROM other.t)
+
+query
+SELECT a FROM t ORDER BY a
+----
+1
+5
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'writing to another database'
+INSERT INTO other.t SELECT a, b FROM t
+
+# A lock clause in a subquery covering another database's table is refused.
+statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
+SELECT a FROM t WHERE a IN (SELECT a FROM other.t FOR SHARE)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'locking reads of another database'
+SELECT a FROM (SELECT a FROM other.t FOR UPDATE) d

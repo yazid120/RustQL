@@ -19,24 +19,31 @@
 //! `Txn::leave_entry`, always after the version write of that row (see
 //! `index::leave_entries`).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rustql_sql::{DataType, Delete, Expr, Insert, InsertSource, LockWaitPolicy, Update};
-use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, TryInsert, Txn};
+use rustql_sql::{
+    DataType, Delete, Expr, Insert, InsertSource, LockWaitPolicy, Select, TableName, Update,
+};
+use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, ReadMode, TryInsert, Txn};
 
 use crate::catalog::TableDef;
 use crate::database::{QueryResult, Shared};
 use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
-use crate::eval::{Scope, WHERE_CLAUSE, check_columns, eval, is_true};
+use crate::eval::{EvalCtx, Scope, WHERE_CLAUSE, check_columns, eval_ctx, is_true};
 use crate::index::{add_entries, has_null, index_values, leave_entries, unique_violation};
 use crate::locking_scan::{ScanStep, locking_scan};
 use crate::names;
 use crate::query::access::choose_table_access;
 use crate::query::bind::qualify;
 use crate::query::cost::Estimator;
+use crate::query::subquery::{
+    SubqueryPlan, SubqueryRun, has_subquery, plan_exprs, subquery_selects,
+};
 use crate::session::Exec;
+use crate::sysvars::rewrite_session_exprs;
 use crate::types::coerce;
 use crate::value::Value;
 
@@ -48,6 +55,36 @@ const MAX_KEY: usize = 1024;
 const ROW_ID_LIMIT: u64 = 1 << 48;
 
 const FIELD_LIST: &str = "field list";
+
+/// ERROR 1136 for row `row` of an INSERT, whose value count differs from
+/// its column count.
+pub(crate) fn column_count(row: usize) -> Error {
+    Error::sql(
+        1136,
+        format!("Column count doesn't match value count at row {row}"),
+    )
+}
+
+/// The rows an INSERT writes, before phase 1 (`prepare_rows`): `VALUES`
+/// expressions, or the rows an `INSERT ... SELECT` source returned.
+enum Supplied<'r> {
+    Exprs(Cow<'r, [Vec<Expr>]>),
+    Rows(Vec<Vec<Value>>),
+}
+
+/// What phase 1 of an INSERT made: each row's clustered key, encoding and
+/// values, and the first AUTO_INCREMENT value generated.
+type Prepared = (Vec<(Vec<u8>, Vec<u8>, Vec<Value>)>, Option<u64>);
+
+/// A write's expressions with subqueries, planned (`Exec::plan_write`):
+/// the bound expressions, in the order given, their subqueries' plans, and
+/// how those read (`Exec::write_reads`).
+struct WriteExprs {
+    exprs: Vec<Expr>,
+    subqueries: Vec<SubqueryPlan>,
+    mode: ReadMode,
+    default: Option<LockMode>,
+}
 
 fn unknown_column(name: &str, clause: &str) -> Error {
     Error::sql(1054, format!("Unknown column '{name}' in '{clause}'"))
@@ -171,12 +208,13 @@ impl Exec<'_> {
     /// the current read of UPDATE and DELETE. Found through the access
     /// path `selection` allows (`choose_table_access`), X-locking what it
     /// scans (`locking_scan`); the whole clause is still evaluated on each
-    /// row the path yields.
+    /// row the path yields, its subqueries through `ctx`.
     fn matching(
-        &mut self,
+        &self,
         def: &Arc<TableDef>,
         scope: &Scope,
         selection: Option<&Expr>,
+        ctx: Option<&EvalCtx<'_>>,
     ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
         let access = choose_table_access(&Estimator::new(self.shared), def, selection);
         let mut out = Vec::new();
@@ -186,9 +224,9 @@ impl Exec<'_> {
             &access,
             LockMode::Exclusive,
             LockWaitPolicy::Wait,
-            &mut |_, key, row| {
+            &mut |key, row| {
                 let keep = match selection {
-                    Some(cond) => is_true(&eval(cond, scope, &row)?),
+                    Some(cond) => is_true(&eval_ctx(cond, scope, &row, ctx)?),
                     None => true,
                 };
                 if !keep {
@@ -270,10 +308,13 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// INSERT: `VALUES` rows (their subqueries planned and run through an
+    /// `EvalCtx`, see `plan_write`), or the rows of an `INSERT ... SELECT`
+    /// source, planned and run to completion first (`read_select`), so the
+    /// rows it inserts never feed back into it. Either way the rows go
+    /// through the same two-phase insert (`prepare_rows`, then
+    /// `insert_row`).
     pub(crate) fn insert(&mut self, ins: &Insert) -> Result<QueryResult> {
-        let InsertSource::Values(rows) = &ins.source else {
-            return Err(crate::gate::subqueries_unsupported());
-        };
         let def = self.lookup(names::local(&ins.table, &self.name)?)?;
         let targets: Vec<usize> = match &ins.columns {
             None => (0..def.columns.len()).collect(),
@@ -291,34 +332,108 @@ impl Exec<'_> {
                 targets
             }
         };
-        let auto = def.columns.iter().position(|c| c.auto_increment);
-        // The first AUTO_INCREMENT value generated (not given), for
-        // `LAST_INSERT_ID()`.
-        let mut first_generated = None;
-        let scope = empty_scope();
+        let (prepared, first_generated) = match &ins.source {
+            InsertSource::Select(sel) => {
+                let sel = rewrite_session_exprs(sel, &self.session_ctx())?;
+                let (rows, _) = self.read_select(&sel, Some(targets.len()))?;
+                self.prepare_rows(&def, &targets, Supplied::Rows(rows), None)?
+            }
+            InsertSource::Values(rows) if !rows.iter().flatten().any(has_subquery) => {
+                self.prepare_rows(&def, &targets, Supplied::Exprs(Cow::Borrowed(rows)), None)?
+            }
+            InsertSource::Values(rows) => {
+                let exprs: Vec<(&Expr, &str)> =
+                    rows.iter().flatten().map(|e| (e, FIELD_LIST)).collect();
+                let w = self.plan_write(&ins.table, &def.name, &empty_scope(), &exprs)?;
+                let mut bound = w.exprs.into_iter();
+                let rows: Vec<Vec<Expr>> = rows
+                    .iter()
+                    .map(|r| bound.by_ref().take(r.len()).collect())
+                    .collect();
+                let src = self.sources(w.mode, w.default)?;
+                let ctx = EvalCtx::new(SubqueryRun::new(&w.subqueries), &src);
+                self.prepare_rows(
+                    &def,
+                    &targets,
+                    Supplied::Exprs(Cow::Owned(rows)),
+                    Some(&ctx),
+                )?
+            }
+        };
         let mut tree = self.tree(&def)?;
 
-        // Phase 1: build and check every row.
-        let mut prepared: Vec<(Vec<u8>, Vec<u8>, Vec<Value>)> = Vec::with_capacity(rows.len());
+        // The counters reach the log before any row that holds their values.
+        let auto = def.columns.iter().any(|c| c.auto_increment);
+        if auto || def.primary_key.is_empty() {
+            self.persist_counters(&def)?;
+        }
+
+        // Phase 2: write, checking keys under row locks.
+        for (key, bytes, row) in &prepared {
+            self.insert_row(&def, &mut tree, key, row, bytes)?;
+        }
+        if let Some(id) = first_generated {
+            self.st.stmt_insert_id = id;
+            self.st.last_insert_id = id;
+        }
+        let rows = prepared.len() as u64;
+        self.note_changes(&def, rows);
+        Ok(QueryResult::Affected { rows })
+    }
+
+    /// Phase 1 of INSERT: builds and checks every row of `supplied`, whose
+    /// values go to the columns `targets` of `def`'s table (the others get
+    /// their defaults), in order: each value is evaluated (a `VALUES`
+    /// expression, its subqueries through `ctx`) and coerced, then the
+    /// AUTO_INCREMENT value is handed out, NOT NULL checked, the key made
+    /// and the row encoded; keys the statement's own rows repeat fail here,
+    /// before any write. Returns each row's key, encoding and values, and
+    /// the first AUTO_INCREMENT value generated (for `LAST_INSERT_ID()`).
+    fn prepare_rows(
+        &self,
+        def: &TableDef,
+        targets: &[usize],
+        mut supplied: Supplied<'_>,
+        ctx: Option<&EvalCtx<'_>>,
+    ) -> Result<Prepared> {
+        let auto = def.columns.iter().position(|c| c.auto_increment);
+        let mut first_generated = None;
+        let scope = empty_scope();
+        let count = match &supplied {
+            Supplied::Exprs(rows) => rows.len(),
+            Supplied::Rows(rows) => rows.len(),
+        };
+        let mut prepared: Vec<(Vec<u8>, Vec<u8>, Vec<Value>)> = Vec::with_capacity(count);
         let mut batch_keys: HashSet<Vec<u8>> = HashSet::new();
         let mut batch_unique: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); def.indexes.len()];
-        for (r, exprs) in rows.iter().enumerate() {
+        for r in 0..count {
             let rownum = r + 1;
-            if exprs.len() != targets.len() {
-                return Err(Error::sql(
-                    1136,
-                    format!("Column count doesn't match value count at row {rownum}"),
-                ));
-            }
             let mut row: Vec<Value> = def
                 .columns
                 .iter()
                 .map(|c| c.default.clone().unwrap_or(Value::Null))
                 .collect();
-            for (expr, &i) in exprs.iter().zip(&targets) {
-                let v = eval(expr, &scope, &[])?;
+            let mut put = |i: usize, v: Value| -> Result<()> {
                 if let (Some(slot), Some(col)) = (row.get_mut(i), def.columns.get(i)) {
                     *slot = coerce(v, &col.ty, &col.name, rownum)?;
+                }
+                Ok(())
+            };
+            match &mut supplied {
+                Supplied::Exprs(rows) => {
+                    let exprs = rows.get(r).map(Vec::as_slice).unwrap_or_default();
+                    if exprs.len() != targets.len() {
+                        return Err(column_count(rownum));
+                    }
+                    for (expr, &i) in exprs.iter().zip(targets) {
+                        put(i, eval_ctx(expr, &scope, &[], ctx)?)?;
+                    }
+                }
+                Supplied::Rows(rows) => {
+                    let values = rows.get_mut(r).map(std::mem::take).unwrap_or_default();
+                    for (v, &i) in values.into_iter().zip(targets) {
+                        put(i, v)?;
+                    }
                 }
             }
             // Values are handed out for good, even if the statement fails.
@@ -331,7 +446,7 @@ impl Exec<'_> {
                     _ => None,
                 };
                 if let Some(explicit) = explicit
-                    && let Some(n) = self.alloc_auto_inc(&def, explicit)?
+                    && let Some(n) = self.alloc_auto_inc(def, explicit)?
                 {
                     first_generated.get_or_insert(n);
                     let n = i64::try_from(n).map_err(|_| out_of_range(&col.name, rownum))?;
@@ -352,15 +467,15 @@ impl Exec<'_> {
                 }
             }
             let key = if def.primary_key.is_empty() {
-                row_id_key(self.alloc_row_id(&def)?)
+                row_id_key(self.alloc_row_id(def)?)
             } else {
-                pk_key(&def, &row)
+                pk_key(def, &row)
             };
             let bytes = encode_checked(&key, &row)?;
             // Duplicates within the statement fail here, before any write;
             // those of stored rows fail in `insert_row`.
             if !def.primary_key.is_empty() && batch_keys.contains(&key) {
-                return Err(duplicate(&def, &row));
+                return Err(duplicate(def, &row));
             }
             for (idx, seen) in def.indexes.iter().zip(batch_unique.iter_mut()) {
                 if !idx.unique {
@@ -374,23 +489,47 @@ impl Exec<'_> {
             batch_keys.insert(key.clone());
             prepared.push((key, bytes, row));
         }
+        Ok((prepared, first_generated))
+    }
 
-        // The counters reach the log before any row that holds their values.
-        if auto.is_some() || def.primary_key.is_empty() {
-            self.persist_counters(&def)?;
+    /// Plans the subqueries of a write's expressions `exprs` (each with the
+    /// clause its errors name), bound against `scope`, for a write to
+    /// `target` as written (`table`, its table in the current database):
+    /// - a subquery reading the target is ERROR 1093 (`refuse_target_read`;
+    ///   one inside a derived table is not, the derived table being
+    ///   materialized first);
+    /// - the other databases the subqueries read are held (ERROR 1235 for a
+    ///   lock clause over one), and planning sees them;
+    /// - the subqueries are planned with the write's row as their outer
+    ///   query (`plan_exprs`), then the reads prepared (`write_reads`).
+    fn plan_write(
+        &mut self,
+        target: &TableName,
+        table: &str,
+        scope: &Scope,
+        exprs: &[(&Expr, &str)],
+    ) -> Result<WriteExprs> {
+        self.refuse_target_read(target, table, exprs.iter().map(|(e, _)| *e))?;
+        let sels: Vec<&Select> = exprs
+            .iter()
+            .flat_map(|(e, _)| subquery_selects(e))
+            .collect();
+        for sel in &sels {
+            self.refuse_other_locking(sel)?;
+            self.hold_others(sel)?;
         }
-
-        // Phase 2: write, checking keys under row locks.
-        for (key, bytes, row) in &prepared {
-            self.insert_row(&def, &mut tree, key, row, bytes)?;
-        }
-        if let Some(id) = first_generated {
-            self.st.stmt_insert_id = id;
-            self.st.last_insert_id = id;
-        }
-        let rows = prepared.len() as u64;
-        self.note_changes(&def, rows);
-        Ok(QueryResult::Affected { rows })
+        let session = self.session_ctx();
+        let est = Estimator::over(self.databases());
+        let (exprs, subqueries) = plan_exprs(&est, scope, exprs, &|s: &Select| {
+            rewrite_session_exprs(s, &session)
+        })?;
+        let (mode, default) = self.write_reads(&sels)?;
+        Ok(WriteExprs {
+            exprs,
+            subqueries,
+            mode,
+            default,
+        })
     }
 
     /// Inserts `row` (encoded `bytes`) under `key` of `tree`, `def`'s table,
@@ -467,53 +606,89 @@ impl Exec<'_> {
         }
     }
 
+    /// UPDATE. Expressions with subqueries are planned with the target's row
+    /// as their outer query (`plan_write`) and run through an `EvalCtx`
+    /// while the rows are found and the new values computed (phase 1),
+    /// before anything is written.
     pub(crate) fn update(&mut self, upd: &Update) -> Result<QueryResult> {
         let def = self.lookup(names::local(&upd.table, &self.name)?)?;
         let scope = table_scope(&def, &self.name);
-        let mut sets = Vec::with_capacity(upd.assignments.len());
+        let with_subqueries = upd.assignments.iter().any(|(_, e)| has_subquery(e))
+            || upd.selection.as_ref().is_some_and(has_subquery);
+        // Each target column, its expression checked as it comes unless
+        // `plan_write` binds the expressions below.
+        let mut columns = Vec::with_capacity(upd.assignments.len());
         for (name, expr) in &upd.assignments {
             let i = def
                 .column_index(name)
                 .ok_or_else(|| unknown_column(name, FIELD_LIST))?;
-            check_columns(expr, &scope, FIELD_LIST)?;
-            sets.push((i, expr));
+            if !with_subqueries {
+                check_columns(expr, &scope, FIELD_LIST)?;
+            }
+            columns.push(i);
         }
         // Qualified: the access path and the scan see the table's label.
-        let cond = upd
-            .selection
-            .as_ref()
-            .map(|c| qualify(c, &scope, WHERE_CLAUSE))
-            .transpose()?;
+        let (sets, cond, write): (Vec<Expr>, Option<Expr>, Option<WriteExprs>) = if with_subqueries
+        {
+            let mut exprs: Vec<(&Expr, &str)> = upd
+                .assignments
+                .iter()
+                .map(|(_, e)| (e, FIELD_LIST))
+                .collect();
+            exprs.extend(upd.selection.iter().map(|c| (c, WHERE_CLAUSE)));
+            let mut w = self.plan_write(&upd.table, &def.name, &scope, &exprs)?;
+            let cond = upd.selection.as_ref().and_then(|_| w.exprs.pop());
+            (std::mem::take(&mut w.exprs), cond, Some(w))
+        } else {
+            let sets = upd.assignments.iter().map(|(_, e)| e.clone()).collect();
+            let cond = upd
+                .selection
+                .as_ref()
+                .map(|c| qualify(c, &scope, WHERE_CLAUSE))
+                .transpose()?;
+            (sets, cond, None)
+        };
         let mut tree = self.tree(&def)?;
 
         // Phase 1: compute every changed row; expressions see the old row.
         // Each change is (old key, new key, encoded new row, new row, old
         // row).
         let mut changes = Vec::new();
-        let matches = self.matching(&def, &scope, cond.as_ref())?;
-        for (r, (key, old)) in matches.into_iter().enumerate() {
-            let rownum = r + 1;
-            let mut new = old.clone();
-            for &(i, expr) in &sets {
-                let v = eval(expr, &scope, &old)?;
-                if let (Some(slot), Some(col)) = (new.get_mut(i), def.columns.get(i)) {
-                    let v = coerce(v, &col.ty, &col.name, rownum)?;
-                    if v == Value::Null && !col.nullable {
-                        return Err(cannot_be_null(&col.name));
-                    }
-                    *slot = v;
-                }
-            }
-            if new == old {
-                continue;
-            }
-            let new_key = if def.primary_key.is_empty() {
-                key.clone()
-            } else {
-                pk_key(&def, &new)
+        {
+            let src = match &write {
+                Some(w) => Some(self.sources(w.mode.clone(), w.default)?),
+                None => None,
             };
-            let bytes = encode_checked(&new_key, &new)?;
-            changes.push((key, new_key, bytes, new, old));
+            let ctx = write
+                .as_ref()
+                .zip(src.as_ref())
+                .map(|(w, src)| EvalCtx::new(SubqueryRun::new(&w.subqueries), src));
+            let ctx = ctx.as_ref();
+            let matches = self.matching(&def, &scope, cond.as_ref(), ctx)?;
+            for (r, (key, old)) in matches.into_iter().enumerate() {
+                let rownum = r + 1;
+                let mut new = old.clone();
+                for (&i, expr) in columns.iter().zip(&sets) {
+                    let v = eval_ctx(expr, &scope, &old, ctx)?;
+                    if let (Some(slot), Some(col)) = (new.get_mut(i), def.columns.get(i)) {
+                        let v = coerce(v, &col.ty, &col.name, rownum)?;
+                        if v == Value::Null && !col.nullable {
+                            return Err(cannot_be_null(&col.name));
+                        }
+                        *slot = v;
+                    }
+                }
+                if new == old {
+                    continue;
+                }
+                let new_key = if def.primary_key.is_empty() {
+                    key.clone()
+                } else {
+                    pk_key(&def, &new)
+                };
+                let bytes = encode_checked(&new_key, &new)?;
+                changes.push((key, new_key, bytes, new, old));
+            }
         }
 
         // Keys the new rows repeat among themselves fail here, before any
@@ -576,16 +751,26 @@ impl Exec<'_> {
         Ok(QueryResult::Affected { rows })
     }
 
+    /// DELETE; subqueries in its `WHERE` as in `update`.
     pub(crate) fn delete(&mut self, del: &Delete) -> Result<QueryResult> {
         let def = self.lookup(names::local(&del.table, &self.name)?)?;
         let scope = table_scope(&def, &self.name);
-        let cond = del
-            .selection
-            .as_ref()
-            .map(|c| qualify(c, &scope, WHERE_CLAUSE))
-            .transpose()?;
         let mut tree = self.tree(&def)?;
-        let doomed = self.matching(&def, &scope, cond.as_ref())?;
+        let doomed = match &del.selection {
+            Some(c) if has_subquery(c) => {
+                let w = self.plan_write(&del.table, &def.name, &scope, &[(c, WHERE_CLAUSE)])?;
+                let src = self.sources(w.mode, w.default)?;
+                let ctx = EvalCtx::new(SubqueryRun::new(&w.subqueries), &src);
+                self.matching(&def, &scope, w.exprs.first(), Some(&ctx))?
+            }
+            selection => {
+                let cond = selection
+                    .as_ref()
+                    .map(|c| qualify(c, &scope, WHERE_CLAUSE))
+                    .transpose()?;
+                self.matching(&def, &scope, cond.as_ref(), None)?
+            }
+        };
         let txn = self.txn()?;
         for (key, row) in &doomed {
             delete_mark(&mut tree, txn, key)?;
@@ -989,6 +1174,39 @@ mod tests {
             "ERROR 1110: Column 'D' specified twice"
         );
         assert_eq!(rows(&mut db, "SELECT id FROM n"), vec![vec![i(1)]]);
+    }
+
+    /// INSERT ... SELECT reports the rows inserted and sets
+    /// `LAST_INSERT_ID()` as VALUES does.
+    #[test]
+    fn insert_select_affected_rows() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE s (a INT); INSERT INTO s VALUES (1), (2), (3); \
+             CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)",
+        )
+        .unwrap();
+        assert_eq!(affected(&mut db, "INSERT INTO t (a) SELECT a FROM s"), 3);
+        assert_eq!(rows(&mut db, "SELECT LAST_INSERT_ID()"), vec![vec![i(1)]]);
+        assert_eq!(
+            affected(&mut db, "INSERT INTO t (a) SELECT a FROM s WHERE a > 9"),
+            0
+        );
+        assert_eq!(
+            affected(&mut db, "INSERT INTO t (a) VALUES ((SELECT MAX(a) FROM s))"),
+            1
+        );
+        assert_eq!(rows(&mut db, "SELECT LAST_INSERT_ID()"), vec![vec![i(4)]]);
+        assert_eq!(
+            affected(&mut db, "UPDATE t SET a = 0 WHERE a IN (SELECT a FROM s)"),
+            4
+        );
+        assert_eq!(
+            affected(&mut db, "DELETE FROM t WHERE id > (SELECT COUNT(*) FROM s)"),
+            1
+        );
+        assert_eq!(ids(&mut db, "SELECT id FROM t"), vec![i(1), i(2), i(3)]);
     }
 
     #[test]

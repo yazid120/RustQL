@@ -37,7 +37,6 @@ use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::{IndexChoice, Plan, Planned, table_scope};
 use crate::query::subquery::{SubqueryRun, has_subquery};
 use crate::rowlock::RowLocking;
-use crate::session::unsupported;
 use crate::value::Value;
 use crate::vector::batch::{BOp, Batch, BatchOperator, BatchesToRows};
 use crate::vector::expr::compile;
@@ -86,8 +85,8 @@ impl ExecOptions {
 /// Turns a plan into a tree of operators that read each table through its
 /// database's `Shared` and `ReadMode` in `src`, or, with `lock`, as a
 /// locking read: every table read locks what it scans and reads latest
-/// versions (the modes are then unused). A locking read of a table of
-/// another database is ERROR 1235 (the statement refuses it earlier).
+/// versions (the modes are then unused), except a table of another
+/// database, always read through its snapshot (see `build_node`).
 /// Expressions run their subqueries through `ctx` (see `eval_ctx`).
 pub(crate) fn build<'a>(
     plan: &Plan,
@@ -164,9 +163,10 @@ fn build_node<'a>(
     ctx: Option<&'a EvalCtx<'a>>,
 ) -> Result<Op<'a>> {
     let build = |input: &Plan| build_with(input, src, lock, counts, opts, ctx);
-    if lock.is_some() && leaf_table(plan).is_some_and(|t| t.other_db.is_some()) {
-        return Err(unsupported("locking reads of another database"));
-    }
+    // A table of another database is read through its snapshot, never
+    // locked: a lock clause over one is refused before the statement runs,
+    // so only a write statement's shared locks reach one here.
+    let lock = lock.filter(|_| !leaf_table(plan).is_some_and(|t| t.other_db.is_some()));
     if let Some(lock) = lock {
         let scan = match plan {
             Plan::TableScan { table, .. } => Some((table, Access::Full)),
@@ -839,13 +839,15 @@ impl Operator for DerivedScan {
 }
 
 /// The rows of a derived table's query (`planned`), run to the end through
-/// `src` with row operators, its own subqueries run through a context of
-/// their own; only the visible columns are kept (not the hidden `ORDER BY`
-/// ones).
+/// `src` with row operators, locking as its own lock clause (or the
+/// statement's default) says (`Sources::locking`), its own subqueries run
+/// through a context of their own; only the visible columns are kept (not
+/// the hidden `ORDER BY` ones).
 pub(crate) fn materialize(planned: &Planned, src: &Sources<'_>) -> Result<Vec<Row>> {
+    let lock = src.locking(planned.lock.as_ref())?;
     let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), src);
     let ctx = (!planned.subqueries.is_empty()).then_some(&ctx);
-    let mut top = build(&planned.plan, src, None, ExecOptions::ROW, ctx)?;
+    let mut top = build(&planned.plan, src, lock, ExecOptions::ROW, ctx)?;
     let mut rows = Vec::new();
     while let Some(mut row) = top.next()? {
         row.truncate(planned.visible);
@@ -2021,6 +2023,7 @@ mod tests {
                 visible: 1,
                 types: vec![ColumnType::of(None)],
                 subqueries: Vec::new(),
+                lock: None,
             }),
         };
         let key = |t: &str, c: &str| Expr::Column {

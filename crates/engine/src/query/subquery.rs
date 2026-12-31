@@ -37,8 +37,11 @@ use rustql_sql::{
 
 use crate::encoding::encode_key;
 use crate::error::{Error, Result};
-use crate::eval::{EvalCtx, Frame, Scope, binary_values, is_true, param_of, unary_value};
+use crate::eval::{
+    EvalCtx, Frame, Scope, ScopeChain, binary_values, is_true, param_of, unary_value,
+};
 use crate::query::aggregate::{Rewriter, map_expr};
+use crate::query::bind::qualify_in;
 use crate::query::cost::Estimator;
 use crate::query::exec::{ExecOptions, Op, build};
 use crate::query::keys::hash_key;
@@ -344,7 +347,7 @@ fn number_expr(e: &Expr, slots: &mut Vec<Option<Select>>) -> Result<Expr> {
 /// Calls `f` on `e` and each node below it, top-down, left to right. A
 /// subquery's `SELECT` is not entered (only the left operand of
 /// `IN`/`ANY`/`ALL`).
-pub(crate) fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+pub(crate) fn walk<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
     f(e);
     match e {
         Expr::Literal(_)
@@ -434,8 +437,22 @@ pub(crate) fn subquery_ids(e: &Expr) -> Vec<usize> {
     out
 }
 
+/// The `SELECT`s of the subqueries `e` uses directly (not those inside
+/// them), in text order.
+pub(crate) fn subquery_selects(e: &Expr) -> Vec<&Select> {
+    let mut out = Vec::new();
+    walk(e, &mut |x| match x {
+        Expr::Subquery(s)
+        | Expr::Exists { select: s, .. }
+        | Expr::InSubquery { select: s, .. }
+        | Expr::Quantified { select: s, .. } => out.push(&**s),
+        _ => {}
+    });
+    out
+}
+
 /// The expressions of one query level, in text order (not its subqueries').
-fn level_exprs(sel: &Select) -> impl Iterator<Item = &Expr> {
+pub(crate) fn level_exprs(sel: &Select) -> impl Iterator<Item = &Expr> {
     let items = sel.items.iter().filter_map(|i| match i {
         SelectItem::Expr { expr, .. } => Some(expr),
         SelectItem::Wildcard { .. } => None,
@@ -513,6 +530,72 @@ pub(crate) fn plan_subqueries(
         });
     }
     Ok(out)
+}
+
+/// Binds the expressions of a write statement (`UPDATE ... SET`, its or a
+/// `DELETE`'s `WHERE`, `INSERT ... VALUES`), each with the clause its
+/// errors name, against `scope`, the columns of the row they are evaluated
+/// on (the target's, or none), and plans the subqueries they use, numbered
+/// `#2`, `#3`, ... in text order. The write's row is the subqueries' outer
+/// query: a column a subquery's FROM lacks resolves in `scope` and makes it
+/// correlated. `rewrite` is applied to each subquery's `SELECT` first (the
+/// session's system variables and functions).
+///
+/// Returns the bound expressions (columns qualified, each subquery a
+/// placeholder carrying its parameters' sources) and the subquery plans,
+/// for `eval_ctx` with an `EvalCtx` over them.
+pub(crate) fn plan_exprs(
+    est: &Estimator,
+    scope: &Scope,
+    exprs: &[(&Expr, &str)],
+    rewrite: &dyn Fn(&Select) -> Result<Select>,
+) -> Result<(Vec<Expr>, Vec<SubqueryPlan>)> {
+    let holder = Select {
+        distinct: false,
+        items: exprs
+            .iter()
+            .map(|(e, _)| SelectItem::Expr {
+                expr: (*e).clone(),
+                alias: None,
+                text: String::new(),
+            })
+            .collect(),
+        from: Vec::new(),
+        selection: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        lock: None,
+    };
+    let (top, numbered) = number_subqueries(&holder)?;
+    let numbered = numbered.iter().map(rewrite).collect::<Result<Vec<_>>>()?;
+    let frame = Frame::new(None);
+    frame.scope.replace(Some(scope.clone()));
+    let levels = [&frame];
+    let names = ScopeChain::new(&levels);
+    let bound = top
+        .items
+        .iter()
+        .zip(exprs)
+        .map(|(item, (_, clause))| match item {
+            SelectItem::Expr { expr, .. } => qualify_in(expr, scope, names, clause),
+            SelectItem::Wildcard { .. } => Err(invariant("a write expression is a wildcard")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let plans = plan_subqueries(est, &top, &levels, &numbered, &[])?;
+    let bound = bound
+        .iter()
+        .map(|e| attach(e, &plans))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((bound, plans))
+}
+
+/// The error for a derived table reached where none can be materialized
+/// (planning without a statement's `Sources`): 1235 `subqueries`.
+pub(crate) fn subqueries_unsupported() -> Error {
+    unsupported("subqueries")
 }
 
 /// An internal error for a broken subquery invariant.
@@ -777,14 +860,17 @@ impl<'a> SubqueryRun<'a> {
     }
 
     /// The rows of subquery `plan`, built with row operators reading
-    /// through `ctx`'s sources (with `ctx` for its own subqueries); for
-    /// `EXISTS`, without its select list when it can be skipped.
+    /// through `ctx`'s sources (with `ctx` for its own subqueries), locking
+    /// as its own lock clause (or the statement's default) says
+    /// (`Sources::locking`); for `EXISTS`, without its select list when it
+    /// can be skipped.
     fn open<'r>(&'r self, plan: &'r SubqueryPlan, ctx: &'r EvalCtx<'_>) -> Result<Op<'r>> {
         let to_run = self
             .exists_plans
             .get(&plan.id)
             .unwrap_or(&plan.planned.plan);
-        build(to_run, ctx.src, None, ExecOptions::ROW, Some(ctx))
+        let lock = ctx.src.locking(plan.planned.lock.as_ref())?;
+        build(to_run, ctx.src, lock, ExecOptions::ROW, Some(ctx))
     }
 
     /// Runs uncorrelated subquery `plan` unless it has run, keeping what its

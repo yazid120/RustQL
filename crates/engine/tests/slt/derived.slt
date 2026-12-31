@@ -253,12 +253,26 @@ SELECT u.a, d.b FROM u JOIN (SELECT a, b FROM t) d ON d.a = u.a ORDER BY u.a
 statement ok
 SET rustql_vectorized = ON
 
-# Writes and EXPLAIN with derived tables are not run yet.
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+# Writes with derived tables.
+statement ok
 INSERT INTO u SELECT * FROM (SELECT 9 AS a, 9 AS c) d
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
+statement ok
 DELETE FROM t WHERE a IN (SELECT x FROM (SELECT a AS x FROM u) d)
 
+query
+SELECT a FROM t ORDER BY a
+----
+1
+
+query
+SELECT a, c FROM u ORDER BY a
+----
+2|200
+3|300
+4|400
+9|9
+
+# EXPLAIN with derived tables is not printed yet.
 statement error ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN of subqueries'
 EXPLAIN SELECT * FROM (SELECT a FROM t) d

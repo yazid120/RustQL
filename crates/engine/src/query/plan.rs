@@ -809,6 +809,9 @@ pub(crate) struct Planned {
     pub visible: usize,
     pub types: Vec<ColumnType>,
     pub subqueries: Vec<SubqueryPlan>,
+    /// The level's own lock clause (`FOR UPDATE`, `FOR SHARE`): it locks the
+    /// tables of this level's `FROM` only (see `query::Locks`).
+    pub lock: Option<rustql_sql::LockClause>,
 }
 
 const ORDER_CLAUSE: &str = "order clause";
@@ -1413,6 +1416,7 @@ fn plan_in(
         visible,
         types,
         subqueries,
+        lock: sel.lock,
     })
 }
 

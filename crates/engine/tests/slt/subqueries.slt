@@ -1,7 +1,7 @@
 # Milestone 10: subqueries. Subqueries in SELECT statements run (scalar, IN,
 # NOT IN, EXISTS, ANY/SOME/ALL), correlated or not (derived tables: see
-# derived.slt); the forms later tasks run are still refused with ERROR 1235:
-# subqueries in writes and INSERT ... SELECT, and EXPLAIN of a subquery.
+# derived.slt), and so do subqueries in writes (INSERT ... SELECT: see
+# insert_select.slt); EXPLAIN of a subquery is still refused with ERROR 1235.
 
 statement ok
 CREATE TABLE t (a INT PRIMARY KEY, b INT)
@@ -394,23 +394,133 @@ EXPLAIN SELECT a FROM t WHERE a IN (SELECT a FROM u)
 statement error ERROR 1235: This version of RustQL doesn't yet support 'EXPLAIN of subqueries'
 EXPLAIN ANALYZE SELECT (SELECT 1)
 
-# INSERT ... SELECT and subqueries in writes are refused.
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-INSERT INTO u SELECT a, b FROM t
+# Subqueries in writes, on a table of their own (`w`), so `t` and `u` keep
+# their rows for the tests after.
+statement ok
+CREATE TABLE w (a INT PRIMARY KEY, b INT)
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-INSERT INTO u (a, b) SELECT a, b FROM t
+statement ok
+INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-INSERT INTO u VALUES ((SELECT 9), 9)
+statement ok
+UPDATE w SET a = (SELECT MAX(b) FROM u) WHERE a = 1
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-UPDATE t SET b = (SELECT 1) WHERE a = 1
+query
+SELECT a, b FROM w ORDER BY a
+----
+2|20
+3|30
+400|10
 
-statement error ERROR 1235: This version of RustQL doesn't yet support 'subqueries'
-DELETE FROM t WHERE a IN (SELECT a FROM u)
+statement ok
+UPDATE w SET b = (SELECT MAX(b) FROM u)
 
-# Refused before anything runs: nothing was written.
+query
+SELECT a, b FROM w ORDER BY a
+----
+2|400
+3|400
+400|400
+
+# Correlated to the target row.
+statement ok
+UPDATE w SET b = (SELECT u.b FROM u WHERE u.a = w.a)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+2|200
+3|300
+400|NULL
+
+statement ok
+DELETE FROM w WHERE a IN (SELECT a FROM u)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+400|NULL
+
+statement ok
+INSERT INTO w VALUES ((SELECT MAX(a) FROM u), 1), (5, (SELECT COUNT(*) FROM u))
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+4|1
+5|3
+400|NULL
+
+statement ok
+DELETE FROM w WHERE EXISTS (SELECT 1 FROM u WHERE u.a = w.a)
+
+query
+SELECT a FROM w ORDER BY a
+----
+5
+400
+
+# A subquery reading the write target is refused, as in MySQL, naming the
+# target as written ...
+statement error ERROR 1093: You can't specify target table 't' for update in FROM clause
+UPDATE t SET a = 1 WHERE a IN (SELECT a FROM t)
+
+statement error ERROR 1093: You can't specify target table 'W' for update in FROM clause
+UPDATE W SET b = (SELECT MAX(b) FROM w)
+
+statement error ERROR 1093: You can't specify target table 'w' for update in FROM clause
+DELETE FROM w WHERE a IN (SELECT a FROM u WHERE EXISTS (SELECT 1 FROM w))
+
+statement error ERROR 1093: You can't specify target table 'w' for update in FROM clause
+INSERT INTO w VALUES ((SELECT MAX(a) + 1 FROM w), 0)
+
+# ... but allowed through a derived table, materialized first.
+statement ok
+UPDATE t SET a = a WHERE a IN (SELECT a FROM (SELECT a FROM t) d)
+
+statement ok
+UPDATE w SET b = 7 WHERE a IN (SELECT a FROM (SELECT a FROM w) d)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+5|7
+400|7
+
+statement ok
+DELETE FROM w WHERE a = (SELECT MAX(x) FROM (SELECT a AS x FROM w) d)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+5|7
+
+statement ok
+INSERT INTO w VALUES ((SELECT MAX(x) + 1 FROM (SELECT a AS x FROM w) d), 0)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+5|7
+6|0
+
+# Errors from a subquery fail the whole statement.
+statement error ERROR 1242: Subquery returns more than 1 row
+UPDATE w SET b = (SELECT a FROM u)
+
+statement error ERROR 1241: Operand should contain 1 column(s)
+DELETE FROM w WHERE a IN (SELECT a, b FROM u)
+
+statement error ERROR 1054: Unknown column 'zz' in 'field list'
+UPDATE w SET b = (SELECT zz FROM u)
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+5|7
+6|0
+
+# The tables the subqueries read are unchanged.
 query
 SELECT a, b FROM t ORDER BY a
 ----

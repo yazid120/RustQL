@@ -15,8 +15,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rustql_sql::Select;
-use rustql_storage::{ReadMode, ReadView, Snapshot};
+use rustql_sql::{
+    IsolationLevel, LockClause, LockStrength, LockWaitPolicy, Select, TableName, TableSource,
+};
+use rustql_storage::{LockMode, ReadMode, ReadView, Snapshot};
 
 use crate::catalog::TableDef;
 use crate::coltype::fill_from_rows;
@@ -28,8 +30,8 @@ use crate::names::{self, Target};
 use crate::query::cost::Estimator;
 use crate::query::exec::{NodeCounts, Row, build, build_counted, needs_rows};
 use crate::query::plan::{Planned, plan_select};
-use crate::query::subquery::SubqueryRun;
-use crate::rowlock::lock_mode;
+use crate::query::subquery::{SubqueryRun, level_exprs, subquery_selects};
+use crate::rowlock::{RowLocking, lock_mode};
 use crate::session::{Exec, unsupported};
 use crate::sysvars::rewrite_session_exprs;
 
@@ -148,6 +150,26 @@ impl<'a> Databases<'a> {
     }
 }
 
+/// How the query levels of one statement (the statement itself, each
+/// subquery, each derived table) lock the rows of the own database they
+/// read: a level with a lock clause of its own locks as the clause says;
+/// one without locks as `default` says, and with no default it is a
+/// consistent read. Another database's tables are never locked.
+///
+/// - A `SELECT` has no default: its outer lock clause locks the outer
+///   query's tables only, and its subqueries and derived tables read the
+///   statement's snapshot unless they carry a lock clause of their own.
+/// - A write statement (`INSERT ... SELECT`, subqueries of
+///   `UPDATE`/`DELETE`/`INSERT ... VALUES`) under REPEATABLE READ has the
+///   default `FOR SHARE`: what it reads is S-locked with next-key locks,
+///   as InnoDB does, so a concurrent insert can't change its result.
+///   Under READ COMMITTED it has none.
+pub(crate) struct Locks<'a> {
+    default: Option<RowLocking<'a>>,
+    /// One per lock clause (strength and wait policy).
+    clauses: Vec<(LockClause, RowLocking<'a>)>,
+}
+
 /// What the operators of one statement read through: each database's
 /// `Shared` and the `ReadMode` its tables are read with. The own database
 /// is read as the statement's rules say (its transaction's snapshot, or
@@ -159,6 +181,8 @@ impl<'a> Databases<'a> {
 /// those the outer query reads, put there as the planner materializes each
 /// (`Estimator::materialize`); those inside a subquery, by the subquery's
 /// first run (see `exec::build`). Their scans read them from here.
+///
+/// And how each query level locks what it reads (`Locks`, `locking`).
 pub(crate) struct Sources<'a> {
     dbs: Databases<'a>,
     mode: ReadMode,
@@ -166,13 +190,15 @@ pub(crate) struct Sources<'a> {
     /// statement does not read (it has no snapshot yet).
     modes: Vec<Option<ReadMode>>,
     derived: RefCell<HashMap<usize, Arc<Vec<Row>>>>,
+    /// `None` only for tests' sources, which lock nothing.
+    locks: Option<Locks<'a>>,
     /// How many derived tables were materialized.
     #[cfg(test)]
     materialized: std::cell::Cell<usize>,
 }
 
 impl<'a> Sources<'a> {
-    /// The own database only, read with `mode`.
+    /// The own database only, read with `mode`, locking nothing.
     #[cfg(test)]
     pub(crate) fn local(shared: &'a Shared, mode: ReadMode) -> Sources<'a> {
         Sources {
@@ -180,7 +206,32 @@ impl<'a> Sources<'a> {
             mode,
             modes: Vec::new(),
             derived: RefCell::default(),
+            locks: None,
             materialized: std::cell::Cell::new(0),
+        }
+    }
+
+    /// How a query level whose lock clause is `clause` locks what it reads
+    /// of the own database (see `Locks`); `None` for a consistent read
+    /// through the own `ReadMode`.
+    pub(crate) fn locking(&self, clause: Option<&LockClause>) -> Result<Option<&RowLocking<'a>>> {
+        let Some(locks) = &self.locks else {
+            return match clause {
+                Some(_) => Err(Error::sql(
+                    1105,
+                    "Unknown error: a locking read without a transaction",
+                )),
+                None => Ok(None),
+            };
+        };
+        match clause {
+            None => Ok(locks.default.as_ref()),
+            Some(c) => locks
+                .clauses
+                .iter()
+                .find(|(k, _)| k == c)
+                .map(|(_, l)| Some(l))
+                .ok_or_else(|| Error::sql(1105, "Unknown error: no locking for a lock clause")),
         }
     }
 
@@ -227,6 +278,29 @@ impl<'a> Sources<'a> {
                 )
             })
     }
+}
+
+/// `sel` and every query level inside it (subqueries and derived tables,
+/// at any depth), `sel` first.
+fn levels(sel: &Select) -> Vec<&Select> {
+    let mut out = vec![sel];
+    let mut i = 0;
+    while let Some(&s) = out.get(i) {
+        let froms = s
+            .from
+            .iter()
+            .flat_map(|c| std::iter::once(&c.base).chain(c.joins.iter().map(|j| &j.table)));
+        for t in froms {
+            if let TableSource::Derived(d) = &t.source {
+                out.push(d);
+            }
+        }
+        for e in level_exprs(s) {
+            out.extend(subquery_selects(e));
+        }
+        i += 1;
+    }
+    out
 }
 
 /// The other databases `sel` reads (with its subqueries), relative to
@@ -325,7 +399,7 @@ impl<'a> Exec<'a> {
 
     /// Makes the snapshot of each other database `sel` reads, if it has
     /// none yet (holding the database first if needed).
-    fn snapshot_others(&mut self, sel: &Select) -> Result<()> {
+    pub(crate) fn snapshot_others(&mut self, sel: &Select) -> Result<()> {
         let current = self.current_name().map(str::to_string);
         for db in other_dbs(sel, current.as_deref())? {
             self.hold_other(db)?.snapshot();
@@ -333,48 +407,130 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
-    /// The `Sources` of a statement: the own database read with `mode`,
-    /// the others through their snapshots (`snapshot_others`).
-    fn sources(&self, mode: ReadMode) -> Sources<'a> {
-        Sources {
+    /// The `Locks` of a statement whose query levels without a lock clause
+    /// lock in `default` (none: consistent reads).
+    fn locks(&self, default: Option<LockMode>) -> Result<Locks<'_>> {
+        let mut clauses = Vec::with_capacity(6);
+        for mode in [LockStrength::Share, LockStrength::Update] {
+            for wait in [
+                LockWaitPolicy::Wait,
+                LockWaitPolicy::NoWait,
+                LockWaitPolicy::SkipLocked,
+            ] {
+                let locking = self.row_locking(lock_mode(mode), wait)?;
+                clauses.push((LockClause { mode, wait }, locking));
+            }
+        }
+        let default = default
+            .map(|m| self.row_locking(m, LockWaitPolicy::Wait))
+            .transpose()?;
+        Ok(Locks { default, clauses })
+    }
+
+    /// The `Sources` of a statement: the own database read with `mode`, the
+    /// others through their snapshots (`snapshot_others` first), each
+    /// query level locking as `Locks` says with `default`. It borrows the
+    /// session's transaction, so everything that needs the session mutably
+    /// (snapshots, holds) comes first.
+    pub(crate) fn sources(&self, mode: ReadMode, default: Option<LockMode>) -> Result<Sources<'_>> {
+        Ok(Sources {
             dbs: self.databases(),
             mode,
             modes: self.st.others.iter().map(OtherDb::read_mode).collect(),
             derived: RefCell::default(),
+            locks: Some(self.locks(default)?),
             #[cfg(test)]
             materialized: std::cell::Cell::new(0),
-        }
+        })
     }
 
-    /// The `Sources` `sel` is read through under its read rules: a
-    /// consistent read through the transaction's read view, or for a
-    /// locking read the latest versions; the other databases it reads
-    /// through their snapshots, made now if needed (`snapshot_others`).
-    fn read_sources(&mut self, sel: &Select) -> Result<Sources<'a>> {
+    /// Prepares the reads of `sel` as a `SELECT` (holding, then
+    /// snapshotting, the other databases it reads) and returns the
+    /// `ReadMode` of its own-database tables: the transaction's snapshot,
+    /// made now if needed, for a consistent read; for a locking read the
+    /// latest versions (its outer query locks what it reads), without
+    /// making a read view unless a subquery or derived table reads the
+    /// snapshot.
+    fn select_reads(&mut self, sel: &Select) -> Result<ReadMode> {
         self.snapshot_others(sel)?;
-        let mode = match sel.lock {
-            Some(_) => ReadMode::Latest,
-            None => self.read_mode(),
-        };
-        Ok(self.sources(mode))
+        Ok(match sel.lock {
+            Some(_) if !names::scan_select(sel).subqueries => ReadMode::Latest,
+            _ => self.read_mode(),
+        })
     }
 
-    /// ERROR 1235 for a locking clause over a table of another database
-    /// (the clause covers its own `FROM`, not its subqueries').
-    fn refuse_other_locking(&self, sel: &Select) -> Result<()> {
-        if sel.lock.is_none() {
-            return Ok(());
+    /// Prepares the reads of a write statement that reads `sels` (its
+    /// `INSERT ... SELECT` source or the subqueries of its expressions):
+    /// holds and snapshots the other databases they read, and returns the
+    /// own database's `ReadMode` and the default locking of its query
+    /// levels (see `Locks`): under REPEATABLE READ, shared next-key locks
+    /// on the latest versions; under READ COMMITTED, consistent reads
+    /// (a snapshot of the statement's own). The caller has refused their
+    /// lock clauses over other databases (`refuse_other_locking`).
+    pub(crate) fn write_reads(&mut self, sels: &[&Select]) -> Result<(ReadMode, Option<LockMode>)> {
+        for sel in sels {
+            self.snapshot_others(sel)?;
         }
-        let froms = sel
-            .from
-            .iter()
-            .flat_map(|c| std::iter::once(&c.base).chain(c.joins.iter().map(|j| &j.table)));
-        for t in froms {
-            if let rustql_sql::TableSource::Named(n) = &t.source
-                && let Target::Other { .. } = self.target(n)?
-            {
-                return Err(unsupported("locking reads of another database"));
+        Ok(match self.st.txn_isolation {
+            IsolationLevel::ReadCommitted => (self.read_mode(), None),
+            _ => (ReadMode::Latest, Some(LockMode::Shared)),
+        })
+    }
+
+    /// ERROR 1235 for a locking clause, in `sel` or in a subquery or
+    /// derived table inside it, over a table of another database (each
+    /// clause covers its own `FROM`, not its subqueries').
+    pub(crate) fn refuse_other_locking(&self, sel: &Select) -> Result<()> {
+        for level in levels(sel) {
+            if level.lock.is_none() {
+                continue;
             }
+            let froms = level
+                .from
+                .iter()
+                .flat_map(|c| std::iter::once(&c.base).chain(c.joins.iter().map(|j| &j.table)));
+            for t in froms {
+                if let TableSource::Named(n) = &t.source
+                    && let Target::Other { .. } = self.target(n)?
+                {
+                    return Err(unsupported("locking reads of another database"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a subquery in `exprs` (at any depth, not inside a derived
+    /// table, which is materialized first) reads `table` of the current
+    /// database: ERROR 1093 naming `target` as written, as MySQL refuses a
+    /// write whose subquery reads the table it writes.
+    pub(crate) fn refuse_target_read<'e>(
+        &self,
+        target: &TableName,
+        table: &str,
+        exprs: impl Iterator<Item = &'e rustql_sql::Expr>,
+    ) -> Result<()> {
+        let mut todo: Vec<&Select> = exprs.flat_map(subquery_selects).collect();
+        while let Some(sel) = todo.pop() {
+            let froms = sel
+                .from
+                .iter()
+                .flat_map(|c| std::iter::once(&c.base).chain(c.joins.iter().map(|j| &j.table)));
+            for t in froms {
+                if let TableSource::Named(n) = &t.source
+                    && let Target::Local(name) = self.target(n)?
+                    && name.eq_ignore_ascii_case(table)
+                {
+                    return Err(Error::sql(
+                        1093,
+                        format!(
+                            "You can't specify target table '{}' for update in FROM clause",
+                            target.name
+                        ),
+                    ));
+                }
+            }
+            todo.extend(level_exprs(sel).flat_map(subquery_selects));
         }
         Ok(())
     }
@@ -384,37 +540,18 @@ impl Exec<'_> {
     /// Plans and runs a `SELECT`, collecting the top operator's rows. A
     /// consistent read: it reads through the transaction's read view.
     /// A locking read (`FOR UPDATE`, `FOR SHARE`) is a current read
-    /// instead: it locks what it scans in every table it reads and reads
-    /// the latest versions, without making a read view (see
-    /// `exec::build`). System variables and session functions are replaced
-    /// by their values first (`rewrite_session_exprs`).
+    /// instead: it locks what its own `FROM` scans and reads the latest
+    /// versions (see `exec::build`); its subqueries and derived tables
+    /// read the transaction's snapshot unless they carry a lock clause of
+    /// their own (see `Locks`). System variables and session functions are
+    /// replaced by their values first (`rewrite_session_exprs`).
     ///
     /// A statement with derived tables reads before it is planned: the
     /// planner materializes each derived table (through the statement's
     /// `Sources`) to know its rows.
     pub(crate) fn select(&mut self, sel: &Select) -> Result<QueryResult> {
         let sel = rewrite_session_exprs(sel, &self.session_ctx())?;
-        self.refuse_other_locking(&sel)?;
-        self.hold_others(&sel)?;
-        let early = if names::scan_select(&sel).derived {
-            Some(self.read_sources(&sel)?)
-        } else {
-            None
-        };
-        let planned = match &early {
-            Some(src) => plan_select(&Estimator::reading(src), &sel)?,
-            None => plan_select(&Estimator::over(self.databases()), &sel)?,
-        };
-        let src = match early {
-            Some(src) => src,
-            None => self.read_sources(&sel)?,
-        };
-        let mut rows = Vec::new();
-        let visible = planned.visible;
-        self.run_with(&sel, &planned, &src, None, |mut row| {
-            row.truncate(visible);
-            rows.push(row);
-        })?;
+        let (rows, planned) = self.read_select(&sel, None)?;
         let Planned {
             headers, mut types, ..
         } = planned;
@@ -426,6 +563,50 @@ impl Exec<'_> {
         })
     }
 
+    /// Plans and runs `sel` (rewritten already, see `select`) to the end,
+    /// keeping each row's visible columns, with its plan. `width` is `None`
+    /// for a `SELECT` statement (`select_reads`). For the source of an
+    /// `INSERT ... SELECT` it is the number of columns inserted: another
+    /// number of visible columns is ERROR 1136, before any row is read
+    /// (derived tables aside, read as they are planned), and the source
+    /// reads as a write statement's reads do (`write_reads`).
+    pub(crate) fn read_select(
+        &mut self,
+        sel: &Select,
+        width: Option<usize>,
+    ) -> Result<(Vec<Row>, Planned)> {
+        let check = |planned: Planned| match width {
+            Some(w) if w != planned.visible => Err(crate::dml::column_count(1)),
+            _ => Ok(planned),
+        };
+        self.refuse_other_locking(sel)?;
+        self.hold_others(sel)?;
+        let early = if names::scan_select(sel).derived {
+            None
+        } else {
+            Some(check(plan_select(
+                &Estimator::over(self.databases()),
+                sel,
+            )?)?)
+        };
+        let (mode, default) = match width {
+            Some(_) => self.write_reads(&[sel])?,
+            None => (self.select_reads(sel)?, None),
+        };
+        let src = self.sources(mode, default)?;
+        let planned = match early {
+            Some(planned) => planned,
+            None => check(plan_select(&Estimator::reading(&src), sel)?)?,
+        };
+        let mut rows = Vec::new();
+        let visible = planned.visible;
+        self.run_with(sel, &planned, &src, None, |mut row| {
+            row.truncate(visible);
+            rows.push(row);
+        })?;
+        Ok((rows, planned))
+    }
+
     /// Runs `planned` (of `sel`) to the end under `sel`'s read rules, handing
     /// each row to `sink`: a consistent read through the transaction's read
     /// view, or for a locking read a current read that locks what it scans.
@@ -434,8 +615,8 @@ impl Exec<'_> {
     /// each plan line into it (`build_counted`).
     ///
     /// Subqueries run on first use, through an `EvalCtx` over the same
-    /// sources, without locks; a statement with subqueries or derived
-    /// tables runs on row operators only.
+    /// sources, each level locking as `Locks` says; a statement with
+    /// subqueries or derived tables runs on row operators only.
     pub(crate) fn run_read(
         &mut self,
         sel: &Select,
@@ -443,14 +624,15 @@ impl Exec<'_> {
         counts: Option<&NodeCounts>,
         sink: impl FnMut(Row),
     ) -> Result<()> {
-        let src = self.read_sources(sel)?;
+        let mode = self.select_reads(sel)?;
+        let src = self.sources(mode, None)?;
         self.run_with(sel, planned, &src, counts, sink)
     }
 
-    /// `run_read` through `src`, `sel`'s `read_sources` (holding the
-    /// derived tables the planner materialized).
+    /// `run_read` through `src`, `sel`'s sources (holding the derived
+    /// tables the planner materialized).
     fn run_with(
-        &mut self,
+        &self,
         sel: &Select,
         planned: &Planned,
         src: &Sources<'_>,
@@ -458,10 +640,7 @@ impl Exec<'_> {
         mut sink: impl FnMut(Row),
     ) -> Result<()> {
         let plan = &planned.plan;
-        let lock = match &sel.lock {
-            Some(l) => Some(self.row_locking(lock_mode(l.mode), l.wait)?),
-            None => None,
-        };
+        let lock = src.locking(sel.lock.as_ref())?;
         let mut opts = self.exec_options();
         let subqueries = !planned.subqueries.is_empty();
         let ctx = EvalCtx::new(SubqueryRun::new(&planned.subqueries), src);
@@ -469,8 +648,8 @@ impl Exec<'_> {
         // Batch operators run neither subqueries nor derived tables.
         opts.vectorized &= !subqueries && !needs_rows(plan);
         let mut top = match counts {
-            Some(counts) => build_counted(plan, src, lock.as_ref(), counts, opts, ctx)?,
-            None => build(plan, src, lock.as_ref(), opts, ctx)?,
+            Some(counts) => build_counted(plan, src, lock, counts, opts, ctx)?,
+            None => build(plan, src, lock, opts, ctx)?,
         };
         while let Some(row) = top.next()? {
             sink(row);

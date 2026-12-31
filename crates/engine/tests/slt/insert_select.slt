@@ -1,0 +1,202 @@
+# Milestone 10: INSERT ... SELECT. The source runs to completion first, then
+# its rows go through the same two-phase insert as VALUES rows (coercion,
+# auto-increment, duplicate checks, statement rollback on error). Inserts
+# from another database: see insert_select_db.slt.
+
+statement ok
+CREATE TABLE src (a INT PRIMARY KEY, b VARCHAR(10))
+
+statement ok
+INSERT INTO src VALUES (1, 'one'), (2, 'two'), (3, 'three')
+
+statement ok
+CREATE TABLE dst (a INT PRIMARY KEY, b VARCHAR(10))
+
+# Without a column list.
+statement ok
+INSERT INTO dst SELECT a, b FROM src WHERE a < 3
+
+query
+SELECT a, b FROM dst ORDER BY a
+----
+1|one
+2|two
+
+# With a column list, in another order, and a constant.
+statement ok
+INSERT INTO dst (b, a) SELECT 'x', a + 10 FROM src
+
+query
+SELECT a, b FROM dst ORDER BY a
+----
+1|one
+2|two
+11|x
+12|x
+13|x
+
+# A wildcard source.
+statement ok
+CREATE TABLE copy (a INT PRIMARY KEY, b VARCHAR(10))
+
+statement ok
+INSERT INTO copy SELECT * FROM src
+
+query
+SELECT a, b FROM copy ORDER BY a
+----
+1|one
+2|two
+3|three
+
+# The source is read in full before the first row is inserted: a table
+# doubled from itself doubles exactly once.
+statement ok
+CREATE TABLE twice (a INT)
+
+statement ok
+INSERT INTO twice VALUES (1), (2), (3)
+
+statement ok
+INSERT INTO twice SELECT * FROM twice
+
+query
+SELECT a FROM twice ORDER BY a
+----
+1
+1
+2
+2
+3
+3
+
+statement ok
+INSERT INTO twice SELECT a FROM twice
+
+query
+SELECT COUNT(*) FROM twice
+----
+12
+
+# Column count mismatch.
+statement error ERROR 1136: Column count doesn't match value count at row 1
+INSERT INTO dst SELECT a FROM src
+
+statement error ERROR 1136: Column count doesn't match value count at row 1
+INSERT INTO dst (a) SELECT a, b FROM src
+
+# Hidden ORDER BY columns are not inserted.
+statement ok
+INSERT INTO dst (a) SELECT a + 20 FROM src ORDER BY b
+
+query
+SELECT a, b FROM dst WHERE a > 20 ORDER BY a
+----
+21|NULL
+22|NULL
+23|NULL
+
+# A duplicate key midway: an error, and the table is unchanged.
+statement ok
+CREATE TABLE d (a INT PRIMARY KEY)
+
+statement ok
+INSERT INTO d VALUES (2)
+
+statement error ERROR 1062: Duplicate entry '2' for key 'PRIMARY'
+INSERT INTO d SELECT a FROM src
+
+query
+SELECT a FROM d
+----
+2
+
+# A duplicate among the source's own rows, too.
+statement error ERROR 1062: Duplicate entry '1' for key 'PRIMARY'
+INSERT INTO d SELECT 1 FROM src
+
+query
+SELECT a FROM d
+----
+2
+
+# Values are coerced as VALUES rows are.
+statement ok
+CREATE TABLE c (n INT, s VARCHAR(4))
+
+statement ok
+INSERT INTO c SELECT '7', 42 FROM src WHERE a = 1
+
+query
+SELECT n, s FROM c
+----
+7|42
+
+statement error ERROR 1406: Data too long for column 's' at row 3
+INSERT INTO c (s) SELECT b FROM src ORDER BY a
+
+query
+SELECT COUNT(*) FROM c
+----
+1
+
+# Auto-increment values follow VALUES, and so does LAST_INSERT_ID(): the
+# first value generated.
+statement ok
+CREATE TABLE ai (id INT PRIMARY KEY AUTO_INCREMENT, b VARCHAR(10))
+
+statement ok
+INSERT INTO ai (b) SELECT b FROM src ORDER BY a
+
+query
+SELECT id, b FROM ai ORDER BY id
+----
+1|one
+2|two
+3|three
+
+query
+SELECT LAST_INSERT_ID()
+----
+1
+
+statement ok
+INSERT INTO ai SELECT NULL, b FROM src WHERE a = 3
+
+query
+SELECT LAST_INSERT_ID()
+----
+4
+
+statement ok
+INSERT INTO ai SELECT a + 100, b FROM src WHERE a = 1
+
+statement ok
+INSERT INTO ai (b) SELECT 'next'
+
+query
+SELECT id, b FROM ai WHERE id > 3 ORDER BY id
+----
+4|three
+101|one
+102|next
+
+# Subqueries and derived tables in the source.
+statement ok
+INSERT INTO d SELECT a FROM (SELECT a FROM src WHERE a <> 2) x WHERE a IN (SELECT a FROM src)
+
+query
+SELECT a FROM d ORDER BY a
+----
+1
+2
+3
+
+# An empty source inserts nothing.
+statement ok
+INSERT INTO d SELECT a FROM src WHERE a > 100
+
+query
+SELECT COUNT(*) FROM d
+----
+3

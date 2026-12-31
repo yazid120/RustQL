@@ -105,7 +105,7 @@ impl Databases<'_> {
     /// Looks up every table, checks labels are unique and qualifies each `ON`.
     #[cfg(test)]
     pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
-        let mut no_derived = |_: &Select| Err(crate::gate::subqueries_unsupported());
+        let mut no_derived = |_: &Select| Err(crate::query::subquery::subqueries_unsupported());
         self.bind_from_in(from, ScopeChain::default(), &mut no_derived)
     }
 

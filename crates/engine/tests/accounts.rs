@@ -683,6 +683,28 @@ fn subquery_needs_select() {
 }
 
 #[test]
+fn insert_select_needs_select_on_source() {
+    let (_d, inst) = shop_instance();
+    let mut a = ana_with(&inst, &["GRANT INSERT ON shop.t TO ana"]);
+    assert_eq!(
+        err(&mut a, "INSERT INTO t SELECT a FROM u"),
+        format!("ERROR 1142: SELECT {D1142} 'u'")
+    );
+    assert_eq!(
+        err(&mut a, "INSERT INTO t VALUES ((SELECT MAX(a) FROM u))"),
+        format!("ERROR 1142: SELECT {D1142} 'u'")
+    );
+    ok(&mut root(&inst), "GRANT SELECT ON shop.u TO ana");
+    ok(&mut a, "INSERT INTO t SELECT a FROM u");
+    ok(&mut a, "INSERT INTO t VALUES ((SELECT MAX(a) FROM u))");
+    // The source may be the target itself: SELECT on it is needed then.
+    assert_eq!(
+        err(&mut a, "INSERT INTO t SELECT a FROM t"),
+        format!("ERROR 1142: SELECT {D1142} 't'")
+    );
+}
+
+#[test]
 fn update_with_where_needs_select() {
     let (_d, inst) = shop_instance();
     let mut a = ana_with(&inst, &["GRANT UPDATE, DELETE ON shop.t TO ana"]);

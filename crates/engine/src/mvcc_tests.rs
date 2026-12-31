@@ -2731,3 +2731,210 @@ mod locking_reads {
         assert_eq!(pool.lock_count(), 0);
     }
 }
+
+// ---- Subqueries: what they lock ----
+//
+// In writes, under REPEATABLE READ, the tables a subquery or an INSERT ...
+// SELECT source reads are read with shared next-key locks; under READ
+// COMMITTED with consistent reads. In a SELECT, a lock clause locks only
+// the tables of the query it is written on; a subquery or derived table
+// without one of its own reads the statement's snapshot.
+
+mod subquery_locks {
+    use std::time::Duration;
+
+    use super::{TIMEOUT_1205, err, query, run};
+    use crate::database::Database;
+    use crate::session::Session;
+    use crate::test_util::{TempPath, tmp};
+    use crate::value::Value;
+
+    /// `t1 (a)` with rows 1, 3, 20 and `t2 (x)` with rows 1, 3, 50;
+    /// sessions opened later wait 300 ms for a row lock, so a wrong wait
+    /// fails with 1205 instead of hanging.
+    fn setup() -> (TempPath, Database) {
+        let (g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE t1 (a INT PRIMARY KEY); INSERT INTO t1 VALUES (1), (3), (20); \
+             CREATE TABLE t2 (x INT PRIMARY KEY); INSERT INTO t2 VALUES (1), (3), (50)",
+        )
+        .unwrap();
+        db.set_lock_wait_timeout(Duration::from_millis(300));
+        (g, db)
+    }
+
+    fn ints(s: &mut Session<'_>, sql: &str) -> Vec<i64> {
+        query(s, sql)
+            .into_iter()
+            .flatten()
+            .map(|v| match v {
+                Value::Int(i) => i,
+                v => panic!("{sql}: expected an int, got {v:?}"),
+            })
+            .collect()
+    }
+
+    fn rc_begin(s: &mut Session<'_>) {
+        run(
+            s,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN",
+        );
+    }
+
+    #[test]
+    fn insert_select_locks_source_in_rr() {
+        let (_g, db) = setup();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "DELETE FROM t2");
+        run(
+            &mut a,
+            "BEGIN; INSERT INTO t2 SELECT * FROM t1 WHERE a < 10",
+        );
+        // The gap before 20 is locked by A's next-key lock on 20.
+        assert_eq!(err(&mut b, "INSERT INTO t1 VALUES (5)"), TIMEOUT_1205);
+        // And row 1 is S-locked.
+        assert_eq!(err(&mut b, "DELETE FROM t1 WHERE a = 1"), TIMEOUT_1205);
+        run(&mut a, "COMMIT");
+        run(&mut b, "INSERT INTO t1 VALUES (5)");
+        assert_eq!(ints(&mut a, "SELECT x FROM t2 ORDER BY x"), [1, 3]);
+        assert_eq!(db.shared.pool.lock_count(), 0);
+    }
+
+    #[test]
+    fn insert_select_no_locks_in_rc() {
+        let (_g, db) = setup();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "DELETE FROM t2");
+        rc_begin(&mut a);
+        run(&mut a, "INSERT INTO t2 SELECT * FROM t1 WHERE a < 10");
+        // Neither waits: a wait would end in ERROR 1205.
+        run(&mut b, "INSERT INTO t1 VALUES (5)");
+        run(&mut b, "DELETE FROM t1 WHERE a = 1");
+        run(&mut a, "COMMIT");
+        assert_eq!(ints(&mut a, "SELECT x FROM t2 ORDER BY x"), [1, 3]);
+    }
+
+    #[test]
+    fn update_subquery_locks_in_rr() {
+        let (_g, db) = setup();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(
+            &mut a,
+            "BEGIN; UPDATE t2 SET x = x + 100 WHERE x IN (SELECT a FROM t1 WHERE a < 10)",
+        );
+        assert_eq!(err(&mut b, "INSERT INTO t1 VALUES (5)"), TIMEOUT_1205);
+        run(&mut a, "COMMIT");
+        run(&mut b, "INSERT INTO t1 VALUES (5)");
+        assert_eq!(ints(&mut a, "SELECT x FROM t2 ORDER BY x"), [50, 101, 103]);
+
+        // Under READ COMMITTED the subquery locks nothing.
+        rc_begin(&mut a);
+        run(
+            &mut a,
+            "DELETE FROM t2 WHERE x IN (SELECT a + 100 FROM t1 WHERE a < 10)",
+        );
+        run(&mut b, "INSERT INTO t1 VALUES (6)");
+        run(&mut a, "COMMIT");
+        assert_eq!(ints(&mut a, "SELECT x FROM t2 ORDER BY x"), [50]);
+    }
+
+    #[test]
+    fn outer_lock_clause_skips_subquery() {
+        let (_g, db) = setup();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "BEGIN");
+        assert_eq!(
+            ints(
+                &mut a,
+                "SELECT * FROM t2 WHERE x IN (SELECT a FROM t1) FOR UPDATE"
+            ),
+            [1, 3]
+        );
+        // t1 is not locked ...
+        run(&mut b, "UPDATE t1 SET a = 2 WHERE a = 1");
+        run(&mut b, "INSERT INTO t1 VALUES (5)");
+        // ... the t2 rows A read are.
+        assert_eq!(err(&mut b, "UPDATE t2 SET x = 4 WHERE x = 3"), TIMEOUT_1205);
+        run(&mut a, "COMMIT");
+        run(&mut b, "UPDATE t2 SET x = 4 WHERE x = 3");
+    }
+
+    /// Under an outer lock clause, subqueries and derived tables without
+    /// one of their own read the transaction's snapshot, not the latest
+    /// rows.
+    #[test]
+    fn outer_lock_clause_subquery_reads_snapshot() {
+        let (_g, db) = setup();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "BEGIN");
+        assert_eq!(ints(&mut a, "SELECT COUNT(*) FROM t1"), [3]);
+        run(&mut b, "INSERT INTO t1 VALUES (5)");
+        assert_eq!(
+            ints(&mut a, "SELECT (SELECT COUNT(*) FROM t1)"),
+            [3],
+            "a plain SELECT's subquery"
+        );
+        assert_eq!(
+            ints(
+                &mut a,
+                "SELECT x, (SELECT COUNT(*) FROM t1) FROM t2 WHERE x = 1 FOR UPDATE"
+            ),
+            [1, 3]
+        );
+        assert_eq!(
+            ints(
+                &mut a,
+                "SELECT x, n FROM t2, (SELECT COUNT(*) AS n FROM t1) d WHERE x = 3 FOR SHARE"
+            ),
+            [3, 3]
+        );
+        // The locking read itself reads the latest rows.
+        assert_eq!(ints(&mut a, "SELECT COUNT(*) FROM t1 FOR SHARE"), [4]);
+        run(&mut a, "COMMIT");
+    }
+
+    #[test]
+    fn subquery_own_lock_clause() {
+        let (_g, db) = setup();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "BEGIN");
+        assert_eq!(
+            ints(
+                &mut a,
+                "SELECT * FROM t2 WHERE x IN (SELECT a FROM t1 WHERE a < 10 FOR SHARE)"
+            ),
+            [1, 3]
+        );
+        assert_eq!(err(&mut b, "UPDATE t1 SET a = 2 WHERE a = 1"), TIMEOUT_1205);
+        // The outer query has no lock clause: t2 is not locked.
+        run(&mut b, "UPDATE t2 SET x = 4 WHERE x = 3");
+        run(&mut a, "COMMIT");
+        run(&mut b, "UPDATE t1 SET a = 2 WHERE a = 1");
+    }
+
+    #[test]
+    fn derived_own_lock_clause() {
+        let (_g, db) = setup();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "BEGIN");
+        assert_eq!(
+            ints(
+                &mut a,
+                "SELECT d.a FROM (SELECT a FROM t1 WHERE a = 1 FOR SHARE) d"
+            ),
+            [1]
+        );
+        assert_eq!(err(&mut b, "UPDATE t1 SET a = 2 WHERE a = 1"), TIMEOUT_1205);
+        run(&mut b, "UPDATE t1 SET a = 21 WHERE a = 20");
+        run(&mut a, "COMMIT");
+        run(&mut b, "UPDATE t1 SET a = 2 WHERE a = 1");
+    }
+}
