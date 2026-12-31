@@ -252,7 +252,7 @@ rustql> INSERT INTO users VALUES (4, 'a@x.com', 50);
 ERROR 1062: Duplicate entry 'a@x.com' for key 'uq_email'
 ```
 
-Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins, `UNION`/`INTERSECT`/`EXCEPT`, `WITH`, and functions other than the five aggregates. Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
+Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins and functions other than the five aggregates. `UNION`, `INTERSECT`, `EXCEPT` and `WITH` are not part of the grammar, so they give a syntax error (`ERROR 1064`). Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
 
 ### Subqueries and qualified names
 
@@ -269,7 +269,7 @@ INSERT INTO archive SELECT * FROM orders WHERE total > 100;
 
 - A subquery may be correlated (refer to columns of an enclosing query) at any depth. Results of a correlated subquery are cached per outer key (up to 1024 keys per subquery per statement). A scalar subquery returning more than one row is an error.
 - A derived table is always materialized in memory, once per statement (inside an expression subquery, on first use). It needs an alias and cannot refer to outer columns.
-- A subquery that reads the table being written by `UPDATE`, `DELETE` or `INSERT` is refused (`ERROR 1093`).
+- A subquery in `UPDATE`, `DELETE` or `INSERT ... VALUES` that reads the table being written is refused (`ERROR 1093`); wrapping it in a derived table is allowed. `INSERT INTO t SELECT ... FROM t` is allowed: the source is read in full before any row is inserted.
 - Locking: in `REPEATABLE READ`, a write whose subquery reads a table of the current database takes shared next-key locks on the rows it reads; in `READ COMMITTED` it reads consistently. An outer `FOR UPDATE` / `FOR SHARE` does not reach into subqueries; a subquery's own lock clause is honoured.
 - `EXPLAIN` and `EXPLAIN ANALYZE` show `-> Select #N (subquery in ...; run only once)` or `dependent`, and a derived table as `Table scan on d` over `Materialize`. `EXPLAIN` is for `SELECT` only.
 - Limits: subqueries are never flattened into joins (no semijoin or antijoin), derived tables are never merged into the outer query, and there is no `LATERAL`. No row subqueries or row constructors (`(a, b) IN (SELECT ...)`), no `UNION`/`WITH` inside a subquery, no column list on a derived table alias (`AS d(x, y)`), no `REPLACE ... SELECT` or `CREATE TABLE ... SELECT`. `LIMIT` inside an `IN`, `ANY` or `ALL` subquery is refused. Subqueries run on the row path only (no vectorized batches).
