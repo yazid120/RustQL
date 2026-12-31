@@ -334,3 +334,79 @@ fn deeply_nested_sql_is_an_error_and_the_connection_survives() {
         assert_eq!(rows(&mut c, "SELECT 1"), vec![vec![s("1")]]);
     }
 }
+
+#[test]
+fn subqueries_and_cross_database_join() {
+    let (mut c, _db) = connect(ClientOpts::default());
+    ok(&mut c, "CREATE DATABASE a");
+    ok(&mut c, "CREATE DATABASE b");
+    ok(&mut c, "USE b");
+    ok(&mut c, "CREATE TABLE u (id INT PRIMARY KEY, grp INT)");
+    ok(&mut c, "INSERT INTO u VALUES (7, 10), (8, 30)");
+    ok(&mut c, "USE a");
+    ok(
+        &mut c,
+        "CREATE TABLE t (id INT PRIMARY KEY, grp INT, name VARCHAR(10))",
+    );
+    ok(
+        &mut c,
+        "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 10, 'z')",
+    );
+
+    // Correlated subquery: rows of t whose group also exists in b.u.
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM b.u WHERE u.grp = t.grp) ORDER BY id"
+        ),
+        [vec![s("1")], vec![s("3")]]
+    );
+    // Join across databases.
+    assert_eq!(
+        rows(
+            &mut c,
+            "SELECT t.id, u.id FROM a.t JOIN b.u ON t.grp = u.grp ORDER BY t.id"
+        ),
+        [vec![s("1"), s("7")], vec![s("3"), s("7")]]
+    );
+    // Derived table.
+    assert_eq!(
+        rows(&mut c, "SELECT d.m FROM (SELECT MAX(id) AS m FROM t) AS d"),
+        [vec![s("3")]]
+    );
+
+    // INSERT ... SELECT from another database.
+    assert_eq!(
+        ok(&mut c, "INSERT INTO a.t SELECT id + 100, grp, 'n' FROM b.u").0,
+        2
+    );
+    assert_eq!(
+        rows(&mut c, "SELECT COUNT(*) FROM t WHERE name = 'n'"),
+        [vec![s("2")]]
+    );
+
+    // Writes to another database are refused; the connection stays usable.
+    let (code, _, msg) = err(&mut c, b"INSERT INTO b.u VALUES (9, 9)");
+    assert_eq!(code, 1235);
+    assert!(msg.contains("writing to another database"), "{msg}");
+    assert_eq!(rows(&mut c, "SELECT COUNT(*) FROM b.u"), [vec![s("2")]]);
+
+    // Missing table text names the database.
+    let (code, _, msg) = err(&mut c, b"SELECT * FROM b.nope");
+    assert_eq!(code, 1146);
+    assert!(msg.contains("'b.nope'"), "{msg}");
+
+    // A scalar subquery column is typed like any computed column: MAX(id) is
+    // BIGINT, a text value is TEXT (0xFC) as for other expressions.
+    match c
+        .query(b"SELECT (SELECT MAX(id) FROM t) AS m, (SELECT name FROM t WHERE id = 1) AS n")
+        .as_slice()
+    {
+        [Reply::Rows { columns, rows, .. }] => {
+            let shape: Vec<(&str, u8)> = columns.iter().map(|(n, t, _)| (n.as_str(), *t)).collect();
+            assert_eq!(shape, [("m", 0x08), ("n", 0xFC)]);
+            assert_eq!(rows, &[vec![s("108"), s("x")]]);
+        }
+        r => panic!("{r:?}"),
+    }
+}
