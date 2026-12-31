@@ -417,6 +417,31 @@ pub(crate) fn walk<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
             }
         }
         Expr::Function { args, .. } => args.iter().for_each(|x| walk(x, f)),
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            if let Some(o) = operand {
+                walk(o, f);
+            }
+            for (w, t) in whens {
+                walk(w, f);
+                walk(t, f);
+            }
+            if let Some(e) = else_ {
+                walk(e, f);
+            }
+        }
+        Expr::Cast { expr, .. }
+        | Expr::Interval { value: expr, .. }
+        | Expr::Extract { expr, .. } => walk(expr, f),
+        Expr::Trim { remove, expr, .. } => {
+            if let Some(r) = remove {
+                walk(r, f);
+            }
+            walk(expr, f);
+        }
     }
 }
 

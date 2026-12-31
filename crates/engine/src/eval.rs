@@ -143,6 +143,18 @@ pub(crate) fn no_such_function(name: &str) -> Error {
     Error::sql(1305, format!("FUNCTION {name} does not exist"))
 }
 
+/// 1305 for a node of special function syntax (`CASE`, `CAST`, `INTERVAL`,
+/// `EXTRACT`, `TRIM`) that is not evaluated yet.
+pub(crate) fn special_form_unsupported(expr: &Expr) -> Error {
+    no_such_function(match expr {
+        Expr::Case { .. } => "CASE",
+        Expr::Cast { .. } => "CAST",
+        Expr::Interval { .. } => "INTERVAL",
+        Expr::Extract { .. } => "EXTRACT",
+        _ => "TRIM",
+    })
+}
+
 /// Fails with ERROR 1054 or 1052 if any column in `expr` does not resolve uniquely in
 /// `scope`, and with 1305 on a function call.
 pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
@@ -192,6 +204,11 @@ pub fn check_columns(expr: &Expr, scope: &Scope, clause: &str) -> Result<()> {
             check_columns(expr, scope, clause)
         }
         Expr::Function { name, .. } => Err(no_such_function(name)),
+        Expr::Case { .. }
+        | Expr::Cast { .. }
+        | Expr::Interval { .. }
+        | Expr::Extract { .. }
+        | Expr::Trim { .. } => Err(special_form_unsupported(expr)),
     }
 }
 
@@ -974,6 +991,11 @@ pub(crate) fn eval_ctx(
             need_ctx(ctx)?.subquery(expr, Some(v), params)
         }
         Expr::Function { name, .. } => Err(no_such_function(name)),
+        Expr::Case { .. }
+        | Expr::Cast { .. }
+        | Expr::Interval { .. }
+        | Expr::Extract { .. }
+        | Expr::Trim { .. } => Err(special_form_unsupported(expr)),
     }
 }
 
@@ -1332,6 +1354,45 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "ERROR 1305: FUNCTION foo does not exist"
+        );
+    }
+
+    #[test]
+    fn special_forms_are_1305_until_implemented() {
+        for (sql, name) in [
+            ("CASE WHEN 1 THEN 2 END", "CASE"),
+            ("CAST(1 AS CHAR)", "CAST"),
+            ("DATE '2024-01-01'", "CAST"),
+            ("DATE_ADD(1, INTERVAL 1 DAY)", "DATE_ADD"),
+            ("EXTRACT(DAY FROM 1)", "EXTRACT"),
+            ("TRIM(' a ')", "TRIM"),
+        ] {
+            let stmt = rustql_sql::parse(&format!("SELECT {sql}"))
+                .unwrap()
+                .remove(0);
+            let rustql_sql::Statement::Select(mut sel) = stmt else {
+                panic!("{sql}");
+            };
+            let rustql_sql::SelectItem::Expr { expr, .. } = sel.items.remove(0) else {
+                panic!("{sql}");
+            };
+            let want = format!("ERROR 1305: FUNCTION {name} does not exist");
+            assert_eq!(ev(&expr).unwrap_err().to_string(), want, "{sql}");
+            assert_eq!(
+                check_columns(&expr, &scope(), "field list")
+                    .unwrap_err()
+                    .to_string(),
+                want,
+                "{sql}"
+            );
+        }
+        let iv = Expr::Interval {
+            value: Box::new(int(1)),
+            unit: rustql_sql::ast::IntervalUnit::Day,
+        };
+        assert_eq!(
+            ev(&iv).unwrap_err().to_string(),
+            "ERROR 1305: FUNCTION INTERVAL does not exist"
         );
     }
 }

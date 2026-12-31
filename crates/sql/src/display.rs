@@ -1,9 +1,9 @@
 //! Canonical text of an expression, as printed by `EXPLAIN`.
 
 use crate::ast::{
-    AggFunc, Analyze, BinaryOp, Expr, HistogramOp, JoinKind, Literal, LockClause, LockStrength,
-    LockWaitPolicy, Quantifier, Select, SelectItem, TableName, TableRef, TableSource, UnaryOp,
-    VarScope,
+    AggFunc, Analyze, BinaryOp, CastType, Expr, HistogramOp, IntervalUnit, JoinKind, Literal,
+    LockClause, LockStrength, LockWaitPolicy, Quantifier, Select, SelectItem, TableName, TableRef,
+    TableSource, TrimMode, UnaryOp, VarScope,
 };
 use std::fmt::{self, Display, Formatter};
 
@@ -34,6 +34,32 @@ fn agg_text(func: AggFunc) -> &'static str {
         AggFunc::Avg => "avg",
         AggFunc::Min => "min",
         AggFunc::Max => "max",
+    }
+}
+
+fn unit_text(unit: IntervalUnit) -> &'static str {
+    match unit {
+        IntervalUnit::Second => "second",
+        IntervalUnit::Minute => "minute",
+        IntervalUnit::Hour => "hour",
+        IntervalUnit::Day => "day",
+        IntervalUnit::Week => "week",
+        IntervalUnit::Month => "month",
+        IntervalUnit::Quarter => "quarter",
+        IntervalUnit::Year => "year",
+    }
+}
+
+impl Display for CastType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            CastType::Signed => f.write_str("signed"),
+            CastType::Char(None) => f.write_str("char"),
+            CastType::Char(Some(n)) => write!(f, "char({n})"),
+            CastType::Date => f.write_str("date"),
+            CastType::DateTime => f.write_str("datetime"),
+            CastType::Double => f.write_str("double"),
+        }
     }
 }
 
@@ -181,10 +207,48 @@ impl Display for Expr {
                 }
                 f.write_str(")")
             }
+            // `POSITION` has no comma form: print its `IN` syntax.
+            Expr::Function { name, args }
+                if args.len() == 2 && name.eq_ignore_ascii_case("POSITION") =>
+            {
+                write!(f, "{name}({} in {})", args[0], args[1])
+            }
             Expr::Function { name, args } => {
                 write!(f, "{name}(")?;
                 write_list(f, args)?;
                 f.write_str(")")
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                f.write_str("case")?;
+                if let Some(o) = operand {
+                    write!(f, " {o}")?;
+                }
+                for (when, then) in whens {
+                    write!(f, " when {when} then {then}")?;
+                }
+                if let Some(e) = else_ {
+                    write!(f, " else {e}")?;
+                }
+                f.write_str(" end")
+            }
+            Expr::Cast { expr, target } => write!(f, "cast({expr} as {target})"),
+            Expr::Interval { value, unit } => write!(f, "interval {value} {}", unit_text(*unit)),
+            Expr::Extract { unit, expr } => write!(f, "extract({} from {expr})", unit_text(*unit)),
+            Expr::Trim { mode, remove, expr } => {
+                f.write_str("trim(")?;
+                match (mode, remove) {
+                    (TrimMode::Both, None) => {}
+                    (TrimMode::Both, Some(r)) => write!(f, "both {r} from ")?,
+                    (TrimMode::Leading, None) => f.write_str("leading from ")?,
+                    (TrimMode::Leading, Some(r)) => write!(f, "leading {r} from ")?,
+                    (TrimMode::Trailing, None) => f.write_str("trailing from ")?,
+                    (TrimMode::Trailing, Some(r)) => write!(f, "trailing {r} from ")?,
+                }
+                write!(f, "{expr})")
             }
         }
     }

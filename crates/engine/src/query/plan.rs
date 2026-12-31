@@ -294,6 +294,31 @@ fn collect_columns<'a>(e: &'a Expr, out: &mut Vec<(&'a Option<String>, &'a str)>
                 collect_columns(x, out);
             }
         }
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            if let Some(o) = operand {
+                collect_columns(o, out);
+            }
+            for (w, t) in whens {
+                collect_columns(w, out);
+                collect_columns(t, out);
+            }
+            if let Some(e) = else_ {
+                collect_columns(e, out);
+            }
+        }
+        Expr::Cast { expr, .. }
+        | Expr::Interval { value: expr, .. }
+        | Expr::Extract { expr, .. } => collect_columns(expr, out),
+        Expr::Trim { remove, expr, .. } => {
+            if let Some(r) = remove {
+                collect_columns(r, out);
+            }
+            collect_columns(expr, out);
+        }
     }
 }
 

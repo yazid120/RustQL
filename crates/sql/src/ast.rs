@@ -127,6 +127,66 @@ pub enum Expr {
         expr: Box<Expr>,
         select: Box<Select>,
     },
+    /// `CASE [operand] WHEN .. THEN .. [ELSE ..] END`; `operand` is set for
+    /// the simple form.
+    Case {
+        operand: Option<Box<Expr>>,
+        whens: Vec<(Expr, Expr)>,
+        else_: Option<Box<Expr>>,
+    },
+    /// `CAST(expr AS target)` or `CONVERT(expr, target)`; also the typed
+    /// literals `DATE '...'` and `TIMESTAMP '...'`.
+    Cast {
+        expr: Box<Expr>,
+        target: CastType,
+    },
+    /// `INTERVAL value unit`: only an operand of `+`/`-` or a function argument.
+    Interval {
+        value: Box<Expr>,
+        unit: IntervalUnit,
+    },
+    /// `EXTRACT(unit FROM expr)`.
+    Extract {
+        unit: IntervalUnit,
+        expr: Box<Expr>,
+    },
+    /// `TRIM([BOTH | LEADING | TRAILING] [remove] FROM expr)` or `TRIM(expr)`.
+    Trim {
+        mode: TrimMode,
+        remove: Option<Box<Expr>>,
+        expr: Box<Expr>,
+    },
+}
+
+/// The target type of `CAST`/`CONVERT` (`FLOAT` and `REAL` are `Double`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastType {
+    Signed,
+    Char(Option<u32>),
+    Date,
+    DateTime,
+    Double,
+}
+
+/// A unit of `INTERVAL` and `EXTRACT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntervalUnit {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+/// Which ends `TRIM` removes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimMode {
+    Both,
+    Leading,
+    Trailing,
 }
 
 /// The quantifier of a quantified comparison (`SOME` is `Any`).

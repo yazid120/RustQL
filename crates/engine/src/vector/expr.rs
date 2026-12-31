@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::eval::{
     Scope, and_values, between_values, binary_values, column_position, decides_and, decides_or,
     group_function_misuse, in_values, is_bool_value, like_values, literal_value, no_such_function,
-    or_values, sysvar_unsupported, unary_value,
+    or_values, special_form_unsupported, sysvar_unsupported, unary_value,
 };
 use crate::value::Value;
 use crate::vector::batch::{Batch, Column};
@@ -144,6 +144,11 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             "Unknown error: subquery in a batch expression",
         )),
         Expr::Function { name, .. } => CExpr::Error(no_such_function(name)),
+        Expr::Case { .. }
+        | Expr::Cast { .. }
+        | Expr::Interval { .. }
+        | Expr::Extract { .. }
+        | Expr::Trim { .. } => CExpr::Error(special_form_unsupported(expr)),
         Expr::SysVar { .. } => CExpr::Error(sysvar_unsupported()),
     }
 }

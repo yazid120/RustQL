@@ -21,7 +21,9 @@ use rustql_storage::PageId;
 
 use crate::catalog::{Column, TableDef};
 use crate::error::{Error, Result};
-use crate::eval::{Lookup, Scope, ScopeChain, check_columns, no_such_function};
+use crate::eval::{
+    Lookup, Scope, ScopeChain, check_columns, no_such_function, special_form_unsupported,
+};
 use crate::names::{self, Target};
 use crate::query::Databases;
 use crate::query::aggregate::map_expr;
@@ -296,6 +298,11 @@ pub(crate) fn qualify_in(
             }
         }
         Expr::Function { name, .. } => Err(no_such_function(name)),
+        Expr::Case { .. }
+        | Expr::Cast { .. }
+        | Expr::Interval { .. }
+        | Expr::Extract { .. }
+        | Expr::Trim { .. } => Err(special_form_unsupported(x)),
         _ => Ok(None),
     })
 }
@@ -407,6 +414,35 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
         Expr::Function { name, args } => Expr::Function {
             name: name.clone(),
             args: args.iter().map(|e| label_columns(e, scope)).collect(),
+        },
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => Expr::Case {
+            operand: operand.as_deref().map(b),
+            whens: whens
+                .iter()
+                .map(|(w, t)| (label_columns(w, scope), label_columns(t, scope)))
+                .collect(),
+            else_: else_.as_deref().map(b),
+        },
+        Expr::Cast { expr, target } => Expr::Cast {
+            expr: b(expr),
+            target: *target,
+        },
+        Expr::Interval { value, unit } => Expr::Interval {
+            value: b(value),
+            unit: *unit,
+        },
+        Expr::Extract { unit, expr } => Expr::Extract {
+            unit: *unit,
+            expr: b(expr),
+        },
+        Expr::Trim { mode, remove, expr } => Expr::Trim {
+            mode: *mode,
+            remove: remove.as_deref().map(b),
+            expr: b(expr),
         },
     }
 }

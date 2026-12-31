@@ -31,6 +31,7 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>, ParseError> {
         pos: 0,
         depth: 0,
         nodes: 0,
+        interval_arg: false,
     };
     let mut out = Vec::new();
     loop {
@@ -60,6 +61,7 @@ pub fn parse_first(sql: &str, start: usize) -> Result<Option<(Statement, usize)>
             pos: 0,
             depth: 0,
             nodes: 0,
+            interval_arg: false,
         };
         if p.accept_punct(";") {
             start = end;
@@ -84,10 +86,32 @@ struct Parser<'a> {
     depth: u32,
     /// Operator nodes built so far in the current top-level expression.
     nodes: u32,
+    /// Set while parsing a function argument that starts with `INTERVAL`:
+    /// the only place a bare `INTERVAL n unit` may stand alone.
+    interval_arg: bool,
 }
 
 fn is_reserved(w: &str) -> bool {
     RESERVED.iter().any(|r| r.eq_ignore_ascii_case(w))
+}
+
+/// Reserved words that are still function names when followed by `(`.
+fn is_reserved_function(w: &str) -> bool {
+    ["LEFT", "RIGHT", "MOD"]
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(w))
+}
+
+/// Keywords that call a function without parentheses.
+fn is_niladic_keyword(w: &str) -> bool {
+    [
+        "CURRENT_DATE",
+        "CURRENT_TIMESTAMP",
+        "LOCALTIME",
+        "LOCALTIMESTAMP",
+    ]
+    .iter()
+    .any(|r| r.eq_ignore_ascii_case(w))
 }
 
 fn bin(op: BinaryOp, left: Expr, right: Expr) -> Expr {
@@ -203,6 +227,24 @@ impl Parser<'_> {
             Tok::Word(w) => !is_reserved(w),
             Tok::QuotedIdent(_) => true,
             _ => false,
+        }
+    }
+
+    /// True if the token at lookahead `n` can begin an operand. A
+    /// non-reserved keyword (`CASE`, `INTERVAL`) starts its construct only
+    /// when an operand follows; otherwise it names a column.
+    fn operand_at(&self, n: usize) -> bool {
+        match self.peek_at(n) {
+            Tok::Number(_) | Tok::Str(_) | Tok::SysVar(_) | Tok::QuotedIdent(_) => true,
+            Tok::Punct(p) => matches!(*p, "(" | "-" | "+"),
+            Tok::Word(w) => {
+                !is_reserved(w)
+                    || ["NOT", "NULL", "TRUE", "FALSE"]
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(w))
+                    || (is_reserved_function(w) && self.is_punct_at(n + 1, "("))
+            }
+            Tok::Eof => false,
         }
     }
 
@@ -1609,8 +1651,22 @@ impl Parser<'_> {
         }
     }
 
+    /// `INTERVAL` may be the right operand of `+`/`-`, the left operand of
+    /// `+`, or (standing alone) a function argument.
     fn additive(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.multiplicative()?;
+        let bare_ok = std::mem::take(&mut self.interval_arg);
+        let mut left = if self.interval_starts() {
+            let iv = self.interval()?;
+            if bare_ok && (self.is_punct(",") || self.is_punct(")")) {
+                return Ok(iv);
+            }
+            if !self.is_punct("+") {
+                return Err(self.err());
+            }
+            iv
+        } else {
+            self.multiplicative()?
+        };
         loop {
             let op = if self.is_punct("+") {
                 BinaryOp::Add
@@ -1621,8 +1677,68 @@ impl Parser<'_> {
             };
             self.grow()?;
             self.advance();
-            left = bin(op, left, self.multiplicative()?);
+            let right = if self.interval_starts() {
+                self.interval()?
+            } else {
+                self.multiplicative()?
+            };
+            left = bin(op, left, right);
         }
+    }
+
+    fn interval_starts(&self) -> bool {
+        self.is_kw("INTERVAL") && self.operand_at(1)
+    }
+
+    /// `INTERVAL value unit`; the current token is `INTERVAL`.
+    fn interval(&mut self) -> Result<Expr, ParseError> {
+        self.advance();
+        self.enter()?;
+        let value = self.expr();
+        self.depth -= 1;
+        let value = Box::new(value?);
+        let unit = self.interval_unit()?;
+        Ok(Expr::Interval { value, unit })
+    }
+
+    /// A unit of `INTERVAL` or `EXTRACT`. `MICROSECOND` and the compound
+    /// units are valid MySQL that RustQL does not support (1235).
+    fn interval_unit(&mut self) -> Result<IntervalUnit, ParseError> {
+        let word = match self.peek() {
+            Tok::Word(w) => w.to_ascii_uppercase(),
+            _ => return Err(self.err()),
+        };
+        let unit = match word.as_str() {
+            "SECOND" => IntervalUnit::Second,
+            "MINUTE" => IntervalUnit::Minute,
+            "HOUR" => IntervalUnit::Hour,
+            "DAY" => IntervalUnit::Day,
+            "WEEK" => IntervalUnit::Week,
+            "MONTH" => IntervalUnit::Month,
+            "QUARTER" => IntervalUnit::Quarter,
+            "YEAR" => IntervalUnit::Year,
+            other => {
+                let feature = match other {
+                    "MICROSECOND" => "INTERVAL unit MICROSECOND",
+                    "SECOND_MICROSECOND" => "INTERVAL unit SECOND_MICROSECOND",
+                    "MINUTE_MICROSECOND" => "INTERVAL unit MINUTE_MICROSECOND",
+                    "MINUTE_SECOND" => "INTERVAL unit MINUTE_SECOND",
+                    "HOUR_MICROSECOND" => "INTERVAL unit HOUR_MICROSECOND",
+                    "HOUR_SECOND" => "INTERVAL unit HOUR_SECOND",
+                    "HOUR_MINUTE" => "INTERVAL unit HOUR_MINUTE",
+                    "DAY_MICROSECOND" => "INTERVAL unit DAY_MICROSECOND",
+                    "DAY_SECOND" => "INTERVAL unit DAY_SECOND",
+                    "DAY_MINUTE" => "INTERVAL unit DAY_MINUTE",
+                    "DAY_HOUR" => "INTERVAL unit DAY_HOUR",
+                    "YEAR_MONTH" => "INTERVAL unit YEAR_MONTH",
+                    _ => return Err(self.err()),
+                };
+                let (line, col) = self.here();
+                return Err(ParseError::unsupported(feature, line, col));
+            }
+        };
+        self.advance();
+        Ok(unit)
     }
 
     fn multiplicative(&mut self) -> Result<Expr, ParseError> {
@@ -1674,12 +1790,18 @@ impl Parser<'_> {
             "MAX" => Some(AggFunc::Max),
             _ => None,
         };
+        let special = name.to_ascii_uppercase();
         self.advance();
         self.advance();
         self.enter()?;
-        let parsed = match func {
-            Some(func) => self.aggregate_args(func),
-            None => self.function_args(name),
+        let parsed = match (func, special.as_str()) {
+            (Some(func), _) => self.aggregate_args(func),
+            (None, "CAST") => self.cast_args(),
+            (None, "CONVERT") => self.convert_args(),
+            (None, "EXTRACT") => self.extract_args(),
+            (None, "TRIM") => self.trim_args(),
+            (None, "POSITION") => self.position_args(name),
+            (None, _) => self.function_args(name),
         };
         self.depth -= 1;
         let expr = parsed?;
@@ -1705,15 +1827,194 @@ impl Parser<'_> {
         })
     }
 
+    /// Comma-separated arguments; `SUBSTRING`/`SUBSTR` also take
+    /// `(s FROM p [FOR n])`.
     fn function_args(&mut self, name: &str) -> Result<Expr, ParseError> {
-        let args = if self.is_punct(")") {
-            Vec::new()
-        } else {
-            self.expr_list()?
-        };
+        let mut args = Vec::new();
+        if !self.is_punct(")") {
+            args.push(self.function_arg()?);
+            let substring =
+                name.eq_ignore_ascii_case("SUBSTRING") || name.eq_ignore_ascii_case("SUBSTR");
+            if substring && self.accept_kw("FROM") {
+                args.push(self.expr()?);
+                if self.accept_kw("FOR") {
+                    args.push(self.expr()?);
+                }
+            } else {
+                while self.accept_punct(",") {
+                    args.push(self.function_arg()?);
+                }
+            }
+        }
         Ok(Expr::Function {
             name: name.to_string(),
             args,
+        })
+    }
+
+    /// One function argument, which may be a bare `INTERVAL n unit`.
+    fn function_arg(&mut self) -> Result<Expr, ParseError> {
+        self.interval_arg = self.interval_starts();
+        let arg = self.expr();
+        self.interval_arg = false;
+        arg
+    }
+
+    /// `CAST(expr AS type)`, after the `(`.
+    fn cast_args(&mut self) -> Result<Expr, ParseError> {
+        let expr = Box::new(self.expr()?);
+        self.expect_kw("AS")?;
+        let target = self.cast_type()?;
+        Ok(Expr::Cast { expr, target })
+    }
+
+    /// `CONVERT(expr, type)`, after the `(`; `CONVERT(expr USING cs)` is 1235.
+    fn convert_args(&mut self) -> Result<Expr, ParseError> {
+        let expr = Box::new(self.expr()?);
+        if self.is_kw("USING") {
+            let (line, col) = self.here();
+            return Err(ParseError::unsupported("CONVERT ... USING", line, col));
+        }
+        self.expect_punct(",")?;
+        let target = self.cast_type()?;
+        Ok(Expr::Cast { expr, target })
+    }
+
+    /// The target of `CAST`/`CONVERT`. Types RustQL lacks are 1235.
+    fn cast_type(&mut self) -> Result<CastType, ParseError> {
+        let word = match self.peek() {
+            Tok::Word(w) => w.to_ascii_uppercase(),
+            _ => return Err(self.err()),
+        };
+        let target = match word.as_str() {
+            "SIGNED" => {
+                self.advance();
+                if !self.accept_kw("INTEGER") {
+                    self.accept_kw("INT");
+                }
+                return Ok(CastType::Signed);
+            }
+            "CHAR" => {
+                self.advance();
+                return Ok(CastType::Char(self.opt_width()?));
+            }
+            "DATE" => CastType::Date,
+            "DATETIME" => CastType::DateTime,
+            "DOUBLE" | "FLOAT" | "REAL" => CastType::Double,
+            other => {
+                let feature = match other {
+                    "DECIMAL" => "CAST to DECIMAL",
+                    "UNSIGNED" => "CAST to UNSIGNED",
+                    "TIME" => "CAST to TIME",
+                    "BINARY" => "CAST to BINARY",
+                    "JSON" => "CAST to JSON",
+                    "YEAR" => "CAST to YEAR",
+                    _ => return Err(self.err()),
+                };
+                let (line, col) = self.here();
+                return Err(ParseError::unsupported(feature, line, col));
+            }
+        };
+        self.advance();
+        Ok(target)
+    }
+
+    /// `EXTRACT(unit FROM expr)`, after the `(`.
+    fn extract_args(&mut self) -> Result<Expr, ParseError> {
+        let unit = self.interval_unit()?;
+        self.expect_kw("FROM")?;
+        let expr = Box::new(self.expr()?);
+        Ok(Expr::Extract { unit, expr })
+    }
+
+    /// `TRIM([BOTH | LEADING | TRAILING] [remove] FROM expr)` or
+    /// `TRIM(expr)`, after the `(`.
+    fn trim_args(&mut self) -> Result<Expr, ParseError> {
+        // `TRIM(both)` trims a column named `both`.
+        let mode = if self.is_punct_at(1, ")") {
+            None
+        } else if self.accept_kw("BOTH") {
+            Some(TrimMode::Both)
+        } else if self.accept_kw("LEADING") {
+            Some(TrimMode::Leading)
+        } else if self.accept_kw("TRAILING") {
+            Some(TrimMode::Trailing)
+        } else {
+            None
+        };
+        let (mode, remove) = match mode {
+            Some(mode) if self.accept_kw("FROM") => (mode, None),
+            Some(mode) => {
+                let remove = self.expr()?;
+                self.expect_kw("FROM")?;
+                (mode, Some(remove))
+            }
+            None => {
+                let first = self.expr()?;
+                if !self.accept_kw("FROM") {
+                    return Ok(Expr::Trim {
+                        mode: TrimMode::Both,
+                        remove: None,
+                        expr: Box::new(first),
+                    });
+                }
+                (TrimMode::Both, Some(first))
+            }
+        };
+        let expr = Box::new(self.expr()?);
+        Ok(Expr::Trim {
+            mode,
+            remove: remove.map(Box::new),
+            expr,
+        })
+    }
+
+    /// `POSITION(needle IN haystack)`, after the `(`. The needle is parsed
+    /// below `IN` so the keyword is not taken as the `IN` predicate.
+    fn position_args(&mut self, name: &str) -> Result<Expr, ParseError> {
+        let needle = self.additive()?;
+        self.expect_kw("IN")?;
+        let haystack = self.expr()?;
+        Ok(Expr::Function {
+            name: name.to_string(),
+            args: vec![needle, haystack],
+        })
+    }
+
+    /// `CASE [operand] WHEN .. THEN .. [ELSE ..] END`; the current token is `CASE`.
+    fn case_expr(&mut self) -> Result<Expr, ParseError> {
+        self.advance();
+        self.enter()?;
+        let parsed = self.case_body();
+        self.depth -= 1;
+        parsed
+    }
+
+    fn case_body(&mut self) -> Result<Expr, ParseError> {
+        let operand = if self.is_kw("WHEN") {
+            None
+        } else {
+            Some(Box::new(self.expr()?))
+        };
+        let mut whens = Vec::new();
+        while self.accept_kw("WHEN") {
+            let when = self.expr()?;
+            self.expect_kw("THEN")?;
+            whens.push((when, self.expr()?));
+        }
+        if whens.is_empty() {
+            return Err(self.err());
+        }
+        let else_ = if self.accept_kw("ELSE") {
+            Some(Box::new(self.expr()?))
+        } else {
+            None
+        };
+        self.expect_kw("END")?;
+        Ok(Expr::Case {
+            operand,
+            whens,
+            else_,
         })
     }
 
@@ -1769,7 +2070,40 @@ impl Parser<'_> {
                     negated: false,
                 })
             }
-            Tok::Word(w) if !is_reserved(&w) && matches!(self.peek_at(1), Tok::Punct("(")) => {
+            Tok::Word(w) if w.eq_ignore_ascii_case("CASE") && self.operand_at(1) => {
+                self.case_expr()
+            }
+            // Typed literals: `DATE '...'` and `TIMESTAMP '...'`.
+            Tok::Word(w)
+                if (w.eq_ignore_ascii_case("DATE") || w.eq_ignore_ascii_case("TIMESTAMP"))
+                    && matches!(self.peek_at(1), Tok::Str(_)) =>
+            {
+                self.advance();
+                let Tok::Str(text) = self.peek().clone() else {
+                    return Err(self.err());
+                };
+                self.advance();
+                let target = if w.eq_ignore_ascii_case("DATE") {
+                    CastType::Date
+                } else {
+                    CastType::DateTime
+                };
+                Ok(Expr::Cast {
+                    expr: Box::new(Expr::Literal(Literal::Str(text))),
+                    target,
+                })
+            }
+            Tok::Word(w) if is_niladic_keyword(&w) && !self.is_punct_at(1, "(") => {
+                self.advance();
+                Ok(Expr::Function {
+                    name: w,
+                    args: Vec::new(),
+                })
+            }
+            Tok::Word(w)
+                if (!is_reserved(&w) || is_reserved_function(&w))
+                    && matches!(self.peek_at(1), Tok::Punct("(")) =>
+            {
                 self.call(&w)
             }
             Tok::Word(_) | Tok::QuotedIdent(_) => {
@@ -3520,5 +3854,551 @@ mod tests {
             assert_eq!(expr_of(&printed), e1, "{sql} -> {printed}");
             assert_eq!(expr_of(&printed).to_string(), printed);
         }
+    }
+
+    // ---- milestone 11: special function syntax ----
+
+    fn func(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::Function {
+            name: name.into(),
+            args,
+        }
+    }
+
+    fn cast(e: Expr, target: CastType) -> Expr {
+        Expr::Cast {
+            expr: Box::new(e),
+            target,
+        }
+    }
+
+    fn interval(v: Expr, unit: IntervalUnit) -> Expr {
+        Expr::Interval {
+            value: Box::new(v),
+            unit,
+        }
+    }
+
+    fn unsupported_of(sql: &str) -> Option<&'static str> {
+        parse(&format!("SELECT {sql}")).unwrap_err().unsupported
+    }
+
+    fn is_syntax_error(sql: &str) -> bool {
+        match parse(sql) {
+            Err(e) => e.unsupported.is_none() && e.code.is_none(),
+            Ok(_) => false,
+        }
+    }
+
+    #[test]
+    fn case_searched_and_simple() {
+        assert_eq!(
+            expr_of("CASE WHEN a > 1 THEN 'x' WHEN b THEN 'y' ELSE 'z' END"),
+            Expr::Case {
+                operand: None,
+                whens: vec![
+                    (b(BinaryOp::Gt, col("a"), int(1)), s("x")),
+                    (col("b"), s("y")),
+                ],
+                else_: Some(Box::new(s("z"))),
+            }
+        );
+        assert_eq!(
+            expr_of("case a when 1 then 2 end"),
+            Expr::Case {
+                operand: Some(Box::new(col("a"))),
+                whens: vec![(int(1), int(2))],
+                else_: None,
+            }
+        );
+        // A negative operand and a nested CASE.
+        assert_eq!(
+            expr_of("CASE -a WHEN 1 THEN CASE WHEN b THEN 1 END END"),
+            Expr::Case {
+                operand: Some(Box::new(un(UnaryOp::Neg, col("a")))),
+                whens: vec![(
+                    int(1),
+                    Expr::Case {
+                        operand: None,
+                        whens: vec![(col("b"), int(1))],
+                        else_: None,
+                    }
+                )],
+                else_: None,
+            }
+        );
+        for sql in [
+            "SELECT CASE END",
+            "SELECT CASE WHEN 1 THEN 2",
+            "SELECT CASE WHEN 1 END",
+            "SELECT CASE a ELSE 1 END",
+        ] {
+            assert!(is_syntax_error(sql), "{sql}");
+        }
+        // `case` and `end` stay usable as column names.
+        assert_eq!(expr_of("case"), col("case"));
+        assert_eq!(expr_of("end"), col("end"));
+        assert_eq!(
+            expr_of("case = end"),
+            b(BinaryOp::Eq, col("case"), col("end"))
+        );
+        let sel = select_of("SELECT case, end FROM t WHERE case IS NULL ORDER BY end");
+        assert_eq!(sel.items.len(), 2);
+        assert!(parse("SELECT a AS case, b end FROM t GROUP BY case").is_ok());
+    }
+
+    #[test]
+    fn cast_targets() {
+        for (target, want) in [
+            ("SIGNED", CastType::Signed),
+            ("SIGNED INTEGER", CastType::Signed),
+            ("signed int", CastType::Signed),
+            ("CHAR", CastType::Char(None)),
+            ("CHAR(10)", CastType::Char(Some(10))),
+            ("DATE", CastType::Date),
+            ("DATETIME", CastType::DateTime),
+            ("DOUBLE", CastType::Double),
+            ("FLOAT", CastType::Double),
+            ("REAL", CastType::Double),
+        ] {
+            assert_eq!(
+                expr_of(&format!("CAST(a AS {target})")),
+                cast(col("a"), want),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            expr_of("cast(a + 1 as char)"),
+            cast(b(BinaryOp::Add, col("a"), int(1)), CastType::Char(None))
+        );
+        for sql in [
+            "SELECT CAST(a AS)",
+            "SELECT CAST(a)",
+            "SELECT CAST(a AS VARCHAR(10))",
+            "SELECT CAST(a AS CHAR(x))",
+            "SELECT CAST(a, SIGNED)",
+        ] {
+            assert!(is_syntax_error(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn cast_unsupported_targets_are_1235_features() {
+        for (target, feature) in [
+            ("DECIMAL", "CAST to DECIMAL"),
+            ("DECIMAL(10,2)", "CAST to DECIMAL"),
+            ("UNSIGNED", "CAST to UNSIGNED"),
+            ("UNSIGNED INTEGER", "CAST to UNSIGNED"),
+            ("TIME", "CAST to TIME"),
+            ("BINARY", "CAST to BINARY"),
+            ("JSON", "CAST to JSON"),
+            ("YEAR", "CAST to YEAR"),
+        ] {
+            assert_eq!(
+                unsupported_of(&format!("CAST(a AS {target})")),
+                Some(feature),
+                "{target}"
+            );
+            assert_eq!(
+                unsupported_of(&format!("CONVERT(a, {target})")),
+                Some(feature),
+                "{target}"
+            );
+        }
+        let e = parse("SELECT CAST(a AS JSON)").unwrap_err();
+        assert_eq!(
+            e.message,
+            "This version of RustQL doesn't yet support 'CAST to JSON'"
+        );
+    }
+
+    #[test]
+    fn convert_comma_form() {
+        assert_eq!(
+            expr_of("CONVERT(a, SIGNED)"),
+            cast(col("a"), CastType::Signed)
+        );
+        assert_eq!(
+            expr_of("convert('5', char(3))"),
+            cast(s("5"), CastType::Char(Some(3)))
+        );
+        assert_eq!(
+            unsupported_of("CONVERT(a USING utf8mb4)"),
+            Some("CONVERT ... USING")
+        );
+        assert!(is_syntax_error("SELECT CONVERT(a)"));
+        assert!(is_syntax_error("SELECT CONVERT(a AS SIGNED)"));
+    }
+
+    #[test]
+    fn typed_date_literals() {
+        assert_eq!(
+            expr_of("DATE '2024-03-15'"),
+            cast(s("2024-03-15"), CastType::Date)
+        );
+        assert_eq!(
+            expr_of("timestamp '2024-03-15 10:30:00'"),
+            cast(s("2024-03-15 10:30:00"), CastType::DateTime)
+        );
+        assert_eq!(
+            expr_of("d = DATE '2024-01-01'"),
+            b(
+                BinaryOp::Eq,
+                col("d"),
+                cast(s("2024-01-01"), CastType::Date)
+            )
+        );
+        // `date` and `timestamp` are still column names.
+        assert_eq!(expr_of("date"), col("date"));
+        assert_eq!(
+            expr_of("timestamp + 1"),
+            b(BinaryOp::Add, col("timestamp"), int(1))
+        );
+    }
+
+    #[test]
+    fn interval_in_additive_and_args() {
+        let day1 = interval(int(1), IntervalUnit::Day);
+        assert_eq!(
+            expr_of("d + INTERVAL 1 DAY"),
+            b(BinaryOp::Add, col("d"), day1.clone())
+        );
+        assert_eq!(
+            expr_of("d - interval 2 month"),
+            b(
+                BinaryOp::Sub,
+                col("d"),
+                interval(int(2), IntervalUnit::Month)
+            )
+        );
+        assert_eq!(
+            expr_of("INTERVAL 1 DAY + d"),
+            b(BinaryOp::Add, day1.clone(), col("d"))
+        );
+        // The value is an expression; the interval binds before a following `+`.
+        assert_eq!(
+            expr_of("d + INTERVAL -1 + n HOUR + 1"),
+            b(
+                BinaryOp::Add,
+                b(
+                    BinaryOp::Add,
+                    col("d"),
+                    interval(
+                        b(BinaryOp::Add, un(UnaryOp::Neg, int(1)), col("n")),
+                        IntervalUnit::Hour
+                    )
+                ),
+                int(1)
+            )
+        );
+        assert_eq!(
+            expr_of("DATE_ADD(d, INTERVAL 1 DAY)"),
+            func("DATE_ADD", vec![col("d"), day1.clone()])
+        );
+        assert_eq!(
+            expr_of("f(INTERVAL 1 DAY + d, x)"),
+            func(
+                "f",
+                vec![b(BinaryOp::Add, day1.clone(), col("d")), col("x")]
+            )
+        );
+        assert_eq!(
+            expr_of("d > INTERVAL 1 YEAR + e"),
+            b(
+                BinaryOp::Gt,
+                col("d"),
+                b(
+                    BinaryOp::Add,
+                    interval(int(1), IntervalUnit::Year),
+                    col("e")
+                )
+            )
+        );
+        for (unit, want) in [
+            ("SECOND", IntervalUnit::Second),
+            ("MINUTE", IntervalUnit::Minute),
+            ("HOUR", IntervalUnit::Hour),
+            ("DAY", IntervalUnit::Day),
+            ("WEEK", IntervalUnit::Week),
+            ("MONTH", IntervalUnit::Month),
+            ("QUARTER", IntervalUnit::Quarter),
+            ("YEAR", IntervalUnit::Year),
+        ] {
+            assert_eq!(
+                expr_of(&format!("d + INTERVAL 3 {unit}")),
+                b(BinaryOp::Add, col("d"), interval(int(3), want)),
+                "{unit}"
+            );
+        }
+        // A column named `interval` still works where it did.
+        assert_eq!(expr_of("interval"), col("interval"));
+        assert_eq!(
+            expr_of("interval = 1"),
+            b(BinaryOp::Eq, col("interval"), int(1))
+        );
+    }
+
+    #[test]
+    fn interval_elsewhere_is_parse_error() {
+        for sql in [
+            "SELECT INTERVAL 1 DAY",
+            "SELECT INTERVAL 1 DAY - d",
+            "SELECT d * INTERVAL 1 DAY",
+            "SELECT INTERVAL 1 DAY = d",
+            "SELECT f(NOT INTERVAL 1 DAY)",
+            "SELECT f((INTERVAL 1 DAY))",
+            "SELECT d + INTERVAL 1",
+            "SELECT d + INTERVAL 1 DAYS",
+            "SELECT 1 FROM t WHERE INTERVAL 1 DAY",
+        ] {
+            assert!(is_syntax_error(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn interval_unsupported_unit() {
+        for unit in [
+            "MICROSECOND",
+            "SECOND_MICROSECOND",
+            "MINUTE_MICROSECOND",
+            "MINUTE_SECOND",
+            "HOUR_MICROSECOND",
+            "HOUR_SECOND",
+            "HOUR_MINUTE",
+            "DAY_MICROSECOND",
+            "DAY_SECOND",
+            "DAY_MINUTE",
+            "DAY_HOUR",
+            "YEAR_MONTH",
+        ] {
+            let feature = format!("INTERVAL unit {unit}");
+            assert_eq!(
+                unsupported_of(&format!("d + INTERVAL 1 {unit}")).map(String::from),
+                Some(feature.clone()),
+                "{unit}"
+            );
+            assert_eq!(
+                unsupported_of(&format!("EXTRACT({} FROM d)", unit.to_lowercase()))
+                    .map(String::from),
+                Some(feature),
+                "{unit}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_units() {
+        for (unit, want) in [
+            ("SECOND", IntervalUnit::Second),
+            ("MINUTE", IntervalUnit::Minute),
+            ("HOUR", IntervalUnit::Hour),
+            ("day", IntervalUnit::Day),
+            ("WEEK", IntervalUnit::Week),
+            ("MONTH", IntervalUnit::Month),
+            ("QUARTER", IntervalUnit::Quarter),
+            ("YEAR", IntervalUnit::Year),
+        ] {
+            assert_eq!(
+                expr_of(&format!("EXTRACT({unit} FROM d)")),
+                Expr::Extract {
+                    unit: want,
+                    expr: Box::new(col("d")),
+                },
+                "{unit}"
+            );
+        }
+        for sql in [
+            "SELECT EXTRACT(DAY d)",
+            "SELECT EXTRACT(FROM d)",
+            "SELECT EXTRACT(DAYS FROM d)",
+            "SELECT EXTRACT(DAY FROM)",
+        ] {
+            assert!(is_syntax_error(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn trim_forms() {
+        let trim = |mode, remove: Option<Expr>, e: Expr| Expr::Trim {
+            mode,
+            remove: remove.map(Box::new),
+            expr: Box::new(e),
+        };
+        assert_eq!(expr_of("TRIM(a)"), trim(TrimMode::Both, None, col("a")));
+        assert_eq!(
+            expr_of("TRIM('x' FROM a)"),
+            trim(TrimMode::Both, Some(s("x")), col("a"))
+        );
+        for (word, mode) in [
+            ("BOTH", TrimMode::Both),
+            ("leading", TrimMode::Leading),
+            ("TRAILING", TrimMode::Trailing),
+        ] {
+            assert_eq!(
+                expr_of(&format!("TRIM({word} FROM a)")),
+                trim(mode, None, col("a")),
+                "{word}"
+            );
+            assert_eq!(
+                expr_of(&format!("TRIM({word} 'x' FROM a)")),
+                trim(mode, Some(s("x")), col("a")),
+                "{word}"
+            );
+        }
+        for sql in [
+            "SELECT TRIM()",
+            "SELECT TRIM(LEADING a)",
+            "SELECT TRIM('x' FROM)",
+            "SELECT TRIM(a, b)",
+        ] {
+            assert!(is_syntax_error(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn substring_from_for() {
+        assert_eq!(
+            expr_of("SUBSTRING(a FROM 2)"),
+            func("SUBSTRING", vec![col("a"), int(2)])
+        );
+        assert_eq!(
+            expr_of("SUBSTRING(a FROM 2 FOR 3)"),
+            func("SUBSTRING", vec![col("a"), int(2), int(3)])
+        );
+        assert_eq!(
+            expr_of("SUBSTRING(a, 2, 3)"),
+            func("SUBSTRING", vec![col("a"), int(2), int(3)])
+        );
+        assert_eq!(
+            expr_of("SUBSTR(a FROM 1)"),
+            func("SUBSTR", vec![col("a"), int(1)])
+        );
+        assert!(is_syntax_error("SELECT SUBSTRING(a FROM 2, 3)"));
+        assert!(is_syntax_error("SELECT SUBSTRING(a FOR 3)"));
+    }
+
+    #[test]
+    fn position_in() {
+        assert_eq!(
+            expr_of("POSITION('b' IN a)"),
+            func("POSITION", vec![s("b"), col("a")])
+        );
+        assert_eq!(
+            expr_of("POSITION(x + 1 IN concat(a, b))"),
+            func(
+                "POSITION",
+                vec![
+                    b(BinaryOp::Add, col("x"), int(1)),
+                    func("concat", vec![col("a"), col("b")])
+                ]
+            )
+        );
+        assert!(is_syntax_error("SELECT POSITION(a, b)"));
+        assert!(is_syntax_error("SELECT POSITION(a)"));
+        // A column named `position` is still a column.
+        assert_eq!(expr_of("position"), col("position"));
+    }
+
+    #[test]
+    fn current_keywords_without_parens() {
+        for name in [
+            "CURRENT_DATE",
+            "CURRENT_TIMESTAMP",
+            "LOCALTIME",
+            "LOCALTIMESTAMP",
+        ] {
+            assert_eq!(expr_of(name), func(name, vec![]), "{name}");
+            assert_eq!(
+                expr_of(&format!("{name}()")),
+                func(name, vec![]),
+                "{name}()"
+            );
+        }
+        assert_eq!(
+            expr_of("current_date + 1"),
+            b(BinaryOp::Add, func("current_date", vec![]), int(1))
+        );
+    }
+
+    #[test]
+    fn left_right_mod_still_functions() {
+        assert_eq!(expr_of("LEFT(a, 2)"), func("LEFT", vec![col("a"), int(2)]));
+        assert_eq!(
+            expr_of("right(a, 2)"),
+            func("right", vec![col("a"), int(2)])
+        );
+        assert_eq!(expr_of("MOD(a, 2)"), func("MOD", vec![col("a"), int(2)]));
+        // MOD is still the operator after an operand, and LEFT still joins.
+        assert_eq!(expr_of("a MOD 2"), b(BinaryOp::Mod, col("a"), int(2)));
+        assert_eq!(expr_of("a MOD (2)"), b(BinaryOp::Mod, col("a"), int(2)));
+        let sel = select_of("SELECT LEFT(x, 1) FROM t LEFT JOIN u ON t.a = u.a");
+        assert_eq!(sel.from[0].joins.len(), 1);
+        // A bare reserved word is still not a column.
+        assert!(is_syntax_error("SELECT left"));
+    }
+
+    #[test]
+    fn display_round_trips_new_nodes() {
+        for sql in [
+            "CASE WHEN a > 1 THEN 'x' WHEN b THEN 'y' ELSE 'z' END",
+            "CASE a WHEN 1 THEN 2 END",
+            "CASE -a WHEN -1 THEN 2 ELSE CASE WHEN b THEN 3 END END",
+            "CASE (SELECT 1) WHEN 1 THEN 2 END + 1",
+            "CAST(a AS SIGNED)",
+            "CAST(a + 1 AS CHAR)",
+            "CAST(a AS CHAR(10))",
+            "CAST(a AS DATE)",
+            "CAST(a AS DATETIME)",
+            "CAST(a AS FLOAT)",
+            "CONVERT(a, SIGNED INTEGER)",
+            "DATE '2024-03-15'",
+            "TIMESTAMP '2024-03-15 10:30:00'",
+            "d + INTERVAL 1 DAY",
+            "d - INTERVAL -n * 2 MONTH",
+            "INTERVAL 1 QUARTER + d",
+            "d + INTERVAL 1 WEEK + INTERVAL 2 SECOND",
+            "DATE_ADD(d, INTERVAL 1 YEAR)",
+            "f(INTERVAL 1 MINUTE + d, INTERVAL 2 HOUR)",
+            "EXTRACT(MONTH FROM d)",
+            "EXTRACT(year FROM d + INTERVAL 1 DAY)",
+            "TRIM(a)",
+            "TRIM(BOTH FROM a)",
+            "TRIM('x' FROM a)",
+            "TRIM(LEADING 'x' FROM a)",
+            "TRIM(TRAILING FROM a)",
+            "TRIM(leading FROM a)",
+            "TRIM(`leading` FROM a)",
+            "TRIM(both)",
+            "SUBSTRING(a FROM 2 FOR 3)",
+            "SUBSTRING(a FROM 2)",
+            "POSITION('b' IN a)",
+            "POSITION((a = b) IN c)",
+            "CURRENT_DATE",
+            "LOCALTIMESTAMP",
+            "LEFT(a, 2)",
+            "RIGHT(a, 2)",
+            "MOD(a, 2)",
+        ] {
+            let e1 = expr_of(sql);
+            let printed = e1.to_string();
+            assert_eq!(expr_of(&printed), e1, "{sql} -> {printed}");
+            assert_eq!(expr_of(&printed).to_string(), printed);
+        }
+    }
+
+    #[test]
+    fn special_forms_nesting_is_bounded() {
+        on_big_stack(|| {
+            for prefix in [
+                "CASE ",
+                "d + INTERVAL ",
+                "CAST(",
+                "TRIM(",
+                "EXTRACT(DAY FROM ",
+            ] {
+                let sql = format!("SELECT {}", prefix.repeat(50_000));
+                assert!(parse(&sql).is_err(), "{prefix}");
+            }
+        });
     }
 }
