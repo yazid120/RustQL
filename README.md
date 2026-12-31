@@ -473,7 +473,7 @@ On Windows with Smart App Control, start the server in WSL; Windows programs rea
 
 ```sh
 # in WSL, from the repository
-cargo run --release -p rustql-cli -- --serve demo.db
+cargo run --release -p rustql-cli -- --serve --datadir data
 # listening on 127.0.0.1:3307
 ```
 
@@ -481,6 +481,7 @@ Then from Windows, with Laragon's client:
 
 ```
 C:\laragon\bin\mysql\mysql-8.0.30-winx64\bin\mysql.exe -h 127.0.0.1 -P 3307 -u root
+mysql> CREATE DATABASE IF NOT EXISTS demo;
 mysql> USE demo;
 mysql> CREATE TABLE users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(20));
 mysql> INSERT INTO users (name) VALUES ('ann'), ('bob');
@@ -557,6 +558,8 @@ The server acts on every file in the data folder, also with `--serve FILE` and b
 - a `.db` file that is unreadable or from a format too old to upgrade is skipped with a warning: it does not appear in `SHOW DATABASES`, and `CREATE DATABASE` of its name is ERROR 1007, so it is never overwritten.
 
 So give the server a folder of its own: `--datadir DIR` with a dedicated folder, rather than `--serve FILE` on a file in a folder holding other things.
+
+In this repository that folder is `data/`: run `rustql --serve --datadir data` from the repository root. `data/` is in `.gitignore` (as are `*.db` and `*.db.wal` anywhere), so the databases you create, and the `mysql` accounts database, stay out of git.
 
 ```sql
 CREATE DATABASE shop;                 -- also CREATE SCHEMA, IF NOT EXISTS
