@@ -249,6 +249,7 @@ impl Exec<'_> {
             next_auto_inc: 1,
             next_row_id: 1,
             indexes: Vec::new(),
+            other_db: None,
         };
         // Validate every index clause, in source order, before any tree exists.
         for clause in &ct.indexes {

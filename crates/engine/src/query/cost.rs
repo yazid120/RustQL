@@ -14,6 +14,7 @@ use crate::catalog::TableDef;
 use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::index::{KeyRange, exact, key_range, open_tree};
+use crate::query::Databases;
 use crate::query::access::literal_value;
 use crate::query::plan::{Bound1, IndexChoice, Plan};
 use crate::stats::TableStats;
@@ -69,15 +70,28 @@ impl PlanEstimates<'_> {
 }
 
 /// `(table, index, lower, upper)` of one index dive.
-type DiveKey = (String, String, Bound<Vec<u8>>, Bound<Vec<u8>>);
+/// A table across databases: `(other_db, table name)`.
+type TableKey = (Option<String>, String);
+
+/// `(database, table, index, lower, upper)`; the database is the table's
+/// `other_db` (`None`: the own one).
+type DiveKey = (
+    Option<String>,
+    String,
+    String,
+    Bound<Vec<u8>>,
+    Bound<Vec<u8>>,
+);
 
 /// Estimates plans. Holds a snapshot of each table's statistics, taken the
 /// first time the table is asked about, and the results of its index
 /// dives, so one planning reads each once and never holds the statistics
 /// lock while diving.
 pub(crate) struct Estimator<'a> {
-    db: &'a Shared,
-    stats: RefCell<HashMap<String, Option<Arc<TableStats>>>>,
+    /// Each table's statistics and trees come from its own database.
+    dbs: Databases<'a>,
+    /// By `(other_db, table name)`.
+    stats: RefCell<HashMap<TableKey, Option<Arc<TableStats>>>>,
     /// `None`: the dive failed.
     dives: RefCell<HashMap<DiveKey, Option<u64>>>,
 }
@@ -212,25 +226,38 @@ fn indexes(def: &TableDef) -> impl Iterator<Item = IndexChoice> {
 }
 
 impl<'a> Estimator<'a> {
+    /// Estimates over one database.
     pub fn new(db: &'a Shared) -> Estimator<'a> {
+        Estimator::over(Databases::local(db))
+    }
+
+    /// Estimates over `dbs`: each table is estimated from its own
+    /// database's statistics and trees.
+    pub fn over(dbs: Databases<'a>) -> Estimator<'a> {
         Estimator {
-            db,
+            dbs,
             stats: RefCell::new(HashMap::new()),
             dives: RefCell::new(HashMap::new()),
         }
     }
 
-    /// The database the estimates are of.
-    pub fn db(&self) -> &'a Shared {
-        self.db
+    /// The databases the estimates are of, which names resolve in.
+    pub fn databases(&self) -> &Databases<'a> {
+        &self.dbs
     }
 
-    /// `table`'s statistics snapshot (read once per estimator).
+    /// `table`'s statistics snapshot (read once per estimator), from its
+    /// own database; none if that database is not reachable.
     fn stats(&self, table: &TableDef) -> Option<Arc<TableStats>> {
         self.stats
             .borrow_mut()
-            .entry(table.name.clone())
-            .or_insert_with(|| self.db.table_stats(&table.name))
+            .entry((table.other_db.clone(), table.name.clone()))
+            .or_insert_with(|| {
+                self.dbs
+                    .of_table(table)
+                    .ok()
+                    .and_then(|db| db.table_stats(&table.name))
+            })
             .clone()
     }
 
@@ -284,6 +311,7 @@ impl<'a> Estimator<'a> {
             upper.map(|b| (&b.value, b.inclusive)),
         );
         let key = (
+            table.other_db.clone(),
             table.name.clone(),
             index.name(table)?.to_string(),
             range.lower.clone(),
@@ -298,13 +326,14 @@ impl<'a> Estimator<'a> {
     }
 
     fn dive_tree(&self, table: &TableDef, index: IndexChoice, range: &KeyRange) -> Result<u64> {
+        let db = self.dbs.of_table(table)?;
         let tree = match index {
-            IndexChoice::Primary => self.db.tree(table)?,
+            IndexChoice::Primary => db.tree(table)?,
             IndexChoice::Secondary(i) => {
                 let idx = table.indexes.get(i).ok_or_else(|| {
                     Error::sql(1105, "Unknown error: estimate on a missing index")
                 })?;
-                open_tree(self.db, idx)?
+                open_tree(db, idx)?
             }
         };
         Ok(tree.estimate_range(

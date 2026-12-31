@@ -30,11 +30,13 @@ use crate::error::{Error, Result};
 use crate::eval::{Scope, eval, is_true};
 use crate::index::{KeyRange, entry_row, exact, key_range, open_tree};
 use crate::locking_scan::LockingCursor;
+use crate::query::Sources;
 use crate::query::access::{Access, index_access};
 use crate::query::aggregate::AggState;
 use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::plan::{IndexChoice, Plan, table_scope};
 use crate::rowlock::RowLocking;
+use crate::session::unsupported;
 use crate::value::Value;
 use crate::vector::batch::{BOp, Batch, BatchOperator, BatchesToRows};
 use crate::vector::expr::compile;
@@ -81,17 +83,18 @@ impl ExecOptions {
     };
 }
 
-/// Turns a plan into a tree of operators that read tables through `mode`,
-/// or, with `lock`, as a locking read: every table read locks what it scans
-/// and reads latest versions (`mode` is then unused).
+/// Turns a plan into a tree of operators that read each table through its
+/// database's `Shared` and `ReadMode` in `src`, or, with `lock`, as a
+/// locking read: every table read locks what it scans and reads latest
+/// versions (the modes are then unused). A locking read of a table of
+/// another database is ERROR 1235 (the statement refuses it earlier).
 pub(crate) fn build<'a>(
     plan: &Plan,
-    db: &'a Shared,
-    mode: &ReadMode,
+    src: &Sources<'a>,
     lock: Option<&'a RowLocking<'a>>,
     opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    build_with(plan, db, mode, lock, None, opts)
+    build_with(plan, src, lock, None, opts)
 }
 
 /// `build` for `EXPLAIN ANALYZE`: the same operators, each node that has an
@@ -100,13 +103,12 @@ pub(crate) fn build<'a>(
 /// registered in the pre-order `explain_lines` prints lines in.
 pub(crate) fn build_counted<'a>(
     plan: &Plan,
-    db: &'a Shared,
-    mode: &ReadMode,
+    src: &Sources<'a>,
     lock: Option<&'a RowLocking<'a>>,
     counts: &'a NodeCounts,
     opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    build_with(plan, db, mode, lock, Some(counts), opts)
+    build_with(plan, src, lock, Some(counts), opts)
 }
 
 #[cfg(test)]
@@ -122,8 +124,7 @@ thread_local! {
 /// operator, whose inputs are built here in turn.
 fn build_with<'a>(
     plan: &Plan,
-    db: &'a Shared,
-    mode: &ReadMode,
+    src: &Sources<'a>,
     lock: Option<&'a RowLocking<'a>>,
     counts: Option<&'a NodeCounts>,
     opts: ExecOptions,
@@ -132,17 +133,17 @@ fn build_with<'a>(
         #[cfg(test)]
         BATCH_PATHS.with(|n| n.set(n.get() + 1));
         return Ok(Box::new(BatchesToRows::new(build_batch(
-            plan, db, mode, opts, counts,
+            plan, src, opts, counts,
         )?)));
     }
     let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
     let Some(counts) = counts.filter(|_| measured) else {
-        return build_node(plan, db, mode, lock, counts, opts);
+        return build_node(plan, src, lock, counts, opts);
     };
     // Registered before the children: pre-order.
     let slot = counts.register(plan, Line::Node);
     Ok(Box::new(Counted {
-        input: build_node(plan, db, mode, lock, Some(counts), opts)?,
+        input: build_node(plan, src, lock, Some(counts), opts)?,
         counts,
         slot,
         state: CountedState::Idle,
@@ -152,13 +153,15 @@ fn build_with<'a>(
 /// The operator of `plan` itself; its inputs come from `build_with`.
 fn build_node<'a>(
     plan: &Plan,
-    db: &'a Shared,
-    mode: &ReadMode,
+    src: &Sources<'a>,
     lock: Option<&'a RowLocking<'a>>,
     counts: Option<&'a NodeCounts>,
     opts: ExecOptions,
 ) -> Result<Op<'a>> {
-    let build = |input: &Plan| build_with(input, db, mode, lock, counts, opts);
+    let build = |input: &Plan| build_with(input, src, lock, counts, opts);
+    if lock.is_some() && leaf_table(plan).is_some_and(|t| t.other_db.is_some()) {
+        return Err(unsupported("locking reads of another database"));
+    }
     if let Some(lock) = lock {
         let scan = match plan {
             Plan::TableScan { table, .. } => Some((table, Access::Full)),
@@ -180,7 +183,7 @@ fn build_node<'a>(
         };
         if let Some((table, access)) = scan {
             return Ok(Box::new(LockingScan {
-                cursor: LockingCursor::open(db, table, &access)?,
+                cursor: LockingCursor::open(src.own().0, table, &access)?,
                 lock,
             }));
         }
@@ -188,11 +191,11 @@ fn build_node<'a>(
     Ok(match plan {
         Plan::SingleRow => Box::new(SingleRow { done: false }),
         Plan::TableScan { table, .. } => {
-            let (iter, types) = open_table(db, table, mode)?;
+            let (iter, types) = open_table(src, table)?;
             Box::new(TableScan { iter, types })
         }
         Plan::IndexScan { .. } => {
-            let (reader, iter) = open_index_scan(plan, db, mode)?;
+            let (reader, iter) = open_index_scan(plan, src)?;
             Box::new(IndexScan { reader, iter })
         }
         Plan::IndexNestedLoopJoin {
@@ -214,7 +217,7 @@ fn build_node<'a>(
                 .filter(|t| t.len() == keys.len())
                 .ok_or_else(|| Error::sql(1105, "Unknown error: lookup on a missing index"))?;
             let locked = lock.map(|lock| LockedLookup {
-                db,
+                db: src.own().0,
                 lock,
                 table: table.clone(),
                 index: *index,
@@ -233,7 +236,10 @@ fn build_node<'a>(
             });
             Box::new(IndexNestedLoopJoin {
                 left: left_op,
-                reader: IndexReader::open(db, table, *index, mode)?,
+                reader: {
+                    let (db, mode) = src.table(table)?;
+                    IndexReader::open(db, table, *index, mode)?
+                },
                 keys: keys.clone(),
                 key_types,
                 left_scope: left.scope(),
@@ -324,13 +330,23 @@ fn build_node<'a>(
     })
 }
 
-/// A table's rows in key order, as `mode` sees them, and its column types:
-/// what a table scan reads.
+/// The table a scan leaf reads, `None` for any other node.
+fn leaf_table(plan: &Plan) -> Option<&TableDef> {
+    match plan {
+        Plan::TableScan { table, .. }
+        | Plan::IndexScan { table, .. }
+        | Plan::IndexNestedLoopJoin { table, .. } => Some(table),
+        _ => None,
+    }
+}
+
+/// A table's rows in key order, as its database's mode in `src` sees them,
+/// and its column types: what a table scan reads.
 fn open_table(
-    db: &Shared,
+    src: &Sources<'_>,
     table: &TableDef,
-    mode: &ReadMode,
 ) -> Result<(rustql_storage::RowIter, Vec<DataType>)> {
+    let (db, mode) = src.table(table)?;
     let iter = db
         .tree(table)?
         .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())?;
@@ -338,7 +354,7 @@ fn open_table(
 }
 
 /// The reader and the entries of an `IndexScan` plan's key range.
-fn open_index_scan(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<(IndexReader, Entries)> {
+fn open_index_scan(plan: &Plan, src: &Sources<'_>) -> Result<(IndexReader, Entries)> {
     let Plan::IndexScan {
         table,
         index,
@@ -359,6 +375,7 @@ fn open_index_scan(plan: &Plan, db: &Shared, mode: &ReadMode) -> Result<(IndexRe
         lower.as_ref().map(|b| (&b.value, b.inclusive)),
         upper.as_ref().map(|b| (&b.value, b.inclusive)),
     );
+    let (db, mode) = src.table(table)?;
     let reader = IndexReader::open(db, table, *index, mode)?;
     let iter = reader.range(&range)?;
     Ok((reader, iter))
@@ -384,20 +401,19 @@ fn batchable(plan: &Plan) -> bool {
 /// its slot registered in the same pre-order `build_with` registers in.
 fn build_batch<'a>(
     plan: &Plan,
-    db: &'a Shared,
-    mode: &ReadMode,
+    src: &Sources<'a>,
     opts: ExecOptions,
     counts: Option<&'a NodeCounts>,
 ) -> Result<BOp<'a>> {
     let measured = !matches!(plan, Plan::Project { .. } | Plan::SingleRow);
     let Some(slot_counts) = counts.filter(|_| measured) else {
-        return build_batch_node(plan, db, mode, opts, counts);
+        return build_batch_node(plan, src, opts, counts);
     };
     // Registered before the children: pre-order.
     let slot = slot_counts.register(plan, Line::Node);
     slot_counts.count_batches(slot);
     Ok(Box::new(CountedBatch {
-        input: build_batch_node(plan, db, mode, opts, counts)?,
+        input: build_batch_node(plan, src, opts, counts)?,
         counts: slot_counts,
         slot,
         state: CountedState::Idle,
@@ -409,12 +425,11 @@ fn build_batch<'a>(
 /// they are evaluated over.
 fn build_batch_node<'a>(
     plan: &Plan,
-    db: &'a Shared,
-    mode: &ReadMode,
+    src: &Sources<'a>,
     opts: ExecOptions,
     counts: Option<&'a NodeCounts>,
 ) -> Result<BOp<'a>> {
-    let build = |input: &Plan| build_batch(input, db, mode, opts, counts);
+    let build = |input: &Plan| build_batch(input, src, opts, counts);
     Ok(match plan {
         Plan::Filter { input, cond } => Box::new(BatchFilter::new(
             build(input)?,
@@ -457,7 +472,7 @@ fn build_batch_node<'a>(
             let residual = residual.as_ref().map(|r| compile(r, &plan.scope()));
             // Left before right: the pre-order the row `HashJoin` registers in.
             let left_op = build(left)?;
-            let right_op = build_with(right, db, mode, None, counts, opts)?;
+            let right_op = build_with(right, src, None, counts, opts)?;
             Box::new(BatchHashJoin::new(
                 left_op,
                 right_op,
@@ -471,11 +486,11 @@ fn build_batch_node<'a>(
             ))
         }
         Plan::TableScan { table, .. } => {
-            let (iter, types) = open_table(db, table, mode)?;
+            let (iter, types) = open_table(src, table)?;
             Box::new(BatchTableScan::new(iter, types, opts.batch_size))
         }
         Plan::IndexScan { .. } => {
-            let (reader, iter) = open_index_scan(plan, db, mode)?;
+            let (reader, iter) = open_index_scan(plan, src)?;
             Box::new(BatchIndexScan::new(reader, iter, opts.batch_size))
         }
         _ => {
@@ -1817,7 +1832,8 @@ mod tests {
             let run = |lock: Option<&RowLocking<'_>>| {
                 let mut rows = 0;
                 let paths = batch_paths(|| {
-                    let mut op = build(&plan, &db.shared, &ReadMode::Latest, lock, opts).unwrap();
+                    let src = Sources::local(&db.shared, ReadMode::Latest);
+                    let mut op = build(&plan, &src, lock, opts).unwrap();
                     while op.next().unwrap().is_some() {
                         rows += 1;
                     }

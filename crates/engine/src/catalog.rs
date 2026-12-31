@@ -57,6 +57,12 @@ pub struct TableDef {
     pub next_row_id: u64,
     /// In creation order.
     pub indexes: Vec<IndexDef>,
+    /// Lowercased name of the other database this definition was read
+    /// from, when a statement reads a table of a database other than its
+    /// session's own; `None` for a table of the session's own database.
+    /// Never stored: name resolution sets it, so that plans and estimates
+    /// reach the table through its own database.
+    pub other_db: Option<String>,
 }
 
 fn corrupt(msg: &str) -> Error {
@@ -278,6 +284,7 @@ impl TableDef {
             next_auto_inc,
             next_row_id,
             indexes,
+            other_db: None,
         })
     }
 
@@ -403,6 +410,7 @@ mod tests {
             next_auto_inc: 1,
             next_row_id: 1,
             indexes,
+            other_db: None,
         }
     }
 

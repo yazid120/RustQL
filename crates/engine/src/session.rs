@@ -12,6 +12,9 @@ use crate::coltype::{ColumnType, types_from_rows};
 use crate::database::{QueryResult, Shared, broken_error};
 use crate::error::{Error, Result};
 use crate::index::CatalogKeys;
+use crate::instance::Instance;
+use crate::names::Target;
+use crate::query::OtherDb;
 use crate::query::exec::{DEFAULT_BATCH_SIZE, ExecOptions};
 use crate::sysvars::{DEFAULT_WAIT_TIMEOUT, set_names};
 use std::time::Duration;
@@ -86,6 +89,14 @@ pub(crate) struct SessionState {
     /// Tables the open transaction dropped: their statistics are deleted
     /// once it commits (where their trees are freed), kept if it rolls back.
     pub(crate) forget_at_commit: Vec<String>,
+    /// The instance whose other databases statements may read
+    /// (`Session::attach_instance`); `None` for a lone database, where a
+    /// name of another database is ERROR 1049.
+    pub(crate) instance: Option<Arc<Instance>>,
+    /// The other databases the session reads, each held for the life of
+    /// its snapshot (see `OtherDb`): until the transaction ends under
+    /// REPEATABLE READ, until the statement ends under READ COMMITTED.
+    pub(crate) others: Vec<OtherDb>,
 }
 
 impl SessionState {
@@ -113,6 +124,8 @@ impl SessionState {
             vectorized: true,
             batch_size: DEFAULT_BATCH_SIZE,
             forget_at_commit: Vec::new(),
+            instance: None,
+            others: Vec::new(),
         }
     }
 }
@@ -184,6 +197,14 @@ impl<'db> Session<'db> {
     /// the per-database id.
     pub fn set_connection_id(&mut self, id: u64) {
         self.state.connection_id = Some(id);
+    }
+
+    /// Lets this session's statements read the tables of `instance`'s other
+    /// databases (`db.table`). A connection attaches every session it
+    /// makes; without an instance, as in the shell, another database's name
+    /// is ERROR 1049.
+    pub fn attach_instance(&mut self, instance: Arc<Instance>) {
+        self.state.instance = Some(instance);
     }
 
     /// From now on `USER()` returns `user` and `CURRENT_USER()` returns
@@ -535,7 +556,9 @@ impl<'a> Exec<'a> {
     /// `run_in_txn`, marking the database broken if the statement found the
     /// log poisoned.
     fn run_checked(&mut self, stmt: &Statement) -> Result<QueryResult> {
-        crate::names::require_local(stmt, &self.shared.name)?;
+        if self.st.instance.is_none() {
+            crate::names::require_local(stmt, &self.shared.name)?;
+        }
         crate::gate::refuse_unsupported(stmt)?;
         let r = self.run_in_txn(stmt);
         if let Err(Error::Storage(rustql_storage::Error::WalPoisoned)) = &r {
@@ -835,9 +858,11 @@ impl<'a> Exec<'a> {
         self.st.txn = Some(self.shared.pool.begin());
     }
 
-    /// Takes the open transaction out to end it, dropping its read view.
+    /// Takes the open transaction out to end it, dropping its read view
+    /// and releasing the other databases it read (`release_others`).
     fn take_txn(&mut self) -> Option<Txn> {
         self.st.view = None;
+        self.release_others();
         self.st.txn.take()
     }
 
@@ -901,6 +926,7 @@ impl<'a> Exec<'a> {
             }
         }
         self.settle_forgets(false);
+        self.release_others();
         self.release_locks();
     }
 
@@ -943,17 +969,32 @@ impl<'a> Exec<'a> {
     }
 
     /// Runs one statement in the open transaction. Under READ COMMITTED,
-    /// its consistent reads get a read view of their own.
+    /// its consistent reads get a read view of their own, and the other
+    /// databases it reads are released at its end.
     fn run(&mut self, stmt: &Statement) -> Result<QueryResult> {
         let per_statement = self.st.txn_isolation == IsolationLevel::ReadCommitted;
         if per_statement {
             self.st.view = None;
+            self.release_others();
         }
         let r = self.dispatch(stmt);
         if per_statement {
             self.st.view = None;
+            self.release_others();
         }
         r
+    }
+
+    /// Runs `read`, a statement that reads only table definitions, on
+    /// other database `db` (held first, see `hold_other`), with this
+    /// session's state.
+    fn on_other(
+        &mut self,
+        db: &str,
+        read: impl FnOnce(&Exec<'_>) -> Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        let shared = Arc::clone(self.hold_other(db)?.shared());
+        read(&Exec::new(&shared, self.st))
     }
 
     fn dispatch(&mut self, stmt: &Statement) -> Result<QueryResult> {
@@ -963,9 +1004,10 @@ impl<'a> Exec<'a> {
             Statement::DropIndex { name, table } => {
                 self.drop_index(name, crate::names::local(table, &self.shared.name)?)
             }
-            Statement::ShowIndex(table) => {
-                self.show_index(crate::names::local(table, &self.shared.name)?)
-            }
+            Statement::ShowIndex(table) => match self.target(table)? {
+                Target::Local(t) => self.show_index(t),
+                Target::Other { db, table } => self.on_other(db, |x| x.show_index(table)),
+            },
             Statement::DropTable { names, if_exists } => {
                 self.drop_tables(&plain(names, &self.shared.name)?, *if_exists)
             }
@@ -975,9 +1017,10 @@ impl<'a> Exec<'a> {
                 }
                 _ => self.show_tables(),
             },
-            Statement::Describe(name) => {
-                self.describe(crate::names::local(name, &self.shared.name)?)
-            }
+            Statement::Describe(name) => match self.target(name)? {
+                Target::Local(t) => self.describe(t),
+                Target::Other { db, table } => self.on_other(db, |x| x.describe(table)),
+            },
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
             Statement::Explain {

@@ -144,6 +144,7 @@ fn synthetic(prefix: char, n: usize) -> ScopeColumn {
         db: None,
         table: None,
         name: format!("\u{0}{prefix}{n}"),
+        bound: None,
     }
 }
 
@@ -966,14 +967,18 @@ fn rewrite(e: &Expr, group: &[Expr], aggs: &mut Vec<Expr>) -> Result<Expr> {
     })
 }
 
-/// `<db>.<table>.<col>` for a qualified column, `<table>` being the real table name.
+/// `<db>.<table>.<col>` for a qualified column, `<table>` being the real table name
+/// and `<db>` its database (`db`, the own one, unless it is another's).
 fn column_text(db: &Shared, label: &Option<String>, name: &str, tables: &[BoundTable]) -> String {
     let t = tables.iter().find(|t| Some(&t.label) == label.as_ref());
     let table = match t {
         Some(t) => t.def.name.as_str(),
         None => label.as_deref().unwrap_or_default(),
     };
-    format!("{}.{table}.{name}", db.name)
+    let home = t
+        .and_then(|t| t.def.other_db.as_deref())
+        .unwrap_or(&db.name);
+    format!("{home}.{table}.{name}")
 }
 
 /// MySQL's error for hidden `ORDER BY` item `n` (1-based) of a `DISTINCT` query: 3066 if
@@ -1111,8 +1116,9 @@ fn group_outputs(
 /// is a `Filter` directly below `Project`. Statistics are read through `est`
 /// (one per statement), so the plan agrees with `EXPLAIN`'s estimates.
 pub(crate) fn plan_select(est: &Estimator, sel: &Select) -> Result<Planned> {
-    let db = est.db();
-    let from = db.bind_from(&sel.from)?;
+    let dbs = est.databases();
+    let db = dbs.local;
+    let from = dbs.bind_from(&sel.from)?;
     let outputs = select_outputs(&sel.items, &from)?;
     let selection = sel
         .selection

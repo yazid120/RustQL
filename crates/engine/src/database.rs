@@ -815,6 +815,7 @@ mod tests {
             next_auto_inc: 12,
             next_row_id: 99,
             indexes: Vec::new(),
+            other_db: None,
         };
         let bytes = def.encode();
         assert_eq!(TableDef::decode(&bytes).unwrap(), def);

@@ -20,11 +20,12 @@ impl Exec<'_> {
     /// A locking clause (`FOR UPDATE`, `FOR SHARE`, ...) is ignored: the plan
     /// is the plain SELECT's (a locking read scans the same access paths),
     /// and EXPLAIN locks nothing.
-    pub(crate) fn explain(&self, sel: &Select) -> Result<QueryResult> {
+    pub(crate) fn explain(&mut self, sel: &Select) -> Result<QueryResult> {
         let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
+        self.hold_others(&sel)?;
         // One estimator: the plan and its printed estimates read the same
         // statistics.
-        let est = Estimator::new(self.shared);
+        let est = Estimator::over(self.databases());
         let planned = plan_select(&est, &sel)?;
         Ok(QueryResult::Rows {
             columns: vec!["EXPLAIN".to_string()],
@@ -38,7 +39,8 @@ impl Exec<'_> {
     /// (`actual_text`).
     pub(crate) fn explain_analyze(&mut self, sel: &Select) -> Result<QueryResult> {
         let sel = crate::sysvars::rewrite_session_exprs(sel, &self.session_ctx())?;
-        let est = Estimator::new(self.shared);
+        self.hold_others(&sel)?;
+        let est = Estimator::over(self.databases());
         let planned = plan_select(&est, &sel)?;
         let counts = NodeCounts::new();
         self.run_read(&sel, &planned.plan, Some(&counts), |_| {})?;
@@ -750,8 +752,7 @@ mod tests {
             for p in plans {
                 build_counted(
                     p,
-                    &db.shared,
-                    &ReadMode::Latest,
+                    &crate::query::Sources::local(&db.shared, ReadMode::Latest),
                     None,
                     &counts,
                     crate::query::exec::ExecOptions::ROW,

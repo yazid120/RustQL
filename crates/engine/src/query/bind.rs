@@ -1,27 +1,38 @@
 //! Name resolution: binds the FROM clause to table definitions and qualifies column
 //! references with the label of the table they come from.
+//!
+//! A table of another database read without an alias is written `t` (and
+//! `db.t`) but labelled `db.t` in bound expressions and plans, so it never
+//! shares a label with a table `t` of the current database: two such tables
+//! may both appear unaliased, `t.c` is then ambiguous (1052) and `db.t.c` is
+//! not.
 
 use std::sync::Arc;
 
 use rustql_sql::{Expr, JoinKind, Literal, SelectItem, TableRef, TableSource, TableWithJoins};
 
 use crate::catalog::TableDef;
-use crate::database::Shared;
 use crate::error::{Error, Result};
 use crate::eval::{Lookup, Scope, check_columns};
-use crate::names;
+use crate::names::{self, Target};
+use crate::query::Databases;
 
 const FIELD_LIST: &str = "field list";
 const ON_CLAUSE: &str = "on clause";
 
 /// A table in the FROM clause under the label its columns are qualified with.
 pub(crate) struct BoundTable {
+    /// Its definition; `other_db` set for a table of another database.
     pub def: Arc<TableDef>,
     /// Lowercased name of the table's database; `None` under an alias, which
     /// hides it.
     pub db: Option<String>,
-    /// Lowercased alias, else the table name.
+    /// The label bound expressions and plans use: unique in the FROM. The
+    /// lowercased alias, else the table name, but `db.table` for a table of
+    /// another database without an alias.
     pub label: String,
+    /// The label as SQL names it: the lowercased alias, else the table name.
+    pub written: String,
 }
 
 /// How a table is attached to the tables before it.
@@ -42,14 +53,28 @@ pub(crate) struct BoundFrom {
 
 fn table_scope(t: &BoundTable) -> Scope {
     let names: Vec<String> = t.def.columns.iter().map(|c| c.name.clone()).collect();
-    Scope::single_in(t.db.as_deref(), Some(&t.label), &names)
+    let mut scope = Scope::single_in(t.db.as_deref(), Some(&t.written), &names);
+    if t.label != t.written {
+        for c in &mut scope.columns {
+            c.bound = Some(t.label.clone());
+        }
+    }
+    scope
 }
 
 fn not_unique(label: &str) -> Error {
     Error::sql(1066, format!("Not unique table/alias: '{label}'"))
 }
 
-impl Shared {
+#[cfg(test)]
+impl crate::database::Shared {
+    /// `Databases::bind_from` over this database alone.
+    pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
+        Databases::local(self).bind_from(from)
+    }
+}
+
+impl Databases<'_> {
     /// Looks up every table, checks labels are unique and qualifies each `ON`.
     pub(crate) fn bind_from(&self, from: &[TableWithJoins]) -> Result<BoundFrom> {
         let mut tables: Vec<BoundTable> = Vec::new();
@@ -89,24 +114,40 @@ impl Shared {
         let TableSource::Named(name) = &tref.source else {
             return Err(crate::gate::subqueries_unsupported());
         };
-        let table = names::local(name, &self.name)?;
-        let def = self.lookup(table)?;
-        let (label, db) = match &tref.alias {
+        let (def, home) = match names::target(name, self.current.as_deref())? {
+            Target::Local(table) => (self.local.lookup(table)?, self.local.name.as_str()),
+            Target::Other { db, table } => {
+                let shared = self.of(Some(db))?;
+                let mut def = TableDef::clone(&*shared.lookup(table)?);
+                def.other_db = Some(shared.name.to_ascii_lowercase());
+                (Arc::new(def), shared.name.as_str())
+            }
+        };
+        let (written, db) = match &tref.alias {
             Some(a) => (a.to_ascii_lowercase(), None),
             None => (
                 def.name.to_ascii_lowercase(),
-                Some(self.name.to_ascii_lowercase()),
+                Some(home.to_ascii_lowercase()),
             ),
         };
         // Labels are unique per database: tables of different databases may
         // share one, but an alias hides its table's database.
         if bound
             .iter()
-            .any(|t| t.label == label && (t.db == db || t.db.is_none() || db.is_none()))
+            .any(|t| t.written == written && (t.db == db || t.db.is_none() || db.is_none()))
         {
-            return Err(not_unique(&label));
+            return Err(not_unique(&written));
         }
-        Ok(BoundTable { def, db, label })
+        let label = match (&def.other_db, &db) {
+            (Some(other), Some(_)) => format!("{other}.{written}"),
+            _ => written.clone(),
+        };
+        Ok(BoundTable {
+            def,
+            db,
+            label,
+            written,
+        })
     }
 }
 
@@ -124,7 +165,8 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
         Expr::Column { db, table, name } => {
             // The column's own spelling, so equal references compare equal whatever
             // case they were written in. The database is dropped: the label says
-            // which table it is.
+            // which table it is (`db.t` for another database's, see the module
+            // docs).
             let found = match scope.lookup_in(db.as_deref(), table.as_deref(), name) {
                 Lookup::Found(i) => scope.columns.get(i),
                 _ => None,
@@ -132,7 +174,7 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
             Expr::Column {
                 db: None,
                 table: found
-                    .and_then(|c| c.table.clone())
+                    .and_then(|c| c.bound.clone().or_else(|| c.table.clone()))
                     .or_else(|| table.clone()),
                 name: found.map_or_else(|| name.clone(), |c| c.name.clone()),
             }
@@ -233,7 +275,7 @@ pub(crate) fn expand_items(items: &[SelectItem], from: &BoundFrom) -> Result<Vec
                 let mut matched = false;
                 for t in &from.tables {
                     if let Some(q) = table
-                        && !t.label.eq_ignore_ascii_case(q)
+                        && !t.written.eq_ignore_ascii_case(q)
                     {
                         continue;
                     }

@@ -419,6 +419,7 @@ pub(crate) fn choose_table_access(
         def: Arc::clone(def),
         db: None,
         label: def.name.to_ascii_lowercase(),
+        written: def.name.to_ascii_lowercase(),
     };
     let conds = match selection.map(|e| qualify(e, &table_scope(def, &t.label), WHERE_CLAUSE)) {
         None => Vec::new(),

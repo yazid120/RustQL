@@ -91,6 +91,18 @@ pub struct Snapshot {
     pub(crate) own: Arc<AtomicU64>,
 }
 
+impl Snapshot {
+    /// A snapshot of `view` for a reader with no transaction in this
+    /// pool (a read from another database): it sees exactly what `view`
+    /// sees, owning no writes.
+    pub fn reader(view: Arc<ReadView>) -> Snapshot {
+        Snapshot {
+            view,
+            own: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
 /// Which version of a versioned record a read returns.
 #[derive(Clone, Debug)]
 pub enum ReadMode {

@@ -22,6 +22,10 @@ pub struct ScopeColumn {
     pub table: Option<String>,
     /// Column name as written.
     pub name: String,
+    /// The label bound expressions name the column's table by, when it is
+    /// not `table`: `db.table` for a table of another database read without
+    /// an alias (see `query::bind`). `None` otherwise.
+    pub bound: Option<String>,
 }
 
 /// The columns an expression can refer to: the columns of one or more tables, in row order.
@@ -55,6 +59,7 @@ impl Scope {
                     db: db.clone(),
                     table: table.clone(),
                     name: n.clone(),
+                    bound: None,
                 })
                 .collect(),
         }

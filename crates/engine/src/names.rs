@@ -96,6 +96,13 @@ pub(crate) fn scan(stmt: &Statement) -> Found<'_> {
     found
 }
 
+/// `scan` of one `SELECT` (with its subqueries and derived tables).
+pub(crate) fn scan_select(sel: &Select) -> Found<'_> {
+    let mut found = Found::default();
+    found.select(sel);
+    found
+}
+
 impl<'a> Found<'a> {
     fn table_ref(&mut self, t: &'a TableRef) {
         match &t.source {
