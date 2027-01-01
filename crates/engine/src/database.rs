@@ -372,6 +372,19 @@ impl Shared {
         }
     }
 
+    /// Moves table `from`'s statistics to `to` (a committed RENAME), and
+    /// resets both change counters. What is cached under either name goes
+    /// first, so nothing cached outlives the write, whatever happens.
+    pub(crate) fn rename_stats(&self, from: &str, to: &str) -> Result<()> {
+        let (from, to) = (from.to_ascii_lowercase(), to.to_ascii_lowercase());
+        self.recalc.reset(&from);
+        self.recalc.reset(&to);
+        let mut st = self.stats_state();
+        st.cache.remove(&from);
+        st.cache.remove(&to);
+        st.store.rename(&from, &to)
+    }
+
     /// Test only: makes the statistics store fail after `writes` more
     /// tree writes (`None`: never).
     #[cfg(test)]

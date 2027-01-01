@@ -1,0 +1,263 @@
+# ALTER TABLE, INSTANT and INPLACE actions: the definition (DESCRIBE, SHOW
+# INDEX) and the data afterwards.
+
+# ---------------------------------------------------------------- ADD COLUMN at the end
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, a INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10)
+
+statement ok
+ALTER TABLE t ADD COLUMN b INT DEFAULT 7
+
+statement ok
+INSERT INTO t VALUES (2, 20, 21)
+
+statement ok
+ALTER TABLE t ADD COLUMN c VARCHAR(5) NOT NULL
+
+statement ok
+INSERT INTO t VALUES (3, 30, 31, 'x')
+
+query
+DESCRIBE t
+----
+id|int|NO|PRI|NULL|(empty)
+a|int|YES|(empty)|NULL|(empty)
+b|int|YES|(empty)|7|(empty)
+c|varchar(5)|NO|(empty)|NULL|(empty)
+
+query
+SELECT * FROM t ORDER BY id
+----
+1|10|7|(empty)
+2|20|21|(empty)
+3|30|31|x
+
+statement ok
+SET rustql_vectorized = OFF
+
+query
+SELECT * FROM t ORDER BY id
+----
+1|10|7|(empty)
+2|20|21|(empty)
+3|30|31|x
+
+statement ok
+SET rustql_vectorized = ON
+
+# ---------------------------------------------------------------- SET DEFAULT after an instant add
+
+statement ok
+ALTER TABLE t ALTER COLUMN b SET DEFAULT 8
+
+statement ok
+INSERT INTO t (id, a, c) VALUES (4, 40, 'y')
+
+query
+SELECT id, b FROM t ORDER BY id
+----
+1|7
+2|21
+3|31
+4|8
+
+query
+DESCRIBE t
+----
+id|int|NO|PRI|NULL|(empty)
+a|int|YES|(empty)|NULL|(empty)
+b|int|YES|(empty)|8|(empty)
+c|varchar(5)|NO|(empty)|NULL|(empty)
+
+# ---------------------------------------------------------------- RENAME COLUMN
+
+statement ok
+ALTER TABLE t RENAME COLUMN a TO aa
+
+query
+SELECT aa FROM t WHERE aa = 20
+----
+20
+
+statement error ERROR 1054
+SELECT a FROM t
+
+# ---------------------------------------------------------------- widen a VARCHAR
+
+statement error ERROR 1406
+INSERT INTO t VALUES (5, 50, 51, 'longer')
+
+statement ok
+ALTER TABLE t MODIFY c VARCHAR(20) NOT NULL
+
+statement ok
+INSERT INTO t VALUES (5, 50, 51, 'longer')
+
+query
+SELECT c FROM t WHERE id = 5
+----
+longer
+
+# ---------------------------------------------------------------- NOT NULL to NULL
+
+statement error ERROR 1048
+INSERT INTO t VALUES (6, 60, 61, NULL)
+
+statement ok
+ALTER TABLE t MODIFY c VARCHAR(20) NULL
+
+statement ok
+INSERT INTO t VALUES (6, 60, 61, NULL)
+
+query
+DESCRIBE t
+----
+id|int|NO|PRI|NULL|(empty)
+aa|int|YES|(empty)|NULL|(empty)
+b|int|YES|(empty)|8|(empty)
+c|varchar(20)|YES|(empty)|NULL|(empty)
+
+query
+SELECT * FROM t ORDER BY id
+----
+1|10|7|(empty)
+2|20|21|(empty)
+3|30|31|x
+4|40|8|y
+5|50|51|longer
+6|60|61|NULL
+
+# ---------------------------------------------------------------- indexes
+
+statement ok
+ALTER TABLE t ADD INDEX kb (b), ADD UNIQUE INDEX ua (aa)
+
+query
+SHOW INDEX FROM t
+----
+t|0|PRIMARY|1|id|(empty)|BTREE
+t|1|kb|1|b|YES|BTREE
+t|0|ua|1|aa|YES|BTREE
+
+query
+SELECT id FROM t WHERE b = 21
+----
+2
+
+# The old short rows (1 and 2 hold c = '') collide in a unique index.
+statement error ERROR 1062
+ALTER TABLE t ADD INDEX kc (c), ADD UNIQUE INDEX uc (c)
+
+query
+SHOW INDEX FROM t
+----
+t|0|PRIMARY|1|id|(empty)|BTREE
+t|1|kb|1|b|YES|BTREE
+t|0|ua|1|aa|YES|BTREE
+
+statement ok
+ALTER TABLE t DROP INDEX ua
+
+statement ok
+ALTER TABLE t RENAME INDEX kb TO kb2
+
+query
+SHOW INDEX FROM t
+----
+t|0|PRIMARY|1|id|(empty)|BTREE
+t|1|kb2|1|b|YES|BTREE
+
+query
+SELECT id FROM t WHERE b = 8
+----
+4
+
+statement ok
+INSERT INTO t VALUES (7, 70, 8, 'z')
+
+query
+SELECT id FROM t WHERE b = 8 ORDER BY id
+----
+4
+7
+
+# ---------------------------------------------------------------- AUTO_INCREMENT = n
+
+statement ok
+CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+
+statement ok
+ALTER TABLE ai AUTO_INCREMENT = 100
+
+statement ok
+INSERT INTO ai (v) VALUES (1)
+
+query
+SELECT id, v FROM ai
+----
+100|1
+
+statement ok
+CREATE TABLE ai5 (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO ai5 (v) VALUES (1), (2), (3), (4), (5)
+
+statement ok
+ALTER TABLE ai5 AUTO_INCREMENT = 1
+
+statement ok
+INSERT INTO ai5 (v) VALUES (6)
+
+query
+SELECT id, v FROM ai5 WHERE v = 6
+----
+6|6
+
+# Ignored on a table without an AUTO_INCREMENT column.
+statement ok
+ALTER TABLE t AUTO_INCREMENT = 50
+
+# ---------------------------------------------------------------- RENAME TO
+
+statement ok
+ALTER TABLE t RENAME TO u
+
+statement error ERROR 1146
+SELECT * FROM t
+
+query
+SELECT COUNT(*) FROM u
+----
+7
+
+statement error ERROR 1050: Table 'ai' already exists
+ALTER TABLE u RENAME TO ai
+
+statement ok
+ALTER TABLE u RENAME TO t
+
+# ---------------------------------------------------------------- no items, LOCK alone
+
+statement ok
+ALTER TABLE t
+
+statement ok
+ALTER TABLE t LOCK=EXCLUSIVE
+
+query
+DESCRIBE t
+----
+id|int|NO|PRI|NULL|(empty)
+aa|int|YES|(empty)|NULL|(empty)
+b|int|YES|MUL|8|(empty)
+c|varchar(20)|YES|(empty)|NULL|(empty)
+
+query
+SELECT COUNT(*) FROM t
+----
+7

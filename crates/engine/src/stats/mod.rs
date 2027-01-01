@@ -163,6 +163,59 @@ impl Shared {
             self.set_broken();
         }
     }
+
+    /// Applies `c`, queued by an `ALTER TABLE` or `RENAME TABLE` whose
+    /// commit is durable. The renames and drops rewrite the table's stored
+    /// statistics, if it has any. The caller holds the schema lock. Errors
+    /// are dropped (statistics are advisory), except that one reporting the
+    /// log poisoned breaks the database, as any does.
+    pub(crate) fn apply_stats_change(&self, c: &StatsChange) {
+        let r = match c {
+            StatsChange::RenameTable { from, to } => self.rename_stats(from, to),
+            StatsChange::RenameColumn { table, from, to } => self.rewrite_stats(table, |s| {
+                let mut changed = false;
+                for (name, _) in &mut s.histograms {
+                    if name.eq_ignore_ascii_case(from) {
+                        name.clone_from(to);
+                        changed = true;
+                    }
+                }
+                changed
+            }),
+            StatsChange::RenameIndex { table, from, to } => self.rewrite_stats(table, |s| {
+                let mut changed = false;
+                for i in &mut s.indexes {
+                    if i.name.eq_ignore_ascii_case(from) && i.name != *to {
+                        i.name.clone_from(to);
+                        changed = true;
+                    }
+                }
+                changed
+            }),
+            StatsChange::DropHistogram { table, column } => self.rewrite_stats(table, |s| {
+                let before = s.histograms.len();
+                s.histograms
+                    .retain(|(c, _)| !c.eq_ignore_ascii_case(column));
+                s.histograms.len() != before
+            }),
+            StatsChange::Refresh { table } => {
+                self.refresh_stats(table, true);
+                Ok(())
+            }
+        };
+        if let Err(Error::Storage(rustql_storage::Error::WalPoisoned)) = r {
+            self.set_broken();
+        }
+    }
+
+    /// Rewrites table `name`'s stored statistics by `f`, which reports
+    /// whether it changed them (only then are they written).
+    fn rewrite_stats(&self, name: &str, f: impl FnOnce(&mut TableStats) -> bool) -> Result<()> {
+        self.update_stats(name, |current| {
+            let mut s = current?.clone();
+            f(&mut s).then_some(s)
+        })
+    }
 }
 
 /// The records of the clustered sample: exact when every leaf was read,

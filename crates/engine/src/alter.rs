@@ -1,14 +1,24 @@
-//! ALTER TABLE planning: applies the items of one statement, in order, to a
-//! working copy of the table's definition, checks the result against every
-//! CREATE TABLE rule, and picks the algorithm (INSTANT < INPLACE < COPY).
+//! ALTER TABLE and RENAME TABLE. Planning (`plan_alter`) applies the items
+//! of one statement, in order, to a working copy of the table's definition,
+//! checks the result against every CREATE TABLE rule, and picks the
+//! algorithm (INSTANT < INPLACE < COPY); `Exec::alter_table` then runs the
+//! plan, and `Exec::rename_tables` renames tables.
+
+use std::ops::Bound;
+use std::sync::Arc;
 
 use rustql_sql::{AlterAlgorithm, AlterItem, AlterLock, ColumnDef, ColumnPosition, DataType};
-use rustql_storage::PageId;
+use rustql_storage::{BTree, PageId, ReadMode};
 
 use crate::catalog::{Column, IndexDef, TableDef};
-use crate::ddl::{check_identifier, column_default, column_from_def, validate_table};
+use crate::database::QueryResult;
+use crate::ddl::{
+    check_def_size, check_identifier, column_default, column_from_def, validate_table,
+};
+use crate::encoding::{RowShape, decode_row};
 use crate::error::{Error, Result};
 use crate::index::validate_index;
+use crate::session::{Exec, unsupported};
 use crate::stats::StatsChange;
 use crate::value::Value;
 
@@ -636,6 +646,123 @@ pub(crate) fn plan_alter(
     })
 }
 
+impl Exec<'_> {
+    /// `ALTER TABLE table items`: plans the statement (`plan_alter`), then
+    /// runs an INSTANT or INPLACE plan in the DDL transaction: builds the
+    /// new index trees, queues the dropped ones to be freed at commit, moves
+    /// the AUTO_INCREMENT counter, and stores the new definition (under the
+    /// new name for `RENAME TO`, ERROR 1050 if that is taken). Its
+    /// statistics changes wait for the commit (`stats_at_commit`).
+    pub(crate) fn alter_table(&mut self, table: &str, items: &[AlterItem]) -> Result<QueryResult> {
+        let old = self.lookup(table)?;
+        let table_is_empty = self.is_empty(&old)?;
+        let mut plan = plan_alter(&old, items, table_is_empty)?;
+        if plan.algorithm == Algorithm::Copy {
+            return Err(unsupported("ALTER TABLE ... COPY"));
+        }
+        if let Some(new) = &plan.new_name
+            && self.catalog().get(new)?.is_some()
+        {
+            return Err(table_exists(new));
+        }
+
+        // On failure, the statement's rollback undoes the trees' creation.
+        for &i in &plan.build_indexes {
+            let mut tree = BTree::create(Arc::clone(&self.pool), self.st.txn.as_ref())?;
+            plan.def.indexes[i].tree_meta = tree.meta_page();
+            let idx = plan.def.indexes[i].clone();
+            self.fill_index(&plan.def, &idx, &mut tree)?;
+        }
+        // Freed only once the commit is durable.
+        for &meta in &plan.drop_trees {
+            self.drop_tree_at_commit(meta);
+        }
+        let auto_column = plan.def.columns.iter().position(|c| c.auto_increment);
+        let next_auto_inc = match (plan.auto_increment, auto_column) {
+            (Some(n), Some(col)) => {
+                let next = n.max(self.largest(&plan.def, col)?.saturating_add(1));
+                plan.def.next_auto_inc = next;
+                Some(next)
+            }
+            // Ignored without an AUTO_INCREMENT column, as in MySQL.
+            _ => None,
+        };
+
+        if plan.new_name.is_some() {
+            self.catalog().remove(self.st.txn.as_ref(), &old.name)?;
+        }
+        self.catalog().put(self.st.txn.as_ref(), &plan.def)?;
+        self.forget_def(&old.name);
+        self.forget_def(&plan.def.name);
+        // The counter follows the stored entry, which the DDL transaction
+        // holds until its commit: past this point only a failed commit can
+        // undo it, and that breaks the database.
+        if let Some(next) = next_auto_inc {
+            self.with_counters(&plan.def, |c| c.auto_inc = next);
+        }
+        self.st.stats_at_commit.extend(plan.stats);
+        Ok(QueryResult::Affected { rows: 0 })
+    }
+
+    /// `RENAME TABLE a TO b, ...`: renames each pair in order, in the one
+    /// DDL transaction, so a chain through a temporary name works. A missing
+    /// source is ERROR 1146 and a taken target 1050; either undoes every
+    /// pair (the statement's rollback). Moving the statistics waits for the
+    /// commit.
+    pub(crate) fn rename_tables(&mut self, pairs: &[(String, String)]) -> Result<QueryResult> {
+        for (from, to) in pairs {
+            check_identifier(to)?;
+            let Some(mut def) = self.catalog().get(from)? else {
+                return Err(crate::names::no_such_table(&self.name, from));
+            };
+            if self.catalog().get(to)?.is_some() {
+                return Err(table_exists(to));
+            }
+            def.name = to.to_ascii_lowercase();
+            check_def_size(&def)?;
+            self.catalog().remove(self.st.txn.as_ref(), from)?;
+            self.catalog().put(self.st.txn.as_ref(), &def)?;
+            self.forget_def(from);
+            self.forget_def(to);
+            self.st.stats_at_commit.push(StatsChange::RenameTable {
+                from: from.to_ascii_lowercase(),
+                to: def.name,
+            });
+        }
+        Ok(QueryResult::Affected { rows: 0 })
+    }
+
+    /// Whether `def`'s table holds no row. Reads the latest versions: DDL
+    /// runs after a full purge, with no other transaction open, so they are
+    /// every row there is.
+    fn is_empty(&self, def: &TableDef) -> Result<bool> {
+        let tree = self.tree(def)?;
+        let mut rows = tree.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)?;
+        Ok(rows.next().transpose()?.is_none())
+    }
+
+    /// The largest positive value in column `col` of `def`'s table, or 0.
+    fn largest(&self, def: &TableDef, col: usize) -> Result<u64> {
+        let shape = RowShape::of(def);
+        let mut max = 0u64;
+        for entry in self
+            .tree(def)?
+            .rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)?
+        {
+            let (_, bytes) = entry?;
+            if let Some(Value::Int(v)) = decode_row(&bytes, &shape)?.get(col) {
+                max = max.max(u64::try_from(*v).unwrap_or(0));
+            }
+        }
+        Ok(max)
+    }
+}
+
+/// ERROR 1050 for a table name that is taken.
+fn table_exists(name: &str) -> Error {
+    Error::sql(1050, format!("Table '{name}' already exists"))
+}
+
 #[cfg(test)]
 mod tests {
     use rustql_sql::{AlterItem, DataType, Statement, parse};
@@ -1182,5 +1309,166 @@ mod tests {
             }]
         );
         assert!(alter(&t, "ADD c INT").unwrap().stats.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use crate::Value;
+    use crate::database::Database;
+    use crate::test_util::{err, query, run, tmp};
+
+    fn ints(v: &[i64]) -> Vec<Vec<Value>> {
+        v.iter().map(|&i| vec![Value::Int(i)]).collect()
+    }
+
+    /// The text of the first EXPLAIN line.
+    fn explain(s: &mut crate::Session<'_>, sql: &str) -> String {
+        match query(s, &format!("EXPLAIN {sql}")).remove(0).remove(0) {
+            Value::Text(t) => t,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn alter_commits_open_transaction() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+        run(&mut s, "BEGIN");
+        run(&mut s, "INSERT INTO t VALUES (1)");
+        run(&mut s, "ALTER TABLE t ADD c INT");
+        run(&mut s, "ROLLBACK");
+        assert_eq!(query(&mut s, "SELECT COUNT(*) FROM t"), ints(&[1]));
+        assert_eq!(
+            query(&mut s, "SELECT id, c FROM t"),
+            vec![vec![Value::Int(1), Value::Null]]
+        );
+    }
+
+    #[test]
+    fn rename_seen_by_other_session() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut a = db.session();
+        let mut b = db.session();
+        run(&mut a, "CREATE TABLE t (id INT PRIMARY KEY)");
+        run(&mut a, "INSERT INTO t VALUES (1), (2)");
+        assert_eq!(query(&mut b, "SELECT * FROM t"), ints(&[1, 2]));
+        run(&mut a, "RENAME TABLE t TO u");
+        assert_eq!(
+            err(&mut b, "SELECT * FROM t"),
+            format!("ERROR 1146: Table '{}.t' doesn't exist", db.name())
+        );
+        assert_eq!(query(&mut b, "SELECT * FROM u"), ints(&[1, 2]));
+        // The same through ALTER TABLE ... RENAME TO.
+        run(&mut a, "ALTER TABLE u RENAME TO v");
+        assert!(err(&mut b, "SELECT * FROM u").starts_with("ERROR 1146"));
+        assert_eq!(query(&mut b, "SELECT * FROM v"), ints(&[1, 2]));
+    }
+
+    #[test]
+    fn stats_follow_rename() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+        run(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)");
+        run(&mut s, "ANALYZE TABLE t");
+        let before = explain(&mut s, "SELECT * FROM t");
+        assert!(before.contains("rows=3"), "{before}");
+        run(&mut s, "RENAME TABLE t TO u");
+        assert!(db.shared.table_stats("t").is_none());
+        assert_eq!(db.shared.table_stats("u").map(|st| st.rows), Some(3));
+        assert_eq!(
+            explain(&mut s, "SELECT * FROM u"),
+            before.replace(" t", " u")
+        );
+        run(&mut s, "ALTER TABLE u RENAME TO w");
+        assert!(db.shared.table_stats("u").is_none());
+        assert_eq!(db.shared.table_stats("w").map(|st| st.rows), Some(3));
+    }
+
+    #[test]
+    fn failed_rename_keeps_stats() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+        run(&mut s, "INSERT INTO t VALUES (1), (2)");
+        run(&mut s, "ANALYZE TABLE t");
+        let stats = db.shared.table_stats("t").expect("analyzed");
+        assert!(err(&mut s, "RENAME TABLE t TO u, x TO y").starts_with("ERROR 1146"));
+        assert_eq!(db.shared.table_stats("t"), Some(stats));
+        assert!(db.shared.table_stats("u").is_none());
+        assert_eq!(query(&mut s, "SELECT COUNT(*) FROM t"), ints(&[2]));
+        assert!(err(&mut s, "SELECT * FROM u").starts_with("ERROR 1146"));
+    }
+
+    #[test]
+    fn stats_follow_column_and_index_changes() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT PRIMARY KEY, b INT, v VARCHAR(5), KEY kb (b))",
+        );
+        run(
+            &mut s,
+            "INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'a')",
+        );
+        run(&mut s, "ANALYZE TABLE t UPDATE HISTOGRAM ON b, v");
+        run(
+            &mut s,
+            "ALTER TABLE t RENAME COLUMN b TO bb, RENAME INDEX kb TO kb2, MODIFY v VARCHAR(9)",
+        );
+        let st = db.shared.table_stats("t").expect("statistics");
+        let hist: Vec<&str> = st.histograms.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(hist, ["bb"]);
+        let idx: Vec<&str> = st.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(idx, ["PRIMARY", "kb2"]);
+        // Adding an index refreshes them: the new index gets its own.
+        run(&mut s, "ALTER TABLE t ADD INDEX kv (v)");
+        let st = db.shared.table_stats("t").expect("statistics");
+        let idx: Vec<&str> = st.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(idx, ["PRIMARY", "kb2", "kv"]);
+        assert_eq!(st.histograms.len(), 1);
+        // A failing ALTER changes none.
+        assert!(
+            err(
+                &mut s,
+                "ALTER TABLE t RENAME INDEX kv TO kw, RENAME COLUMN bb TO b3, ADD UNIQUE (v)"
+            )
+            .starts_with("ERROR 1062")
+        );
+        let after = db.shared.table_stats("t").expect("statistics");
+        assert_eq!(after, st);
+    }
+
+    #[test]
+    fn auto_increment_moves_the_counter() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)",
+        );
+        run(&mut s, "INSERT INTO t (v) VALUES (1), (2), (3)");
+        run(&mut s, "DELETE FROM t WHERE id = 3");
+        // Lowered to the largest value + 1, as in MySQL.
+        run(&mut s, "ALTER TABLE t AUTO_INCREMENT = 1");
+        run(&mut s, "INSERT INTO t (v) VALUES (4)");
+        assert_eq!(query(&mut s, "SELECT id FROM t WHERE v = 4"), ints(&[3]));
+        run(&mut s, "ALTER TABLE t AUTO_INCREMENT = 50");
+        drop(s);
+        // Stored: a reopen keeps it.
+        db.close().unwrap();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(&mut s, "INSERT INTO t (v) VALUES (5)");
+        assert_eq!(query(&mut s, "SELECT id FROM t WHERE v = 5"), ints(&[50]));
     }
 }

@@ -5,7 +5,9 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use rustql_sql::{CreateIndex, IsolationLevel, IsolationScope, Statement, parse, parse_first};
+use rustql_sql::{
+    AlterItem, CreateIndex, IsolationLevel, IsolationScope, Statement, parse, parse_first,
+};
 use rustql_storage::{ReadMode, ReadView, Txn};
 
 use crate::coltype::{ColumnType, types_from_rows};
@@ -16,6 +18,7 @@ use crate::instance::Instance;
 use crate::names::Target;
 use crate::query::OtherDb;
 use crate::query::exec::{DEFAULT_BATCH_SIZE, ExecOptions};
+use crate::stats::StatsChange;
 use crate::sysvars::{DEFAULT_WAIT_TIMEOUT, set_names};
 use std::time::Duration;
 
@@ -89,6 +92,10 @@ pub(crate) struct SessionState {
     /// Tables the open transaction dropped: their statistics are deleted
     /// once it commits (where their trees are freed), kept if it rolls back.
     pub(crate) forget_at_commit: Vec<String>,
+    /// Statistics changes the open transaction's `ALTER TABLE`s and
+    /// `RENAME TABLE`s queued: applied, in order, once it commits, dropped
+    /// if it rolls back (the statistics store is not transactional).
+    pub(crate) stats_at_commit: Vec<StatsChange>,
     /// The instance whose other databases statements may read
     /// (`Session::attach_instance`); `None` for a lone database, where a
     /// name of another database is ERROR 1049.
@@ -124,6 +131,7 @@ impl SessionState {
             vectorized: true,
             batch_size: DEFAULT_BATCH_SIZE,
             forget_at_commit: Vec::new(),
+            stats_at_commit: Vec::new(),
             instance: None,
             others: Vec::new(),
         }
@@ -722,6 +730,7 @@ impl<'a> Exec<'a> {
         }
         let sp = self.txn()?.savepoint();
         let forgets = self.st.forget_at_commit.len();
+        let stats_changes = self.st.stats_at_commit.len();
         let r = work(self);
         match &r {
             Ok(_) => {}
@@ -732,6 +741,7 @@ impl<'a> Exec<'a> {
             }
             Err(_) => {
                 self.st.forget_at_commit.truncate(forgets);
+                self.st.stats_at_commit.truncate(stats_changes);
                 if let Some(txn) = &self.st.txn {
                     let undone = txn.rollback_to(sp);
                     let _ = self.ended(undone);
@@ -854,11 +864,17 @@ impl<'a> Exec<'a> {
     }
 
     /// As the open transaction ends: deletes the statistics of the tables
-    /// it dropped if it `committed`, else keeps them.
+    /// it dropped and applies the statistics changes it queued if it
+    /// `committed`, else keeps the statistics as they are.
     fn settle_forgets(&mut self, committed: bool) {
         for name in std::mem::take(&mut self.st.forget_at_commit) {
             if committed {
                 self.shared.forget_stats(&name);
+            }
+        }
+        for change in std::mem::take(&mut self.st.stats_at_commit) {
+            if committed {
+                self.shared.apply_stats_change(&change);
             }
         }
     }
@@ -1015,9 +1031,29 @@ impl<'a> Exec<'a> {
         match stmt {
             Statement::CreateTable(ct) => self.create_table(ct),
             Statement::CreateIndex(ci) => self.create_index(ci),
-            // Replaced by the real implementation in later tasks.
-            Statement::AlterTable { .. } => Err(unsupported("ALTER TABLE")),
-            Statement::RenameTable(_) => Err(unsupported("RENAME TABLE")),
+            Statement::AlterTable { table, items } => {
+                let own = &self.shared.name;
+                let table = crate::names::local(table, own)?;
+                for item in items {
+                    if let AlterItem::RenameTable(to) = item {
+                        crate::names::local(to, own)?;
+                    }
+                }
+                self.alter_table(table, items)
+            }
+            Statement::RenameTable(pairs) => {
+                let own = &self.shared.name;
+                let pairs = pairs
+                    .iter()
+                    .map(|(from, to)| {
+                        Ok((
+                            crate::names::local(from, own)?.to_string(),
+                            crate::names::local(to, own)?.to_string(),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.rename_tables(&pairs)
+            }
             Statement::DropIndex { name, table } => {
                 self.drop_index(name, crate::names::local(table, &self.shared.name)?)
             }

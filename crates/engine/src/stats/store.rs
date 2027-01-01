@@ -183,6 +183,22 @@ impl StatsStore {
         self.delete_chunks(table, None)
     }
 
+    /// Moves `from`'s statistics to `to` (RENAME TABLE). If `from` has
+    /// none, `to` is left with none: whatever was stored under it (a crash
+    /// right after a DROP's commit keeps them) was another table's.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        match self.get(from)? {
+            Some(stats) => {
+                self.put(to, &stats)?;
+                self.remove(from)
+            }
+            None => self.remove(to),
+        }
+    }
+
     /// Deletes every chunk of `table` except those of generation `keep`.
     fn delete_chunks(&mut self, table: &str, keep: Option<u32>) -> Result<()> {
         let mut start = head_key(table);
@@ -528,6 +544,26 @@ mod tests {
         let store = StatsStore::open(Arc::clone(&pool), meta).unwrap();
         assert_eq!(store.get("t").unwrap(), None);
         assert!(store.get("s").unwrap().is_some());
+    }
+
+    #[test]
+    fn rename_moves_or_clears() {
+        let (_g, p) = tmp();
+        let pool = BufferPool::open(&p, StorageOptions::default()).unwrap();
+        let mut store = StatsStore::create(Arc::clone(&pool)).unwrap();
+        let big = stats(64, 16);
+        store.put("t", &big).unwrap();
+        store.put("stale", &stats(1, 1)).unwrap();
+        store.rename("t", "u").unwrap();
+        assert_eq!(store.get("t").unwrap(), None);
+        assert_eq!(store.get("u").unwrap(), Some(big.clone()));
+        // No statistics to move: the target's stale ones go.
+        store.rename("t", "stale").unwrap();
+        assert_eq!(store.get("stale").unwrap(), None);
+        store.rename("u", "u").unwrap();
+        assert_eq!(store.get("u").unwrap(), Some(big.clone()));
+        let chunks = encode(&big).len().div_ceil(CHUNK);
+        assert_eq!(store.tree.iter().unwrap().count(), 1 + chunks);
     }
 
     #[test]

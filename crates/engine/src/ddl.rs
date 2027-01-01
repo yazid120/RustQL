@@ -91,7 +91,7 @@ pub(crate) fn key_size(ty: &DataType) -> u64 {
 }
 
 /// ERROR 1118 if the encoded definition would not fit in one catalog entry.
-fn check_def_size(def: &TableDef) -> Result<()> {
+pub(crate) fn check_def_size(def: &TableDef) -> Result<()> {
     if def.name.len() + def.encode().len() > MAX_CATALOG_ENTRY {
         return Err(row_too_large());
     }
@@ -392,7 +392,12 @@ impl Exec<'_> {
     /// Reads the latest versions: DDL runs after a full purge with no other
     /// transaction open, so they are every row there is, and no
     /// delete-marked record is left.
-    fn fill_index(&self, def: &TableDef, idx: &IndexDef, tree: &mut BTree) -> Result<()> {
+    pub(crate) fn fill_index(
+        &self,
+        def: &TableDef,
+        idx: &IndexDef,
+        tree: &mut BTree,
+    ) -> Result<()> {
         let table = self.tree(def)?;
         let shape = RowShape::of(def);
         for entry in table.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)? {

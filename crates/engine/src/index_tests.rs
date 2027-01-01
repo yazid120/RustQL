@@ -400,14 +400,32 @@ fn update_short_row_through_index() {
             "vectorized {vectorized}"
         );
     }
+    // The UPDATE finds its row through index k (it plans its access as
+    // this SELECT does).
+    let plan = explain(&mut db, "SELECT * FROM t WHERE k = 2");
+    assert!(plan.contains("Index lookup on t using k"), "{plan}");
     match db.execute("UPDATE t SET c = 9 WHERE k = 2").unwrap().pop() {
         Some(QueryResult::Affected { rows }) => assert_eq!(rows, 1),
         other => panic!("expected affected rows, got {other:?}"),
     }
-    assert_eq!(
-        q(&mut db, "SELECT c FROM t WHERE k = 2"),
-        vec![vec![Value::Int(9)]]
-    );
+    let want: Vec<Vec<Value>> = [5, 9, 5]
+        .into_iter()
+        .zip(1..)
+        .map(|(c, i)| vec![Value::Int(i), Value::Int(i), Value::Int(c)])
+        .collect();
+    for vectorized in ["ON", "OFF"] {
+        run(&mut db, &format!("SET rustql_vectorized = {vectorized}"));
+        assert_eq!(
+            q(&mut db, "SELECT id, k, c FROM t ORDER BY id"),
+            want,
+            "vectorized {vectorized}"
+        );
+        assert_eq!(
+            q(&mut db, "SELECT c FROM t WHERE k = 2"),
+            vec![vec![Value::Int(9)]],
+            "vectorized {vectorized}"
+        );
+    }
     check_indexes(&db, "t").unwrap();
     db.close().unwrap();
 }

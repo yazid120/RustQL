@@ -1,0 +1,84 @@
+# RENAME TABLE: pairs applied in order, in one transaction.
+
+statement ok
+CREATE TABLE a (id INT PRIMARY KEY, v VARCHAR(5))
+
+statement ok
+CREATE TABLE b (id INT PRIMARY KEY, w INT, KEY kw (w))
+
+statement ok
+INSERT INTO a VALUES (1, 'a1'), (2, 'a2')
+
+statement ok
+INSERT INTO b VALUES (1, 100)
+
+# A swap through a temporary name.
+statement ok
+RENAME TABLE a TO tmp, b TO a, tmp TO b
+
+query
+SHOW TABLES
+----
+a
+b
+
+query
+SELECT * FROM a
+----
+1|100
+
+query
+SELECT * FROM b ORDER BY id
+----
+1|a1
+2|a2
+
+query
+SELECT id FROM a WHERE w = 100
+----
+1
+
+query
+SHOW INDEX FROM a
+----
+a|0|PRIMARY|1|id|(empty)|BTREE
+a|1|kw|1|w|YES|BTREE
+
+statement ok
+INSERT INTO a VALUES (2, 200)
+
+query
+SELECT id FROM a WHERE w = 200
+----
+2
+
+# Errors.
+statement error ERROR 1146: Table 'rename_table.nope' doesn't exist
+RENAME TABLE nope TO x
+
+statement error ERROR 1050: Table 'b' already exists
+RENAME TABLE a TO b
+
+# A failing second pair undoes the first.
+statement error ERROR 1146
+RENAME TABLE a TO c, nope TO d
+
+statement error ERROR 1050
+RENAME TABLE a TO c, c TO b
+
+query
+SHOW TABLES
+----
+a
+b
+
+query
+SELECT COUNT(*) FROM a
+----
+2
+
+statement error ERROR 1049: Unknown database 'other_db'
+RENAME TABLE other_db.t TO x
+
+statement error ERROR 1049: Unknown database 'other_db'
+ALTER TABLE a RENAME TO other_db.x
