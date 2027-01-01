@@ -31,7 +31,7 @@ use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, ReadMode, Try
 use crate::catalog::TableDef;
 use crate::coltype::Outside;
 use crate::database::{QueryResult, Shared};
-use crate::encoding::{decode_row, encode_key, encode_row, row_id_key};
+use crate::encoding::{RowShape, decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::eval::{EvalCtx, Scope, WHERE_CLAUSE, eval_ctx, is_true};
 use crate::functions::annotate;
@@ -123,7 +123,7 @@ pub(crate) fn duplicate_entry(values: &[Value], key: &str) -> Error {
 }
 
 /// ERROR 1062 naming the row's primary-key values joined with `-`.
-fn duplicate(def: &TableDef, row: &[Value]) -> Error {
+pub(crate) fn duplicate(def: &TableDef, row: &[Value]) -> Error {
     let values: Vec<Value> = def
         .primary_key
         .iter()
@@ -178,7 +178,7 @@ fn typed_write(e: &Expr, tables: &[BoundTable], subqueries: &[SubqueryPlan]) -> 
 }
 
 /// The clustered key of a row in a table with a primary key.
-fn pk_key(def: &TableDef, row: &[Value]) -> Vec<u8> {
+pub(crate) fn pk_key(def: &TableDef, row: &[Value]) -> Vec<u8> {
     let values: Vec<Value> = def
         .primary_key
         .iter()
@@ -189,7 +189,7 @@ fn pk_key(def: &TableDef, row: &[Value]) -> Vec<u8> {
 
 /// Encodes `row` and checks that it fits in one B+tree entry under `key`.
 /// CREATE TABLE already bounds key length; the key check is defense in depth.
-fn encode_checked(key: &[u8], row: &[Value]) -> Result<Vec<u8>> {
+pub(crate) fn encode_checked(key: &[u8], row: &[Value]) -> Result<Vec<u8>> {
     if key.len() > MAX_KEY {
         return Err(Error::sql(
             1071,
@@ -203,10 +203,6 @@ fn encode_checked(key: &[u8], row: &[Value]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn types(def: &TableDef) -> Vec<DataType> {
-    def.columns.iter().map(|c| c.ty.clone()).collect()
-}
-
 /// The row of the delete-marked record under `key` that `txn` is about to
 /// write over, if any: one it X-locks (`Txn::x_locks_record`, the
 /// condition `BTree::try_insert_version` writes over a delete-marked
@@ -216,10 +212,10 @@ fn types(def: &TableDef) -> Vec<DataType> {
 /// read: `try_insert_version` won't write over it (it returns `Exists`),
 /// and purge may remove it meanwhile, which turns the write into a fresh
 /// insert with no dead row.
-fn dead_row(txn: &Txn, tree: &BTree, key: &[u8], types: &[DataType]) -> Result<Option<Vec<Value>>> {
+fn dead_row(txn: &Txn, tree: &BTree, key: &[u8], shape: &RowShape) -> Result<Option<Vec<Value>>> {
     match tree.latest(key)? {
         Some(l) if l.deleted && txn.x_locks_record(tree, key, l.trx) => {
-            Ok(Some(decode_row(&l.row, types)?))
+            Ok(Some(decode_row(&l.row, shape)?))
         }
         _ => Ok(None),
     }
@@ -595,12 +591,12 @@ impl Exec<'_> {
         row: &[Value],
         bytes: &[u8],
     ) -> Result<()> {
-        let types = types(def);
+        let shape = RowShape::of(def);
         loop {
             // Read only under this transaction's X lock on the record,
             // which keeps it as read until `try_insert_version` writes
             // over it (see `dead_row`).
-            let dead = dead_row(self.txn()?, tree, key, &types)?;
+            let dead = dead_row(self.txn()?, tree, key, &shape)?;
             match tree.try_insert_version(self.txn()?, key, bytes)? {
                 TryInsert::Inserted => {
                     add_entries(self, def, tree, row, key, None)?;

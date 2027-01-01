@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use rustql_sql::{DataType, Statement, parse_first};
+use rustql_sql::{AlterItem, DataType, Statement, parse_first};
 
 use crate::accounts::{self, is_grant_table, system_schema_error};
 use crate::coltype::ColumnType;
@@ -580,6 +580,15 @@ impl Connection {
             Statement::DropTable { names, .. } => names.iter().any(|n| is_grant_table(&n.name)),
             Statement::CreateIndex(c) => is_grant_table(&c.table.name),
             Statement::DropIndex { table, .. } => is_grant_table(&table.name),
+            Statement::AlterTable { table, items } => {
+                is_grant_table(&table.name)
+                    || items.iter().any(
+                        |i| matches!(i, AlterItem::RenameTable(to) if is_grant_table(&to.name)),
+                    )
+            }
+            Statement::RenameTable(pairs) => pairs
+                .iter()
+                .any(|(a, b)| is_grant_table(&a.name) || is_grant_table(&b.name)),
             _ => false,
         };
         if hit {

@@ -1,8 +1,9 @@
 //! Canonical text of an expression, as printed by `EXPLAIN`.
 
 use crate::ast::{
-    AggFunc, Analyze, BinaryOp, CastType, Expr, HistogramOp, IntervalUnit, JoinKind, Literal,
-    LockClause, LockStrength, LockWaitPolicy, Quantifier, Select, SelectItem, TableName, TableRef,
+    AggFunc, AlterAlgorithm, AlterItem, AlterLock, Analyze, BinaryOp, CastType, ColumnDef,
+    ColumnPosition, DataType, Expr, HistogramOp, IntervalUnit, JoinKind, Literal, LockClause,
+    LockStrength, LockWaitPolicy, Quantifier, Select, SelectItem, Statement, TableName, TableRef,
     TableSource, TrimMode, UnaryOp, VarScope,
 };
 use std::fmt::{self, Display, Formatter};
@@ -392,6 +393,157 @@ impl Display for Analyze {
                 f.write_str(" DROP HISTOGRAM ON ")?;
                 write_idents(f, columns)
             }
+        }
+    }
+}
+
+impl Display for DataType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            DataType::TinyInt => f.write_str("TINYINT"),
+            DataType::Boolean => f.write_str("BOOLEAN"),
+            DataType::Int => f.write_str("INT"),
+            DataType::BigInt => f.write_str("BIGINT"),
+            DataType::Double => f.write_str("DOUBLE"),
+            DataType::Varchar(n) => write!(f, "VARCHAR({n})"),
+            DataType::Text => f.write_str("TEXT"),
+            DataType::Date => f.write_str("DATE"),
+            DataType::DateTime => f.write_str("DATETIME"),
+        }
+    }
+}
+
+/// A column definition as it appears in `ADD`/`MODIFY`/`CHANGE COLUMN`.
+impl Display for ColumnDef {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", quoted(&self.name), self.ty)?;
+        if self.not_null {
+            f.write_str(" NOT NULL")?;
+        }
+        if let Some(d) = &self.default {
+            write!(f, " DEFAULT {d}")?;
+        }
+        if self.auto_increment {
+            f.write_str(" AUTO_INCREMENT")?;
+        }
+        if self.primary_key {
+            f.write_str(" PRIMARY KEY")?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for ColumnPosition {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            ColumnPosition::First => f.write_str("FIRST"),
+            ColumnPosition::After(c) => write!(f, "AFTER {}", quoted(c)),
+        }
+    }
+}
+
+fn write_position(f: &mut Formatter<'_>, position: &Option<ColumnPosition>) -> fmt::Result {
+    match position {
+        Some(p) => write!(f, " {p}"),
+        None => Ok(()),
+    }
+}
+
+fn write_paren_idents(f: &mut Formatter<'_>, names: &[String]) -> fmt::Result {
+    f.write_str("(")?;
+    write_idents(f, names)?;
+    f.write_str(")")
+}
+
+impl Display for AlterItem {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            AlterItem::AddColumn { def, position } => {
+                write!(f, "ADD COLUMN {def}")?;
+                write_position(f, position)
+            }
+            AlterItem::DropColumn(c) => write!(f, "DROP COLUMN {}", quoted(c)),
+            AlterItem::ModifyColumn { def, position } => {
+                write!(f, "MODIFY COLUMN {def}")?;
+                write_position(f, position)
+            }
+            AlterItem::ChangeColumn { old, def, position } => {
+                write!(f, "CHANGE COLUMN {} {def}", quoted(old))?;
+                write_position(f, position)
+            }
+            AlterItem::RenameColumn { from, to } => {
+                write!(f, "RENAME COLUMN {} TO {}", quoted(from), quoted(to))
+            }
+            AlterItem::SetDefault { column, default } => {
+                write!(f, "ALTER COLUMN {} SET DEFAULT {default}", quoted(column))
+            }
+            AlterItem::DropDefault(c) => write!(f, "ALTER COLUMN {} DROP DEFAULT", quoted(c)),
+            AlterItem::AddIndex {
+                name,
+                unique,
+                columns,
+            } => {
+                f.write_str(if *unique {
+                    "ADD UNIQUE INDEX "
+                } else {
+                    "ADD INDEX "
+                })?;
+                if let Some(n) = name {
+                    write!(f, "{} ", quoted(n))?;
+                }
+                write_paren_idents(f, columns)
+            }
+            AlterItem::AddPrimaryKey(columns) => {
+                f.write_str("ADD PRIMARY KEY ")?;
+                write_paren_idents(f, columns)
+            }
+            AlterItem::DropIndex(n) => write!(f, "DROP INDEX {}", quoted(n)),
+            AlterItem::DropPrimaryKey => f.write_str("DROP PRIMARY KEY"),
+            AlterItem::RenameIndex { from, to } => {
+                write!(f, "RENAME INDEX {} TO {}", quoted(from), quoted(to))
+            }
+            AlterItem::RenameTable(t) => write!(f, "RENAME TO {t}"),
+            AlterItem::AutoIncrement(n) => write!(f, "AUTO_INCREMENT={n}"),
+            AlterItem::Algorithm(a) => f.write_str(match a {
+                AlterAlgorithm::Default => "ALGORITHM=DEFAULT",
+                AlterAlgorithm::Instant => "ALGORITHM=INSTANT",
+                AlterAlgorithm::Inplace => "ALGORITHM=INPLACE",
+                AlterAlgorithm::Copy => "ALGORITHM=COPY",
+            }),
+            AlterItem::Lock(l) => f.write_str(match l {
+                AlterLock::Default => "LOCK=DEFAULT",
+                AlterLock::None => "LOCK=NONE",
+                AlterLock::Shared => "LOCK=SHARED",
+                AlterLock::Exclusive => "LOCK=EXCLUSIVE",
+            }),
+        }
+    }
+}
+
+/// SQL text for `ALTER TABLE` and `RENAME TABLE`, which parses back to the same
+/// statement. Other statements have no printer yet and fall back to `Debug`.
+impl Display for Statement {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Statement::AlterTable { table, items } => {
+                write!(f, "ALTER TABLE {table}")?;
+                for (i, item) in items.iter().enumerate() {
+                    f.write_str(if i == 0 { " " } else { ", " })?;
+                    write!(f, "{item}")?;
+                }
+                Ok(())
+            }
+            Statement::RenameTable(pairs) => {
+                f.write_str("RENAME TABLE ")?;
+                for (i, (from, to)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{from} TO {to}")?;
+                }
+                Ok(())
+            }
+            other => write!(f, "{other:?}"),
         }
     }
 }

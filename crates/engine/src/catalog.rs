@@ -5,11 +5,11 @@ use std::sync::Arc;
 use rustql_sql::DataType;
 use rustql_storage::{BTree, BufferPool, PageId, Txn};
 
-use crate::encoding::{decode_row, encode_row};
+use crate::encoding::{RowShape, decode_row, encode_row};
 use crate::error::{Error, Result};
 use crate::value::Value;
 
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
 
 /// The reserved catalog key under which the statistics tree's meta page
 /// id is stored (u64 LE). Table names cannot contain NUL, so no table can
@@ -32,6 +32,10 @@ pub struct Column {
     pub nullable: bool,
     pub default: Option<Value>,
     pub auto_increment: bool,
+    /// `Some(v)` for a column added instantly: a stored row that ends
+    /// before it reads `v`. `None` for a regular column. The instant
+    /// columns are always a suffix of the table's `columns`.
+    pub instant: Option<Value>,
 }
 
 /// A secondary (or UNIQUE) index: its own B+tree keyed by the indexed values
@@ -74,6 +78,13 @@ fn corrupt(msg: &str) -> Error {
 fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u32).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
+}
+
+/// `v` as a length-prefixed one-value row.
+fn put_value(out: &mut Vec<u8>, v: &Value) {
+    let row = encode_row(std::slice::from_ref(v));
+    out.extend_from_slice(&(row.len() as u32).to_le_bytes());
+    out.extend_from_slice(&row);
 }
 
 fn put_type(out: &mut Vec<u8>, ty: &DataType) {
@@ -136,6 +147,16 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.bytes()?.to_vec()).map_err(|_| corrupt("invalid UTF-8"))
     }
 
+    /// A value stored as a length-prefixed one-value row of type `ty`.
+    fn value(&mut self, ty: &DataType, what: &str) -> Result<Value> {
+        let row = self.bytes()?;
+        let mut vals = decode_row(row, &RowShape::plain(vec![ty.clone()]))?;
+        match (vals.pop(), vals.is_empty()) {
+            (Some(v), true) => Ok(v),
+            _ => Err(corrupt(what)),
+        }
+    }
+
     fn data_type(&mut self) -> Result<DataType> {
         Ok(match self.u8()? {
             0 => DataType::TinyInt,
@@ -154,13 +175,31 @@ impl<'a> Reader<'a> {
 
 impl TableDef {
     /// Layout: version byte, name, u16 column count, per column (name, type,
-    /// flags, optional default as a length-prefixed one-value row), u16 key
-    /// count and u16 indexes, then tree meta page, next auto-increment value
-    /// and next row id (u64 LE), then (version 2) u16 index count and per
-    /// index: name, unique (u8), u16 column count, u16 positions, tree meta
-    /// (u64 LE). Strings are u32 length-prefixed.
+    /// flags, optional default as a length-prefixed one-value row, then
+    /// (version 3) a presence byte and, when it is 1, the instant default
+    /// in the same form), u16 key count and u16 indexes, then tree meta
+    /// page, next auto-increment value and next row id (u64 LE), then
+    /// (version 2) u16 index count and per index: name, unique (u8), u16
+    /// column count, u16 positions, tree meta (u64 LE). Strings are u32
+    /// length-prefixed.
+    ///
+    /// Written as version 3 only when a column is instant; otherwise as
+    /// version 2, byte for byte what the writer before instant columns
+    /// wrote, so a definition is no bigger than it was then.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![FORMAT_VERSION];
+        debug_assert!(
+            self.instant_is_suffix(),
+            "instant columns of {} are not a suffix",
+            self.name
+        );
+        self.encode_unchecked()
+    }
+
+    /// `encode` without the instant-suffix check (tests write bad entries
+    /// with it).
+    fn encode_unchecked(&self) -> Vec<u8> {
+        let has_instant = self.columns.iter().any(|c| c.instant.is_some());
+        let mut out = vec![if has_instant { FORMAT_VERSION } else { 2 }];
         put_str(&mut out, &self.name);
         out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
         for c in &self.columns {
@@ -178,9 +217,60 @@ impl TableDef {
             }
             out.push(flags);
             if let Some(d) = &c.default {
-                let row = encode_row(std::slice::from_ref(d));
-                out.extend_from_slice(&(row.len() as u32).to_le_bytes());
-                out.extend_from_slice(&row);
+                put_value(&mut out, d);
+            }
+            match &c.instant {
+                Some(v) => {
+                    out.push(1);
+                    put_value(&mut out, v);
+                }
+                None if has_instant => out.push(0),
+                None => {}
+            }
+        }
+        out.extend_from_slice(&(self.primary_key.len() as u16).to_le_bytes());
+        for &i in &self.primary_key {
+            out.extend_from_slice(&(i as u16).to_le_bytes());
+        }
+        out.extend_from_slice(&self.tree_meta.0.to_le_bytes());
+        out.extend_from_slice(&self.next_auto_inc.to_le_bytes());
+        out.extend_from_slice(&self.next_row_id.to_le_bytes());
+        out.extend_from_slice(&(self.indexes.len() as u16).to_le_bytes());
+        for idx in &self.indexes {
+            put_str(&mut out, &idx.name);
+            out.push(u8::from(idx.unique));
+            out.extend_from_slice(&(idx.columns.len() as u16).to_le_bytes());
+            for &c in &idx.columns {
+                out.extend_from_slice(&(c as u16).to_le_bytes());
+            }
+            out.extend_from_slice(&idx.tree_meta.0.to_le_bytes());
+        }
+        out
+    }
+
+    /// Test helper: the version 2 writer, as it was before instant
+    /// defaults (no per-column presence byte); ignores `instant`.
+    #[cfg(test)]
+    pub(crate) fn encode_v2(&self) -> Vec<u8> {
+        let mut out = vec![2];
+        put_str(&mut out, &self.name);
+        out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
+        for c in &self.columns {
+            put_str(&mut out, &c.name);
+            put_type(&mut out, &c.ty);
+            let mut flags = 0;
+            if c.nullable {
+                flags |= FLAG_NULLABLE;
+            }
+            if c.auto_increment {
+                flags |= FLAG_AUTO_INC;
+            }
+            if c.default.is_some() {
+                flags |= FLAG_DEFAULT;
+            }
+            out.push(flags);
+            if let Some(d) = &c.default {
+                put_value(&mut out, d);
             }
         }
         out.extend_from_slice(&(self.primary_key.len() as u16).to_le_bytes());
@@ -206,7 +296,7 @@ impl TableDef {
     pub fn decode(b: &[u8]) -> Result<TableDef> {
         let mut r = Reader { bytes: b };
         let version = r.u8()?;
-        if version != 1 && version != FORMAT_VERSION {
+        if !(1..=FORMAT_VERSION).contains(&version) {
             return Err(corrupt("unsupported format version"));
         }
         let name = r.string()?;
@@ -217,21 +307,29 @@ impl TableDef {
             let ty = r.data_type()?;
             let flags = r.u8()?;
             let default = if flags & FLAG_DEFAULT != 0 {
-                let row = r.bytes()?;
-                let mut vals = decode_row(row, std::slice::from_ref(&ty))?;
-                match (vals.pop(), vals.is_empty()) {
-                    (Some(v), true) => Some(v),
-                    _ => return Err(corrupt("bad default value")),
-                }
+                Some(r.value(&ty, "bad default value")?)
             } else {
                 None
             };
+            let instant = match version {
+                3.. => match r.u8()? {
+                    0 => None,
+                    1 => Some(r.value(&ty, "bad instant default value")?),
+                    _ => return Err(corrupt("bad instant default flag")),
+                },
+                _ => None,
+            };
+            // Checked column by column, so the previous one speaks for all before it.
+            if instant.is_none() && columns.last().is_some_and(|c: &Column| c.instant.is_some()) {
+                return Err(corrupt("instant columns are not a suffix"));
+            }
             columns.push(Column {
                 name: cname,
                 ty,
                 nullable: flags & FLAG_NULLABLE != 0,
                 default,
                 auto_increment: flags & FLAG_AUTO_INC != 0,
+                instant,
             });
         }
         let nkeys = usize::from(r.u16()?);
@@ -286,6 +384,15 @@ impl TableDef {
             indexes,
             other_db: None,
         })
+    }
+
+    /// Whether the instant columns (`Column::instant`) form a suffix of
+    /// `columns`, as the row format requires (true when there are none).
+    pub(crate) fn instant_is_suffix(&self) -> bool {
+        self.columns
+            .iter()
+            .skip_while(|c| c.instant.is_none())
+            .all(|c| c.instant.is_some())
     }
 
     /// Index of the column called `name`, ASCII case-insensitively.
@@ -401,6 +508,7 @@ mod tests {
             nullable: true,
             default: None,
             auto_increment: false,
+            instant: None,
         };
         TableDef {
             name: "t".to_string(),
@@ -434,7 +542,7 @@ mod tests {
 
     #[test]
     fn decodes_v1_entries() {
-        let mut bytes = def(Vec::new()).encode();
+        let mut bytes = def(Vec::new()).encode_v2();
         bytes[0] = 1;
         bytes.truncate(bytes.len() - 2);
         let d = TableDef::decode(&bytes).unwrap();
@@ -449,5 +557,89 @@ mod tests {
             TableDef::decode(&bytes),
             Err(Error::Storage(rustql_storage::Error::Corrupt(_)))
         ));
+    }
+
+    /// `def` with a text column `d` appended, and the last two columns
+    /// (`c` and `d`) added instantly.
+    fn instant_def() -> TableDef {
+        let mut d = def(vec![idx("ib", false, vec![1], 10)]);
+        d.columns.push(Column {
+            name: "d".to_string(),
+            ty: DataType::Varchar(10),
+            nullable: false,
+            default: Some(Value::Text("x".into())),
+            auto_increment: false,
+            instant: None,
+        });
+        d.columns[2].instant = Some(Value::Int(0));
+        d.columns[3].instant = Some(Value::Text(String::new()));
+        d
+    }
+
+    #[test]
+    fn instant_default_round_trips() {
+        let d = instant_def();
+        let bytes = d.encode();
+        assert_eq!(bytes[0], 3);
+        assert_eq!(TableDef::decode(&bytes).unwrap(), d);
+        // Through the catalog tree, too.
+        let (_guard, path) = crate::test_util::tmp();
+        let pool = BufferPool::open(&path, rustql_storage::StorageOptions::default()).unwrap();
+        let mut cat = Catalog::create(pool).unwrap();
+        cat.put(None, &d).unwrap();
+        assert_eq!(cat.get("t").unwrap(), Some(d));
+    }
+
+    #[test]
+    fn def_without_instant_columns_encodes_as_v2() {
+        let d = def(vec![idx("ib", false, vec![1], 10)]);
+        let mut with_default = d.clone();
+        with_default.columns[1].default = Some(Value::Int(4));
+        for d in [d, with_default] {
+            let bytes = d.encode();
+            assert_eq!(bytes[0], 2);
+            assert_eq!(bytes, d.encode_v2());
+            assert_eq!(TableDef::decode(&bytes).unwrap(), d);
+        }
+    }
+
+    #[test]
+    fn v2_entry_still_decodes() {
+        let d = def(vec![idx("ib", false, vec![1], 10)]);
+        let mut with_default = d.clone();
+        with_default.columns[1].default = Some(Value::Int(4));
+        for d in [d, with_default] {
+            let got = TableDef::decode(&d.encode_v2()).unwrap();
+            assert!(got.columns.iter().all(|c| c.instant.is_none()));
+            assert_eq!(got, d);
+        }
+    }
+
+    #[test]
+    fn instant_columns_must_be_suffix() {
+        let mut d = instant_def();
+        d.columns[3].instant = None;
+        assert!(matches!(
+            TableDef::decode(&d.encode_unchecked()),
+            Err(Error::Storage(rustql_storage::Error::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not a suffix")]
+    fn encode_refuses_instant_gap() {
+        let mut d = instant_def();
+        d.columns[3].instant = None;
+        d.encode();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not a suffix")]
+    fn row_shape_refuses_instant_gap() {
+        let mut d = instant_def();
+        d.columns[3].instant = None;
+        RowShape::of(&d);
     }
 }

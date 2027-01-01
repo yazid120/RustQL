@@ -18,6 +18,7 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
 - [x] Milestone 7: Advanced (cost-based optimizer, vectorized execution, benchmarks).
   - [x] 7a: cost-based optimizer: persistent sampled statistics, `ANALYZE TABLE`, histograms, index dives, cost-based access paths, join order and join methods, `EXPLAIN` estimates, `EXPLAIN ANALYZE`, and a benchmark against the rule-based baseline, MySQL and SQLite. See [Cost-based optimizer](#cost-based-optimizer).
   - [x] 7b: vectorized (column-batch) execution of scans, filters, projections, hash aggregates and hash-join probes, with a benchmark of row against vectorized. `SET rustql_vectorized = OFF` switches back to the row path and `SET rustql_batch_size = N` (1..65536, default 1024) sets the batch size; results are identical either way. See [7b-compare.md](docs/benchmarks/7b-compare.md).
+- [x] Milestone 12: `ALTER TABLE` and `RENAME TABLE`, run the InnoDB way (instant, in place or copy), with `ALGORITHM=` and `LOCK=`. See [Changing tables](#changing-tables).
 
 ## Storage architecture
 
@@ -252,7 +253,7 @@ rustql> INSERT INTO users VALUES (4, 'a@x.com', 50);
 ERROR 1062: Duplicate entry 'a@x.com' for key 'uq_email'
 ```
 
-Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins and the functions listed under "Built-in functions" below as unsupported. `UNION`, `INTERSECT`, `EXCEPT` and `WITH` are not part of the grammar, so they give a syntax error (`ERROR 1064`). Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
+Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins and the functions listed under "Built-in functions" below as unsupported. `UNION`, `INTERSECT`, `EXCEPT` and `WITH` are not part of the grammar, so they give a syntax error (`ERROR 1064`). Also not supported for indexes: prefix indexes (`col(10)`), and `FULLTEXT`/`SPATIAL` indexes.
 
 ### Subqueries and qualified names
 
@@ -320,6 +321,78 @@ Known differences from MySQL:
 - Some results are `TEXT` rather than `VARCHAR(n)` (`LPAD`, `RPAD`, `REPLACE`, `REPEAT`, `SPACE`, `FORMAT`, and `CAST ... AS CHAR` without a length).
 
 Not supported: `DECIMAL`, `TIME`, `YEAR` and unsigned types, regular expressions (`REGEXP`, `REGEXP_REPLACE`), `GROUP_CONCAT`, window functions, hashing (`MD5`, `SHA2`), `UUID`, expression column defaults (`DEFAULT CURRENT_TIMESTAMP`), functional indexes and user-defined functions.
+
+### Changing tables
+
+Since milestone 12, `ALTER TABLE` and `RENAME TABLE` change a table that already exists. Each change takes the cheapest path InnoDB would: **instant** when only the definition changes, **in place** when only an index has to be built or dropped, and **copy** when every row has to be rewritten.
+
+```sql
+ALTER TABLE t action [, action ...]
+--   ADD [COLUMN] col_def [FIRST | AFTER col]          ADD [COLUMN] (col_def, ...)
+--   DROP [COLUMN] col                                  MODIFY [COLUMN] col_def [FIRST | AFTER col]
+--   CHANGE [COLUMN] old col_def [FIRST | AFTER col]    RENAME COLUMN old TO new
+--   ALTER [COLUMN] col {SET DEFAULT literal | DROP DEFAULT}
+--   ADD {INDEX | KEY} [name] (col, ...)                ADD UNIQUE [INDEX | KEY] [name] (col, ...)
+--   ADD PRIMARY KEY (col, ...)                         DROP PRIMARY KEY
+--   DROP {INDEX | KEY} name                            RENAME {INDEX | KEY} old TO new
+--   RENAME [TO | AS] new_tbl                           AUTO_INCREMENT [=] n
+--   ALGORITHM [=] {DEFAULT | INSTANT | INPLACE | COPY}
+--   LOCK [=] {DEFAULT | NONE | SHARED | EXCLUSIVE}
+RENAME TABLE a TO b [, c TO d ...]
+```
+
+- Several actions in one statement apply in order to a working copy of the definition, and the result is checked once at the end against every `CREATE TABLE` rule. Later actions see earlier ones (`ADD COLUMN c, ADD INDEX (c)` works). The whole statement is atomic.
+- `RENAME TABLE` applies its pairs in order in one transaction, so `a TO tmp, b TO a, tmp TO b` works. It moves the table's statistics with it. A missing source is `ERROR 1146` and an existing target `ERROR 1050`; either undoes every pair.
+- Only tables of the current database can be altered or renamed (`ERROR 1049`, whatever the other database). `ALTER TABLE t` with no actions, or with only `ALGORITHM`/`LOCK`, succeeds and does nothing, except `ALGORITHM=COPY`, which rebuilds the table.
+- Like other DDL, the statement commits an open transaction first and waits for the exclusive schema lock.
+
+**Which algorithm.** The statement uses the most expensive algorithm among its actions (INSTANT < INPLACE < COPY). Comparison is by effect: a `MODIFY` that restates the column as it is costs INSTANT.
+
+| Action | Algorithm |
+| --- | --- |
+| `ADD COLUMN` as the last column, not `AUTO_INCREMENT`, not in a new primary key | INSTANT |
+| `ADD COLUMN` anywhere else | COPY |
+| `DROP COLUMN` | COPY |
+| `RENAME COLUMN`, and `CHANGE` that only renames | INSTANT |
+| `ALTER COLUMN SET DEFAULT` / `DROP DEFAULT`, and `MODIFY`/`CHANGE` that only changes the default | INSTANT |
+| `MODIFY`/`CHANGE` that only widens `VARCHAR(n)` to `VARCHAR(m)` (m >= n) or `VARCHAR` to `TEXT` | INPLACE |
+| `MODIFY`/`CHANGE` that only turns `NOT NULL` into `NULL` | INPLACE |
+| Any other `MODIFY`/`CHANGE`: type change, narrowing, `NULL` to `NOT NULL`, moving the column, adding or removing `AUTO_INCREMENT` | COPY |
+| `ADD INDEX`, `ADD UNIQUE`, `DROP INDEX` | INPLACE |
+| `RENAME INDEX`, `RENAME TO` | INSTANT |
+| `ADD PRIMARY KEY`, `DROP PRIMARY KEY`, any change to a primary-key column's type or nullability | COPY |
+| `AUTO_INCREMENT = n` | INPLACE |
+
+**`ALGORITHM=` and `LOCK=`.** A requested algorithm cheaper than the one needed is refused with `ERROR 1846`, which names the one to try. A more expensive one is honoured: `ALGORITHM=COPY` rebuilds the table even for a rename. A COPY reports the rows copied; INSTANT and INPLACE report 0. `LOCK=DEFAULT` and `LOCK=EXCLUSIVE` are accepted; `NONE` and `SHARED` are refused.
+
+```sql
+CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL);
+ALTER TABLE users ADD COLUMN age INT NOT NULL DEFAULT 18;                 -- instant, 0 rows affected
+ALTER TABLE users ALGORITHM=INSTANT, MODIFY name VARCHAR(50) NOT NULL;
+-- ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE users MODIFY name VARCHAR(50) NOT NULL, ALGORITHM=INPLACE;    -- ok
+ALTER TABLE users LOCK=NONE, ADD INDEX i_age (age);
+-- ERROR 1846: LOCK=NONE is not supported. Reason: RustQL runs ALTER TABLE with an exclusive lock. Try LOCK=EXCLUSIVE.
+ALTER TABLE users ALGORITHM=COPY;                                         -- null rebuild, reports the rows copied
+```
+
+**Instant `ADD COLUMN`.** Adding a column after the last one reads and writes no row, however large the table. Stored rows already record how many columns they hold. A row with fewer columns than the table reads each missing column's *instant default*: the column's `DEFAULT`, else `NULL`, else the type's implicit value (`0`, `0.0` or `''`) for a `NOT NULL` column. The instant default is kept in the catalog, separate from the column's current `DEFAULT`, so a later `SET DEFAULT` changes what new rows get but not what old short rows read. This holds within one statement too: after `ALTER TABLE t ADD c INT DEFAULT 1, ALTER c SET DEFAULT 2`, existing rows read `1` and new rows get `2`. Any write of a row (`INSERT`, `UPDATE`) stores the full column count, so a short row becomes full the first time it is updated, and a COPY rewrites every row in full. `ALTER TABLE t ALGORITHM=COPY` therefore clears all short rows. A `NOT NULL DATE`/`DATETIME` without a default has no implicit value: on a non-empty table an instant add fails with `ERROR 1292`.
+
+**Conversions and errors.** A COPY converts every row under the same strict rules as `INSERT`. The first row that does not fit fails the whole statement (`ERROR 1264`, `1366`, `1292` or `1406` with the row number; `ERROR 1138` for a `NULL` going into a `NOT NULL` column) and the table is left as it was. A duplicate key while building a primary key or `UNIQUE` index is `ERROR 1062` (`Duplicate entry '...' for key 'PRIMARY'`, RustQL's usual format, not MySQL 8's `'t.PRIMARY'`). Dropping a column removes it from every index, and an index left empty is dropped; dropping the whole primary key gives the table a hidden row id. A new `AUTO_INCREMENT` column numbers the existing rows in primary-key order.
+
+**Crash safety.** An `ALTER` either happens completely or not at all, after a statement failure or a crash at any point. The new trees, the rows inserted into them and the catalog change are all undo-logged in the DDL transaction, and the old trees are freed only once the commit is durable. Like a failed `COMMIT`, a COPY can report an I/O error after its commit is already durable; it is still atomic.
+
+**Privileges.** `ALTER TABLE` needs `ALTER` on the table; adding or dropping an index also passes with `INDEX`. `RENAME TABLE` and `ALTER TABLE ... RENAME` need `ALTER` and `DROP` on the old name and `CREATE` and `INSERT` on the new one. A refusal is `ERROR 1142`, naming the first missing privilege. When accounts are enabled, altering or renaming a table of the `mysql` grant database is refused (`ERROR 3552`).
+
+Differences from InnoDB:
+
+- The copy is undo-logged, where InnoDB copies into a `#sql-...` table with a DDL log. The undo log of a large COPY is as big as the table.
+- Instant add works only at the end of the table, and instant drop is not supported (the MySQL 8.0.12 to 8.0.28 behaviour; 8.0.29 added row versions). Both copy.
+- There is no online DDL: other sessions wait while an `ALTER` runs, so `LOCK=NONE` and `LOCK=SHARED` are refused.
+- There is no `KILL QUERY`, so a long COPY runs until it completes or fails.
+- Table privileges do not move on rename (MySQL does not move them either).
+
+Not supported (`ERROR 1064` or `1235`): `SHOW CREATE TABLE`, `CONVERT TO CHARACTER SET`, `ORDER BY`, `FORCE`, partitions, `ENGINE=`, table and column comments, `CHECK` and foreign-key clauses, `ADD FULLTEXT`/`SPATIAL`, prefix indexes (`col(10)`), and `DISABLE`/`ENABLE KEYS`.
 
 ## Cost-based optimizer
 
@@ -645,8 +718,8 @@ Statements: `CREATE USER [IF NOT EXISTS]`, `DROP USER [IF EXISTS]`, `ALTER USER 
 | `INSERT`, `UPDATE`, `DELETE` | global, database, table | the statement of that name |
 | `CREATE` | global, database, table | `CREATE TABLE`, `CREATE DATABASE` |
 | `DROP` | global, database, table | `DROP TABLE`, `DROP DATABASE` |
-| `ALTER` | global, database, table | `RENAME DATABASE` (with `DROP` on the old name and `CREATE` on the new) |
-| `INDEX` | global, database, table | `CREATE INDEX`, `DROP INDEX` |
+| `ALTER` | global, database, table | `ALTER TABLE`, `RENAME TABLE` (which also needs `DROP` on the old name and `CREATE` and `INSERT` on the new one; `DROP` alone does not allow it), `RENAME DATABASE` (with `DROP` on the old name and `CREATE` on the new) |
+| `INDEX` | global, database, table | `CREATE INDEX`, `DROP INDEX`, and adding or dropping an index with `ALTER TABLE` |
 | `CREATE USER` | global | `CREATE`, `DROP`, `RENAME USER`, `ALTER USER`, `SET PASSWORD FOR` another account |
 | `RELOAD` | global | `FLUSH PRIVILEGES` |
 | `SUPER` | global | `SET GLOBAL ...` |

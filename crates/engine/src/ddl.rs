@@ -4,13 +4,15 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rustql_sql::{CreateIndex, CreateTable, DataType, Expr, HistogramOp, Literal, UnaryOp};
+use rustql_sql::{
+    ColumnDef, CreateIndex, CreateTable, DataType, Expr, HistogramOp, Literal, UnaryOp,
+};
 use rustql_storage::{BTree, PageId, ReadMode};
 
 use crate::catalog::{Column, IndexDef, TableDef};
 use crate::database::{QueryResult, Shared};
 use crate::dml::row_too_large;
-use crate::encoding::decode_row;
+use crate::encoding::{RowShape, decode_row};
 use crate::error::{Error, Result};
 use crate::index::{
     entry_key, has_null, index_values, unique_conflict, unique_violation, validate_index,
@@ -36,7 +38,7 @@ fn invalid_default(column: &str) -> Error {
 }
 
 /// ERROR 1059 if `name` is longer than MySQL allows.
-fn check_identifier(name: &str) -> Result<()> {
+pub(crate) fn check_identifier(name: &str) -> Result<()> {
     if name.chars().count() > MAX_IDENTIFIER {
         return Err(Error::sql(
             1059,
@@ -89,11 +91,148 @@ pub(crate) fn key_size(ty: &DataType) -> u64 {
 }
 
 /// ERROR 1118 if the encoded definition would not fit in one catalog entry.
-fn check_def_size(def: &TableDef) -> Result<()> {
+pub(crate) fn check_def_size(def: &TableDef) -> Result<()> {
     if def.name.len() + def.encode().len() > MAX_CATALOG_ENTRY {
         return Err(row_too_large());
     }
     Ok(())
+}
+
+/// Column `c` without its default: type, nullability (a primary-key column
+/// is never nullable) and AUTO_INCREMENT.
+fn column_shape(c: &ColumnDef, in_primary_key: bool) -> Column {
+    Column {
+        name: c.name.clone(),
+        ty: c.ty.clone(),
+        nullable: !c.not_null && !in_primary_key,
+        default: None,
+        auto_increment: c.auto_increment,
+        instant: None,
+    }
+}
+
+/// The stored default of a column of type `ty` declared `DEFAULT expr`:
+/// `None` for `DEFAULT NULL` on a nullable column; ERROR 1067 for anything
+/// but a (signed) literal, for NULL on a NOT NULL column, or for a value
+/// the type cannot hold.
+pub(crate) fn column_default(
+    expr: &Expr,
+    ty: &DataType,
+    name: &str,
+    nullable: bool,
+) -> Result<Option<Value>> {
+    let v = default_value(expr).ok_or_else(|| invalid_default(name))?;
+    if v == Value::Null {
+        if !nullable {
+            return Err(invalid_default(name));
+        }
+        return Ok(None);
+    }
+    Ok(Some(
+        coerce(v, ty, name, 1).map_err(|_| invalid_default(name))?,
+    ))
+}
+
+/// The catalog column for definition `c`, its default coerced to its type
+/// (ERROR 1067 if it can't be). `in_primary_key` makes it NOT NULL.
+pub(crate) fn column_from_def(c: &ColumnDef, in_primary_key: bool) -> Result<Column> {
+    let mut col = column_shape(c, in_primary_key);
+    if let Some(expr) = &c.default {
+        col.default = column_default(expr, &c.ty, &c.name, col.nullable)?;
+    }
+    Ok(col)
+}
+
+/// The primary-key size limits (1170 for TEXT, 1071 for length) and the
+/// AUTO_INCREMENT rule (1075: at most one, an integer, in the primary key).
+fn validate_keys(def: &TableDef) -> Result<()> {
+    let mut total = 0u64;
+    for &i in &def.primary_key {
+        if let Some(c) = def.columns.get(i) {
+            if c.ty == DataType::Text {
+                return Err(Error::sql(
+                    1170,
+                    format!(
+                        "BLOB/TEXT column '{}' used in key specification without a key length",
+                        c.name
+                    ),
+                ));
+            }
+            total += key_size(&c.ty);
+        }
+    }
+    if total > MAX_KEY {
+        return Err(Error::sql(
+            1071,
+            format!("Specified key was too long; max key length is {MAX_KEY} bytes"),
+        ));
+    }
+
+    let autos: Vec<usize> = def
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.auto_increment)
+        .map(|(i, _)| i)
+        .collect();
+    let bad_auto = || {
+        Error::sql(
+            1075,
+            "Incorrect table definition; there can be only one auto column and it must be defined as a key",
+        )
+    };
+    if autos.len() > 1 {
+        return Err(bad_auto());
+    }
+    if let Some(&i) = autos.first() {
+        let integer = def.columns.get(i).is_some_and(|c| is_integer(&c.ty));
+        if !integer || !def.primary_key.contains(&i) {
+            return Err(bad_auto());
+        }
+    }
+    Ok(())
+}
+
+/// The column-list rules: at most `MAX_COLUMNS` columns (1117), and no
+/// name twice, ASCII case-insensitively (1060, naming the second one).
+fn check_columns<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Result<()> {
+    if names.len() > MAX_COLUMNS {
+        return Err(Error::sql(1117, "Too many columns"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            return Err(Error::sql(1060, format!("Duplicate column name '{name}'")));
+        }
+        seen.push(lower);
+    }
+    Ok(())
+}
+
+/// Every rule `CREATE TABLE` enforces on a finished definition: column
+/// count (1117), duplicate column names (1060), the key and AUTO_INCREMENT
+/// rules of `validate_keys`, each index against the ones before it
+/// (`validate_index`: 1061, 1072, 1170, 1071, ...), and the catalog entry
+/// size. (A second primary key, 1068, can't be expressed in a `TableDef`:
+/// whoever merges keys reports it.)
+pub(crate) fn validate_table(def: &TableDef) -> Result<()> {
+    check_columns(def.columns.iter().map(|c| c.name.as_str()))?;
+    validate_keys(def)?;
+    let mut prefix = TableDef {
+        indexes: Vec::with_capacity(def.indexes.len()),
+        ..def.clone()
+    };
+    for idx in &def.indexes {
+        let names: Vec<String> = idx
+            .columns
+            .iter()
+            .filter_map(|&i| def.columns.get(i).map(|c| c.name.clone()))
+            .collect();
+        validate_index(&prefix, Some(&idx.name), &names)?;
+        prefix.indexes.push(idx.clone());
+    }
+    check_def_size(def)
 }
 
 impl Shared {
@@ -112,20 +251,7 @@ impl Exec<'_> {
         for c in &ct.columns {
             check_identifier(&c.name)?;
         }
-        if ct.columns.len() > MAX_COLUMNS {
-            return Err(Error::sql(1117, "Too many columns"));
-        }
-        let mut seen: Vec<String> = Vec::new();
-        for c in &ct.columns {
-            let lower = c.name.to_ascii_lowercase();
-            if seen.contains(&lower) {
-                return Err(Error::sql(
-                    1060,
-                    format!("Duplicate column name '{}'", c.name),
-                ));
-            }
-            seen.push(lower);
-        }
+        check_columns(ct.columns.iter().map(|c| c.name.as_str()))?;
         let index_of = |name: &str| {
             ct.columns
                 .iter()
@@ -158,80 +284,28 @@ impl Exec<'_> {
             primary_key = column_level;
         }
 
-        // Primary-key size limits.
-        let mut total = 0u64;
-        for &i in &primary_key {
-            if let Some(c) = ct.columns.get(i) {
-                if c.ty == DataType::Text {
-                    return Err(Error::sql(
-                        1170,
-                        format!(
-                            "BLOB/TEXT column '{}' used in key specification without a key length",
-                            c.name
-                        ),
-                    ));
-                }
-                total += key_size(&c.ty);
-            }
-        }
-        if total > MAX_KEY {
-            return Err(Error::sql(
-                1071,
-                format!("Specified key was too long; max key length is {MAX_KEY} bytes"),
-            ));
-        }
-
-        // AUTO_INCREMENT rules.
-        let autos: Vec<usize> = ct
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.auto_increment)
-            .map(|(i, _)| i)
-            .collect();
-        let bad_auto = || {
-            Error::sql(
-                1075,
-                "Incorrect table definition; there can be only one auto column and it must be defined as a key",
-            )
+        // Key and AUTO_INCREMENT rules, on the columns' types (their
+        // defaults are checked next, as before).
+        let mut def = TableDef {
+            name: table.to_ascii_lowercase(),
+            columns: ct
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| column_shape(c, primary_key.contains(&i)))
+                .collect(),
+            primary_key,
+            tree_meta: PageId(0),
+            next_auto_inc: 1,
+            next_row_id: 1,
+            indexes: Vec::new(),
+            other_db: None,
         };
-        if autos.len() > 1 {
-            return Err(bad_auto());
-        }
-        if let Some(&i) = autos.first() {
-            let integer = ct.columns.get(i).is_some_and(|c| is_integer(&c.ty));
-            if !integer || !primary_key.contains(&i) {
-                return Err(bad_auto());
-            }
-        }
+        validate_keys(&def)?;
 
         // Columns and defaults.
-        let mut columns = Vec::with_capacity(ct.columns.len());
         for (i, c) in ct.columns.iter().enumerate() {
-            let nullable = !c.not_null && !primary_key.contains(&i);
-            let default = match &c.default {
-                None => None,
-                Some(expr) => {
-                    let v = default_value(expr).ok_or_else(|| invalid_default(&c.name))?;
-                    if v == Value::Null {
-                        if !nullable {
-                            return Err(invalid_default(&c.name));
-                        }
-                        None
-                    } else {
-                        let v =
-                            coerce(v, &c.ty, &c.name, 1).map_err(|_| invalid_default(&c.name))?;
-                        Some(v)
-                    }
-                }
-            };
-            columns.push(Column {
-                name: c.name.clone(),
-                ty: c.ty.clone(),
-                nullable,
-                default,
-                auto_increment: c.auto_increment,
-            });
+            def.columns[i] = column_from_def(c, def.primary_key.contains(&i))?;
         }
 
         if self.catalog().get(table)?.is_some() {
@@ -241,16 +315,6 @@ impl Exec<'_> {
             return Err(Error::sql(1050, format!("Table '{table}' already exists")));
         }
 
-        let mut def = TableDef {
-            name: table.to_ascii_lowercase(),
-            columns,
-            primary_key,
-            tree_meta: PageId(0),
-            next_auto_inc: 1,
-            next_row_id: 1,
-            indexes: Vec::new(),
-            other_db: None,
-        };
         // Validate every index clause, in source order, before any tree exists.
         for clause in &ct.indexes {
             let (name, columns) = validate_index(&def, clause.name.as_deref(), &clause.columns)?;
@@ -328,12 +392,17 @@ impl Exec<'_> {
     /// Reads the latest versions: DDL runs after a full purge with no other
     /// transaction open, so they are every row there is, and no
     /// delete-marked record is left.
-    fn fill_index(&self, def: &TableDef, idx: &IndexDef, tree: &mut BTree) -> Result<()> {
+    pub(crate) fn fill_index(
+        &self,
+        def: &TableDef,
+        idx: &IndexDef,
+        tree: &mut BTree,
+    ) -> Result<()> {
         let table = self.tree(def)?;
-        let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+        let shape = RowShape::of(def);
         for entry in table.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)? {
             let (ck, bytes) = entry?;
-            let row = decode_row(&bytes, &types)?;
+            let row = decode_row(&bytes, &shape)?;
             let values = index_values(idx, &row);
             if idx.unique
                 && !has_null(&values)
@@ -606,11 +675,11 @@ impl Exec<'_> {
         let mut columns: Vec<Vec<Value>> = vec![Vec::new(); chosen.len()];
         self.in_own_txn(|x| {
             let table = x.tree(def)?;
-            let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+            let shape = RowShape::of(def);
             let mode = x.read_mode();
             for entry in table.rows(Bound::Unbounded, Bound::Unbounded, mode)? {
                 let (_, bytes) = entry?;
-                let mut row = decode_row(&bytes, &types)?;
+                let mut row = decode_row(&bytes, &shape)?;
                 for (out, &i) in columns.iter_mut().zip(chosen) {
                     out.push(std::mem::replace(&mut row[i], Value::Null));
                 }

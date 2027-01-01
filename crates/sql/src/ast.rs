@@ -279,6 +279,77 @@ pub struct ColumnDef {
     pub primary_key: bool,
 }
 
+/// Where `ADD`/`MODIFY`/`CHANGE COLUMN` places a column.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnPosition {
+    First,
+    After(String),
+}
+
+/// The `ALGORITHM=` clause of `ALTER TABLE`, ordered by how much work it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AlterAlgorithm {
+    Default,
+    Instant,
+    Inplace,
+    Copy,
+}
+
+/// The `LOCK=` clause of `ALTER TABLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterLock {
+    Default,
+    None,
+    Shared,
+    Exclusive,
+}
+
+/// One comma-separated change of an `ALTER TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterItem {
+    /// `position: None` means at the end.
+    AddColumn {
+        def: ColumnDef,
+        position: Option<ColumnPosition>,
+    },
+    DropColumn(String),
+    /// `position: None` means the column stays in place.
+    ModifyColumn {
+        def: ColumnDef,
+        position: Option<ColumnPosition>,
+    },
+    ChangeColumn {
+        old: String,
+        def: ColumnDef,
+        position: Option<ColumnPosition>,
+    },
+    RenameColumn {
+        from: String,
+        to: String,
+    },
+    SetDefault {
+        column: String,
+        default: Expr,
+    },
+    DropDefault(String),
+    AddIndex {
+        name: Option<String>,
+        unique: bool,
+        columns: Vec<String>,
+    },
+    AddPrimaryKey(Vec<String>),
+    DropIndex(String),
+    DropPrimaryKey,
+    RenameIndex {
+        from: String,
+        to: String,
+    },
+    RenameTable(TableName),
+    AutoIncrement(u64),
+    Algorithm(AlterAlgorithm),
+    Lock(AlterLock),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTable {
     pub name: TableName,
@@ -598,6 +669,13 @@ pub enum Statement {
         from: String,
         to: String,
     },
+    /// `ALTER TABLE t item [, item ...]`; `items` is empty for a bare `ALTER TABLE t`.
+    AlterTable {
+        table: TableName,
+        items: Vec<AlterItem>,
+    },
+    /// `RENAME TABLE a TO b [, c TO d ...]`.
+    RenameTable(Vec<(TableName, TableName)>),
     /// `SHOW CREATE DATABASE|SCHEMA [IF NOT EXISTS] name`.
     ShowCreateDatabase {
         name: String,

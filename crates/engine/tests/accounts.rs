@@ -912,3 +912,86 @@ fn qualified_name_checks_written_database() {
         "ERROR 1142: INSERT command denied to user 'ana'@'localhost' for table 't'"
     );
 }
+
+// ---- ALTER TABLE and RENAME TABLE privileges (milestone 12, task 6) ----
+
+/// `shop` with tables `t` and `orders`, and `ana` holding `privs` on `shop.*`.
+fn ana_on_shop(inst: &Arc<Instance>, privs: &str) -> Connection {
+    let mut r = root(inst);
+    shop(&mut r);
+    ok(&mut r, "CREATE USER ana");
+    ok(&mut r, &format!("GRANT {privs} ON shop.* TO ana"));
+    let mut a = as_user(inst, "ana", "%");
+    ok(&mut a, "USE shop");
+    a
+}
+
+#[test]
+fn alter_needs_alter() {
+    let (_d, inst) = setup();
+    let mut a = ana_on_shop(&inst, "SELECT");
+    assert_eq!(
+        err(&mut a, "ALTER TABLE shop.t ADD c INT"),
+        "ERROR 1142: ALTER command denied to user 'ana'@'localhost' for table 't'"
+    );
+    ok(&mut root(&inst), "GRANT ALTER ON shop.* TO ana");
+    ok(&mut a, "ALTER TABLE shop.t ADD c INT");
+}
+
+#[test]
+fn index_only_alter_passes_with_index() {
+    let (_d, inst) = setup();
+    let mut a = ana_on_shop(&inst, "INDEX");
+    ok(&mut a, "ALTER TABLE t ADD INDEX i (a)");
+    ok(&mut a, "ALTER TABLE t DROP INDEX i");
+    assert_eq!(
+        err(&mut a, "ALTER TABLE t ADD c INT"),
+        "ERROR 1142: ALTER command denied to user 'ana'@'localhost' for table 't'"
+    );
+    // Mixed with a column change it needs ALTER.
+    assert!(
+        a.execute_batch("ALTER TABLE t ADD INDEX j (a), ADD c INT")
+            .error
+            .is_some()
+    );
+}
+
+#[test]
+fn rename_needs_four_privileges() {
+    let all = ["ALTER", "DROP", "CREATE", "INSERT"];
+    for missing in all {
+        let (_d, inst) = setup();
+        let have: Vec<&str> = all.iter().copied().filter(|p| *p != missing).collect();
+        let mut a = ana_on_shop(&inst, &have.join(", "));
+        let want = format!(
+            "ERROR 1142: {missing} command denied to user 'ana'@'localhost' for table '{}'",
+            if missing == "ALTER" || missing == "DROP" {
+                "t"
+            } else {
+                "u"
+            }
+        );
+        assert_eq!(err(&mut a, "RENAME TABLE t TO u"), want, "{missing}");
+        assert_eq!(err(&mut a, "ALTER TABLE t RENAME TO u"), want, "{missing}");
+    }
+    let (_d, inst) = setup();
+    let mut a = ana_on_shop(&inst, "ALTER, DROP, CREATE, INSERT");
+    ok(&mut a, "RENAME TABLE t TO u");
+    ok(&mut a, "ALTER TABLE u RENAME TO v");
+}
+
+#[test]
+fn grant_tables_refuse_alter() {
+    let (_d, inst) = setup();
+    let mut c = root(&inst);
+    ok(&mut c, "USE mysql");
+    for sql in [
+        "ALTER TABLE user ADD c INT",
+        "ALTER TABLE user RENAME INDEX a TO b",
+        "RENAME TABLE user TO u",
+        "RENAME TABLE t TO user",
+        "ALTER TABLE t RENAME TO user",
+    ] {
+        assert_eq!(err(&mut c, sql), DENIED, "{sql}");
+    }
+}

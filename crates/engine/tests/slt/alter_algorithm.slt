@@ -1,0 +1,343 @@
+# ALGORITHM= against the spec's algorithm table: each INSTANT line runs
+# with ALGORITHM=INSTANT; each INPLACE line is refused with it (1846), then
+# runs with ALGORITHM=INPLACE. Then the COPY lines.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, v VARCHAR(10), n INT NOT NULL, d INT DEFAULT 1, KEY kb (b), UNIQUE KEY ua (a))
+
+statement ok
+INSERT INTO t VALUES (1, 1, 1, 'x', 1, 1), (2, 2, 2, 'y', 2, 2)
+
+# ---------------------------------------------------------------- INSTANT
+
+# ADD COLUMN as the last column.
+statement ok
+ALTER TABLE t ADD COLUMN c INT AFTER d, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE t ADD COLUMN c2 INT NOT NULL, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE t ADD COLUMN (c3 INT, c4 INT), ALGORITHM=INSTANT
+
+# RENAME COLUMN, and CHANGE that only renames.
+statement ok
+ALTER TABLE t RENAME COLUMN b TO bb, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE t CHANGE bb b INT, ALGORITHM=INSTANT
+
+# Defaults.
+statement ok
+ALTER TABLE t ALTER COLUMN b SET DEFAULT 7, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE t ALTER COLUMN d DROP DEFAULT, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE t MODIFY b INT DEFAULT 4, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE t CHANGE b b INT DEFAULT 5, ALGORITHM=INSTANT
+
+# The same as the current column, or where it already is.
+statement ok
+ALTER TABLE t MODIFY b INT DEFAULT 5 AFTER a, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE t MODIFY n INT NOT NULL, ALGORITHM=INSTANT
+
+# Indexes and the table name.
+statement ok
+ALTER TABLE t RENAME INDEX kb TO kb2, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE t RENAME TO u, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE u RENAME TO t, ALGORITHM=INSTANT
+
+query
+DESCRIBE t
+----
+id|int|NO|PRI|NULL|(empty)
+a|int|YES|UNI|NULL|(empty)
+b|int|YES|MUL|5|(empty)
+v|varchar(10)|YES|(empty)|NULL|(empty)
+n|int|NO|(empty)|NULL|(empty)
+d|int|YES|(empty)|NULL|(empty)
+c|int|YES|(empty)|NULL|(empty)
+c2|int|NO|(empty)|NULL|(empty)
+c3|int|YES|(empty)|NULL|(empty)
+c4|int|YES|(empty)|NULL|(empty)
+
+query
+SELECT * FROM t ORDER BY id
+----
+1|1|1|x|1|1|NULL|0|NULL|NULL
+2|2|2|y|2|2|NULL|0|NULL|NULL
+
+# ---------------------------------------------------------------- INPLACE
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t MODIFY v VARCHAR(20), ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t MODIFY v TEXT, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t CHANGE v w VARCHAR(20), ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t MODIFY n INT NULL, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t ADD INDEX (v), ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t ADD UNIQUE (v), ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t DROP INDEX kb2, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t AUTO_INCREMENT = 5, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE t ADD COLUMN c5 INT, ADD INDEX (c5), ALGORITHM=INSTANT
+
+# The same statements run in place.
+statement ok
+ALTER TABLE t CHANGE v w VARCHAR(20), ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY w TEXT, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY n INT NULL, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t ADD INDEX (c3), ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t ADD UNIQUE (c4), ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t DROP INDEX kb2, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t AUTO_INCREMENT = 5, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t ADD COLUMN c5 INT, ADD INDEX (c5), ALGORITHM=INPLACE
+
+# ALGORITHM=INPLACE on an instant-only statement runs it in place.
+statement ok
+ALTER TABLE t RENAME COLUMN c5 TO c6, ALGORITHM=INPLACE
+
+query
+SHOW INDEX FROM t
+----
+t|0|PRIMARY|1|id|(empty)|BTREE
+t|0|ua|1|a|YES|BTREE
+t|1|c3|1|c3|YES|BTREE
+t|0|c4|1|c4|YES|BTREE
+t|1|c5|1|c6|YES|BTREE
+
+query
+SELECT id, w, n, c6 FROM t WHERE c3 IS NULL ORDER BY id
+----
+1|x|1|NULL
+2|y|2|NULL
+
+statement ok
+INSERT INTO t (id, a, w, n, c2, c6) VALUES (3, 3, 'a much longer text', NULL, 9, 6)
+
+query
+SELECT id, b, w, d, c2 FROM t WHERE c6 = 6
+----
+3|5|a much longer text|NULL|9
+
+# ---------------------------------------------------------------- COPY
+# Each COPY line is refused with ALGORITHM=INSTANT and with
+# ALGORITHM=INPLACE (1846, "Try ALGORITHM=COPY"), then runs with
+# ALGORITHM=COPY.
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t ADD COLUMN e1 INT FIRST, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t ADD COLUMN e1 INT FIRST, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t ADD COLUMN e1 INT FIRST, ALGORITHM=COPY
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t ADD COLUMN e2 INT AFTER id, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t ADD COLUMN e2 INT AFTER id, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t ADD COLUMN e2 INT AFTER id, ALGORITHM=COPY
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t DROP COLUMN e1, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t DROP COLUMN e1, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t DROP COLUMN e1, ALGORITHM=COPY
+
+# A type change.
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY d BIGINT, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY d BIGINT, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY d BIGINT, ALGORITHM=COPY
+
+# Narrowing.
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY w VARCHAR(30), ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY w VARCHAR(30), ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY w VARCHAR(30), ALGORITHM=COPY
+
+# NULL to NOT NULL.
+statement ok
+UPDATE t SET n = 3 WHERE n IS NULL
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY n INT NOT NULL, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY n INT NOT NULL, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY n INT NOT NULL, ALGORITHM=COPY
+
+# Moving a column.
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY c6 INT AFTER id, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY c6 INT AFTER id, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY c6 INT AFTER id, ALGORITHM=COPY
+
+# Adding and removing AUTO_INCREMENT.
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY id INT AUTO_INCREMENT, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY id INT AUTO_INCREMENT, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY id INT AUTO_INCREMENT, ALGORITHM=COPY
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY id INT, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY id INT, ALGORITHM=COPY
+
+# An AUTO_INCREMENT column added, and dropped again.
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t DROP PRIMARY KEY, ADD COLUMN seq INT AUTO_INCREMENT PRIMARY KEY, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t DROP PRIMARY KEY, ADD COLUMN seq INT AUTO_INCREMENT PRIMARY KEY, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t DROP PRIMARY KEY, ADD COLUMN seq INT AUTO_INCREMENT PRIMARY KEY, ALGORITHM=COPY
+
+query
+SELECT seq, id FROM t ORDER BY seq
+----
+1|1
+2|2
+3|3
+
+# DROP PRIMARY KEY and ADD PRIMARY KEY.
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t DROP COLUMN seq, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t DROP COLUMN seq, ALGORITHM=COPY
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t ADD PRIMARY KEY (id), ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t ADD PRIMARY KEY (id), ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t ADD PRIMARY KEY (id), ALGORITHM=COPY
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t DROP PRIMARY KEY, ALGORITHM=INSTANT
+
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t DROP PRIMARY KEY, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t DROP PRIMARY KEY, ALGORITHM=COPY
+
+statement ok
+ALTER TABLE t ADD PRIMARY KEY (id), ALGORITHM=COPY
+
+# A primary-key column's type.
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE t MODIFY id BIGINT, ALGORITHM=INPLACE
+
+statement ok
+ALTER TABLE t MODIFY id BIGINT, ALGORITHM=COPY
+
+# ALGORITHM=COPY rebuilds even an instant-only statement.
+statement ok
+ALTER TABLE t RENAME COLUMN c6 TO c7, ALGORITHM=COPY
+
+query
+DESCRIBE t
+----
+id|bigint|NO|PRI|NULL|(empty)
+c7|int|YES|MUL|NULL|(empty)
+e2|int|YES|(empty)|NULL|(empty)
+a|int|YES|UNI|NULL|(empty)
+b|int|YES|(empty)|5|(empty)
+w|varchar(30)|YES|(empty)|NULL|(empty)
+n|int|NO|(empty)|NULL|(empty)
+d|bigint|YES|(empty)|NULL|(empty)
+c|int|YES|(empty)|NULL|(empty)
+c2|int|NO|(empty)|NULL|(empty)
+c3|int|YES|MUL|NULL|(empty)
+c4|int|YES|UNI|NULL|(empty)
+
+query
+SHOW INDEX FROM t
+----
+t|0|PRIMARY|1|id|(empty)|BTREE
+t|0|ua|1|a|YES|BTREE
+t|1|c3|1|c3|YES|BTREE
+t|0|c4|1|c4|YES|BTREE
+t|1|c5|1|c7|YES|BTREE
+
+query
+SELECT id, c7, a, w, n, d, c2 FROM t ORDER BY id
+----
+1|NULL|1|x|1|1|0
+2|NULL|2|y|2|2|0
+3|6|3|a much longer text|3|NULL|9
+
+query
+SELECT id FROM t WHERE c7 = 6
+----
+3

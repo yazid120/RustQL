@@ -1010,3 +1010,78 @@ fn function_headers_keep_the_written_spelling() {
     let e = db.execute("SELECT NoSuch(1)").unwrap_err().to_string();
     assert!(e.contains("FUNCTION NoSuch does not"), "{e}");
 }
+
+/// Tables altered each way scan the same in both executors: `p` by two
+/// instant adds with rows between (rows of three shapes), `q` by a COPY
+/// that adds a first column and widens another, `r` by an in-place index
+/// add.
+#[test]
+fn altered_tables_scan_same() {
+    /// Inserts one row per id, each `row(id)`.
+    fn insert(
+        db: &mut Database,
+        table: &str,
+        ids: std::ops::RangeInclusive<i64>,
+        row: impl Fn(i64) -> String,
+    ) {
+        let values: Vec<String> = ids.map(row).collect();
+        db.execute(&format!("INSERT INTO {table} VALUES {}", values.join(", ")))
+            .unwrap();
+    }
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE p (id INT PRIMARY KEY, a INT)")
+        .unwrap();
+    insert(&mut db, "p", 1..=20, |i| format!("({i}, {})", i % 4));
+    db.execute("ALTER TABLE p ADD b INT DEFAULT 5, ALGORITHM=INSTANT")
+        .unwrap();
+    insert(&mut db, "p", 21..=40, |i| {
+        format!("({i}, {}, {})", i % 4, i % 3)
+    });
+    db.execute("ALTER TABLE p ADD c VARCHAR(10) DEFAULT 'z', ALGORITHM=INSTANT")
+        .unwrap();
+    insert(&mut db, "p", 41..=60, |i| {
+        format!("({i}, {}, NULL, 'c{}')", i % 4, i % 5)
+    });
+
+    db.execute("CREATE TABLE q (id INT PRIMARY KEY, pid INT, x VARCHAR(5))")
+        .unwrap();
+    insert(&mut db, "q", 1..=30, |i| {
+        format!("({i}, {}, 'x{}')", i * 2, i % 6)
+    });
+    db.execute("ALTER TABLE q ADD y INT DEFAULT 2 FIRST, MODIFY pid BIGINT, ALGORITHM=COPY")
+        .unwrap();
+
+    db.execute("CREATE TABLE r (id INT PRIMARY KEY, k INT, m INT)")
+        .unwrap();
+    insert(&mut db, "r", 1..=40, |i| format!("({i}, {}, {i})", i % 7));
+    db.execute("ALTER TABLE r ADD INDEX rk (k), ALGORITHM=INPLACE")
+        .unwrap();
+
+    // The rows before each add read its default.
+    assert_eq!(
+        rows(&mut db, "SELECT b, c FROM p WHERE id IN (1, 21, 41)"),
+        [
+            vec![Value::Int(5), Value::Text("z".into())],
+            vec![Value::Int(0), Value::Text("z".into())],
+            vec![Value::Null, Value::Text("c1".into())],
+        ]
+    );
+    for sql in [
+        "SELECT * FROM p",
+        "SELECT * FROM q",
+        "SELECT * FROM r",
+        "SELECT id, c FROM p WHERE b = 5 OR c <> 'z'",
+        "SELECT id, y, pid FROM q WHERE pid > 20",
+        "SELECT id, m FROM r WHERE k = 3",
+        "SELECT b, COUNT(*), SUM(a) FROM p GROUP BY b",
+        "SELECT y, COUNT(*), MAX(pid) FROM q GROUP BY y",
+        "SELECT k, COUNT(*) FROM r GROUP BY k",
+        "SELECT p.id, p.c, q.y, q.x FROM p JOIN q ON q.pid = p.id",
+        "SELECT r.id, r.k, p.b FROM r JOIN p ON p.id = r.m WHERE r.k > 2",
+        "SELECT id, c FROM p ORDER BY c, id",
+        "SELECT id, y FROM q ORDER BY y DESC, id",
+    ] {
+        assert!(!rows(&mut db, sql).is_empty(), "{sql}");
+        assert_same(&mut db, sql);
+    }
+}

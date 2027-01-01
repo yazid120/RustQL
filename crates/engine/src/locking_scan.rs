@@ -51,12 +51,12 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use rustql_sql::{DataType, LockWaitPolicy};
+use rustql_sql::LockWaitPolicy;
 use rustql_storage::{BTree, Implicit, LockKey, LockKind, LockMode, Locked, NewLock};
 
 use crate::catalog::{IndexDef, TableDef};
 use crate::database::Shared;
-use crate::encoding::decode_row;
+use crate::encoding::{RowShape, decode_row};
 use crate::error::{Error, Result};
 use crate::index::{entry_key, open_tree};
 use crate::query::access::Access;
@@ -118,7 +118,7 @@ pub(crate) struct LockingCursor {
     table: BTree,
     /// The secondary index scanned and its tree, `None` for the table tree.
     secondary: Option<(IndexDef, BTree)>,
-    types: Vec<DataType>,
+    shape: RowShape,
     upper: Bound<Vec<u8>>,
     eq_unique: bool,
     /// Where the next record is looked for.
@@ -166,7 +166,7 @@ impl LockingCursor {
         Ok(LockingCursor {
             table: db.tree(def)?,
             secondary,
-            types: def.columns.iter().map(|c| c.ty.clone()).collect(),
+            shape: RowShape::of(def),
             upper,
             eq_unique,
             from: lower,
@@ -209,7 +209,7 @@ impl LockingCursor {
         if latest.deleted {
             return Ok(None);
         }
-        let row = decode_row(&latest.row, &self.types)?;
+        let row = decode_row(&latest.row, &self.shape)?;
         Ok(match &self.secondary {
             Some((idx, _)) if entry_key(idx, &row, ck) != k => None,
             _ => Some(row),

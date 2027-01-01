@@ -2,6 +2,9 @@
 //! the catalog and the `Database` entry point.
 
 mod accounts;
+mod alter;
+#[cfg(test)]
+mod alter_tests;
 #[cfg(test)]
 mod batch_tests;
 pub mod catalog;

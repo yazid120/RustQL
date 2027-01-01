@@ -3,7 +3,7 @@
 //! uses.
 
 use rustql_sql::{
-    Expr, InsertSource, Select, SelectItem, Statement, TableName, TableRef, TableSource,
+    AlterItem, Expr, InsertSource, Select, SelectItem, Statement, TableName, TableRef, TableSource,
 };
 
 use crate::error::{Error, Result};
@@ -64,7 +64,8 @@ pub(crate) struct Found<'a> {
 }
 
 /// The tables a statement writes: the target of an INSERT, UPDATE, DELETE,
-/// CREATE/DROP TABLE, CREATE/DROP INDEX or ANALYZE TABLE. Empty for any
+/// CREATE/DROP TABLE, CREATE/DROP INDEX, ALTER TABLE (and its rename target),
+/// RENAME TABLE (every source and target) or ANALYZE TABLE. Empty for any
 /// other statement.
 pub(crate) fn write_targets(stmt: &Statement) -> Vec<&TableName> {
     match stmt {
@@ -75,8 +76,22 @@ pub(crate) fn write_targets(stmt: &Statement) -> Vec<&TableName> {
         Statement::CreateIndex(c) => vec![&c.table],
         Statement::DropIndex { table, .. } => vec![table],
         Statement::DropTable { names, .. } => names.iter().collect(),
+        Statement::AlterTable { table, items } => {
+            let mut out = vec![table];
+            out.extend(items.iter().filter_map(rename_target));
+            out
+        }
+        Statement::RenameTable(pairs) => pairs.iter().flat_map(|(a, b)| [a, b]).collect(),
         Statement::Analyze(a) => a.tables.iter().collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The new table name of a `RENAME TO` item.
+fn rename_target(item: &AlterItem) -> Option<&TableName> {
+    match item {
+        AlterItem::RenameTable(t) => Some(t),
+        _ => None,
     }
 }
 
@@ -236,6 +251,13 @@ impl<'a> Found<'a> {
             Statement::CreateIndex(c) => self.tables.push(&c.table),
             Statement::DropIndex { table, .. } => self.tables.push(table),
             Statement::DropTable { names, .. } => self.tables.extend(names),
+            Statement::AlterTable { table, items } => {
+                self.tables.push(table);
+                self.tables.extend(items.iter().filter_map(rename_target));
+            }
+            Statement::RenameTable(pairs) => {
+                self.tables.extend(pairs.iter().flat_map(|(a, b)| [a, b]));
+            }
             Statement::Describe(t) | Statement::ShowIndex(t) => self.tables.push(t),
             Statement::Analyze(a) => self.tables.extend(&a.tables),
             Statement::SetVariables(list) => list.iter().for_each(|a| self.expr(&a.value)),
@@ -247,6 +269,32 @@ impl<'a> Found<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stmt(sql: &str) -> Statement {
+        rustql_sql::parse(sql).unwrap().remove(0)
+    }
+
+    #[test]
+    fn alter_and_rename_table_names() {
+        let names = |sql: &str| {
+            let s = stmt(sql);
+            write_targets(&s)
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("ALTER TABLE t ADD c INT, RENAME TO u"),
+            ["`t`", "`u`"]
+        );
+        assert_eq!(
+            names("RENAME TABLE a TO b, c TO d"),
+            ["`a`", "`b`", "`c`", "`d`"]
+        );
+        assert!(require_local(&stmt("ALTER TABLE o.t ADD c INT"), "shop").is_err());
+        assert!(require_local(&stmt("ALTER TABLE t RENAME o.u"), "shop").is_err());
+        assert!(require_local(&stmt("RENAME TABLE t TO u"), "shop").is_ok());
+    }
 
     #[test]
     fn bare_name_is_local() {

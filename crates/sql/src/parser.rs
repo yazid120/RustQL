@@ -114,6 +114,17 @@ fn is_niladic_keyword(w: &str) -> bool {
     .any(|r| r.eq_ignore_ascii_case(w))
 }
 
+/// Appends each column-level `UNIQUE` clause as an `AddIndex` item.
+fn push_uniques(items: &mut Vec<AlterItem>, uniques: Vec<IndexClause>) {
+    for u in uniques {
+        items.push(AlterItem::AddIndex {
+            name: u.name,
+            unique: u.unique,
+            columns: u.columns,
+        });
+    }
+}
+
 fn bin(op: BinaryOp, left: Expr, right: Expr) -> Expr {
     Expr::Binary {
         op,
@@ -1074,10 +1085,217 @@ impl Parser<'_> {
 
     /// `ALTER USER acct IDENTIFIED BY 'pw'`, after `ALTER`.
     fn alter(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("TABLE") {
+            return self.alter_table();
+        }
         self.expect_kw("USER")?;
         let account = self.account()?;
         let password = self.identified_by()?;
         Ok(Statement::AlterUserPassword { account, password })
+    }
+
+    /// `ALTER TABLE t [item [, item ...]]`, after `ALTER TABLE`.
+    fn alter_table(&mut self) -> Result<Statement, ParseError> {
+        let table = self.table_name()?;
+        let mut items = Vec::new();
+        if !matches!(self.peek(), Tok::Eof) && !self.is_punct(";") {
+            let (mut algorithm, mut lock) = (false, false);
+            loop {
+                self.alter_item(&mut items, &mut algorithm, &mut lock)?;
+                if !self.accept_punct(",") {
+                    break;
+                }
+            }
+        }
+        Ok(Statement::AlterTable { table, items })
+    }
+
+    fn column_position(&mut self) -> Result<Option<ColumnPosition>, ParseError> {
+        if self.accept_kw("FIRST") {
+            Ok(Some(ColumnPosition::First))
+        } else if self.accept_kw("AFTER") {
+            Ok(Some(ColumnPosition::After(self.ident()?)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Parses a column definition and pushes it with its position; a
+    /// column-level `UNIQUE` follows as its own `AddIndex` item.
+    fn alter_column(
+        &mut self,
+        items: &mut Vec<AlterItem>,
+        build: impl FnOnce(ColumnDef, Option<ColumnPosition>) -> AlterItem,
+        with_position: bool,
+    ) -> Result<(), ParseError> {
+        let mut uniques = Vec::new();
+        let def = self.column_def(&mut uniques)?;
+        let position = if with_position {
+            self.column_position()?
+        } else {
+            None
+        };
+        items.push(build(def, position));
+        push_uniques(items, uniques);
+        Ok(())
+    }
+
+    fn alter_item(
+        &mut self,
+        items: &mut Vec<AlterItem>,
+        algorithm: &mut bool,
+        lock: &mut bool,
+    ) -> Result<(), ParseError> {
+        if self.accept_kw("ADD") {
+            if self.accept_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                items.push(AlterItem::AddPrimaryKey(self.paren_ident_list()?));
+                return Ok(());
+            }
+            let unique = self.accept_kw("UNIQUE");
+            if unique || self.is_kw("INDEX") || self.is_kw("KEY") {
+                if !self.accept_kw("INDEX") {
+                    self.accept_kw("KEY");
+                }
+                let name = if self.is_punct("(") {
+                    None
+                } else {
+                    Some(self.ident()?)
+                };
+                let columns = self.paren_ident_list()?;
+                items.push(AlterItem::AddIndex {
+                    name,
+                    unique,
+                    columns,
+                });
+                return Ok(());
+            }
+            self.accept_kw("COLUMN");
+            if self.accept_punct("(") {
+                loop {
+                    self.alter_column(
+                        items,
+                        |def, position| AlterItem::AddColumn { def, position },
+                        false,
+                    )?;
+                    if !self.accept_punct(",") {
+                        break;
+                    }
+                }
+                return self.expect_punct(")");
+            }
+            return self.alter_column(
+                items,
+                |def, position| AlterItem::AddColumn { def, position },
+                true,
+            );
+        }
+        if self.accept_kw("DROP") {
+            if self.accept_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                items.push(AlterItem::DropPrimaryKey);
+            } else if self.accept_kw("INDEX") || self.accept_kw("KEY") {
+                items.push(AlterItem::DropIndex(self.ident()?));
+            } else {
+                self.accept_kw("COLUMN");
+                items.push(AlterItem::DropColumn(self.ident()?));
+            }
+            return Ok(());
+        }
+        if self.accept_kw("MODIFY") {
+            self.accept_kw("COLUMN");
+            return self.alter_column(
+                items,
+                |def, position| AlterItem::ModifyColumn { def, position },
+                true,
+            );
+        }
+        if self.accept_kw("CHANGE") {
+            self.accept_kw("COLUMN");
+            let old = self.ident()?;
+            return self.alter_column(
+                items,
+                |def, position| AlterItem::ChangeColumn { old, def, position },
+                true,
+            );
+        }
+        if self.accept_kw("RENAME") {
+            if self.accept_kw("COLUMN") {
+                let from = self.ident()?;
+                self.expect_kw("TO")?;
+                items.push(AlterItem::RenameColumn {
+                    from,
+                    to: self.ident()?,
+                });
+            } else if self.accept_kw("INDEX") || self.accept_kw("KEY") {
+                let from = self.ident()?;
+                self.expect_kw("TO")?;
+                items.push(AlterItem::RenameIndex {
+                    from,
+                    to: self.ident()?,
+                });
+            } else {
+                if !self.accept_kw("TO") {
+                    self.accept_kw("AS");
+                }
+                items.push(AlterItem::RenameTable(self.table_name()?));
+            }
+            return Ok(());
+        }
+        if self.accept_kw("ALTER") {
+            self.accept_kw("COLUMN");
+            let column = self.ident()?;
+            if self.accept_kw("DROP") {
+                self.expect_kw("DEFAULT")?;
+                items.push(AlterItem::DropDefault(column));
+            } else {
+                self.expect_kw("SET")?;
+                self.expect_kw("DEFAULT")?;
+                self.nodes = 0;
+                let default = self.additive()?;
+                items.push(AlterItem::SetDefault { column, default });
+            }
+            return Ok(());
+        }
+        if self.accept_kw("AUTO_INCREMENT") {
+            self.accept_punct("=");
+            let n = match self.peek() {
+                Tok::Number(s) => s.parse::<u64>().map_err(|_| self.err())?,
+                _ => return Err(self.err()),
+            };
+            self.advance();
+            items.push(AlterItem::AutoIncrement(n));
+            return Ok(());
+        }
+        if self.is_kw("ALGORITHM") || self.is_kw("LOCK") {
+            let is_algorithm = self.is_kw("ALGORITHM");
+            let seen = if is_algorithm { algorithm } else { lock };
+            if *seen {
+                return Err(self.err());
+            }
+            *seen = true;
+            self.advance();
+            self.accept_punct("=");
+            let word = match self.peek() {
+                Tok::Word(w) => w.to_ascii_uppercase(),
+                _ => return Err(self.err()),
+            };
+            let item = match (is_algorithm, word.as_str()) {
+                (true, "DEFAULT") => AlterItem::Algorithm(AlterAlgorithm::Default),
+                (true, "INSTANT") => AlterItem::Algorithm(AlterAlgorithm::Instant),
+                (true, "INPLACE") => AlterItem::Algorithm(AlterAlgorithm::Inplace),
+                (true, "COPY") => AlterItem::Algorithm(AlterAlgorithm::Copy),
+                (false, "DEFAULT") => AlterItem::Lock(AlterLock::Default),
+                (false, "NONE") => AlterItem::Lock(AlterLock::None),
+                (false, "SHARED") => AlterItem::Lock(AlterLock::Shared),
+                (false, "EXCLUSIVE") => AlterItem::Lock(AlterLock::Exclusive),
+                _ => return Err(self.err()),
+            };
+            self.advance();
+            items.push(item);
+            return Ok(());
+        }
+        Err(self.err())
     }
 
     /// `SET PASSWORD [FOR acct] = 'pw'`, after `SET`.
@@ -1211,6 +1429,18 @@ impl Parser<'_> {
     }
 
     fn rename(&mut self) -> Result<Statement, ParseError> {
+        if self.accept_kw("TABLE") {
+            let mut pairs = Vec::new();
+            loop {
+                let from = self.table_name()?;
+                self.expect_kw("TO")?;
+                pairs.push((from, self.table_name()?));
+                if !self.accept_punct(",") {
+                    break;
+                }
+            }
+            return Ok(Statement::RenameTable(pairs));
+        }
         if self.accept_kw("USER") {
             let from = self.account()?;
             self.expect_kw("TO")?;
@@ -4486,5 +4716,194 @@ mod tests {
                 assert!(parse(&sql).is_err(), "{prefix}");
             }
         });
+    }
+
+    fn alter(sql: &str) -> (TableName, Vec<AlterItem>) {
+        match parse(sql).unwrap().remove(0) {
+            Statement::AlterTable { table, items } => (table, items),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn cdef(name: &str, ty: DataType) -> ColumnDef {
+        ColumnDef {
+            name: name.into(),
+            ty,
+            not_null: false,
+            default: None,
+            auto_increment: false,
+            primary_key: false,
+        }
+    }
+
+    fn after(c: &str) -> Option<ColumnPosition> {
+        Some(ColumnPosition::After(c.into()))
+    }
+
+    #[test]
+    fn alter_table_forms() {
+        let t = TableName::bare("t");
+        let add = |name: &str, ty| AlterItem::AddColumn {
+            def: cdef(name, ty),
+            position: None,
+        };
+
+        let mut d = cdef("c", DataType::Int);
+        d.not_null = true;
+        d.default = Some(int(0));
+        assert_eq!(
+            alter("ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 0 AFTER b"),
+            (
+                t.clone(),
+                vec![AlterItem::AddColumn {
+                    def: d,
+                    position: after("b")
+                }]
+            )
+        );
+        assert_eq!(
+            alter("ALTER TABLE t ADD (x INT, y TEXT)").1,
+            vec![add("x", DataType::Int), add("y", DataType::Text)]
+        );
+        let (table, items) = alter("ALTER TABLE db.t DROP c, MODIFY d VARCHAR(10) FIRST");
+        assert_eq!(
+            table,
+            TableName {
+                db: Some("db".into()),
+                name: "t".into()
+            }
+        );
+        assert_eq!(
+            items,
+            vec![
+                AlterItem::DropColumn("c".into()),
+                AlterItem::ModifyColumn {
+                    def: cdef("d", DataType::Varchar(10)),
+                    position: Some(ColumnPosition::First)
+                }
+            ]
+        );
+        assert_eq!(
+            alter("ALTER TABLE t CHANGE COLUMN a b BIGINT UNIQUE").1,
+            vec![
+                AlterItem::ChangeColumn {
+                    old: "a".into(),
+                    def: cdef("b", DataType::BigInt),
+                    position: None
+                },
+                AlterItem::AddIndex {
+                    name: None,
+                    unique: true,
+                    columns: vec!["b".into()]
+                }
+            ]
+        );
+        assert_eq!(
+            alter("ALTER TABLE t RENAME COLUMN a TO b, ALTER COLUMN c SET DEFAULT 'x', ALTER d DROP DEFAULT").1,
+            vec![
+                AlterItem::RenameColumn {
+                    from: "a".into(),
+                    to: "b".into()
+                },
+                AlterItem::SetDefault {
+                    column: "c".into(),
+                    default: s("x")
+                },
+                AlterItem::DropDefault("d".into())
+            ]
+        );
+        assert_eq!(
+            alter("ALTER TABLE t ADD INDEX (a), ADD UNIQUE KEY u (a, b), ADD PRIMARY KEY (id), DROP KEY k, DROP PRIMARY KEY, RENAME INDEX i TO j").1,
+            vec![
+                AlterItem::AddIndex {
+                    name: None,
+                    unique: false,
+                    columns: vec!["a".into()]
+                },
+                AlterItem::AddIndex {
+                    name: Some("u".into()),
+                    unique: true,
+                    columns: vec!["a".into(), "b".into()]
+                },
+                AlterItem::AddPrimaryKey(vec!["id".into()]),
+                AlterItem::DropIndex("k".into()),
+                AlterItem::DropPrimaryKey,
+                AlterItem::RenameIndex {
+                    from: "i".into(),
+                    to: "j".into()
+                }
+            ]
+        );
+        for sql in [
+            "ALTER TABLE t RENAME TO u",
+            "ALTER TABLE t RENAME AS u",
+            "ALTER TABLE t RENAME u",
+        ] {
+            assert_eq!(
+                alter(sql).1,
+                vec![AlterItem::RenameTable(TableName::bare("u"))],
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            alter("ALTER TABLE t AUTO_INCREMENT = 100, ALGORITHM=INPLACE, LOCK EXCLUSIVE").1,
+            vec![
+                AlterItem::AutoIncrement(100),
+                AlterItem::Algorithm(AlterAlgorithm::Inplace),
+                AlterItem::Lock(AlterLock::Exclusive)
+            ]
+        );
+        assert_eq!(alter("ALTER TABLE t"), (t, vec![]));
+
+        for sql in [
+            "ALTER TABLE t ALGORITHM=COPY, ALGORITHM=COPY",
+            "ALTER TABLE t LOCK=NONE, LOCK=NONE",
+            "ALTER TABLE t ADD FULLTEXT (a)",
+            "ALTER TABLE t ENGINE=InnoDB",
+        ] {
+            let e = parse(sql).unwrap_err();
+            assert!(
+                e.unsupported.is_none() && e.code.is_none_or(|c| c == 1064),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_table_forms() {
+        let pair = |a: &str, b: &str| (TableName::bare(a), TableName::bare(b));
+        assert_eq!(
+            parse("RENAME TABLE a TO b, c TO d").unwrap(),
+            vec![Statement::RenameTable(vec![pair("a", "b"), pair("c", "d")])]
+        );
+        assert!(parse("RENAME TABLE a b").is_err());
+    }
+
+    #[test]
+    fn alter_display_round_trips() {
+        for sql in [
+            "ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 0 AFTER b",
+            "ALTER TABLE t ADD (x INT, y TEXT)",
+            "ALTER TABLE db.t DROP c, MODIFY d VARCHAR(10) FIRST",
+            "ALTER TABLE t CHANGE COLUMN a b BIGINT UNIQUE",
+            "ALTER TABLE t ADD c INT AUTO_INCREMENT PRIMARY KEY, ADD d DATE, ADD e DOUBLE",
+            "ALTER TABLE t RENAME COLUMN a TO b, ALTER COLUMN c SET DEFAULT 'x', ALTER d DROP DEFAULT",
+            "ALTER TABLE t ADD INDEX (a), ADD UNIQUE KEY u (a, b), ADD PRIMARY KEY (id), DROP KEY k, DROP PRIMARY KEY, RENAME INDEX i TO j",
+            "ALTER TABLE t RENAME TO u",
+            "ALTER TABLE t RENAME AS db.u",
+            "ALTER TABLE t AUTO_INCREMENT = 100, ALGORITHM=INPLACE, LOCK EXCLUSIVE",
+            "ALTER TABLE t ALGORITHM=DEFAULT, LOCK=NONE",
+            "ALTER TABLE t",
+            "RENAME TABLE a TO b, c TO d",
+            "RENAME TABLE db.a TO db2.b",
+        ] {
+            let stmt = parse(sql).unwrap().remove(0);
+            let printed = stmt.to_string();
+            assert_eq!(
+                parse(&printed).unwrap().remove(0),
+                stmt,
+                "{sql} -> {printed}"
+            );
+        }
     }
 }

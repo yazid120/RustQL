@@ -315,6 +315,7 @@ mod tests {
             nullable: true,
             default: None,
             auto_increment: false,
+            instant: None,
         };
         let def = TableDef {
             name: "t".to_string(),
