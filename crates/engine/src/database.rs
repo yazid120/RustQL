@@ -693,7 +693,7 @@ mod tests {
     use super::*;
     use crate::catalog::{Column, TableDef};
     use crate::error::Error;
-    use crate::test_util::{crash_and_reopen, open_sim, tmp};
+    use crate::test_util::{crash_and_reopen, open_sim, power_loss, tmp};
     use rustql_sql::DataType;
     use rustql_storage::PageId;
 
@@ -1618,6 +1618,166 @@ mod tests {
         assert_eq!(ids(&mut db), ints(&[1]));
         crate::index::check_indexes(&db, "t").unwrap();
         db.close().unwrap();
+    }
+
+    /// The smallest pool: the 3000-row table and its copy span more pages
+    /// than it holds, so an ALTER evicts (and writes) pages mid-statement.
+    const ALTER_POOL: usize = 32;
+
+    /// A durable `t (id, v, KEY (v))` of 3000 rows (ids 1 to 3000), on a
+    /// freshly reopened database.
+    fn altered_table_setup(disk: &rustql_storage::SimDisk) -> Database {
+        let mut db = open_sim(disk, ALTER_POOL);
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), KEY (v))")
+            .unwrap();
+        let values: Vec<String> = (1..=3000)
+            .map(|i| format!("({i}, 'v{:09}')", i % 997))
+            .collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+            .unwrap();
+        db.close().unwrap();
+        crash_and_reopen(disk, ALTER_POOL)
+    }
+
+    /// Runs `sql` with the disk failing after `fail_after` operations, then
+    /// loses power and reopens. Returns the recovered database and whether
+    /// `sql` succeeded.
+    fn crash_during(
+        disk: &rustql_storage::SimDisk,
+        mut db: Database,
+        sql: &str,
+        fail_after: u64,
+    ) -> (Database, bool) {
+        disk.set_fail_after(Some(fail_after));
+        let ok = db.execute(sql).is_ok();
+        power_loss(disk, db);
+        (crash_and_reopen(disk, ALTER_POOL), ok)
+    }
+
+    fn all_ids() -> Vec<Vec<Value>> {
+        ints(&(1..=3000).collect::<Vec<_>>())
+    }
+
+    /// `DESCRIBE t`'s column names and types.
+    fn described(db: &mut Database) -> Vec<(Value, Value)> {
+        rows(db.execute("DESCRIBE t").unwrap())
+            .into_iter()
+            .map(|r| (r[0].clone(), r[1].clone()))
+            .collect()
+    }
+
+    /// An I/O failure at points spread through a COPY rebuild, then a
+    /// crash: the ALTER is all there or absent, every row survives, the
+    /// indexes match, and the statement can be run (again).
+    #[test]
+    fn alter_copy_crash_is_atomic() {
+        const ALTER: &str = "ALTER TABLE t MODIFY v VARCHAR(20), ADD w INT FIRST";
+        let before = vec![(t("id"), t("int")), (t("v"), t("varchar(10)"))];
+        let after = vec![
+            (t("w"), t("int")),
+            (t("id"), t("int")),
+            (t("v"), t("varchar(20)")),
+        ];
+        let (mut applied, mut absent) = (0, 0);
+        for n in 0..12 {
+            let disk = rustql_storage::SimDisk::new(n);
+            let db = altered_table_setup(&disk);
+            let (mut db, ok) = crash_during(&disk, db, ALTER, n * 7);
+            let got = described(&mut db);
+            if ok {
+                assert_eq!(got, after, "n={n}: a successful ALTER must be durable");
+            }
+            assert!(got == before || got == after, "n={n}: {got:?}");
+            assert_eq!(ids(&mut db), all_ids(), "n={n}");
+            assert_eq!(
+                rows(db.execute("SELECT v FROM t WHERE id = 1234").unwrap()),
+                vec![vec![t("v000000237")]],
+                "n={n}"
+            );
+            crate::index::check_indexes(&db, "t").unwrap();
+            if got == after {
+                applied += 1;
+                assert_eq!(
+                    err(&mut db, ALTER),
+                    "ERROR 1060: Duplicate column name 'w'",
+                    "n={n}"
+                );
+            } else {
+                absent += 1;
+                db.execute(ALTER).unwrap();
+                assert_eq!(described(&mut db), after, "n={n}");
+                assert_eq!(ids(&mut db), all_ids(), "n={n}");
+                crate::index::check_indexes(&db, "t").unwrap();
+            }
+            db.close().unwrap();
+        }
+        assert!(
+            absent > 0 && applied > 0,
+            "absent={absent} applied={applied}"
+        );
+    }
+
+    /// An instant ADD COLUMN under I/O failures: after a crash, the column
+    /// is absent, or there with its default in every row.
+    #[test]
+    fn instant_add_crash_is_atomic() {
+        const ALTER: &str = "ALTER TABLE t ADD c INT DEFAULT 4";
+        let mut absent = 0;
+        for n in 0..12 {
+            let disk = rustql_storage::SimDisk::new(n);
+            let db = altered_table_setup(&disk);
+            let (mut db, ok) = crash_during(&disk, db, ALTER, n * 7);
+            match db.execute("SELECT c FROM t") {
+                Ok(r) => assert_eq!(rows(r), vec![vec![Value::Int(4)]; 3000], "n={n}"),
+                Err(e) => {
+                    assert!(!ok, "n={n}: a successful ALTER must be durable");
+                    assert_eq!(
+                        e.to_string(),
+                        "ERROR 1054: Unknown column 'c' in 'field list'"
+                    );
+                    absent += 1;
+                    db.execute(ALTER).unwrap();
+                }
+            }
+            assert_eq!(ids(&mut db), all_ids(), "n={n}");
+            crate::index::check_indexes(&db, "t").unwrap();
+            db.close().unwrap();
+        }
+        assert!(absent > 0, "no ALTER was lost");
+    }
+
+    /// A swap through a temporary name under I/O failures: after a crash,
+    /// the two tables hold their own or each other's rows, and no table is
+    /// missing or left under the temporary name.
+    #[test]
+    fn rename_crash_is_atomic() {
+        let mut swapped = 0;
+        let mut kept = 0;
+        for n in 0..12 {
+            let disk = rustql_storage::SimDisk::new(n);
+            let mut db = open_sim(&disk, ALTER_POOL);
+            db.execute(
+                "CREATE TABLE a (id INT PRIMARY KEY); INSERT INTO a VALUES (1), (2); \
+                 CREATE TABLE b (id INT PRIMARY KEY); INSERT INTO b VALUES (7)",
+            )
+            .unwrap();
+            db.close().unwrap();
+            let db = crash_and_reopen(&disk, ALTER_POOL);
+            let (mut db, ok) =
+                crash_during(&disk, db, "RENAME TABLE a TO tmp, b TO a, tmp TO b", n);
+            let a = rows(db.execute("SELECT id FROM a").unwrap());
+            let b = rows(db.execute("SELECT id FROM b").unwrap());
+            if (a.clone(), b.clone()) == (ints(&[7]), ints(&[1, 2])) {
+                swapped += 1;
+            } else {
+                assert!(!ok, "n={n}: a successful RENAME must be durable");
+                assert_eq!((a, b), (ints(&[1, 2]), ints(&[7])), "n={n}");
+                kept += 1;
+            }
+            assert!(db.execute("SELECT * FROM tmp").is_err(), "n={n}");
+            db.close().unwrap();
+        }
+        assert!(swapped > 0 && kept > 0, "swapped={swapped} kept={kept}");
     }
 
     #[test]

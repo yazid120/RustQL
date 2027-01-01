@@ -455,3 +455,21 @@ fn function_column_metadata() {
         r => panic!("{r:?}"),
     }
 }
+
+#[test]
+fn alter_table_over_the_wire() {
+    let (mut c, _db) = connect(ClientOpts::default());
+    ok(&mut c, "CREATE TABLE t (id INT PRIMARY KEY)");
+    ok(&mut c, "INSERT INTO t VALUES (1), (2), (3)");
+    // INSTANT copies no row; a COPY reports the rows it copied.
+    assert_eq!(ok(&mut c, "ALTER TABLE t ADD c INT").0, 0);
+    assert_eq!(ok(&mut c, "ALTER TABLE t MODIFY c BIGINT FIRST").0, 3);
+    match c.query(b"SELECT c FROM t").as_slice() {
+        [Reply::Rows { columns, rows, .. }] => {
+            let types: Vec<u8> = columns.iter().map(|(_, t, _)| *t).collect();
+            assert_eq!(types, [0x08], "{columns:?}");
+            assert_eq!(rows, &[vec![None], vec![None], vec![None]]);
+        }
+        r => panic!("{r:?}"),
+    }
+}
