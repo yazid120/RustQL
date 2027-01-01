@@ -343,7 +343,7 @@ RENAME TABLE a TO b [, c TO d ...]
 
 - Several actions in one statement apply in order to a working copy of the definition, and the result is checked once at the end against every `CREATE TABLE` rule. Later actions see earlier ones (`ADD COLUMN c, ADD INDEX (c)` works). The whole statement is atomic.
 - `RENAME TABLE` applies its pairs in order in one transaction, so `a TO tmp, b TO a, tmp TO b` works. It moves the table's statistics with it. A missing source is `ERROR 1146` and an existing target `ERROR 1050`; either undoes every pair.
-- Only tables of the current database can be altered or renamed (`ERROR 1049` or `ERROR 1235`, as for other writes). `ALTER TABLE t` with no actions, or with only `ALGORITHM`/`LOCK`, succeeds and does nothing, except `ALGORITHM=COPY`, which rebuilds the table.
+- Only tables of the current database can be altered or renamed (`ERROR 1049`, whatever the other database). `ALTER TABLE t` with no actions, or with only `ALGORITHM`/`LOCK`, succeeds and does nothing, except `ALGORITHM=COPY`, which rebuilds the table.
 - Like other DDL, the statement commits an open transaction first and waits for the exclusive schema lock.
 
 **Which algorithm.** The statement uses the most expensive algorithm among its actions (INSTANT < INPLACE < COPY). Comparison is by effect: a `MODIFY` that restates the column as it is costs INSTANT.
@@ -392,7 +392,7 @@ Differences from InnoDB:
 - There is no `KILL QUERY`, so a long COPY runs until it completes or fails.
 - Table privileges do not move on rename (MySQL does not move them either).
 
-Not supported (`ERROR 1064` or `1235`): `SHOW CREATE TABLE`, `CONVERT TO CHARACTER SET`, `ORDER BY`, `FORCE`, partitions, `ENGINE=`, table and column comments, `CHECK` and foreign-key clauses, `ADD FULLTEXT`/`SPATIAL`, prefix indexes (`col(10)`), `DISABLE`/`ENABLE KEYS`, and moving a table to another database with `RENAME TABLE`.
+Not supported (`ERROR 1064` or `1235`): `SHOW CREATE TABLE`, `CONVERT TO CHARACTER SET`, `ORDER BY`, `FORCE`, partitions, `ENGINE=`, table and column comments, `CHECK` and foreign-key clauses, `ADD FULLTEXT`/`SPATIAL`, prefix indexes (`col(10)`), and `DISABLE`/`ENABLE KEYS`.
 
 ## Cost-based optimizer
 
@@ -718,8 +718,8 @@ Statements: `CREATE USER [IF NOT EXISTS]`, `DROP USER [IF EXISTS]`, `ALTER USER 
 | `INSERT`, `UPDATE`, `DELETE` | global, database, table | the statement of that name |
 | `CREATE` | global, database, table | `CREATE TABLE`, `CREATE DATABASE` |
 | `DROP` | global, database, table | `DROP TABLE`, `DROP DATABASE` |
-| `ALTER` | global, database, table | `RENAME DATABASE` (with `DROP` on the old name and `CREATE` on the new) |
-| `INDEX` | global, database, table | `CREATE INDEX`, `DROP INDEX` |
+| `ALTER` | global, database, table | `ALTER TABLE`, `RENAME TABLE` (which also needs `DROP` on the old name and `CREATE` and `INSERT` on the new one; `DROP` alone does not allow it), `RENAME DATABASE` (with `DROP` on the old name and `CREATE` on the new) |
+| `INDEX` | global, database, table | `CREATE INDEX`, `DROP INDEX`, and adding or dropping an index with `ALTER TABLE` |
 | `CREATE USER` | global | `CREATE`, `DROP`, `RENAME USER`, `ALTER USER`, `SET PASSWORD FOR` another account |
 | `RELOAD` | global | `FLUSH PRIVILEGES` |
 | `SUPER` | global | `SET GLOBAL ...` |
