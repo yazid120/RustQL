@@ -1,6 +1,6 @@
 //! What a statement needs, and the check against an account's grants.
 
-use rustql_sql::{Expr, Statement, TableName, VarScope};
+use rustql_sql::{AlterItem, Expr, Statement, TableName, VarScope};
 
 use crate::error::{Error, Result};
 use crate::grants::{AccountKey, Grants, Priv};
@@ -15,6 +15,13 @@ pub(crate) enum Need {
         table: String,
     },
     AnyOnTable {
+        db: String,
+        table: String,
+    },
+    /// Any one of `privileges` (never empty), at table, database or global
+    /// level. The error names the first.
+    TableAny {
+        privileges: Vec<Priv>,
         db: String,
         table: String,
     },
@@ -127,11 +134,48 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
         Statement::DropTable { names, .. } => {
             names.iter().flat_map(|n| table(Priv::Drop, n)).collect()
         }
-        // Placeholder until the ALTER TABLE privileges are finalised.
-        Statement::AlterTable { table: t, .. } => table(Priv::Alter, t),
+        Statement::AlterTable { table: t, items } => {
+            let index_only = items.iter().all(|i| {
+                matches!(
+                    i,
+                    AlterItem::AddIndex { .. }
+                        | AlterItem::DropIndex(_)
+                        | AlterItem::Algorithm(_)
+                        | AlterItem::Lock(_)
+                )
+            }) && items
+                .iter()
+                .any(|i| matches!(i, AlterItem::AddIndex { .. } | AlterItem::DropIndex(_)));
+            let mut out = if index_only {
+                db_of(t)
+                    .map(|d| Need::TableAny {
+                        privileges: vec![Priv::Alter, Priv::Index],
+                        db: d,
+                        table: t.name.to_ascii_lowercase(),
+                    })
+                    .into_iter()
+                    .collect()
+            } else {
+                table(Priv::Alter, t)
+            };
+            for item in items {
+                if let AlterItem::RenameTable(new) = item {
+                    out.extend(table(Priv::Drop, t));
+                    out.extend(table(Priv::Create, new));
+                    out.extend(table(Priv::Insert, new));
+                }
+            }
+            out
+        }
         Statement::RenameTable(pairs) => pairs
             .iter()
-            .flat_map(|(from, _)| table(Priv::Alter, from))
+            .flat_map(|(from, to)| {
+                let mut v = table(Priv::Alter, from);
+                v.extend(table(Priv::Drop, from));
+                v.extend(table(Priv::Create, to));
+                v.extend(table(Priv::Insert, to));
+                v
+            })
             .collect(),
         Statement::CreateIndex(c) => table(Priv::Index, &c.table),
         Statement::DropIndex { table: t, .. } => table(Priv::Index, t),
@@ -186,6 +230,18 @@ pub(crate) fn check(
             } => {
                 if !g.allows(me, *privilege, Some(db), Some(table)) {
                     return Err(denied_table(privilege.name(), &who, table));
+                }
+            }
+            Need::TableAny {
+                privileges,
+                db,
+                table,
+            } => {
+                if !privileges
+                    .iter()
+                    .any(|p| g.allows(me, *p, Some(db), Some(table)))
+                {
+                    return Err(denied_table(privileges[0].name(), &who, table));
                 }
             }
             Need::AnyOnTable { db, table } => {
@@ -293,6 +349,38 @@ mod tests {
         );
         assert_eq!(n("CREATE INDEX i ON t (a)"), vec![t(Priv::Index, "t")]);
         assert_eq!(n("DROP INDEX i ON t"), vec![t(Priv::Index, "t")]);
+        let any_ai = Need::TableAny {
+            privileges: vec![Priv::Alter, Priv::Index],
+            db: "shop".into(),
+            table: "t".into(),
+        };
+        assert_eq!(n("ALTER TABLE t ADD INDEX (a)"), vec![any_ai.clone()]);
+        assert_eq!(
+            n("ALTER TABLE t DROP INDEX i, ALGORITHM=INPLACE"),
+            vec![any_ai]
+        );
+        assert_eq!(n("ALTER TABLE t ADD c INT"), vec![t(Priv::Alter, "t")]);
+        assert_eq!(
+            n("ALTER TABLE t ADD INDEX (a), ADD c INT"),
+            vec![t(Priv::Alter, "t")]
+        );
+        assert_eq!(n("ALTER TABLE t ALGORITHM=COPY"), vec![t(Priv::Alter, "t")]);
+        let four = vec![
+            t(Priv::Alter, "t"),
+            t(Priv::Drop, "t"),
+            t(Priv::Create, "u"),
+            t(Priv::Insert, "u"),
+        ];
+        assert_eq!(n("RENAME TABLE t TO u"), four);
+        assert_eq!(
+            n("ALTER TABLE t RENAME TO u"),
+            vec![
+                t(Priv::Alter, "t"),
+                t(Priv::Drop, "t"),
+                t(Priv::Create, "u"),
+                t(Priv::Insert, "u")
+            ]
+        );
         assert_eq!(
             n("ANALYZE TABLE t"),
             vec![t(Priv::Select, "t"), t(Priv::Insert, "t")]
