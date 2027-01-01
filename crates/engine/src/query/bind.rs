@@ -254,6 +254,7 @@ fn derived_def(query: &DerivedTable) -> TableDef {
                 nullable: !ty.is_some_and(|t| t.not_null),
                 default: None,
                 auto_increment: false,
+                instant: None,
             }
         })
         .collect();

@@ -3,7 +3,7 @@
 use rustql_sql::DataType;
 use rustql_storage::RowIter;
 
-use crate::encoding::decode_row_into;
+use crate::encoding::{RowShape, decode_row_into};
 use crate::error::Result;
 use crate::query::exec::{Entries, IndexReader};
 use crate::vector::batch::{Batch, BatchOperator, ColumnBuilder};
@@ -26,15 +26,15 @@ fn finish(builders: Vec<ColumnBuilder>, len: usize) -> Batch {
 /// Every row of a table in key order, `batch_size` rows at a time.
 pub(crate) struct BatchTableScan {
     iter: RowIter,
-    types: Vec<DataType>,
+    shape: RowShape,
     batch_size: usize,
 }
 
 impl BatchTableScan {
-    pub fn new(iter: RowIter, types: Vec<DataType>, batch_size: usize) -> BatchTableScan {
+    pub fn new(iter: RowIter, shape: RowShape, batch_size: usize) -> BatchTableScan {
         BatchTableScan {
             iter,
-            types,
+            shape,
             batch_size: batch_size.max(1),
         }
     }
@@ -42,10 +42,10 @@ impl BatchTableScan {
 
 impl BatchOperator for BatchTableScan {
     fn next_batch(&mut self) -> Result<Option<Batch>> {
-        let mut cols = builders(&self.types, self.batch_size);
-        let types = &self.types;
+        let mut cols = builders(self.shape.types(), self.batch_size);
+        let shape = &self.shape;
         let n = self.iter.next_batch(self.batch_size, |_, row| {
-            decode_row_into(row, types, &mut cols)
+            decode_row_into(row, shape, &mut cols)
         })?;
         Ok((n > 0).then(|| finish(cols, n)))
     }
@@ -70,14 +70,14 @@ impl BatchIndexScan {
 
 impl BatchOperator for BatchIndexScan {
     fn next_batch(&mut self) -> Result<Option<Batch>> {
-        let mut cols = builders(&self.reader.types, self.batch_size);
+        let mut cols = builders(self.reader.shape.types(), self.batch_size);
         let mut n = 0;
         while n < self.batch_size {
             let Some(entry) = self.iter.next() else { break };
             if self.reader.secondary.is_none() {
                 // Over the table tree an entry's value is the row itself.
                 let (_, value) = entry?;
-                decode_row_into(&value, &self.reader.types, &mut cols)?;
+                decode_row_into(&value, &self.reader.shape, &mut cols)?;
                 n += 1;
             } else if let Some(row) = self.reader.row(entry)? {
                 for (col, v) in cols.iter_mut().zip(&row) {
@@ -131,7 +131,7 @@ mod tests {
         )
         .unwrap();
         let def = db.shared.lookup("t").unwrap();
-        let types: Vec<DataType> = def.columns.iter().map(|c| c.ty.clone()).collect();
+        let shape = RowShape::of(&def);
         let open = || {
             db.shared
                 .tree(&def)
@@ -141,11 +141,11 @@ mod tests {
         };
         let want = rows_of(TableScan {
             iter: open(),
-            types: types.clone(),
+            shape: shape.clone(),
         });
         assert_eq!(want.len(), 10);
         for size in [1, 3, 1024] {
-            let mut scan = BatchTableScan::new(open(), types.clone(), size);
+            let mut scan = BatchTableScan::new(open(), shape.clone(), size);
             assert_eq!(drain(&mut scan, size), want, "batch size {size}");
         }
     }

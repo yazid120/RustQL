@@ -794,6 +794,7 @@ mod tests {
             nullable,
             default,
             auto_increment: false,
+            instant: None,
         };
         let def = TableDef {
             name: "things".to_string(),

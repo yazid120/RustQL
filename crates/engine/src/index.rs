@@ -18,7 +18,7 @@ use crate::database::Database;
 use crate::database::Shared;
 use crate::ddl::{MAX_KEY, key_size};
 use crate::dml::duplicate_entry;
-use crate::encoding::{TAG_NULL, decode_row, encode_key};
+use crate::encoding::{RowShape, TAG_NULL, decode_row, encode_key};
 use crate::error::{Error, Result};
 use crate::session::Exec;
 use crate::types::coerce;
@@ -281,18 +281,18 @@ pub(crate) fn add_entries(
     ck: &[u8],
     old: Option<&[Value]>,
 ) -> Result<()> {
-    let types: Vec<DataType> = def.columns.iter().map(|c| c.ty.clone()).collect();
+    let shape = RowShape::of(def);
     for idx in &def.indexes {
         if old.is_some_and(|o| entry_key(idx, o, ck) == entry_key(idx, row, ck)) {
             continue;
         }
-        insert_entry(db, table, &types, idx, row, ck)?;
+        insert_entry(db, table, &shape, idx, row, ck)?;
     }
     Ok(())
 }
 
 /// Inserts, with undo, the entry of `row` (stored under `ck` in `table`,
-/// whose column types are `types`) into `idx` through
+/// whose rows have the shape `shape`) into `idx` through
 /// `BTree::try_insert_entry`, looping as `TryInsert` requires:
 ///
 /// - a unique index (unless the values hold a NULL) checks for a live row
@@ -305,7 +305,7 @@ pub(crate) fn add_entries(
 fn insert_entry(
     db: &mut Exec<'_>,
     table: &BTree,
-    types: &[DataType],
+    shape: &RowShape,
     idx: &IndexDef,
     row: &[Value],
     ck: &[u8],
@@ -319,7 +319,7 @@ fn insert_entry(
     // reported after the call.
     let failed: Cell<Option<Error>> = Cell::new(None);
     let live = |_: &[u8], latest: Option<&LatestVersion>| match latest {
-        Some(l) if !l.deleted => match decode_row(&l.row, types) {
+        Some(l) if !l.deleted => match decode_row(&l.row, shape) {
             Ok(r) => encode_key(&index_values(idx, &r)) == prefix,
             Err(e) => {
                 failed.set(Some(e));
@@ -405,7 +405,7 @@ pub(crate) fn leave_entries(
 /// or if its values no longer match the entry (a stale entry).
 pub(crate) fn entry_row(
     table: &BTree,
-    types: &[DataType],
+    shape: &RowShape,
     idx: &IndexDef,
     key: &[u8],
     ck: &[u8],
@@ -414,7 +414,7 @@ pub(crate) fn entry_row(
     let Some(bytes) = table.get_row(ck, mode)? else {
         return Ok(None);
     };
-    let row = decode_row(&bytes, types)?;
+    let row = decode_row(&bytes, shape)?;
     Ok((entry_key(idx, &row, ck) == key).then_some(row))
 }
 
@@ -429,7 +429,7 @@ pub(crate) fn unique_conflict(
 ) -> Result<bool> {
     let tree = open_tree(db, idx)?;
     let table = db.tree(def)?;
-    let types: Vec<DataType> = def.columns.iter().map(|c| c.ty.clone()).collect();
+    let shape = RowShape::of(def);
     let p = encode_key(values);
     let end = match prefix_successor(&p) {
         Some(s) => Bound::Excluded(s),
@@ -440,7 +440,7 @@ pub(crate) fn unique_conflict(
         end.as_ref().map(Vec::as_slice),
     )? {
         let (key, ck) = entry?;
-        if !ignore(&ck) && entry_row(&table, &types, idx, &key, &ck, &ReadMode::Latest)?.is_some() {
+        if !ignore(&ck) && entry_row(&table, &shape, idx, &key, &ck, &ReadMode::Latest)?.is_some() {
             return Ok(true);
         }
     }
@@ -448,11 +448,11 @@ pub(crate) fn unique_conflict(
 }
 
 /// Purge's view of the secondary indexes (`IndexKeys`): maps an index
-/// tree's meta page to its definition and table column types, from one
+/// tree's meta page to its definition and its table's row shape, from one
 /// catalog scan made at the first entry a purge call asks for.
 pub(crate) struct CatalogKeys<'a> {
     db: &'a Shared,
-    indexes: Option<HashMap<PageId, (IndexDef, Vec<DataType>)>>,
+    indexes: Option<HashMap<PageId, (IndexDef, RowShape)>>,
 }
 
 impl<'a> CatalogKeys<'a> {
@@ -460,12 +460,12 @@ impl<'a> CatalogKeys<'a> {
         CatalogKeys { db, indexes: None }
     }
 
-    fn load(&self) -> Result<HashMap<PageId, (IndexDef, Vec<DataType>)>> {
+    fn load(&self) -> Result<HashMap<PageId, (IndexDef, RowShape)>> {
         let mut map = HashMap::new();
         for def in self.db.catalog().tables()? {
-            let types: Vec<DataType> = def.columns.iter().map(|c| c.ty.clone()).collect();
+            let shape = RowShape::of(&def);
             for idx in def.indexes {
-                map.insert(idx.tree_meta, (idx, types.clone()));
+                map.insert(idx.tree_meta, (idx, shape.clone()));
             }
         }
         Ok(map)
@@ -489,13 +489,13 @@ impl IndexKeys for CatalogKeys<'_> {
         if self.indexes.is_none() {
             self.indexes = Some(self.load().map_err(to_storage)?);
         }
-        let Some((idx, types)) = self.indexes.as_ref().and_then(|m| m.get(&index)) else {
+        let Some((idx, shape)) = self.indexes.as_ref().and_then(|m| m.get(&index)) else {
             return Err(rustql_storage::Error::Corrupt(format!(
                 "purge: no index has meta page {}",
                 index.0
             )));
         };
-        let row = decode_row(row, types).map_err(to_storage)?;
+        let row = decode_row(row, shape).map_err(to_storage)?;
         Ok(entry_key(idx, &row, row_key))
     }
 }
@@ -513,11 +513,11 @@ pub(crate) fn check_indexes(db: &Database, table: &str) -> Result<()> {
     let bad = |msg: String| Error::sql(1105, format!("index check: {msg}"));
     let def = db.lookup(table)?;
     let tree = db.tree(&def)?;
-    let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+    let shape = RowShape::of(&def);
     let mut rows = Vec::new();
     for entry in tree.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)? {
         let (ck, bytes) = entry?;
-        rows.push((ck, decode_row(&bytes, &types)?));
+        rows.push((ck, decode_row(&bytes, &shape)?));
     }
     for idx in &def.indexes {
         let itree = open_tree(db, idx)?;
@@ -530,7 +530,7 @@ pub(crate) fn check_indexes(db: &Database, table: &str) -> Result<()> {
                     idx.name
                 )));
             }
-            if entry_row(&tree, &types, idx, &key, &ck, &ReadMode::Latest)?.is_some() {
+            if entry_row(&tree, &shape, idx, &key, &ck, &ReadMode::Latest)?.is_some() {
                 live.insert(key);
             }
         }

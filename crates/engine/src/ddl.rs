@@ -10,7 +10,7 @@ use rustql_storage::{BTree, PageId, ReadMode};
 use crate::catalog::{Column, IndexDef, TableDef};
 use crate::database::{QueryResult, Shared};
 use crate::dml::row_too_large;
-use crate::encoding::decode_row;
+use crate::encoding::{RowShape, decode_row};
 use crate::error::{Error, Result};
 use crate::index::{
     entry_key, has_null, index_values, unique_conflict, unique_violation, validate_index,
@@ -231,6 +231,7 @@ impl Exec<'_> {
                 nullable,
                 default,
                 auto_increment: c.auto_increment,
+                instant: None,
             });
         }
 
@@ -330,10 +331,10 @@ impl Exec<'_> {
     /// delete-marked record is left.
     fn fill_index(&self, def: &TableDef, idx: &IndexDef, tree: &mut BTree) -> Result<()> {
         let table = self.tree(def)?;
-        let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+        let shape = RowShape::of(def);
         for entry in table.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)? {
             let (ck, bytes) = entry?;
-            let row = decode_row(&bytes, &types)?;
+            let row = decode_row(&bytes, &shape)?;
             let values = index_values(idx, &row);
             if idx.unique
                 && !has_null(&values)
@@ -606,11 +607,11 @@ impl Exec<'_> {
         let mut columns: Vec<Vec<Value>> = vec![Vec::new(); chosen.len()];
         self.in_own_txn(|x| {
             let table = x.tree(def)?;
-            let types: Vec<_> = def.columns.iter().map(|c| c.ty.clone()).collect();
+            let shape = RowShape::of(def);
             let mode = x.read_mode();
             for entry in table.rows(Bound::Unbounded, Bound::Unbounded, mode)? {
                 let (_, bytes) = entry?;
-                let mut row = decode_row(&bytes, &types)?;
+                let mut row = decode_row(&bytes, &shape)?;
                 for (out, &i) in columns.iter_mut().zip(chosen) {
                     out.push(std::mem::replace(&mut row[i], Value::Null));
                 }

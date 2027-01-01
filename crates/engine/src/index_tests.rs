@@ -339,7 +339,7 @@ fn opens_v1_catalog() {
     // Rewrite the entry as a version 1 definition: version byte 1 and no
     // trailing index count.
     def.indexes.clear();
-    let mut bytes = def.encode();
+    let mut bytes = def.encode_v2();
     bytes[0] = 1;
     bytes.truncate(bytes.len() - 2);
     db.shared.catalog().put_raw(None, "t", &bytes).unwrap();
@@ -356,6 +356,57 @@ fn opens_v1_catalog() {
     assert_eq!(
         q(&mut db, "SELECT id FROM t WHERE name = 'a'"),
         vec![vec![Value::Int(1)]]
+    );
+    check_indexes(&db, "t").unwrap();
+    db.close().unwrap();
+}
+
+/// Review Focus 1: an `UPDATE` through a secondary index of a row stored
+/// before an instant column add reads the short row with the instant
+/// default, rewrites it full, and keeps the index consistent.
+#[test]
+fn update_short_row_through_index() {
+    use crate::catalog::Column;
+    use crate::test_util::add_instant_column_for_test;
+    use rustql_sql::DataType;
+
+    let (_g, path) = tmp();
+    let mut db = Database::open(&path).unwrap();
+    run(
+        &mut db,
+        "CREATE TABLE t (id INT PRIMARY KEY, k INT, KEY (k))",
+    );
+    run(&mut db, "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)");
+    add_instant_column_for_test(
+        &mut db,
+        "t",
+        Column {
+            name: "c".to_string(),
+            ty: DataType::Int,
+            nullable: true,
+            default: None,
+            auto_increment: false,
+            instant: Some(Value::Int(5)),
+        },
+    );
+    let want: Vec<Vec<Value>> = (1..=3)
+        .map(|i| vec![Value::Int(i), Value::Int(i), Value::Int(5)])
+        .collect();
+    for vectorized in ["ON", "OFF"] {
+        run(&mut db, &format!("SET rustql_vectorized = {vectorized}"));
+        assert_eq!(
+            q(&mut db, "SELECT id, k, c FROM t ORDER BY id"),
+            want,
+            "vectorized {vectorized}"
+        );
+    }
+    match db.execute("UPDATE t SET c = 9 WHERE k = 2").unwrap().pop() {
+        Some(QueryResult::Affected { rows }) => assert_eq!(rows, 1),
+        other => panic!("expected affected rows, got {other:?}"),
+    }
+    assert_eq!(
+        q(&mut db, "SELECT c FROM t WHERE k = 2"),
+        vec![vec![Value::Int(9)]]
     );
     check_indexes(&db, "t").unwrap();
     db.close().unwrap();

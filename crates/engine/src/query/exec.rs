@@ -25,7 +25,7 @@ use rustql_storage::{BTree, ReadMode};
 
 use crate::catalog::{IndexDef, TableDef};
 use crate::database::Shared;
-use crate::encoding::decode_row;
+use crate::encoding::{RowShape, decode_row};
 use crate::error::{Error, Result};
 use crate::eval::{EvalCtx, Scope, eval_ctx, is_true};
 use crate::index::{KeyRange, entry_row, exact, key_range, open_tree};
@@ -292,8 +292,8 @@ fn build_node<'a>(
             next: 0,
         }),
         Plan::TableScan { table, .. } => {
-            let (iter, types) = open_table(src, table)?;
-            Box::new(TableScan { iter, types })
+            let (iter, shape) = open_table(src, table)?;
+            Box::new(TableScan { iter, shape })
         }
         Plan::IndexScan { .. } => {
             let (reader, iter) = open_index_scan(plan, src)?;
@@ -449,16 +449,13 @@ fn leaf_table(plan: &Plan) -> Option<&TableDef> {
 }
 
 /// A table's rows in key order, as its database's mode in `src` sees them,
-/// and its column types: what a table scan reads.
-fn open_table(
-    src: &Sources<'_>,
-    table: &TableDef,
-) -> Result<(rustql_storage::RowIter, Vec<DataType>)> {
+/// and its row shape: what a table scan reads.
+fn open_table(src: &Sources<'_>, table: &TableDef) -> Result<(rustql_storage::RowIter, RowShape)> {
     let (db, mode) = src.table(table)?;
     let iter = db
         .tree(table)?
         .rows(Bound::Unbounded, Bound::Unbounded, mode.clone())?;
-    Ok((iter, table.columns.iter().map(|c| c.ty.clone()).collect()))
+    Ok((iter, RowShape::of(table)))
 }
 
 /// The reader and the entries of an `IndexScan` plan's key range.
@@ -649,8 +646,8 @@ fn build_batch_node<'a>(
             ))
         }
         Plan::TableScan { table, .. } => {
-            let (iter, types) = open_table(src, table)?;
-            Box::new(BatchTableScan::new(iter, types, opts.batch_size))
+            let (iter, shape) = open_table(src, table)?;
+            Box::new(BatchTableScan::new(iter, shape, opts.batch_size))
         }
         Plan::IndexScan { .. } => {
             let (reader, iter) = open_index_scan(plan, src)?;
@@ -991,7 +988,7 @@ pub(crate) fn materialize(planned: &Planned, src: &Sources<'_>) -> Result<Vec<Ro
 /// Every row of a table in key order, decoded as it is pulled.
 pub(crate) struct TableScan {
     pub(crate) iter: rustql_storage::RowIter,
-    pub(crate) types: Vec<DataType>,
+    pub(crate) shape: RowShape,
 }
 
 impl Operator for TableScan {
@@ -1000,7 +997,7 @@ impl Operator for TableScan {
             None => Ok(None),
             Some(entry) => {
                 let (_, bytes) = entry?;
-                Ok(Some(decode_row(&bytes, &self.types)?))
+                Ok(Some(decode_row(&bytes, &self.shape)?))
             }
         }
     }
@@ -1019,7 +1016,7 @@ pub(crate) struct IndexReader {
     pub(crate) table: BTree,
     pub(crate) secondary: Option<(IndexDef, BTree)>,
     pub(crate) mode: ReadMode,
-    pub(crate) types: Vec<DataType>,
+    pub(crate) shape: RowShape,
 }
 
 impl IndexReader {
@@ -1042,7 +1039,7 @@ impl IndexReader {
             table: db.tree(table)?,
             secondary,
             mode: mode.clone(),
-            types: table.columns.iter().map(|c| c.ty.clone()).collect(),
+            shape: RowShape::of(table),
         })
     }
 
@@ -1065,8 +1062,8 @@ impl IndexReader {
     ) -> Result<Option<Row>> {
         let (key, value) = entry?;
         match &self.secondary {
-            None => Ok(Some(decode_row(&value, &self.types)?)),
-            Some((idx, _)) => entry_row(&self.table, &self.types, idx, &key, &value, &self.mode),
+            None => Ok(Some(decode_row(&value, &self.shape)?)),
+            Some((idx, _)) => entry_row(&self.table, &self.shape, idx, &key, &value, &self.mode),
         }
     }
 }

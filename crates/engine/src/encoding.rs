@@ -1,3 +1,4 @@
+use crate::catalog::TableDef;
 use crate::error::{Error, Result};
 use crate::value::Value;
 use crate::vector::batch::ColumnBuilder;
@@ -174,20 +175,93 @@ enum Cell<'a> {
     DateTime(i64),
 }
 
+/// What a stored row of a table decodes to: the table's column types, and
+/// the values of its instantly added columns (the trailing `fill.len()`
+/// columns), which a row written before those adds does not hold.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RowShape {
+    types: Vec<DataType>,
+    fill: Vec<Value>,
+}
+
+impl RowShape {
+    /// The shape of `def`'s rows: its column types, filled from the instant
+    /// defaults of its instant column suffix.
+    pub(crate) fn of(def: &TableDef) -> RowShape {
+        RowShape {
+            types: def.columns.iter().map(|c| c.ty.clone()).collect(),
+            fill: def
+                .columns
+                .iter()
+                .filter_map(|c| c.instant.clone())
+                .collect(),
+        }
+    }
+
+    /// A shape that allows no short rows.
+    pub(crate) fn plain(types: Vec<DataType>) -> RowShape {
+        RowShape {
+            types,
+            fill: Vec::new(),
+        }
+    }
+
+    pub(crate) fn types(&self) -> &[DataType] {
+        &self.types
+    }
+
+    /// The fewest columns a stored row may hold.
+    pub(crate) fn min(&self) -> usize {
+        self.types.len().saturating_sub(self.fill.len())
+    }
+}
+
+/// One column value for `walk`: decoded from the row bytes, or a fill value
+/// of a column the stored row ends before.
+enum Visit<'a, 'f> {
+    Cell(Cell<'a>),
+    Fill(&'f Value),
+}
+
 /// Validates a row written by `encode_row` and hands each column's value to
-/// `visit` in order; `types` gives the table's column types. The one reader
-/// behind `decode_row` and `decode_row_into`.
-fn walk<'a>(
+/// `visit` in order; a row that ends before `shape`'s instant columns gets
+/// their fill values. The one reader behind `decode_row` and
+/// `decode_row_into`.
+fn walk<'a, 'f>(
     bytes: &'a [u8],
-    types: &[DataType],
-    mut visit: impl FnMut(usize, Cell<'a>),
+    shape: &'f RowShape,
+    mut visit: impl FnMut(usize, Visit<'a, 'f>),
 ) -> Result<()> {
     let mut r = Reader { bytes };
     let count = usize::from(u16::from_le_bytes(r.array::<2>()?));
-    if count != types.len() {
+    if count < shape.min() || count > shape.types.len() {
         return Err(corrupt("row column count does not match the table"));
     }
     let bitmap = r.take(count.div_ceil(8))?;
+    let mut visit_cell = |i: usize, c: Cell<'a>| visit(i, Visit::Cell(c));
+    let stored = shape.types.get(..count).unwrap_or_default();
+    walk_cells(&mut r, bitmap, stored, &mut visit_cell)?;
+    if !r.bytes.is_empty() {
+        return Err(corrupt("row has trailing bytes"));
+    }
+    let min = shape.min();
+    for i in count..shape.types.len() {
+        let Some(v) = shape.fill.get(i - min) else {
+            return Err(corrupt("row column count does not match the table"));
+        };
+        visit(i, Visit::Fill(v));
+    }
+    Ok(())
+}
+
+/// Decodes the stored columns `types` of a row whose NULL bitmap is
+/// `bitmap`, reading their values from `r`.
+fn walk_cells<'a>(
+    r: &mut Reader<'a>,
+    bitmap: &[u8],
+    types: &[DataType],
+    visit: &mut impl FnMut(usize, Cell<'a>),
+) -> Result<()> {
     for (i, ty) in types.iter().enumerate() {
         let is_null = bitmap.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1);
         if is_null {
@@ -213,23 +287,21 @@ fn walk<'a>(
             },
         );
     }
-    if !r.bytes.is_empty() {
-        return Err(corrupt("row has trailing bytes"));
-    }
     Ok(())
 }
 
-/// Decodes a row written by `encode_row`; `types` gives the table's column types.
-pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Vec<Value>> {
-    let mut out = Vec::with_capacity(types.len());
-    walk(bytes, types, |_, cell| {
-        out.push(match cell {
-            Cell::Null => Value::Null,
-            Cell::Int(x) => Value::Int(x),
-            Cell::Double(x) => Value::Double(x),
-            Cell::Text(s) => Value::Text(s.to_string()),
-            Cell::Date(x) => Value::Date(x),
-            Cell::DateTime(x) => Value::DateTime(x),
+/// Decodes a row written by `encode_row` into `shape`'s columns.
+pub(crate) fn decode_row(bytes: &[u8], shape: &RowShape) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(shape.types.len());
+    walk(bytes, shape, |_, v| {
+        out.push(match v {
+            Visit::Fill(v) => v.clone(),
+            Visit::Cell(Cell::Null) => Value::Null,
+            Visit::Cell(Cell::Int(x)) => Value::Int(x),
+            Visit::Cell(Cell::Double(x)) => Value::Double(x),
+            Visit::Cell(Cell::Text(s)) => Value::Text(s.to_string()),
+            Visit::Cell(Cell::Date(x)) => Value::Date(x),
+            Visit::Cell(Cell::DateTime(x)) => Value::DateTime(x),
         });
     })?;
     Ok(out)
@@ -240,21 +312,22 @@ pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Vec<Value>> {
 /// builders may hold a partial row, so they must be discarded.
 pub(crate) fn decode_row_into(
     bytes: &[u8],
-    types: &[DataType],
+    shape: &RowShape,
     out: &mut [ColumnBuilder],
 ) -> Result<()> {
-    if out.len() != types.len() {
+    if out.len() != shape.types.len() {
         return Err(corrupt("row builders do not match the table"));
     }
-    walk(bytes, types, |i, cell| {
+    walk(bytes, shape, |i, v| {
         let Some(b) = out.get_mut(i) else { return };
-        match cell {
-            Cell::Null => b.push_null(),
-            Cell::Int(x) => b.push_int(x),
-            Cell::Double(x) => b.push_double(x),
-            Cell::Text(s) => b.push_text(s.to_string()),
-            Cell::Date(x) => b.push_date(x),
-            Cell::DateTime(x) => b.push_datetime(x),
+        match v {
+            Visit::Fill(v) => b.push_value(v),
+            Visit::Cell(Cell::Null) => b.push_null(),
+            Visit::Cell(Cell::Int(x)) => b.push_int(x),
+            Visit::Cell(Cell::Double(x)) => b.push_double(x),
+            Visit::Cell(Cell::Text(s)) => b.push_text(s.to_string()),
+            Visit::Cell(Cell::Date(x)) => b.push_date(x),
+            Visit::Cell(Cell::DateTime(x)) => b.push_datetime(x),
         }
     })
 }
@@ -262,6 +335,10 @@ pub(crate) fn decode_row_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain(types: &[DataType]) -> RowShape {
+        RowShape::plain(types.to_vec())
+    }
 
     fn key(v: Value) -> Vec<u8> {
         encode_key(&[v])
@@ -395,13 +472,13 @@ mod tests {
             Value::DateTime(1_700_000_000),
             Value::Int(1),
         ];
-        assert_eq!(decode_row(&encode_row(&row), &types).unwrap(), row);
+        assert_eq!(decode_row(&encode_row(&row), &plain(&types)).unwrap(), row);
 
         // NULL in first, middle and last positions.
         for null_at in [0, 3, 5] {
             let mut r = row.clone();
             r[null_at] = Value::Null;
-            assert_eq!(decode_row(&encode_row(&r), &types).unwrap(), r);
+            assert_eq!(decode_row(&encode_row(&r), &plain(&types)).unwrap(), r);
         }
 
         // Nine columns: the bitmap spans two bytes.
@@ -412,9 +489,9 @@ mod tests {
         let bytes = encode_row(&r9);
         assert_eq!(bytes[..2], [9, 0]);
         assert_eq!(bytes[2..4], [0b0000_0010, 0b0000_0001]);
-        assert_eq!(decode_row(&bytes, &types9).unwrap(), r9);
+        assert_eq!(decode_row(&bytes, &plain(&types9)).unwrap(), r9);
 
-        assert_eq!(decode_row(&encode_row(&[]), &[]).unwrap(), vec![]);
+        assert_eq!(decode_row(&encode_row(&[]), &plain(&[])).unwrap(), vec![]);
     }
 
     #[test]
@@ -422,20 +499,20 @@ mod tests {
         let types = [DataType::Int, DataType::Text];
         let bytes = encode_row(&[Value::Int(1), Value::Text("abc".into())]);
         for n in 0..bytes.len() {
-            assert!(decode_row(&bytes[..n], &types).is_err(), "len {n}");
+            assert!(decode_row(&bytes[..n], &plain(&types)).is_err(), "len {n}");
         }
-        assert!(decode_row(&bytes, &types).is_ok());
+        assert!(decode_row(&bytes, &plain(&types)).is_ok());
         // trailing bytes
         let mut extra = bytes.clone();
         extra.push(0);
-        assert!(decode_row(&extra, &types).is_err());
+        assert!(decode_row(&extra, &plain(&types)).is_err());
         // wrong column count
-        assert!(decode_row(&bytes, &[DataType::Int]).is_err());
+        assert!(decode_row(&bytes, &plain(&[DataType::Int])).is_err());
         // invalid UTF-8
         let mut bad = bytes.clone();
         let last = bad.len() - 1;
         bad[last] = 0xFF;
-        let e = decode_row(&bad, &types).unwrap_err();
+        let e = decode_row(&bad, &plain(&types)).unwrap_err();
         assert!(matches!(
             e,
             Error::Storage(rustql_storage::Error::Corrupt(_))
@@ -444,6 +521,80 @@ mod tests {
         let mut huge = encode_row(&[Value::Int(1), Value::Text(String::new())]);
         let n = huge.len();
         huge[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_row(&huge, &types).is_err());
+        assert!(decode_row(&huge, &plain(&types)).is_err());
+    }
+
+    /// A shape of four columns whose last two were added instantly.
+    fn short_shape() -> RowShape {
+        RowShape {
+            types: vec![DataType::Int, DataType::Text, DataType::Int, DataType::Int],
+            fill: vec![Value::Int(7), Value::Null],
+        }
+    }
+
+    #[test]
+    fn short_row_reads_fill() {
+        let shape = short_shape();
+        assert_eq!(shape.min(), 2);
+        let bytes = encode_row(&[Value::Int(1), Value::Text("a".into())]);
+        assert_eq!(
+            decode_row(&bytes, &shape).unwrap(),
+            [
+                Value::Int(1),
+                Value::Text("a".into()),
+                Value::Int(7),
+                Value::Null
+            ]
+        );
+        // A row holding three of the four columns fills only the last.
+        let bytes = encode_row(&[Value::Int(1), Value::Null, Value::Int(3)]);
+        assert_eq!(
+            decode_row(&bytes, &shape).unwrap(),
+            [Value::Int(1), Value::Null, Value::Int(3), Value::Null]
+        );
+    }
+
+    #[test]
+    fn row_shorter_than_min_is_corrupt() {
+        let bytes = encode_row(&[Value::Int(1)]);
+        assert!(matches!(
+            decode_row(&bytes, &short_shape()),
+            Err(Error::Storage(rustql_storage::Error::Corrupt(_)))
+        ));
+        // A plain shape allows no short rows at all.
+        let plain = RowShape::plain(vec![DataType::Int, DataType::Int]);
+        assert_eq!(plain.min(), 2);
+        assert!(decode_row(&bytes, &plain).is_err());
+    }
+
+    #[test]
+    fn row_longer_than_types_is_corrupt() {
+        let row: Vec<Value> = (0..5).map(Value::Int).collect();
+        assert!(matches!(
+            decode_row(&encode_row(&row), &short_shape()),
+            Err(Error::Storage(rustql_storage::Error::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn decode_row_into_fills_short_rows() {
+        let shape = short_shape();
+        let mut out: Vec<ColumnBuilder> = shape
+            .types()
+            .iter()
+            .map(|t| ColumnBuilder::for_type(t, 1))
+            .collect();
+        let bytes = encode_row(&[Value::Int(1), Value::Text("a".into())]);
+        decode_row_into(&bytes, &shape, &mut out).unwrap();
+        let got: Vec<Value> = out.into_iter().map(|b| b.finish().get(0)).collect();
+        assert_eq!(
+            got,
+            [
+                Value::Int(1),
+                Value::Text("a".into()),
+                Value::Int(7),
+                Value::Null
+            ]
+        );
     }
 }

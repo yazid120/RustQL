@@ -124,3 +124,21 @@ pub(crate) fn query(s: &mut crate::Session<'_>, sql: &str) -> Vec<Vec<crate::Val
         Err(e) => panic!("{sql}: {e}"),
     }
 }
+
+/// Appends `col` to `table`'s definition as if `ALTER TABLE … ADD COLUMN`
+/// had added it instantly (`col.instant` should be `Some`): the stored rows
+/// stay as they are, one column short. Rewrites the catalog entry in its
+/// own transaction, then drops the cached definition.
+pub(crate) fn add_instant_column_for_test(
+    db: &mut crate::Database,
+    table: &str,
+    col: crate::catalog::Column,
+) {
+    let shared = &db.shared;
+    let mut def = shared.catalog().get(table).unwrap().unwrap();
+    def.columns.push(col);
+    let txn = shared.pool.begin();
+    shared.catalog().put(Some(&txn), &def).unwrap();
+    txn.commit().unwrap();
+    shared.forget_def(&def.name);
+}
