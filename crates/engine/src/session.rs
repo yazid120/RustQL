@@ -407,7 +407,9 @@ fn kind(stmt: &Statement) -> Kind {
         Statement::CreateTable(_)
         | Statement::DropTable { .. }
         | Statement::CreateIndex(_)
-        | Statement::DropIndex { .. } => Kind::Ddl,
+        | Statement::DropIndex { .. }
+        | Statement::AlterTable { .. }
+        | Statement::RenameTable(_) => Kind::Ddl,
         Statement::Select(_)
         | Statement::Explain { .. }
         | Statement::ShowTables { .. }
@@ -1013,6 +1015,9 @@ impl<'a> Exec<'a> {
         match stmt {
             Statement::CreateTable(ct) => self.create_table(ct),
             Statement::CreateIndex(ci) => self.create_index(ci),
+            // Replaced by the real implementation in later tasks.
+            Statement::AlterTable { .. } => Err(unsupported("ALTER TABLE")),
+            Statement::RenameTable(_) => Err(unsupported("RENAME TABLE")),
             Statement::DropIndex { name, table } => {
                 self.drop_index(name, crate::names::local(table, &self.shared.name)?)
             }

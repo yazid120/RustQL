@@ -127,6 +127,12 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
         Statement::DropTable { names, .. } => {
             names.iter().flat_map(|n| table(Priv::Drop, n)).collect()
         }
+        // Placeholder until the ALTER TABLE privileges are finalised.
+        Statement::AlterTable { table: t, .. } => table(Priv::Alter, t),
+        Statement::RenameTable(pairs) => pairs
+            .iter()
+            .flat_map(|(from, _)| table(Priv::Alter, from))
+            .collect(),
         Statement::CreateIndex(c) => table(Priv::Index, &c.table),
         Statement::DropIndex { table: t, .. } => table(Priv::Index, t),
         Statement::Analyze(a) => a
