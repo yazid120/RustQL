@@ -182,6 +182,10 @@ impl TableDef {
     /// (version 2) u16 index count and per index: name, unique (u8), u16
     /// column count, u16 positions, tree meta (u64 LE). Strings are u32
     /// length-prefixed.
+    ///
+    /// Written as version 3 only when a column is instant; otherwise as
+    /// version 2, byte for byte what the writer before instant columns
+    /// wrote, so a definition is no bigger than it was then.
     pub fn encode(&self) -> Vec<u8> {
         debug_assert!(
             self.instant_is_suffix(),
@@ -194,7 +198,8 @@ impl TableDef {
     /// `encode` without the instant-suffix check (tests write bad entries
     /// with it).
     fn encode_unchecked(&self) -> Vec<u8> {
-        let mut out = vec![FORMAT_VERSION];
+        let has_instant = self.columns.iter().any(|c| c.instant.is_some());
+        let mut out = vec![if has_instant { FORMAT_VERSION } else { 2 }];
         put_str(&mut out, &self.name);
         out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
         for c in &self.columns {
@@ -219,7 +224,8 @@ impl TableDef {
                     out.push(1);
                     put_value(&mut out, v);
                 }
-                None => out.push(0),
+                None if has_instant => out.push(0),
+                None => {}
             }
         }
         out.extend_from_slice(&(self.primary_key.len() as u16).to_le_bytes());
@@ -380,9 +386,8 @@ impl TableDef {
         })
     }
 
-    /// Index of the column called `name`, ASCII case-insensitively.
     /// Whether the instant columns (`Column::instant`) form a suffix of
-    /// `columns`, as the row format requires.
+    /// `columns`, as the row format requires (true when there are none).
     pub(crate) fn instant_is_suffix(&self) -> bool {
         self.columns
             .iter()
@@ -390,6 +395,7 @@ impl TableDef {
             .all(|c| c.instant.is_some())
     }
 
+    /// Index of the column called `name`, ASCII case-insensitively.
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns
             .iter()
@@ -582,6 +588,19 @@ mod tests {
         let mut cat = Catalog::create(pool).unwrap();
         cat.put(None, &d).unwrap();
         assert_eq!(cat.get("t").unwrap(), Some(d));
+    }
+
+    #[test]
+    fn def_without_instant_columns_encodes_as_v2() {
+        let d = def(vec![idx("ib", false, vec![1], 10)]);
+        let mut with_default = d.clone();
+        with_default.columns[1].default = Some(Value::Int(4));
+        for d in [d, with_default] {
+            let bytes = d.encode();
+            assert_eq!(bytes[0], 2);
+            assert_eq!(bytes, d.encode_v2());
+            assert_eq!(TableDef::decode(&bytes).unwrap(), d);
+        }
     }
 
     #[test]

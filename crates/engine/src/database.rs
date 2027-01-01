@@ -1944,6 +1944,38 @@ mod tests {
         let r = rows(db.execute("SELECT id FROM t").unwrap());
         assert_eq!(r.last(), Some(&vec![Value::Int(4)]));
     }
+
+    #[test]
+    fn definition_at_the_v2_size_limit_still_fits() {
+        // Table name "t" (1 byte, counted twice: key and entry). Fixed part:
+        // version 1 + name 4+1 + column count 2 + key count 2 + key position
+        // 2 + three u64s 24 + index count 2 = 38; `id INT` is 4+2+1+1 = 8;
+        // each 60-character INT column is 4+60+1+1 = 66. 1 + 38 + 8 + 59*66
+        // = 3941, and a last column named with 53 characters (59 bytes)
+        // brings the entry to exactly 4000.
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        let mut cols = vec!["id INT AUTO_INCREMENT PRIMARY KEY".to_string()];
+        for i in 0..59 {
+            cols.push(format!("{}{i:02} INT", "c".repeat(58)));
+        }
+        cols.push(format!("{} INT", "z".repeat(53)));
+        db.execute(&format!("CREATE TABLE t ({})", cols.join(", ")))
+            .unwrap();
+        let stored = db.shared.catalog().get("t").unwrap().unwrap();
+        assert_eq!(stored.name.len() + stored.encode_v2().len(), 4000);
+        assert_eq!(stored.encode(), stored.encode_v2());
+        // Persisting the AUTO_INCREMENT counter rewrites the definition.
+        db.execute(&format!("INSERT INTO t ({}) VALUES (1)", "z".repeat(53)))
+            .unwrap();
+        let stored = db.shared.catalog().get("t").unwrap().unwrap();
+        assert_eq!(stored.next_auto_inc, 2);
+        assert_eq!(stored.encode()[0], 2);
+        // One byte more is still refused.
+        *cols.last_mut().unwrap() = format!("{} INT", "z".repeat(54));
+        let e = err(&mut db, &format!("CREATE TABLE u ({})", cols.join(", ")));
+        assert!(e.starts_with("ERROR 1118"), "{e}");
+    }
 }
 
 #[cfg(test)]
