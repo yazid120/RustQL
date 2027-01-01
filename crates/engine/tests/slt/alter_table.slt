@@ -73,6 +73,31 @@ a|int|YES|(empty)|NULL|(empty)
 b|int|YES|(empty)|8|(empty)
 c|varchar(5)|NO|(empty)|NULL|(empty)
 
+# ---------------------------------------------------------------- ADD and SET DEFAULT in one statement
+# The instant default is fixed by the ADD: old rows read 1, new rows get 2.
+
+statement ok
+CREATE TABLE sd (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO sd VALUES (1), (2)
+
+statement ok
+ALTER TABLE sd ADD c INT DEFAULT 1, ALTER c SET DEFAULT 2
+
+statement ok
+INSERT INTO sd (id) VALUES (3)
+
+query
+SELECT id, c FROM sd ORDER BY id
+----
+1|1
+2|1
+3|2
+
+statement ok
+DROP TABLE sd
+
 # ---------------------------------------------------------------- RENAME COLUMN
 
 statement ok

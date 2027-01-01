@@ -283,10 +283,16 @@ impl Work<'_> {
     /// The working definition, key positions resolved from names.
     fn def(&self) -> TableDef {
         let positions = |names: &[String]| -> Vec<usize> {
-            names
+            let found: Vec<usize> = names
                 .iter()
                 .filter_map(|n| self.columns.iter().position(|c| c.name == *n))
-                .collect()
+                .collect();
+            debug_assert_eq!(
+                found.len(),
+                names.len(),
+                "unresolved key column in {names:?}"
+            );
+            found
         };
         TableDef {
             name: self.name.clone(),
@@ -538,6 +544,43 @@ impl Work<'_> {
     }
 }
 
+impl<'a> Work<'a> {
+    /// The working copy of `old`, before any item.
+    fn new(old: &'a TableDef, table_is_empty: bool) -> Work<'a> {
+        Work {
+            old,
+            table_is_empty,
+            name: old.name.clone(),
+            columns: old.columns.clone(),
+            sources: (0..old.columns.len()).map(ColumnSource::Old).collect(),
+            primary_key: old
+                .primary_key
+                .iter()
+                .map(|&i| old.columns[i].name.clone())
+                .collect(),
+            indexes: old
+                .indexes
+                .iter()
+                .map(|i| WorkIndex {
+                    name: i.name.clone(),
+                    unique: i.unique,
+                    columns: i
+                        .columns
+                        .iter()
+                        .map(|&c| old.columns[c].name.clone())
+                        .collect(),
+                    tree_meta: i.tree_meta,
+                })
+                .collect(),
+            algorithm: Algorithm::Instant,
+            requested: AlterAlgorithm::Default,
+            auto_increment: None,
+            stats: Vec::new(),
+            indexes_changed: false,
+        }
+    }
+}
+
 /// Plans `ALTER TABLE` of `old` with `items`: applies them in order (later
 /// items see earlier ones), checks the result against every `CREATE TABLE`
 /// rule, and picks the cheapest algorithm every item allows, raised to the
@@ -549,37 +592,7 @@ pub(crate) fn plan_alter(
     items: &[AlterItem],
     table_is_empty: bool,
 ) -> Result<AlterPlan> {
-    let mut w = Work {
-        old,
-        table_is_empty,
-        name: old.name.clone(),
-        columns: old.columns.clone(),
-        sources: (0..old.columns.len()).map(ColumnSource::Old).collect(),
-        primary_key: old
-            .primary_key
-            .iter()
-            .map(|&i| old.columns[i].name.clone())
-            .collect(),
-        indexes: old
-            .indexes
-            .iter()
-            .map(|i| WorkIndex {
-                name: i.name.clone(),
-                unique: i.unique,
-                columns: i
-                    .columns
-                    .iter()
-                    .map(|&c| old.columns[c].name.clone())
-                    .collect(),
-                tree_meta: i.tree_meta,
-            })
-            .collect(),
-        algorithm: Algorithm::Instant,
-        requested: AlterAlgorithm::Default,
-        auto_increment: None,
-        stats: Vec::new(),
-        indexes_changed: false,
-    };
+    let mut w = Work::new(old, table_is_empty);
     for item in items {
         w.apply(item)?;
     }
@@ -889,4 +902,36 @@ fn new_row(
 /// ERROR 1050 for a table name that is taken.
 fn table_exists(name: &str) -> Error {
     Error::sql(1050, format!("Table '{name}' already exists"))
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+    use crate::catalog::TableDef;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unresolved key column")]
+    fn def_refuses_unresolved_key_column() {
+        let old = TableDef {
+            name: "t".to_string(),
+            columns: vec![Column {
+                name: "a".to_string(),
+                ty: rustql_sql::DataType::Int,
+                nullable: false,
+                default: None,
+                auto_increment: false,
+                instant: None,
+            }],
+            primary_key: vec![0],
+            tree_meta: PageId(10),
+            next_auto_inc: 1,
+            next_row_id: 1,
+            indexes: Vec::new(),
+            other_db: None,
+        };
+        let mut w = Work::new(&old, true);
+        w.primary_key = vec!["a".to_string(), "gone".to_string()];
+        w.def();
+    }
 }

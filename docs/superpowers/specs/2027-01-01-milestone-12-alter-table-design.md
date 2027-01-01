@@ -232,7 +232,8 @@ reported as corrupt.
   order, as MySQL counts them. A `NULL` going into a column that is now
   `NOT NULL` is ERROR 1138 `Invalid use of NULL value`.
 - **New primary key:** rows are inserted under the new key, and a duplicate
-  key is ERROR 1062 `Duplicate entry '…' for key 't.PRIMARY'`. Dropping the
+  key is ERROR 1062 `Duplicate entry '…' for key 'PRIMARY'` (RustQL's
+  existing format). Dropping the
   primary key gives the table a hidden row id, numbered from 1 in the old
   key order.
 - **New AUTO_INCREMENT column** (added, or an existing column made
@@ -383,8 +384,9 @@ for the new name on a rename (`forget_def`).
 - Column entries gain an optional instant default, and table entries gain
   the column count before the first instant add.
 - The catalog entry `FORMAT_VERSION` goes from 2 to 3. Version 2 entries
-  stay readable, with no instant defaults. Version 3 is written on the
-  next change to that table.
+  stay readable, with no instant defaults. Version 3 is written only for a
+  table with at least one instant column; any other definition is still
+  written as version 2, byte for byte, so it grows by nothing.
 - The data-file format version (v5) does not change. Existing databases
   open without an upgrade step.
 
