@@ -193,6 +193,23 @@ fn validate_keys(def: &TableDef) -> Result<()> {
     Ok(())
 }
 
+/// The column-list rules: at most `MAX_COLUMNS` columns (1117), and no
+/// name twice, ASCII case-insensitively (1060, naming the second one).
+fn check_columns<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> Result<()> {
+    if names.len() > MAX_COLUMNS {
+        return Err(Error::sql(1117, "Too many columns"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            return Err(Error::sql(1060, format!("Duplicate column name '{name}'")));
+        }
+        seen.push(lower);
+    }
+    Ok(())
+}
+
 /// Every rule `CREATE TABLE` enforces on a finished definition: column
 /// count (1117), duplicate column names (1060), the key and AUTO_INCREMENT
 /// rules of `validate_keys`, each index against the ones before it
@@ -200,20 +217,7 @@ fn validate_keys(def: &TableDef) -> Result<()> {
 /// size. (A second primary key, 1068, can't be expressed in a `TableDef`:
 /// whoever merges keys reports it.)
 pub(crate) fn validate_table(def: &TableDef) -> Result<()> {
-    if def.columns.len() > MAX_COLUMNS {
-        return Err(Error::sql(1117, "Too many columns"));
-    }
-    for (i, c) in def.columns.iter().enumerate() {
-        if def.columns[..i]
-            .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(&c.name))
-        {
-            return Err(Error::sql(
-                1060,
-                format!("Duplicate column name '{}'", c.name),
-            ));
-        }
-    }
+    check_columns(def.columns.iter().map(|c| c.name.as_str()))?;
     validate_keys(def)?;
     let mut prefix = TableDef {
         indexes: Vec::with_capacity(def.indexes.len()),
@@ -247,20 +251,7 @@ impl Exec<'_> {
         for c in &ct.columns {
             check_identifier(&c.name)?;
         }
-        if ct.columns.len() > MAX_COLUMNS {
-            return Err(Error::sql(1117, "Too many columns"));
-        }
-        let mut seen: Vec<String> = Vec::new();
-        for c in &ct.columns {
-            let lower = c.name.to_ascii_lowercase();
-            if seen.contains(&lower) {
-                return Err(Error::sql(
-                    1060,
-                    format!("Duplicate column name '{}'", c.name),
-                ));
-            }
-            seen.push(lower);
-        }
+        check_columns(ct.columns.iter().map(|c| c.name.as_str()))?;
         let index_of = |name: &str| {
             ct.columns
                 .iter()
