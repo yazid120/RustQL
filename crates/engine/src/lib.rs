@@ -6,6 +6,8 @@ mod accounts;
 #[cfg_attr(not(test), allow(dead_code))]
 mod alter;
 #[cfg(test)]
+mod alter_tests;
+#[cfg(test)]
 mod batch_tests;
 pub mod catalog;
 mod coltype;
