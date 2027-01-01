@@ -63,6 +63,36 @@ impl TableStats {
     }
 }
 
+/// A change to the stored statistics that an `ALTER TABLE` or `RENAME
+/// TABLE` queues, to apply only once its commit is durable (the stats store
+/// is not transactional). Table names are lowercased.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StatsChange {
+    RenameTable {
+        from: String,
+        to: String,
+    },
+    RenameColumn {
+        table: String,
+        from: String,
+        to: String,
+    },
+    RenameIndex {
+        table: String,
+        from: String,
+        to: String,
+    },
+    DropHistogram {
+        table: String,
+        column: String,
+    },
+    /// Recalculate the table's statistics (after a rebuild, or a change to
+    /// its indexes).
+    Refresh {
+        table: String,
+    },
+}
+
 /// The sampling seed of index `index` of table `table`: FNV-1a (64-bit) of
 /// `"<table>.<index>"`.
 pub(crate) fn seed(table: &str, index: &str) -> u64 {

@@ -188,6 +188,11 @@ impl RowShape {
     /// The shape of `def`'s rows: its column types, filled from the instant
     /// defaults of its instant column suffix.
     pub(crate) fn of(def: &TableDef) -> RowShape {
+        debug_assert!(
+            def.instant_is_suffix(),
+            "instant columns of {} are not a suffix",
+            def.name
+        );
         RowShape {
             types: def.columns.iter().map(|c| c.ty.clone()).collect(),
             fill: def

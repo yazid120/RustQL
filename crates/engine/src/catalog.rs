@@ -183,6 +183,17 @@ impl TableDef {
     /// column count, u16 positions, tree meta (u64 LE). Strings are u32
     /// length-prefixed.
     pub fn encode(&self) -> Vec<u8> {
+        debug_assert!(
+            self.instant_is_suffix(),
+            "instant columns of {} are not a suffix",
+            self.name
+        );
+        self.encode_unchecked()
+    }
+
+    /// `encode` without the instant-suffix check (tests write bad entries
+    /// with it).
+    fn encode_unchecked(&self) -> Vec<u8> {
         let mut out = vec![FORMAT_VERSION];
         put_str(&mut out, &self.name);
         out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
@@ -370,6 +381,15 @@ impl TableDef {
     }
 
     /// Index of the column called `name`, ASCII case-insensitively.
+    /// Whether the instant columns (`Column::instant`) form a suffix of
+    /// `columns`, as the row format requires.
+    pub(crate) fn instant_is_suffix(&self) -> bool {
+        self.columns
+            .iter()
+            .skip_while(|c| c.instant.is_none())
+            .all(|c| c.instant.is_some())
+    }
+
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns
             .iter()
@@ -581,8 +601,26 @@ mod tests {
         let mut d = instant_def();
         d.columns[3].instant = None;
         assert!(matches!(
-            TableDef::decode(&d.encode()),
+            TableDef::decode(&d.encode_unchecked()),
             Err(Error::Storage(rustql_storage::Error::Corrupt(_)))
         ));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not a suffix")]
+    fn encode_refuses_instant_gap() {
+        let mut d = instant_def();
+        d.columns[3].instant = None;
+        d.encode();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not a suffix")]
+    fn row_shape_refuses_instant_gap() {
+        let mut d = instant_def();
+        d.columns[3].instant = None;
+        RowShape::of(&d);
     }
 }
