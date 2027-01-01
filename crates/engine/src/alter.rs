@@ -8,18 +8,20 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use rustql_sql::{AlterAlgorithm, AlterItem, AlterLock, ColumnDef, ColumnPosition, DataType};
-use rustql_storage::{BTree, PageId, ReadMode};
+use rustql_storage::{BTree, PageId, ReadMode, TryInsert};
 
 use crate::catalog::{Column, IndexDef, TableDef};
 use crate::database::QueryResult;
 use crate::ddl::{
     check_def_size, check_identifier, column_default, column_from_def, validate_table,
 };
-use crate::encoding::{RowShape, decode_row};
+use crate::dml::{duplicate, encode_checked, pk_key};
+use crate::encoding::{RowShape, decode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::index::validate_index;
-use crate::session::{Exec, unsupported};
+use crate::session::Exec;
 use crate::stats::StatsChange;
+use crate::types::coerce;
 use crate::value::Value;
 
 /// How an `ALTER TABLE` runs, cheapest first.
@@ -648,23 +650,27 @@ pub(crate) fn plan_alter(
 
 impl Exec<'_> {
     /// `ALTER TABLE table items`: plans the statement (`plan_alter`), then
-    /// runs an INSTANT or INPLACE plan in the DDL transaction: builds the
-    /// new index trees, queues the dropped ones to be freed at commit, moves
-    /// the AUTO_INCREMENT counter, and stores the new definition (under the
-    /// new name for `RENAME TO`, ERROR 1050 if that is taken). Its
-    /// statistics changes wait for the commit (`stats_at_commit`).
+    /// runs it in the DDL transaction: a COPY plan rebuilds the table into
+    /// new trees (`copy_rebuild`); an INSTANT or INPLACE one builds the new
+    /// index trees and queues the dropped ones to be freed at commit. Then
+    /// it moves the AUTO_INCREMENT counter for `AUTO_INCREMENT = n`, and
+    /// stores the new definition (under the new name for `RENAME TO`, ERROR
+    /// 1050 if that is taken). Its statistics changes wait for the commit
+    /// (`stats_at_commit`). Reports the rows copied (0 unless COPY).
     pub(crate) fn alter_table(&mut self, table: &str, items: &[AlterItem]) -> Result<QueryResult> {
         let old = self.lookup(table)?;
         let table_is_empty = self.is_empty(&old)?;
         let mut plan = plan_alter(&old, items, table_is_empty)?;
-        if plan.algorithm == Algorithm::Copy {
-            return Err(unsupported("ALTER TABLE ... COPY"));
-        }
         if let Some(new) = &plan.new_name
             && self.catalog().get(new)?.is_some()
         {
             return Err(table_exists(new));
         }
+        let rows = if plan.algorithm == Algorithm::Copy {
+            self.copy_rebuild(&old, &mut plan)?
+        } else {
+            0
+        };
 
         // On failure, the statement's rollback undoes the trees' creation.
         for &i in &plan.build_indexes {
@@ -701,7 +707,7 @@ impl Exec<'_> {
             self.with_counters(&plan.def, |c| c.auto_inc = next);
         }
         self.st.stats_at_commit.extend(plan.stats);
-        Ok(QueryResult::Affected { rows: 0 })
+        Ok(QueryResult::Affected { rows })
     }
 
     /// `RENAME TABLE a TO b, ...`: renames each pair in order, in the one
@@ -732,6 +738,83 @@ impl Exec<'_> {
         Ok(QueryResult::Affected { rows: 0 })
     }
 
+    /// The COPY rebuild of `old` into `plan.def`, in the DDL transaction
+    /// (whose rollback undoes every step): every row of the old clustered
+    /// tree (latest versions, in key order, numbered from 1 for errors) is
+    /// mapped to the new column list (`new_row`) and inserted into a new
+    /// clustered tree under its new key (a new primary key's duplicate is
+    /// ERROR 1062; an empty one numbers hidden row ids from 1), then every
+    /// index is built into a new tree (`fill_index`, 1062 for UNIQUE). The
+    /// table's counters move to the new tree in `plan.def`; the old trees
+    /// are freed once the commit is durable. Returns the rows copied.
+    fn copy_rebuild(&mut self, old: &TableDef, plan: &mut AlterPlan) -> Result<u64> {
+        let def = &mut plan.def;
+        let mut table = BTree::create(Arc::clone(&self.pool), self.st.txn.as_ref())?;
+        def.tree_meta = table.meta_page();
+        // A column that becomes AUTO_INCREMENT numbers the rows as INSERT
+        // would, from a counter of its own.
+        let auto = def
+            .columns
+            .iter()
+            .position(|c| c.auto_increment)
+            .filter(|&a| match plan.sources[a] {
+                ColumnSource::Old(i) => !old.columns[i].auto_increment,
+                ColumnSource::Added => true,
+            });
+        let mut next_auto = 1u64;
+        let mut next_row_id = 1u64;
+        let shape = RowShape::of(old);
+        let mut count = 0usize;
+        for entry in self
+            .tree(old)?
+            .rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)?
+        {
+            let (_, bytes) = entry?;
+            count += 1;
+            let old_row = decode_row(&bytes, &shape)?;
+            let row = new_row(def, &plan.sources, old_row, auto, &mut next_auto, count)?;
+            let key = if def.primary_key.is_empty() {
+                next_row_id += 1;
+                row_id_key(next_row_id - 1)
+            } else {
+                pk_key(def, &row)
+            };
+            let bytes = encode_checked(&key, &row)?;
+            // The schema lock keeps every other transaction out: a record
+            // already there is one this rebuild wrote.
+            match table.try_insert_version(self.txn()?, &key, &bytes)? {
+                TryInsert::Inserted => {}
+                TryInsert::Exists(_) => return Err(duplicate(def, &row)),
+                TryInsert::GapLocked(_) => {
+                    return Err(Error::sql(
+                        1105,
+                        "Unknown error: ALTER TABLE met a gap lock",
+                    ));
+                }
+            }
+        }
+        for i in 0..def.indexes.len() {
+            let mut tree = BTree::create(Arc::clone(&self.pool), self.st.txn.as_ref())?;
+            def.indexes[i].tree_meta = tree.meta_page();
+            let idx = def.indexes[i].clone();
+            self.fill_index(def, &idx, &mut tree)?;
+        }
+
+        // Counters are keyed by tree: the new tree's start from the stored
+        // entry (`with_counters` loads them from it). If the ALTER rolls
+        // back, the old tree's are loaded again from its entry, as after a
+        // failed DROP TABLE.
+        let live = self.with_counters(old, |c| *c);
+        def.next_auto_inc = live.auto_inc.max(next_auto);
+        def.next_row_id = next_row_id;
+        self.forget_counters(old.tree_meta);
+        self.drop_tree_at_commit(old.tree_meta);
+        for idx in &old.indexes {
+            self.drop_tree_at_commit(idx.tree_meta);
+        }
+        Ok(count as u64)
+    }
+
     /// Whether `def`'s table holds no row. Reads the latest versions: DDL
     /// runs after a full purge, with no other transaction open, so they are
     /// every row there is.
@@ -756,6 +839,51 @@ impl Exec<'_> {
         }
         Ok(max)
     }
+}
+
+/// Row `row` (counted from 1) of a COPY, `old_row` of the old table, mapped
+/// to `def`'s columns by `sources`: a kept column converted to its new type
+/// (`coerce`), an added one its `added_value`. Column `auto`, one that
+/// becomes AUTO_INCREMENT, takes `next_auto` for 0 or NULL (and moves it
+/// on), and moves it past a positive value. A NULL left in a NOT NULL
+/// column is ERROR 1138.
+fn new_row(
+    def: &TableDef,
+    sources: &[ColumnSource],
+    mut old_row: Vec<Value>,
+    auto: Option<usize>,
+    next_auto: &mut u64,
+    row: usize,
+) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(def.columns.len());
+    for (i, (col, source)) in def.columns.iter().zip(sources).enumerate() {
+        let mut v = match *source {
+            ColumnSource::Old(j) => {
+                let v = old_row
+                    .get_mut(j)
+                    .map_or(Value::Null, |v| std::mem::replace(v, Value::Null));
+                coerce(v, &col.ty, &col.name, row)?
+            }
+            ColumnSource::Added => added_value(col, false)?,
+        };
+        if auto == Some(i) {
+            match v {
+                Value::Null | Value::Int(0) => {
+                    // Past the column's range, `coerce` gives ERROR 1264.
+                    let n = i64::try_from(*next_auto).unwrap_or(i64::MAX);
+                    v = coerce(Value::Int(n), &col.ty, &col.name, row)?;
+                    *next_auto += 1;
+                }
+                Value::Int(n) if n > 0 => *next_auto = (*next_auto).max(n as u64 + 1),
+                _ => {}
+            }
+        }
+        if v == Value::Null && !col.nullable {
+            return Err(Error::sql(1138, "Invalid use of NULL value"));
+        }
+        out.push(v);
+    }
+    Ok(out)
 }
 
 /// ERROR 1050 for a table name that is taken.

@@ -123,7 +123,7 @@ pub(crate) fn duplicate_entry(values: &[Value], key: &str) -> Error {
 }
 
 /// ERROR 1062 naming the row's primary-key values joined with `-`.
-fn duplicate(def: &TableDef, row: &[Value]) -> Error {
+pub(crate) fn duplicate(def: &TableDef, row: &[Value]) -> Error {
     let values: Vec<Value> = def
         .primary_key
         .iter()
@@ -178,7 +178,7 @@ fn typed_write(e: &Expr, tables: &[BoundTable], subqueries: &[SubqueryPlan]) -> 
 }
 
 /// The clustered key of a row in a table with a primary key.
-fn pk_key(def: &TableDef, row: &[Value]) -> Vec<u8> {
+pub(crate) fn pk_key(def: &TableDef, row: &[Value]) -> Vec<u8> {
     let values: Vec<Value> = def
         .primary_key
         .iter()
@@ -189,7 +189,7 @@ fn pk_key(def: &TableDef, row: &[Value]) -> Vec<u8> {
 
 /// Encodes `row` and checks that it fits in one B+tree entry under `key`.
 /// CREATE TABLE already bounds key length; the key check is defense in depth.
-fn encode_checked(key: &[u8], row: &[Value]) -> Result<Vec<u8>> {
+pub(crate) fn encode_checked(key: &[u8], row: &[Value]) -> Result<Vec<u8>> {
     if key.len() > MAX_KEY {
         return Err(Error::sql(
             1071,

@@ -2,8 +2,6 @@
 //! the catalog and the `Database` entry point.
 
 mod accounts;
-// Only the tests call the planner until ALTER TABLE runs (next task).
-#[cfg_attr(not(test), allow(dead_code))]
 mod alter;
 #[cfg(test)]
 mod alter_tests;

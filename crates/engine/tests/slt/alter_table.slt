@@ -1,5 +1,5 @@
-# ALTER TABLE, INSTANT and INPLACE actions: the definition (DESCRIBE, SHOW
-# INDEX) and the data afterwards.
+# ALTER TABLE, INSTANT and INPLACE actions, then COPY: the definition
+# (DESCRIBE, SHOW INDEX) and the data afterwards.
 
 # ---------------------------------------------------------------- ADD COLUMN at the end
 
@@ -261,3 +261,351 @@ query
 SELECT COUNT(*) FROM t
 ----
 7
+
+# ================================================================ COPY
+# The rebuild: rows are read in clustered-key order (row numbers in errors
+# count from 1 in that order) and written in full into new trees.
+
+# ---------------------------------------------------------------- add FIRST / AFTER, drop
+
+statement ok
+CREATE TABLE cp (id INT PRIMARY KEY, a INT, b VARCHAR(10))
+
+statement ok
+INSERT INTO cp VALUES (2, 20, 'y'), (1, 10, 'x'), (3, 30, 'z')
+
+statement ok
+ALTER TABLE cp ADD COLUMN f INT DEFAULT 9 FIRST, ADD COLUMN m VARCHAR(3) NOT NULL AFTER a
+
+query
+DESCRIBE cp
+----
+f|int|YES|(empty)|9|(empty)
+id|int|NO|PRI|NULL|(empty)
+a|int|YES|(empty)|NULL|(empty)
+m|varchar(3)|NO|(empty)|NULL|(empty)
+b|varchar(10)|YES|(empty)|NULL|(empty)
+
+query
+SELECT * FROM cp ORDER BY id
+----
+9|1|10|(empty)|x
+9|2|20|(empty)|y
+9|3|30|(empty)|z
+
+statement ok
+ALTER TABLE cp DROP COLUMN a
+
+query
+SELECT * FROM cp ORDER BY id
+----
+9|1|(empty)|x
+9|2|(empty)|y
+9|3|(empty)|z
+
+statement ok
+INSERT INTO cp VALUES (1, 4, 'new', 'w')
+
+query
+SELECT * FROM cp WHERE id = 4
+----
+1|4|new|w
+
+# ---------------------------------------------------------------- MODIFY a type
+
+statement ok
+CREATE TABLE cm (id INT PRIMARY KEY, n INT, s VARCHAR(10), w VARCHAR(10))
+
+statement ok
+INSERT INTO cm VALUES (1, 2147483647, '12', 'ab'), (2, -5, '34', 'abcdef'), (3, NULL, NULL, NULL)
+
+statement ok
+ALTER TABLE cm MODIFY n BIGINT
+
+statement ok
+UPDATE cm SET n = n + 1 WHERE id = 1
+
+statement ok
+ALTER TABLE cm MODIFY s INT
+
+query
+DESCRIBE cm
+----
+id|int|NO|PRI|NULL|(empty)
+n|bigint|YES|(empty)|NULL|(empty)
+s|int|YES|(empty)|NULL|(empty)
+w|varchar(10)|YES|(empty)|NULL|(empty)
+
+query
+SELECT id, n, s, s + 1 FROM cm ORDER BY id
+----
+1|2147483648|12|13
+2|-5|34|35
+3|NULL|NULL|NULL
+
+statement error ERROR 1406: Data too long for column 'w' at row 2
+ALTER TABLE cm MODIFY w VARCHAR(3)
+
+statement ok
+UPDATE cm SET w = '7' WHERE id < 3
+
+statement ok
+UPDATE cm SET w = 'x' WHERE id = 3
+
+statement error ERROR 1366: Incorrect integer value: 'x' for column 'w' at row 3
+ALTER TABLE cm MODIFY w INT
+
+query
+DESCRIBE cm
+----
+id|int|NO|PRI|NULL|(empty)
+n|bigint|YES|(empty)|NULL|(empty)
+s|int|YES|(empty)|NULL|(empty)
+w|varchar(10)|YES|(empty)|NULL|(empty)
+
+query
+SELECT id, w FROM cm ORDER BY id
+----
+1|7
+2|7
+3|x
+
+# ---------------------------------------------------------------- NULL to NOT NULL
+
+statement error ERROR 1138: Invalid use of NULL value
+ALTER TABLE cm MODIFY n BIGINT NOT NULL
+
+statement ok
+UPDATE cm SET n = 0 WHERE n IS NULL
+
+statement ok
+ALTER TABLE cm MODIFY n BIGINT NOT NULL
+
+statement error ERROR 1048
+INSERT INTO cm VALUES (4, NULL, 1, 'q')
+
+# ---------------------------------------------------------------- ADD / DROP PRIMARY KEY
+
+statement ok
+CREATE TABLE ck (id INT PRIMARY KEY, k INT, v VARCHAR(5), KEY kv (v))
+
+statement ok
+INSERT INTO ck VALUES (1, 30, 'a'), (2, 10, 'b'), (3, 30, 'c')
+
+statement error ERROR 1062: Duplicate entry '30' for key 'PRIMARY'
+ALTER TABLE ck DROP PRIMARY KEY, ADD PRIMARY KEY (k)
+
+statement ok
+UPDATE ck SET k = 20 WHERE id = 3
+
+statement ok
+ALTER TABLE ck DROP PRIMARY KEY, ADD PRIMARY KEY (k)
+
+query
+DESCRIBE ck
+----
+id|int|NO|(empty)|NULL|(empty)
+k|int|NO|PRI|NULL|(empty)
+v|varchar(5)|YES|MUL|NULL|(empty)
+
+query
+SELECT * FROM ck
+----
+2|10|b
+3|20|c
+1|30|a
+
+query
+SELECT k FROM ck WHERE v = 'c'
+----
+20
+
+statement error ERROR 1062: Duplicate entry '10' for key 'PRIMARY'
+INSERT INTO ck VALUES (4, 10, 'd')
+
+# Dropping the primary key gives hidden row ids, numbered in the old key order.
+statement ok
+ALTER TABLE ck DROP PRIMARY KEY
+
+query
+SHOW INDEX FROM ck
+----
+ck|1|kv|1|v|YES|BTREE
+
+query
+SELECT * FROM ck
+----
+2|10|b
+3|20|c
+1|30|a
+
+statement ok
+UPDATE ck SET v = 'z' WHERE k = 20
+
+statement ok
+INSERT INTO ck VALUES (4, 10, 'd')
+
+query
+SELECT * FROM ck
+----
+2|10|b
+3|20|z
+1|30|a
+4|10|d
+
+query
+SELECT k FROM ck WHERE v = 'z'
+----
+20
+
+statement ok
+DELETE FROM ck WHERE id = 2
+
+query
+SELECT id FROM ck
+----
+3
+1
+4
+
+# ---------------------------------------------------------------- new AUTO_INCREMENT column
+
+statement ok
+CREATE TABLE ca (v VARCHAR(5))
+
+statement ok
+INSERT INTO ca VALUES ('c'), ('a'), ('b')
+
+statement ok
+ALTER TABLE ca ADD id INT AUTO_INCREMENT PRIMARY KEY FIRST
+
+query
+SELECT * FROM ca ORDER BY id
+----
+1|c
+2|a
+3|b
+
+statement ok
+INSERT INTO ca (v) VALUES ('d')
+
+query
+SELECT * FROM ca WHERE v = 'd'
+----
+4|d
+
+# An existing key column made AUTO_INCREMENT: 0 takes the counter, a
+# non-zero value keeps it and moves the counter past it.
+statement ok
+CREATE TABLE cz (k INT PRIMARY KEY, v VARCHAR(5))
+
+statement ok
+INSERT INTO cz VALUES (-1, 'm'), (0, 'z'), (5, 'f')
+
+statement ok
+ALTER TABLE cz MODIFY k INT AUTO_INCREMENT
+
+query
+SELECT * FROM cz
+----
+-1|m
+1|z
+5|f
+
+statement ok
+INSERT INTO cz (v) VALUES ('n')
+
+query
+SELECT * FROM cz WHERE v = 'n'
+----
+6|n
+
+statement ok
+CREATE TABLE cz2 (k INT NOT NULL, v VARCHAR(5), KEY (k))
+
+statement ok
+INSERT INTO cz2 VALUES (0, 'a'), (5, 'b'), (0, 'c')
+
+statement ok
+ALTER TABLE cz2 ADD PRIMARY KEY (k), MODIFY k INT AUTO_INCREMENT
+
+query
+SELECT * FROM cz2
+----
+1|a
+5|b
+6|c
+
+statement ok
+INSERT INTO cz2 (v) VALUES ('d')
+
+query
+SELECT * FROM cz2 WHERE v = 'd'
+----
+7|d
+
+# A generated value that a later row already holds.
+statement ok
+CREATE TABLE cz3 (id INT NOT NULL, k INT NOT NULL)
+
+statement ok
+INSERT INTO cz3 VALUES (1, 0), (2, 1)
+
+statement error ERROR 1062: Duplicate entry '1' for key 'PRIMARY'
+ALTER TABLE cz3 ADD PRIMARY KEY (k), MODIFY k INT AUTO_INCREMENT
+
+query
+SELECT * FROM cz3
+----
+1|0
+2|1
+
+# ---------------------------------------------------------------- null rebuild
+
+statement ok
+CREATE TABLE cn (id INT PRIMARY KEY, a INT, UNIQUE KEY ua (a))
+
+statement ok
+INSERT INTO cn VALUES (1, 10), (2, NULL), (3, 30)
+
+statement ok
+ALTER TABLE cn ADD COLUMN b INT DEFAULT 4
+
+statement ok
+ALTER TABLE cn ALGORITHM=COPY
+
+query
+SELECT * FROM cn ORDER BY id
+----
+1|10|4
+2|NULL|4
+3|30|4
+
+query
+SHOW INDEX FROM cn
+----
+cn|0|PRIMARY|1|id|(empty)|BTREE
+cn|0|ua|1|a|YES|BTREE
+
+query
+SELECT id FROM cn WHERE a = 30
+----
+3
+
+statement error ERROR 1062: Duplicate entry '10' for key 'ua'
+INSERT INTO cn VALUES (4, 10, 0)
+
+# A COPY and RENAME TO in one statement.
+statement ok
+ALTER TABLE cn RENAME TO cn2, ADD COLUMN z INT DEFAULT 0 FIRST
+
+statement error ERROR 1146
+SELECT * FROM cn
+
+query
+SELECT * FROM cn2 WHERE a = 30
+----
+0|3|30|4
+
+statement error ERROR 1050: Table 'ck' already exists
+ALTER TABLE cn2 RENAME TO ck, DROP COLUMN z

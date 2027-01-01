@@ -550,8 +550,11 @@ mod tests {
 }
 
 mod exec_tests {
+    use rustql_storage::ReadMode;
+
     use crate::Value;
-    use crate::database::Database;
+    use crate::database::{Database, QueryResult};
+    use crate::index::check_indexes;
     use crate::test_util::{err, query, run, tmp};
 
     fn ints(v: &[i64]) -> Vec<Vec<Value>> {
@@ -706,5 +709,206 @@ mod exec_tests {
         let mut s = db.session();
         run(&mut s, "INSERT INTO t (v) VALUES (5)");
         assert_eq!(query(&mut s, "SELECT id FROM t WHERE v = 5"), ints(&[50]));
+    }
+
+    /// The column count of every stored row of `table` (the latest
+    /// versions), read from the raw row bytes.
+    fn stored_widths(db: &Database, table: &str) -> Vec<usize> {
+        use std::ops::Bound;
+        let def = db.shared.lookup(table).unwrap();
+        let tree = db.shared.tree(&def).unwrap();
+        tree.rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)
+            .unwrap()
+            .map(|e| {
+                let (_, bytes) = e.unwrap();
+                usize::from(u16::from_le_bytes([bytes[0], bytes[1]]))
+            })
+            .collect()
+    }
+
+    /// Pages in use: the file's pages less those on the free list.
+    fn pages_in_use(db: &Database) -> u64 {
+        db.shared.pool.page_count() - db.shared.pool.free_pages().unwrap().len() as u64
+    }
+
+    fn affected(s: &mut crate::Session<'_>, sql: &str) -> u64 {
+        match s.execute(sql).unwrap().pop() {
+            Some(QueryResult::Affected { rows }) => rows,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_clears_short_rows() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+        run(&mut s, "INSERT INTO t VALUES (1, 10)");
+        run(&mut s, "ALTER TABLE t ADD COLUMN b INT DEFAULT 7");
+        run(&mut s, "INSERT INTO t VALUES (2, 20, 21)");
+        run(&mut s, "ALTER TABLE t ADD COLUMN c VARCHAR(5) NOT NULL");
+        run(&mut s, "INSERT INTO t VALUES (3, 30, 31, 'x')");
+        assert_eq!(stored_widths(&db, "t"), [2, 3, 4]);
+        assert_eq!(affected(&mut s, "ALTER TABLE t ALGORITHM=COPY"), 3);
+        assert_eq!(stored_widths(&db, "t"), [4, 4, 4]);
+        let def = db.shared.lookup("t").unwrap();
+        assert!(def.columns.iter().all(|c| c.instant.is_none()));
+        assert_eq!(
+            query(&mut s, "SELECT * FROM t ORDER BY id"),
+            [
+                vec![
+                    Value::Int(1),
+                    Value::Int(10),
+                    Value::Int(7),
+                    Value::Text(String::new())
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Int(20),
+                    Value::Int(21),
+                    Value::Text(String::new())
+                ],
+                vec![
+                    Value::Int(3),
+                    Value::Int(30),
+                    Value::Int(31),
+                    Value::Text("x".into())
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_copy_leaves_old_trees() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT PRIMARY KEY, u VARCHAR(10), KEY ku (u))",
+        );
+        let values: Vec<String> = (1..=200)
+            .map(|i| format!("({i}, '{}')", if i == 200 { 1 } else { i }))
+            .collect();
+        run(
+            &mut s,
+            &format!("INSERT INTO t VALUES {}", values.join(", ")),
+        );
+        let before = query(&mut s, "SELECT * FROM t ORDER BY id");
+        let def = db.shared.lookup("t").unwrap();
+        let in_use = pages_in_use(&db);
+
+        assert_eq!(
+            err(&mut s, "ALTER TABLE t MODIFY u INT UNIQUE"),
+            "ERROR 1062: Duplicate entry '1' for key 'u'"
+        );
+        assert_eq!(query(&mut s, "SELECT * FROM t ORDER BY id"), before);
+        let after = db.shared.lookup("t").unwrap();
+        assert_eq!(after.tree_meta, def.tree_meta);
+        assert_eq!(after.indexes, def.indexes);
+        check_indexes(&db, "t").unwrap();
+        // The new trees' pages went back to the free list.
+        assert_eq!(pages_in_use(&db), in_use);
+
+        // Without the duplicate, the same ALTER succeeds.
+        run(&mut s, "UPDATE t SET u = '200' WHERE id = 200");
+        assert_eq!(affected(&mut s, "ALTER TABLE t MODIFY u INT UNIQUE"), 200);
+        check_indexes(&db, "t").unwrap();
+        assert_eq!(
+            query(&mut s, "SELECT id FROM t WHERE u = 200"),
+            ints(&[200])
+        );
+    }
+
+    #[test]
+    fn modify_reencodes_index_keys() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT PRIMARY KEY, c INT, KEY kc (c))",
+        );
+        run(&mut s, "INSERT INTO t VALUES (1, 9), (2, 10)");
+        run(&mut s, "ALTER TABLE t MODIFY c VARCHAR(5)");
+        // Text order now: '10' before '9'.
+        assert_eq!(
+            query(&mut s, "SELECT c FROM t ORDER BY c"),
+            [
+                vec![Value::Text("10".into())],
+                vec![Value::Text("9".into())]
+            ]
+        );
+        let plan = explain(&mut s, "SELECT id FROM t WHERE c = '9'");
+        assert!(plan.contains("using kc"), "{plan}");
+        assert_eq!(query(&mut s, "SELECT id FROM t WHERE c = '9'"), ints(&[1]));
+        check_indexes(&db, "t").unwrap();
+    }
+
+    #[test]
+    fn drop_column_narrowing_unique_fails() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, UNIQUE KEY uab (a, b))",
+        );
+        run(&mut s, "INSERT INTO t VALUES (1, 1, 1), (2, 1, 2)");
+        let describe = query(&mut s, "DESCRIBE t");
+        let index = query(&mut s, "SHOW INDEX FROM t");
+        assert_eq!(
+            err(&mut s, "ALTER TABLE t DROP COLUMN b"),
+            "ERROR 1062: Duplicate entry '1' for key 'uab'"
+        );
+        assert_eq!(query(&mut s, "DESCRIBE t"), describe);
+        assert_eq!(query(&mut s, "SHOW INDEX FROM t"), index);
+        check_indexes(&db, "t").unwrap();
+    }
+
+    #[test]
+    fn copy_counts_rows() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, a INT)");
+        run(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)");
+        assert_eq!(affected(&mut s, "ALTER TABLE t ADD COLUMN b INT FIRST"), 3);
+        assert_eq!(affected(&mut s, "ALTER TABLE t ADD COLUMN c INT"), 0);
+        assert_eq!(affected(&mut s, "ALTER TABLE t ALGORITHM=COPY"), 3);
+    }
+
+    #[test]
+    fn copy_keeps_the_counter() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)",
+        );
+        run(&mut s, "INSERT INTO t (v) VALUES (1), (2), (3)");
+        run(&mut s, "DELETE FROM t WHERE id = 3");
+        // The live counter (4) survives the move to the new tree...
+        run(&mut s, "ALTER TABLE t ADD COLUMN w INT FIRST");
+        run(&mut s, "INSERT INTO t (v) VALUES (4)");
+        assert_eq!(query(&mut s, "SELECT id FROM t WHERE v = 4"), ints(&[4]));
+        // ... and a reopen; AUTO_INCREMENT = n composes with a COPY.
+        run(&mut s, "ALTER TABLE t DROP COLUMN w, AUTO_INCREMENT = 40");
+        drop(s);
+        db.close().unwrap();
+        let db = Database::open(&p).unwrap();
+        let mut s = db.session();
+        run(&mut s, "INSERT INTO t (v) VALUES (5)");
+        assert_eq!(query(&mut s, "SELECT id FROM t WHERE v = 5"), ints(&[40]));
+        // Hidden row ids continue after a DROP PRIMARY KEY.
+        run(
+            &mut s,
+            "ALTER TABLE t DROP PRIMARY KEY, MODIFY id INT NOT NULL",
+        );
+        run(&mut s, "INSERT INTO t VALUES (6, 6)");
+        assert_eq!(query(&mut s, "SELECT id FROM t"), ints(&[1, 2, 4, 40, 6]));
+        check_indexes(&db, "t").unwrap();
     }
 }
