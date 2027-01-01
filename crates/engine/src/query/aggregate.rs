@@ -8,6 +8,7 @@ use rustql_sql::{AggFunc, Expr};
 
 use crate::error::{Error, Result};
 use crate::eval::{EvalCtx, Scope, eval_ctx, numeric};
+use crate::functions::untyped;
 use crate::query::keys::{hash_key, sort_cmp};
 use crate::query::subquery::map_sources;
 use crate::value::Value;
@@ -32,6 +33,23 @@ pub(crate) fn contains_aggregate(e: &Expr) -> bool {
         Expr::Subquery(_) | Expr::Exists { .. } => false,
         Expr::InSubquery { expr, .. } | Expr::Quantified { expr, .. } => contains_aggregate(expr),
         Expr::Function { args, .. } => args.iter().any(contains_aggregate),
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            operand.as_deref().is_some_and(contains_aggregate)
+                || whens
+                    .iter()
+                    .any(|(w, t)| contains_aggregate(w) || contains_aggregate(t))
+                || else_.as_deref().is_some_and(contains_aggregate)
+        }
+        Expr::Cast { expr, .. }
+        | Expr::Interval { value: expr, .. }
+        | Expr::Extract { expr, .. } => contains_aggregate(expr),
+        Expr::Trim { remove, expr, .. } => {
+            remove.as_deref().is_some_and(contains_aggregate) || contains_aggregate(expr)
+        }
     }
 }
 
@@ -153,6 +171,35 @@ pub(crate) fn map_expr(e: &Expr, f: &mut Rewriter<'_>) -> Result<Expr> {
                 .map(|x| map_expr(x, f))
                 .collect::<Result<Vec<_>>>()?,
         },
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => Expr::Case {
+            operand: operand.as_deref().map(|o| bx(o, f)).transpose()?,
+            whens: whens
+                .iter()
+                .map(|(w, t)| Ok((map_expr(w, f)?, map_expr(t, f)?)))
+                .collect::<Result<Vec<_>>>()?,
+            else_: else_.as_deref().map(|e| bx(e, f)).transpose()?,
+        },
+        Expr::Cast { expr, target } => Expr::Cast {
+            expr: bx(expr, f)?,
+            target: *target,
+        },
+        Expr::Interval { value, unit } => Expr::Interval {
+            value: bx(value, f)?,
+            unit: *unit,
+        },
+        Expr::Extract { unit, expr } => Expr::Extract {
+            unit: *unit,
+            expr: bx(expr, f)?,
+        },
+        Expr::Trim { mode, remove, expr } => Expr::Trim {
+            mode: *mode,
+            remove: remove.as_deref().map(|r| bx(r, f)).transpose()?,
+            expr: bx(expr, f)?,
+        },
     })
 }
 
@@ -187,7 +234,20 @@ pub(crate) struct AggState {
     slots: Vec<Slot>,
 }
 
+/// `e` with every function name in lowercase, as MySQL shows an expression.
+fn lower_names(e: &Expr) -> Expr {
+    map_expr(e, &mut |x| match x {
+        Expr::Function { name, args } => Ok(Some(Expr::Function {
+            name: name.to_ascii_lowercase(),
+            args: args.iter().map(lower_names).collect(),
+        })),
+        _ => Ok(None),
+    })
+    .unwrap_or_else(|_| e.clone())
+}
+
 fn out_of_range(kind: &str, agg: &Expr) -> Error {
+    let agg = lower_names(&untyped(agg));
     Error::sql(1690, format!("{kind} value is out of range in '{agg}'"))
 }
 

@@ -1,0 +1,119 @@
+# Numeric functions.
+
+# ---------------------------------------------------------------- ROUND, TRUNCATE
+
+query
+SELECT ROUND(2.5), ROUND(-2.5), ROUND(2.675, 2), ROUND(1234.5678, -2), ROUND(7), ROUND(NULL)
+----
+3|-3|2.68|1200|7|NULL
+
+query
+SELECT TRUNCATE(1.999, 1), TRUNCATE(-1.999, 1), TRUNCATE(122, -2), TRUNCATE(1.5, 0), TRUNCATE(NULL, 1)
+----
+1.9|-1.9|100|1|NULL
+
+# ---------------------------------------------------------------- ABS, SIGN, FLOOR, CEIL
+
+query
+SELECT ABS(-3), ABS(2.5), ABS(NULL), SIGN(-4), SIGN(0), SIGN(2.5)
+----
+3|2.5|NULL|-1|0|1
+
+query
+SELECT FLOOR(-1.5), CEIL(1.2), CEILING(-1.2), FLOOR(7), CEIL(NULL)
+----
+-2|2|-1|7|NULL
+
+# ---------------------------------------------------------------- MOD
+
+query
+SELECT MOD(10, 3), MOD(10, 0), MOD(-10, 3), MOD(10, -3), MOD(7.5, 2), MOD(NULL, 2)
+----
+1|NULL|-1|1|1.5|NULL
+
+# ---------------------------------------------------------------- powers and logs
+
+query
+SELECT POW(2, 10), POWER(2, 0.5) > 1.41, SQRT(16), SQRT(-1), EXP(0), LN(0), LN(-1), LN(1)
+----
+1024|1|4|NULL|1|NULL|NULL|0
+
+query
+SELECT LOG(2, 8), LOG(1, 8), LOG(100) > 4.6, LOG2(8), LOG10(100), LOG10(0), LOG2(-1)
+----
+3|NULL|1|3|2|NULL|NULL
+
+query
+SELECT ROUND(PI(), 6), PI() > 3.14159265358979, PI() < 3.1415926535898
+----
+3.141593|1|1
+
+# ---------------------------------------------------------------- GREATEST, LEAST
+
+query
+SELECT GREATEST(1, 5, 3), LEAST(1, 5, 3), GREATEST(1, 2.5), LEAST(2, 1.5), GREATEST('a', 'b'), LEAST(1, NULL), GREATEST(NULL, 2)
+----
+5|1|2.5|1.5|b|NULL|NULL
+
+query
+SELECT GREATEST(1, 2.5, 'x'), LEAST(10, 9, '8z')
+----
+x|10
+
+# ---------------------------------------------------------------- errors
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT ABS(-9223372036854775807 - 1)
+
+statement error ERROR 1690: DOUBLE value is out of range
+SELECT POW(10, 400)
+
+statement error ERROR 1210: Incorrect arguments to date arithmetic
+SELECT ABS(DATE '2024-01-01')
+
+statement error ERROR 1582: Incorrect parameter count in the call to native function 'MOD'
+SELECT MOD(1)
+
+# ---------------------------------------------------------------- RAND
+
+statement ok
+CREATE TABLE r (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO r VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)
+
+query
+SELECT COUNT(DISTINCT RAND()) > 8, MIN(RAND()) >= 0, MAX(RAND()) < 1 FROM r
+----
+1|1|1
+
+query
+SELECT COUNT(DISTINCT (SELECT RAND())) > 8 FROM r
+----
+1
+
+query
+SELECT COUNT(DISTINCT RAND(7)) FROM r
+----
+10
+
+query
+SELECT RAND(id DIV 3) = RAND(id DIV 3), RAND(1) = RAND(2) FROM r WHERE id = 1
+----
+1|0
+
+statement error ERROR 1690: DOUBLE value is out of range
+SELECT POW(-8, 0.5)
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT ROUND(9223372036854775807, -1)
+
+query
+SELECT TRUNCATE(9223372036854775807, -1), TRUNCATE(-9223372036854775807 - 1, -1)
+----
+9223372036854775800|-9223372036854775800
+
+query
+SELECT COUNT(DISTINCT (SELECT r FROM (SELECT RAND() AS r) d)) > 8 FROM r
+----
+1

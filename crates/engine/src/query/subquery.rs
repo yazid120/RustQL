@@ -131,6 +131,37 @@ pub(crate) struct SubqueryPlan {
     pub correlated: bool,
     /// The outer columns it reads, for a correlated one.
     pub params: Vec<OuterRef>,
+    /// Whether it, or a subquery inside it, calls `RAND`: it runs again at
+    /// every evaluation, keeping and caching nothing.
+    pub volatile: bool,
+}
+
+/// Whether `sel` (a numbered subquery's `SELECT`) calls `RAND` in its own
+/// expressions, or in a subquery or derived table inside it, however deep
+/// (`numbered` holds each by its number).
+fn calls_rand(sel: &Select, numbered: &[Select]) -> bool {
+    let inside = |id: usize| {
+        id.checked_sub(FIRST_ID)
+            .and_then(|i| numbered.get(i))
+            .is_some_and(|s| calls_rand(s, numbered))
+    };
+    let mut found = false;
+    for (e, _) in placed_exprs(sel) {
+        walk(e, &mut |x| {
+            found |= matches!(x, Expr::Function { name, .. } if name.eq_ignore_ascii_case("RAND"));
+            found |= subquery_of(x).is_some_and(|(id, _)| inside(id));
+        });
+    }
+    let tables = sel
+        .from
+        .iter()
+        .flat_map(|c| std::iter::once(&c.base).chain(c.joins.iter().map(|j| &j.table)));
+    for t in tables {
+        if let TableSource::Derived(d) = &t.source {
+            found |= placeholder_id(d).is_some_and(inside);
+        }
+    }
+    found
 }
 
 /// The placeholder `SELECT` standing for subquery `id` in a bound
@@ -417,6 +448,31 @@ pub(crate) fn walk<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
             }
         }
         Expr::Function { args, .. } => args.iter().for_each(|x| walk(x, f)),
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            if let Some(o) = operand {
+                walk(o, f);
+            }
+            for (w, t) in whens {
+                walk(w, f);
+                walk(t, f);
+            }
+            if let Some(e) = else_ {
+                walk(e, f);
+            }
+        }
+        Expr::Cast { expr, .. }
+        | Expr::Interval { value: expr, .. }
+        | Expr::Extract { expr, .. } => walk(expr, f),
+        Expr::Trim { remove, expr, .. } => {
+            if let Some(r) = remove {
+                walk(r, f);
+            }
+            walk(expr, f);
+        }
     }
 }
 
@@ -559,6 +615,7 @@ pub(crate) fn plan_subqueries(
         if one_column && planned.visible != 1 {
             return Err(Error::sql(1241, "Operand should contain 1 column(s)"));
         }
+        let volatile = calls_rand(inner, numbered);
         out.push(SubqueryPlan {
             id,
             kind,
@@ -566,6 +623,7 @@ pub(crate) fn plan_subqueries(
             planned,
             correlated: !params.is_empty(),
             params,
+            volatile,
         });
     }
     Ok(out)
@@ -916,6 +974,9 @@ impl<'a> SubqueryRun<'a> {
     /// can be skipped. Each run is one loop of its `EXPLAIN ANALYZE`
     /// heading (`build_inner`).
     fn open<'r>(&'r self, plan: &'r SubqueryPlan, ctx: &'r EvalCtx<'_>) -> Result<Op<'r>> {
+        if plan.volatile {
+            ctx.src.forget_inner_derived();
+        }
         let lock = ctx.src.locking(plan.planned.lock.as_ref())?;
         let exists = plan.kind == SubqueryKind::Exists;
         build_inner(
@@ -974,7 +1035,7 @@ impl<'a> SubqueryRun<'a> {
             .get(&plan.id)
             .and_then(|c| c.get(&key))
             .cloned();
-        if let Some(answer) = cached {
+        if let Some(answer) = cached.filter(|_| !plan.volatile) {
             return Ok(answer);
         }
         if has_left {
@@ -990,11 +1051,13 @@ impl<'a> SubqueryRun<'a> {
                 stream_quantified(top, left, op, *quantifier == Quantifier::All)?
             }
         };
-        self.cache
-            .borrow_mut()
-            .entry(plan.id)
-            .or_default()
-            .insert(key, answer.clone());
+        if !plan.volatile {
+            self.cache
+                .borrow_mut()
+                .entry(plan.id)
+                .or_default()
+                .insert(key, answer.clone());
+        }
         Ok(answer)
     }
 }
@@ -1060,7 +1123,7 @@ impl EvalCtx<'_> {
         let (id, _) = subquery_of(e).ok_or_else(|| invariant("a subquery is no placeholder"))?;
         let plan = self.run.plan(id)?;
         let left = left.unwrap_or(Value::Null);
-        let answer = if plan.correlated {
+        let answer = if plan.correlated || plan.volatile {
             self.run.correlated(plan, self, &left, params)?
         } else {
             self.run.ensure(plan, self)?;

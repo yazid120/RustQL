@@ -619,3 +619,394 @@ fn subquery_parity() {
         assert_same(&mut db, sql);
     }
 }
+
+/// Whether running `sql` with `rustql_vectorized` on takes the batch path
+/// (built here, on this thread, where `exec::batch_paths` counts).
+fn takes_batch_path(db: &Database, sql: &str) -> bool {
+    use crate::query::Sources;
+    use crate::query::cost::Estimator;
+    use crate::query::exec::{ExecOptions, batch_paths, build};
+    use crate::query::plan::plan_select;
+    use rustql_sql::{Statement, parse};
+    use rustql_storage::ReadMode;
+
+    let Some(Statement::Select(sel)) = parse(sql).unwrap().pop() else {
+        panic!("{sql}: not a select");
+    };
+    let plan = plan_select(&Estimator::new(&db.shared), &sel).unwrap().plan;
+    let opts = ExecOptions {
+        vectorized: true,
+        batch_size: 1024,
+    };
+    let paths = batch_paths(|| {
+        let src = Sources::local(&db.shared, ReadMode::Latest);
+        let mut op = build(&plan, &src, None, opts, None).unwrap();
+        while op.next().unwrap().is_some() {}
+    });
+    paths > 0
+}
+
+/// Control-flow functions give the row path's values and errors on the
+/// batch path, which they keep; a branch is evaluated only on the rows that
+/// take it.
+#[test]
+fn control_flow_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, i INT, s VARCHAR(10))")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11);
+            let s = (id % 7 != 0).then(|| format!("s{}", id % 5));
+            format!("({id}, {}, {})", lit(i), quoted(s))
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO big VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT id, IF(i > 5, i, 'x') FROM big",
+        "SELECT IFNULL(i, -1), COALESCE(s, i, 0), NULLIF(i, 3), ISNULL(s) FROM big",
+        "SELECT CASE WHEN i < 3 THEN 'lo' WHEN i < 8 THEN 'mid' ELSE 'hi' END FROM big",
+        "SELECT CASE i WHEN 1 THEN 'one' WHEN NULL THEN 'null' WHEN 2 THEN i ELSE s END FROM big",
+        "SELECT id FROM big WHERE IF(i IS NULL, 0, i) > 6 AND COALESCE(s, 's0') <> 's1'",
+        // The overflowing branch is never taken.
+        "SELECT IF(id > 0, id, id + 9223372036854775807), \
+         COALESCE(i, id + 9223372036854775807 * 0, id + 9223372036854775807) FROM big",
+        "SELECT ISNULL(i), COUNT(*), SUM(IF(i > 5, 1, 0)), IFNULL(MAX(s), 'none') \
+         FROM big GROUP BY ISNULL(i)",
+        "SELECT DISTINCT CASE WHEN i > 8 THEN i ELSE 'small' END FROM big",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+    // A branch error at a row that takes it: the same first error.
+    for sql in [
+        "SELECT IF(id > 2990, id + 9223372036854775807, id) FROM big",
+        "SELECT CASE WHEN id < 5 THEN 0 WHEN i = 3 THEN i + 9223372036854775807 END FROM big",
+        "SELECT COALESCE(s, i + 9223372036854775807) FROM big",
+    ] {
+        assert!(outcome(&mut db, sql).is_err(), "{sql}");
+        assert_same(&mut db, sql);
+    }
+}
+
+/// `CAST` gives the row engine's values and errors on the batch path.
+#[test]
+fn cast_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, i INT, s VARCHAR(20), d DATE)")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11);
+            let s =
+                (id % 7 != 0).then(|| format!("{}-0{}-1{}x", 2000 + id % 20, id % 9 + 1, id % 9));
+            let d = (id % 5 != 0).then(|| format!("'2024-0{}-1{}'", id % 9 + 1, id % 9));
+            format!(
+                "({id}, {}, {}, {})",
+                lit(i),
+                quoted(s),
+                d.unwrap_or("NULL".into())
+            )
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO big VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT CAST(i AS SIGNED), CAST(s AS SIGNED), CAST(d AS SIGNED), CAST(i AS DOUBLE) FROM big",
+        "SELECT CAST(i AS CHAR), CAST(s AS CHAR(4)), CAST(d AS CHAR), CONVERT(id, CHAR(2)) FROM big",
+        "SELECT CAST(s AS DATE), CAST(s AS DATETIME), CAST(d AS DATETIME), CAST(i AS DATE) FROM big",
+        "SELECT id FROM big WHERE CAST(s AS DATE) > '2010-01-01' AND CAST(i AS SIGNED) < 5",
+        "SELECT CAST(i AS SIGNED) + 1, CAST(IF(i > 5, i, 'x') AS DOUBLE) FROM big",
+        "SELECT CAST(i AS CHAR), COUNT(*) FROM big GROUP BY CAST(i AS CHAR)",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+    // An overflow at one row: the same first error.
+    let sql = "SELECT CAST(IF(id > 2990, 9.3e18, id) AS SIGNED) FROM big";
+    assert!(outcome(&mut db, sql).is_err(), "{sql}");
+    assert_same(&mut db, sql);
+}
+
+#[test]
+fn string_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY, i INT, s VARCHAR(30), t VARCHAR(10))")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11 - 3);
+            let s = (id % 7 != 0).then(|| format!("  Héllo{} wörld{}x ", id % 9, id % 4));
+            let t =
+                (id % 5 != 0).then(|| ["x", "xy", "", "é", "lo"][(id % 5) as usize].to_string());
+            format!("({id}, {}, {}, {})", lit(i), quoted(s), quoted(t))
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO big VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT CONCAT(s, t), CONCAT_WS('-', s, NULL, t), CONCAT(id, i) FROM big",
+        "SELECT LENGTH(s), CHAR_LENGTH(s), UPPER(s), LOWER(s), REVERSE(s) FROM big",
+        "SELECT SUBSTRING(s, i), SUBSTRING(s, i, 4), LEFT(s, i), RIGHT(s, i), MID(s, -3, 2) FROM big",
+        "SELECT TRIM(s), LTRIM(s), RTRIM(s), TRIM(LEADING t FROM s), TRIM(BOTH ' x' FROM s), TRIM(TRAILING FROM s) FROM big",
+        "SELECT LPAD(t, i + 4, '?!'), RPAD(t, i + 4, 'é'), REPLACE(s, 'l', 'LL'), REPLACE(s, t, '_') FROM big",
+        "SELECT REPEAT(t, i), SPACE(i), LOCATE('l', s), LOCATE(t, s, i), INSTR(s, t), POSITION(t IN s) FROM big",
+        "SELECT STRCMP(s, t), ASCII(s), ASCII(t), FORMAT(i * 1234.5678, i + 3), FORMAT(id, 0) FROM big",
+        "SELECT id FROM big WHERE LOCATE('l', s) > 4 AND CHAR_LENGTH(TRIM(s)) < 20",
+        "SELECT UPPER(t), COUNT(*) FROM big GROUP BY UPPER(t)",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+}
+
+#[test]
+fn numeric_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE nums (id INT PRIMARY KEY, i INT, d DOUBLE, s VARCHAR(10))")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11 - 5);
+            let d = (id % 7 != 0).then(|| (id % 23 - 11) as f64 * 1.37 + 0.005);
+            let s = (id % 5 != 0)
+                .then(|| ["x", "12", "-3.5", "7abc", ""][(id % 5) as usize].to_string());
+            format!("({id}, {}, {}, {})", lit(i), lit(d), quoted(s))
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO nums VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT ABS(i), ABS(d), ABS(s), SIGN(i), SIGN(d), SIGN(s) FROM nums",
+        "SELECT ROUND(d), ROUND(d, 1), ROUND(d, i), ROUND(i, -1), ROUND(s, 1) FROM nums",
+        "SELECT TRUNCATE(d, 1), TRUNCATE(d, i), TRUNCATE(i, -1), TRUNCATE(s, 0) FROM nums",
+        "SELECT FLOOR(d), CEIL(d), CEILING(i), FLOOR(s) FROM nums",
+        "SELECT MOD(i, 3), MOD(i, i - 2), MOD(d, 2), MOD(i, d), MOD(s, 4) FROM nums",
+        "SELECT POW(i, 2), POWER(d, 2), SQRT(i), SQRT(d), EXP(i / 10), LN(i), LN(d) FROM nums",
+        "SELECT LOG(i), LOG(2, i), LOG2(d), LOG10(i), LOG(d, d), PI() FROM nums",
+        "SELECT GREATEST(i, d), LEAST(i, d, 1), GREATEST(i, s), LEAST(s, 'm') FROM nums",
+        "SELECT id FROM nums WHERE ABS(i) > 2 AND MOD(id, 4) = 1",
+        "SELECT ROUND(d), COUNT(*) FROM nums GROUP BY ROUND(d)",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+}
+
+#[test]
+fn seeded_rand_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE rs (id INT PRIMARY KEY)").unwrap();
+    let vals: Vec<String> = (1..=3036).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO rs VALUES {}", vals.join(", ")))
+        .unwrap();
+    for sql in [
+        "SELECT RAND(1), RAND(2) FROM rs",
+        "SELECT RAND(id DIV 3), RAND(7) FROM rs",
+        "SELECT COUNT(DISTINCT RAND(1) + RAND(2)) FROM rs",
+        "SELECT id FROM rs WHERE RAND(5) < 0.5",
+    ] {
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+}
+
+#[test]
+fn date_parity() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE dates (id INT PRIMARY KEY, i INT, d DATE, e DATETIME, s VARCHAR(30))")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000i64)
+        .map(|id| {
+            let i = (id % 13 != 0).then_some(id % 11 - 5);
+            let d = (id % 7 != 0)
+                .then(|| format!("{}-{:02}-{:02}", 1990 + id % 40, id % 12 + 1, id % 28 + 1));
+            let e = (id % 5 != 0).then(|| {
+                format!(
+                    "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    2000 + id % 30,
+                    id % 12 + 1,
+                    id % 31 % 28 + 1,
+                    id % 24,
+                    (id * 7) % 60,
+                    (id * 13) % 60
+                )
+            });
+            let s = (id % 3 != 0).then(|| {
+                [
+                    "2024-01-31",
+                    "nope",
+                    "2024/2/29 1:2:3",
+                    "20240315",
+                    "",
+                    "9999-12-31",
+                ][(id % 6) as usize]
+                    .to_string()
+            });
+            format!(
+                "({id}, {}, {}, {}, {})",
+                lit(i),
+                quoted(d),
+                quoted(e),
+                quoted(s)
+            )
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO dates VALUES {}", vals.join(", ")))
+        .unwrap();
+    let queries = [
+        "SELECT d + INTERVAL i MONTH, e - INTERVAL i HOUR, s + INTERVAL 1 DAY, INTERVAL i WEEK + d FROM dates",
+        "SELECT DATE_ADD(d, INTERVAL i QUARTER), DATE_SUB(e, INTERVAL i SECOND), ADDDATE(s, i), SUBDATE(d, INTERVAL i YEAR) FROM dates",
+        "SELECT DATEDIFF(e, d), TIMESTAMPDIFF(MONTH, d, e), TIMESTAMPDIFF(MINUTE, s, e), TIMESTAMPDIFF(YEAR, e, d) FROM dates",
+        "SELECT YEAR(d), MONTH(e), DAY(s), HOUR(e), MINUTE(s), SECOND(e), DATE(e), LAST_DAY(s) FROM dates",
+        "SELECT DAYOFWEEK(d), WEEKDAY(e), DAYOFYEAR(s), DAYNAME(d), MONTHNAME(e) FROM dates",
+        "SELECT EXTRACT(WEEK FROM d), EXTRACT(QUARTER FROM e), EXTRACT(SECOND FROM s) FROM dates",
+        "SELECT DATE_FORMAT(e, '%W %M %e %Y %r %j'), DATE_FORMAT(s, '%y%m%d'), STR_TO_DATE(s, '%Y-%m-%d') FROM dates",
+        "SELECT UNIX_TIMESTAMP(e), FROM_UNIXTIME(id * 86400), FROM_UNIXTIME(i * 1000, '%T') FROM dates",
+        "SELECT id FROM dates WHERE d + INTERVAL 1 YEAR > e AND MONTH(d) > 3",
+        "SELECT YEAR(d), COUNT(*) FROM dates GROUP BY YEAR(d)",
+        "SELECT COUNT(DISTINCT NOW()), MIN(CURDATE() = DATE(NOW())), MAX(NOW() > d) FROM dates",
+    ];
+    for sql in queries {
+        assert!(
+            outcome(&mut db, sql).is_ok(),
+            "{sql}: {:?}",
+            outcome(&mut db, sql)
+        );
+        assert_same(&mut db, sql);
+        assert!(takes_batch_path(&db, sql), "{sql}: not on the batch path");
+    }
+    // A date times a number, past the interval sum: the same first error.
+    let sql = "SELECT d + INTERVAL 1 DAY * 2 FROM dates";
+    assert!(outcome(&mut db, sql).is_err(), "{sql}");
+    assert_same(&mut db, sql);
+}
+
+/// `NOW()` is one instant in a statement: on every row, in a subquery, on
+/// both engines.
+#[test]
+fn now_is_one_instant_per_statement() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE big (id INT PRIMARY KEY)").unwrap();
+    let vals: Vec<String> = (1..=5000).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO big VALUES {}", vals.join(", ")))
+        .unwrap();
+    for on in [1, 0] {
+        db.execute(&format!("SET rustql_vectorized = {on}"))
+            .unwrap();
+        assert_eq!(
+            lines(
+                &mut db,
+                "SELECT COUNT(DISTINCT NOW()), MIN(NOW() = (SELECT NOW())) FROM big"
+            ),
+            ["1", "1"],
+            "rustql_vectorized = {on}"
+        );
+        assert_eq!(
+            lines(
+                &mut db,
+                "SELECT COUNT(*) FROM (SELECT NOW() AS n FROM big) AS x \
+                 WHERE n = (SELECT MAX(NOW()) FROM big)"
+            ),
+            ["5000"],
+            "rustql_vectorized = {on}"
+        );
+    }
+    assert_eq!(lines(&mut db, "SELECT NOW() = UTC_TIMESTAMP()"), ["1"]);
+}
+
+/// Each statement of an explicit transaction reads the clock afresh.
+#[test]
+fn statements_in_a_transaction_read_their_own_instant() {
+    let (_g, mut db) = open();
+    db.execute("BEGIN").unwrap();
+    let first = rows(&mut db, "SELECT UNIX_TIMESTAMP()");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = rows(&mut db, "SELECT UNIX_TIMESTAMP()");
+    db.execute("COMMIT").unwrap();
+    let n = |r: &[Vec<Value>]| match r {
+        [row] => match row.as_slice() {
+            [Value::Int(n)] => *n,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert!(n(&second) > n(&first), "{first:?} then {second:?}");
+}
+
+/// With a clock that moves on every read, a statement still sees the one
+/// instant read as it started: no row, batch or subquery reads the clock.
+#[test]
+fn now_is_read_once_per_statement() {
+    let (_g, mut db) = open();
+    db.execute("CREATE TABLE ticks (id INT PRIMARY KEY)")
+        .unwrap();
+    let vals: Vec<String> = (1..=3000).map(|i| format!("({i})")).collect();
+    db.execute(&format!("INSERT INTO ticks VALUES {}", vals.join(", ")))
+        .unwrap();
+    let _clock = crate::functions::advancing_clock(1_000_000_000);
+    for on in [1, 0] {
+        db.execute(&format!("SET rustql_vectorized = {on}"))
+            .unwrap();
+        let start = crate::functions::peek_clock();
+        assert_eq!(
+            lines(
+                &mut db,
+                "SELECT COUNT(DISTINCT NOW()), COUNT(DISTINCT UNIX_TIMESTAMP()), \
+                 MIN(UNIX_TIMESTAMP()), MAX(UNIX_TIMESTAMP() = (SELECT UNIX_TIMESTAMP())), \
+                 MIN(CURDATE() = DATE(NOW())) FROM ticks"
+            ),
+            ["1", "1", start.to_string().as_str(), "1", "1"],
+            "rustql_vectorized = {on}"
+        );
+        // That statement read the clock exactly once.
+        assert_eq!(
+            crate::functions::peek_clock(),
+            start + 1,
+            "rustql_vectorized = {on}"
+        );
+    }
+}
+
+/// A call's name is canonicalised for comparison only: result headers and the
+/// 1305 / 1582 messages keep the spelling the user wrote.
+#[test]
+fn function_headers_keep_the_written_spelling() {
+    let (_g, mut db) = open();
+    let sql = "SELECT Upper(s), substr(s, 1), NoW() FROM t WHERE id = 1";
+    match db.execute(sql).unwrap().pop() {
+        Some(QueryResult::Rows { columns, .. }) => {
+            assert_eq!(columns, ["Upper(s)", "substr(s, 1)", "NoW()"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let e = db.execute("SELECT subSTR('a')").unwrap_err().to_string();
+    assert!(e.contains("'SUBSTR'"), "{e}");
+    let e = db.execute("SELECT NoSuch(1)").unwrap_err().to_string();
+    assert!(e.contains("FUNCTION NoSuch does not"), "{e}");
+}

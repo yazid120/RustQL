@@ -1,0 +1,122 @@
+# CAST, CONVERT and the relaxed date reading they use.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, i INT, f DOUBLE, s VARCHAR(20), d DATE, dt DATETIME)
+
+statement ok
+INSERT INTO t VALUES (1, 7, 2.5, '12abc', '2024-03-15', '2024-03-15 10:20:30'), (2, NULL, NULL, NULL, NULL, NULL)
+
+# ---------------------------------------------------------------- SIGNED
+
+query
+SELECT CAST('12abc' AS SIGNED), CAST('abc' AS SIGNED), CAST(2.5 AS SIGNED), CAST(-2.5 AS SIGNED), CAST(NULL AS SIGNED)
+----
+12|0|3|-3|NULL
+
+query
+SELECT CAST(DATE '2024-03-15' AS SIGNED), CAST(TIMESTAMP '2024-03-15 10:20:30' AS SIGNED)
+----
+20240315|20240315102030
+
+query
+SELECT CAST(i AS SIGNED), CAST(f AS SIGNED), CAST(s AS SIGNED), CAST(d AS SIGNED), CAST(dt AS SIGNED) FROM t ORDER BY id
+----
+7|3|12|20240315|20240315102030
+NULL|NULL|NULL|NULL|NULL
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT CAST(9.3e18 AS SIGNED)
+
+# ---------------------------------------------------------------- DOUBLE
+
+query
+SELECT CAST(i AS DOUBLE), CAST(f AS DOUBLE), CAST(s AS DOUBLE), CAST(d AS DOUBLE), CAST(dt AS DOUBLE) FROM t ORDER BY id
+----
+7|2.5|12|20240315|20240315102030
+NULL|NULL|NULL|NULL|NULL
+
+query
+SELECT CAST('1.5xyz' AS DOUBLE), CAST('abc' AS DOUBLE), CAST(3 AS DOUBLE) / 2
+----
+1.5|0|1.5
+
+# ---------------------------------------------------------------- CHAR
+
+query
+SELECT CAST(i AS CHAR), CAST(f AS CHAR), CAST(s AS CHAR), CAST(d AS CHAR), CAST(dt AS CHAR) FROM t ORDER BY id
+----
+7|2.5|12abc|2024-03-15|2024-03-15 10:20:30
+NULL|NULL|NULL|NULL|NULL
+
+query
+SELECT CAST('abcdef' AS CHAR(3)), CONVERT(12, CHAR), CAST(12345 AS CHAR(2)), CAST('ab' AS CHAR(5))
+----
+abc|12|12|ab
+
+# ---------------------------------------------------------------- DATE and DATETIME
+
+query
+SELECT CAST('2024/3/5' AS DATE), CAST('20240315' AS DATE), CAST('2024-02-30' AS DATE), CAST('nope' AS DATETIME)
+----
+2024-03-05|2024-03-15|NULL|NULL
+
+query
+SELECT CAST('2024.3.5 1:2:3' AS DATETIME), CAST('2024-03-15T10:20:30' AS DATETIME), CAST('20240315102030' AS DATETIME), CAST('2024-03-15' AS DATETIME)
+----
+2024-03-05 01:02:03|2024-03-15 10:20:30|2024-03-15 10:20:30|2024-03-15 00:00:00
+
+query
+SELECT CAST('2024-03-15 10:20:30' AS DATE), CAST('2024-13-01' AS DATE), CAST('2024-03-15 25:00:00' AS DATETIME), CAST(NULL AS DATE)
+----
+2024-03-15|NULL|NULL|NULL
+
+query
+SELECT CAST(i AS DATE), CAST(f AS DATE), CAST(s AS DATE), CAST(d AS DATE), CAST(dt AS DATE), CAST(dt AS DATETIME), CAST(d AS DATETIME) FROM t ORDER BY id
+----
+NULL|NULL|NULL|2024-03-15|2024-03-15|2024-03-15 10:20:30|2024-03-15 00:00:00
+NULL|NULL|NULL|NULL|NULL|NULL|NULL
+
+query
+SELECT CAST(20240315 AS DATE), CONVERT('2024/3/5', DATE)
+----
+2024-03-15|2024-03-05
+
+# ---------------------------------------------------------------- unsupported
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'CAST to DECIMAL'
+SELECT CAST(1 AS DECIMAL)
+
+# ---------------------------------------------------------------- strictness elsewhere
+
+statement ok
+CREATE TABLE u (d DATE)
+
+statement ok
+INSERT INTO u VALUES ('2024-03-15')
+
+query
+SELECT * FROM u WHERE d = '2024/03/15'
+----
+
+statement error ERROR
+INSERT INTO u (d) VALUES ('2024/03/15')
+
+query
+SELECT * FROM u WHERE d = CAST('2024/03/15' AS DATE)
+----
+2024-03-15
+
+# ---------------------------------------------------------------- SIGNED takes the integer prefix of text
+
+query
+SELECT CAST('2.7' AS SIGNED), CAST('-2.5' AS SIGNED), CAST('1e3' AS SIGNED), CAST('  +42x' AS SIGNED), CAST('9.3e18' AS SIGNED)
+----
+2|-2|1|42|9
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT CAST('99999999999999999999' AS SIGNED)
+
+query
+SELECT CAST(2.7 AS SIGNED), CAST(-2.5 AS SIGNED)
+----
+3|-3

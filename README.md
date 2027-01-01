@@ -252,7 +252,7 @@ rustql> INSERT INTO users VALUES (4, 'a@x.com', 50);
 ERROR 1062: Duplicate entry 'a@x.com' for key 'uq_email'
 ```
 
-Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins and functions other than the five aggregates. `UNION`, `INTERSECT`, `EXCEPT` and `WITH` are not part of the grammar, so they give a syntax error (`ERROR 1064`). Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
+Not supported yet (`ERROR 1235`): `RIGHT JOIN`, `NATURAL JOIN` and `JOIN ... USING`; also not supported: `FULL` joins and the functions listed under "Built-in functions" below as unsupported. `UNION`, `INTERSECT`, `EXCEPT` and `WITH` are not part of the grammar, so they give a syntax error (`ERROR 1064`). Also not supported for indexes: prefix indexes (`col(10)`), `FULLTEXT`/`SPATIAL` indexes, and `ALTER TABLE` (so no `ADD INDEX`).
 
 ### Subqueries and qualified names
 
@@ -286,6 +286,40 @@ INSERT INTO a.t SELECT id + 100, grp, 'n' FROM b.u;
 - Writes and DDL on another database (`INSERT INTO other.t`, `CREATE TABLE other.t`, ...) are refused: `ERROR 1235 ... 'writing to another database'`. So are locking reads of another database (`'locking reads of another database'`). To write there, `USE` it.
 - Each database has its own transaction system, so a transaction holds one snapshot per database it reads. A cross-database read is consistent within each database, not across them.
 - A missing table is reported with its database: `ERROR 1146: Table 'shop.orders' doesn't exist` (before milestone 10 the text named the table only).
+
+### Built-in functions
+
+Since milestone 11, scalar functions work anywhere an expression does (`SELECT`, `WHERE`, `ORDER BY`, `SET`, `VALUES`). Names are case-insensitive. An unknown name is `ERROR 1305` and a wrong argument count is `ERROR 1582`.
+
+| Family | Functions |
+| --- | --- |
+| Control | `IF`, `IFNULL`, `NULLIF`, `COALESCE`, `ISNULL`, `CASE` (simple and searched), `CAST(x AS type)` |
+| String | `LENGTH` (`OCTET_LENGTH`), `CHAR_LENGTH` (`CHARACTER_LENGTH`), `CONCAT`, `CONCAT_WS`, `UPPER` (`UCASE`), `LOWER` (`LCASE`), `SUBSTRING` (`SUBSTR`, `MID`), `LEFT`, `RIGHT`, `TRIM` (with `LEADING`/`TRAILING`/`BOTH`), `LTRIM`, `RTRIM`, `REPLACE`, `REVERSE`, `REPEAT`, `SPACE`, `LPAD`, `RPAD`, `INSTR`, `LOCATE`, `POSITION(a IN b)`, `STRCMP`, `ASCII`, `FORMAT`, `GREATEST`, `LEAST` |
+| Numeric | `ABS`, `CEIL` (`CEILING`), `FLOOR`, `ROUND`, `TRUNCATE`, `MOD`, `SIGN`, `SQRT`, `POW` (`POWER`), `EXP`, `LN`, `LOG`, `LOG2`, `LOG10`, `PI`, `RAND` |
+| Date and time | `NOW` (`CURRENT_TIMESTAMP`, `LOCALTIME`, `LOCALTIMESTAMP`), `CURDATE` (`CURRENT_DATE`), `UTC_DATE`, `UTC_TIMESTAMP`, `DATE`, `YEAR`, `MONTH`, `DAY` (`DAYOFMONTH`), `HOUR`, `MINUTE`, `SECOND`, `EXTRACT(unit FROM x)`, `DAYOFWEEK`, `WEEKDAY`, `DAYOFYEAR`, `DAYNAME`, `MONTHNAME`, `LAST_DAY`, `DATE_ADD` (`ADDDATE`), `DATE_SUB` (`SUBDATE`), `DATEDIFF`, `TIMESTAMPDIFF`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, and `+`/`-` with `INTERVAL n unit` |
+
+```sql
+SELECT UPPER(name), LPAD(CAST(id AS CHAR), 5, '0') FROM users WHERE COALESCE(nick, name) LIKE 'a%';
+SELECT DATE_ADD(created, INTERVAL 7 DAY), DATEDIFF(NOW(), created) FROM orders;
+SELECT created - INTERVAL 1 MONTH, DATE_FORMAT(created, '%Y-%m') FROM orders;
+SELECT DATE '2024-03-05', TIMESTAMP '2024-03-05 01:02:03';
+```
+
+A function has a result type decided when the query is planned, so a result column has one type on the wire (`BIGINT`, `DOUBLE`, `VARCHAR`/`TEXT`, `DATE`, `DATETIME`) whatever the rows hold. `NOW()` and the other clock functions are read once per statement.
+
+Known differences from MySQL:
+
+- There is no `DECIMAL`, so `ROUND` and `TRUNCATE` round decimal-style on a `DOUBLE`. `PI()` keeps full precision (`SELECT PI()` prints all digits).
+- Dates in arithmetic are the number 1210, as in the rest of the engine: use `INTERVAL` (or `DATE_ADD`, `DATEDIFF`). `date +/- INTERVAL` on a text base returns text. Dates outside the years 1000 to 9999 give `NULL`.
+- Relaxed date parsing applies only inside functions and `CAST`, not in comparisons or `INSERT`. `STR_TO_DATE` gives `NULL` for a partial, zero or time-only result.
+- Times are UTC; there are no time zones. `NOW()` has no fractional-seconds argument.
+- Comparisons are by byte order: no collations, and `UPPER`/`LOWER` map one character to one. `GREATEST`/`LEAST` compare as text when any argument is text.
+- Two `RAND(n)` calls with the same constant seed in one statement share a stream.
+- There are no warnings: where MySQL would warn and carry on, the statement succeeds without saying so.
+- A result longer than 64 MiB is `NULL`.
+- Some results are `TEXT` rather than `VARCHAR(n)` (`LPAD`, `RPAD`, `REPLACE`, `REPEAT`, `SPACE`, `FORMAT`, and `CAST ... AS CHAR` without a length).
+
+Not supported: `DECIMAL`, `TIME`, `YEAR` and unsigned types, regular expressions (`REGEXP`, `REGEXP_REPLACE`), `GROUP_CONCAT`, window functions, hashing (`MD5`, `SHA2`), `UUID`, expression column defaults (`DEFAULT CURRENT_TIMESTAMP`), functional indexes and user-defined functions.
 
 ## Cost-based optimizer
 

@@ -98,7 +98,9 @@ pub(crate) fn exact(v: &Value, ty: &DataType) -> Option<Value> {
             Some(v.clone())
         }
         (Value::Date(d), DataType::DateTime) => Some(Value::DateTime(i64::from(*d) * SECS_PER_DAY)),
-        (Value::DateTime(_), DataType::Date) => coerce(v.clone(), ty, "", 0).ok(),
+        (Value::DateTime(s), DataType::Date) if s.rem_euclid(SECS_PER_DAY) == 0 => {
+            coerce(v.clone(), ty, "", 0).ok()
+        }
         (Value::Text(s), DataType::Date) => parse_date(s).map(Value::Date),
         (Value::Text(s), DataType::DateTime) => parse_datetime(s).map(Value::DateTime),
         _ => None,

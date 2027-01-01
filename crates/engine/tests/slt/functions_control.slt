@@ -1,0 +1,350 @@
+# Control-flow functions: IF, IFNULL, NULLIF, COALESCE, ISNULL and CASE.
+
+# ---------------------------------------------------------------- IF
+
+query
+SELECT IF(1, 'a', 'b'), IF(0, 'a', 'b'), IF(NULL, 'a', 'b'), IF('0', 'a', 'b')
+----
+a|b|b|b
+
+query
+SELECT IF(1, NULL, 2), IF(0, NULL, 2), IF(2 > 1, 10, 20)
+----
+NULL|2|10
+
+# Integer and text branches: the result is text.
+query
+SELECT IF(1, 1, 'x'), IF(0, 1, 'x')
+----
+1|x
+
+# ---------------------------------------------------------------- IFNULL
+
+query
+SELECT IFNULL(NULL, 5), IFNULL(3, 5), IFNULL(NULL, NULL), IFNULL(NULL, 'x'), IFNULL(0, 1)
+----
+5|3|NULL|x|0
+
+# ---------------------------------------------------------------- NULLIF
+
+query
+SELECT NULLIF(1, 1), NULLIF(1, 2), NULLIF(NULL, 1), NULLIF(1, NULL), NULLIF('a', 'a')
+----
+NULL|1|NULL|1|NULL
+
+# ---------------------------------------------------------------- COALESCE
+
+query
+SELECT COALESCE(NULL, NULL, 3, 4), COALESCE(NULL, 'x'), COALESCE(NULL, NULL)
+----
+3|x|NULL
+
+# One argument.
+query
+SELECT COALESCE(7), COALESCE(NULL), COALESCE('a')
+----
+7|NULL|a
+
+# ---------------------------------------------------------------- ISNULL
+
+query
+SELECT ISNULL(NULL), ISNULL(0), ISNULL(''), ISNULL(1 / 0)
+----
+1|0|0|1
+
+# ---------------------------------------------------------------- CASE
+
+query
+SELECT CASE WHEN 1 = 2 THEN 'a' WHEN 2 = 2 THEN 'b' ELSE 'c' END, CASE WHEN NULL THEN 1 ELSE 2 END
+----
+b|2
+
+# No match and no ELSE: NULL.
+query
+SELECT CASE WHEN 0 THEN 1 END, CASE 5 WHEN 1 THEN 'one' END
+----
+NULL|NULL
+
+query
+SELECT CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'many' END, CASE 'b' WHEN 'a' THEN 1 WHEN 'b' THEN 2 END
+----
+two|2
+
+# A NULL operand matches no WHEN, not even WHEN NULL.
+query
+SELECT CASE NULL WHEN NULL THEN 'null' ELSE 'no' END, CASE NULL WHEN 1 THEN 'one' END
+----
+no|NULL
+
+# Integer and DOUBLE branches: the result is DOUBLE.
+query
+SELECT CASE WHEN 1 THEN 1 ELSE 2.5 END, CASE WHEN 0 THEN 1 ELSE 2.5 END
+----
+1|2.5
+
+# ---------------------------------------------------------------- errors
+
+statement error ERROR 1305: FUNCTION foo does not exist
+SELECT foo(1)
+
+statement error ERROR 1305: FUNCTION NoSuch does not exist
+SELECT 1 FROM (SELECT 1 AS x) d WHERE NoSuch(x)
+
+statement error ERROR 1582: Incorrect parameter count in the call to native function 'IFNULL'
+SELECT IFNULL(1)
+
+statement error ERROR 1582: Incorrect parameter count in the call to native function 'IF'
+SELECT if(1, 2)
+
+statement error ERROR 1582: Incorrect parameter count in the call to native function 'NULLIF'
+SELECT nullif(1, 2, 3)
+
+statement error ERROR 1582: Incorrect parameter count in the call to native function 'COALESCE'
+SELECT COALESCE()
+
+statement error ERROR 1582: Incorrect parameter count in the call to native function 'ISNULL'
+SELECT ISNULL(1, 2)
+
+# ---------------------------------------------------------------- laziness
+
+# Only the branch taken is evaluated: the overflow (1690) is never reached.
+query
+SELECT IF(1, 1, 1/0), COALESCE(1, 9223372036854775807 + 1)
+----
+1|1
+
+query
+SELECT IF(0, 9223372036854775807 + 1, 2), IFNULL(1, 9223372036854775807 + 1), CASE WHEN 1 THEN 1 ELSE 9223372036854775807 + 1 END, CASE 1 WHEN 1 THEN 1 WHEN 9223372036854775807 + 1 THEN 2 END
+----
+2|1|1|1
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT IF(1, 9223372036854775807 + 1, 2)
+
+statement error ERROR 1690: BIGINT value is out of range
+SELECT NULLIF(1, 9223372036854775807 + 1)
+
+# ---------------------------------------------------------------- in clauses
+
+statement ok
+CREATE TABLE g (a INT, b INT)
+
+statement ok
+INSERT INTO g VALUES (1, NULL), (2, 5), (3, NULL), (4, 7)
+
+query
+SELECT a, IFNULL(b, 0), COALESCE(b, a), NULLIF(a, 2), ISNULL(b) FROM g ORDER BY a
+----
+1|0|1|1|1
+2|5|5|NULL|0
+3|0|3|3|1
+4|7|7|4|0
+
+query
+SELECT a FROM g WHERE IFNULL(b, 0) = 0 ORDER BY a
+----
+1
+3
+
+query
+SELECT a FROM g ORDER BY IFNULL(b, 100), a
+----
+2
+4
+1
+3
+
+query
+SELECT IF(b IS NULL, 'none', 'some') AS k, COUNT(*) FROM g GROUP BY IF(b IS NULL, 'none', 'some') ORDER BY k
+----
+none|2
+some|2
+
+query
+SELECT ISNULL(b), COUNT(*) FROM g GROUP BY 1 ORDER BY 1
+----
+0|2
+1|2
+
+# A function of grouped columns is grouped.
+query
+SELECT IFNULL(b, 0) FROM g GROUP BY b ORDER BY 1
+----
+0
+5
+7
+
+statement error ERROR 1055: Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'functions_control.g.b'
+SELECT IF(a > 1, b, 0) FROM g GROUP BY a
+
+query
+SELECT ISNULL(b) AS n, SUM(a) FROM g GROUP BY ISNULL(b) HAVING IFNULL(SUM(b), 0) > 0
+----
+0|6
+
+# A select alias inside a function in HAVING.
+query
+SELECT ISNULL(b) AS n, COUNT(*) AS c FROM g GROUP BY n HAVING IF(c > 1, n, 0) = 1
+----
+1|2
+
+# Wrapping an aggregate.
+query
+SELECT IFNULL(SUM(b), 0), COALESCE(MAX(b), -1) FROM g WHERE a = 1
+----
+0|-1
+
+query
+SELECT IFNULL(SUM(b), 0) FROM g
+----
+12
+
+# Inside an aggregate.
+query
+SELECT SUM(IF(a > 1, 1, 0)), COUNT(CASE WHEN b IS NULL THEN 1 END), MAX(CASE a WHEN 3 THEN 'three' ELSE 'other' END) FROM g
+----
+3|2|three
+
+# In a derived table and a subquery.
+query
+SELECT d.k, COUNT(*) FROM (SELECT IFNULL(b, -1) AS k FROM g) d GROUP BY d.k ORDER BY d.k
+----
+-1|2
+5|1
+7|1
+
+query
+SELECT a FROM g WHERE a = (SELECT MAX(IFNULL(b, 0)) - 3 FROM g)
+----
+4
+
+# In writes.
+statement ok
+CREATE TABLE w (a INT, b VARCHAR(10))
+
+statement ok
+INSERT INTO w VALUES (IFNULL(NULL, 1), COALESCE(NULL, 'x')), (2, NULL), (3, NULLIF('y', 'y'))
+
+statement ok
+UPDATE w SET b = IF(a > 2, 'big', IFNULL(b, 'none')) WHERE ISNULL(b) OR a = 1
+
+statement ok
+DELETE FROM w WHERE CASE WHEN a = 3 THEN 1 ELSE 0 END
+
+query
+SELECT a, b FROM w ORDER BY a
+----
+1|x
+2|none
+
+statement ok
+INSERT INTO w SELECT a + 10, CASE a WHEN 1 THEN 'one' END FROM w
+
+query
+SELECT a, IFNULL(b, '-') FROM w ORDER BY a
+----
+1|x
+2|none
+11|one
+12|-
+
+# ---------------------------------------------------------------- mixed types
+
+statement ok
+CREATE TABLE m (a INT)
+
+statement ok
+INSERT INTO m VALUES (1), (2), (3), (10)
+
+# The column is VARCHAR: each value once, in text order.
+query
+SELECT DISTINCT IF(a > 1, a, 'x') FROM m ORDER BY 1
+----
+10
+2
+3
+x
+
+query
+SELECT IF(a > 1, a, 'x') AS v, COUNT(*) FROM m GROUP BY v ORDER BY v
+----
+10|1
+2|1
+3|1
+x|1
+
+# Writes see a call's values in its result type, as a SELECT does: here
+# VARCHAR, so '10' < '9' and 'x' > '9' compare as text.
+statement ok
+CREATE TABLE dm (a INT, tag VARCHAR(5))
+
+statement ok
+INSERT INTO dm VALUES (1, ''), (2, ''), (3, ''), (10, '')
+
+query
+SELECT a FROM dm WHERE IF(a > 1, a, 'x') < '9' ORDER BY a
+----
+2
+3
+10
+
+statement ok
+UPDATE dm SET tag = 'hit' WHERE IF(a > 1, a, 'x') < '9'
+
+query
+SELECT a FROM dm WHERE tag = 'hit' ORDER BY a
+----
+2
+3
+10
+
+statement ok
+DELETE FROM dm WHERE IF(a > 1, a, 'x') < '9'
+
+query
+SELECT a FROM dm ORDER BY a
+----
+1
+
+# The value written is the call's value in its result type (here VARCHAR:
+# '2.5', which an INT column reads as 3), whether from VALUES or a SELECT;
+# so is a SET value.
+statement ok
+CREATE TABLE iv (src VARCHAR(10), v INT)
+
+statement ok
+INSERT INTO iv VALUES ('values', IF(1, 2.5, 'x'))
+
+statement ok
+INSERT INTO iv SELECT 'select', IF(1, 2.5, 'x')
+
+statement ok
+INSERT INTO iv VALUES ('update', 0)
+
+statement ok
+UPDATE iv SET v = IF(1, 2.5, 'x') WHERE src = 'update'
+
+query
+SELECT src, v FROM iv ORDER BY src
+----
+select|3
+update|3
+values|3
+
+# ---------------------------------------------------------------- EXPLAIN
+
+statement ok
+CREATE TABLE e (id INT PRIMARY KEY, a INT, b INT, INDEX ia (a))
+
+# A function in a predicate: the default selectivity, and no index.
+query
+EXPLAIN SELECT id FROM e WHERE IFNULL(a, 0) = 5
+----
+-> Filter: (ifnull(e.a,0) = 5)  (cost=110.00 rows=100)
+    -> Table scan on e  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT id FROM e WHERE COALESCE(e.a, e.b, 0) > 1 AND CASE WHEN a IS NULL THEN 0 ELSE b END < 3
+----
+-> Filter: ((coalesce(e.a,e.b,0) > 1) and (case when (e.a is null) then 0 else e.b end < 3))  (cost=110.00 rows=111)
+    -> Table scan on e  (cost=110.00 rows=1000)

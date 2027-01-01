@@ -41,6 +41,23 @@ fn names_column(e: &Expr) -> bool {
         } => names_column(expr) || names_column(low) || names_column(high),
         Expr::Aggregate { arg, .. } => arg.as_deref().is_some_and(names_column),
         Expr::Function { args, .. } => args.iter().any(names_column),
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            operand.as_deref().is_some_and(names_column)
+                || whens
+                    .iter()
+                    .any(|(w, t)| names_column(w) || names_column(t))
+                || else_.as_deref().is_some_and(names_column)
+        }
+        Expr::Cast { expr, .. }
+        | Expr::Interval { value: expr, .. }
+        | Expr::Extract { expr, .. } => names_column(expr),
+        Expr::Trim { remove, expr, .. } => {
+            remove.as_deref().is_some_and(names_column) || names_column(expr)
+        }
         // A subquery may read the target's columns.
         Expr::Subquery(_)
         | Expr::Exists { .. }

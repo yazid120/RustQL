@@ -21,7 +21,8 @@ use rustql_storage::PageId;
 
 use crate::catalog::{Column, TableDef};
 use crate::error::{Error, Result};
-use crate::eval::{Lookup, Scope, ScopeChain, check_columns, no_such_function};
+use crate::eval::{Lookup, Scope, ScopeChain, check_columns};
+use crate::functions::{canonical_name, check_interval_use, resolve, typed, typed_parts};
 use crate::names::{self, Target};
 use crate::query::Databases;
 use crate::query::aggregate::map_expr;
@@ -45,6 +46,7 @@ pub(crate) struct DerivedTable {
 pub(crate) type PlanDerived<'p> = dyn FnMut(&Select) -> Result<DerivedTable> + 'p;
 
 /// A table in the FROM clause under the label its columns are qualified with.
+#[derive(Clone)]
 pub(crate) struct BoundTable {
     /// Its definition; `other_db` set for a table of another database. A derived
     /// table's is made up (`derived_def`).
@@ -267,8 +269,10 @@ fn derived_def(query: &DerivedTable) -> TableDef {
     }
 }
 
-/// Checks the columns of `expr` (1052/1054) and returns a copy in which every column
-/// carries the label of the table it resolves to and the column's defined spelling.
+/// Checks the columns of `expr` (1052/1054) and its function calls (1305 for
+/// an unknown function, 1582 for a wrong argument count; see
+/// `functions::resolve`), and returns a copy in which every column carries
+/// the label of the table it resolves to and the column's defined spelling.
 pub(crate) fn qualify(expr: &Expr, scope: &Scope, clause: &str) -> Result<Expr> {
     check_columns(expr, scope, clause)?;
     Ok(label_columns(expr, scope))
@@ -287,6 +291,7 @@ pub(crate) fn qualify_in(
     if !names.has_outer() {
         return qualify(expr, scope, clause);
     }
+    check_interval_use(expr)?;
     map_expr(expr, &mut |x| match x {
         Expr::Column { db, table, name } => {
             let (db, table) = (db.as_deref(), table.as_deref());
@@ -295,7 +300,25 @@ pub(crate) fn qualify_in(
                 Lookup::Found(_) | Lookup::Ambiguous => qualify(x, scope, clause).map(Some),
             }
         }
-        Expr::Function { name, .. } => Err(no_such_function(name)),
+        // Resolved here (1305, 1582); its arguments are qualified in turn.
+        // A typed node (already resolved) keeps its type.
+        Expr::Function { name, args } => match typed_parts(x) {
+            Some((inner, ty)) => {
+                qualify_in(inner, scope, names, clause).map(|q| Some(typed(q, &ty)))
+            }
+            // The name in its canonical spelling, so equal calls compare equal.
+            None => {
+                let def = resolve(name, args.len())?;
+                let args = args
+                    .iter()
+                    .map(|a| qualify_in(a, scope, names, clause))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Some(Expr::Function {
+                    name: def.name.to_string(),
+                    args,
+                }))
+            }
+        },
         _ => Ok(None),
     })
 }
@@ -405,8 +428,37 @@ fn label_columns(expr: &Expr, scope: &Scope) -> Expr {
             select: select.clone(),
         },
         Expr::Function { name, args } => Expr::Function {
-            name: name.clone(),
+            name: canonical_name(name),
             args: args.iter().map(|e| label_columns(e, scope)).collect(),
+        },
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => Expr::Case {
+            operand: operand.as_deref().map(b),
+            whens: whens
+                .iter()
+                .map(|(w, t)| (label_columns(w, scope), label_columns(t, scope)))
+                .collect(),
+            else_: else_.as_deref().map(b),
+        },
+        Expr::Cast { expr, target } => Expr::Cast {
+            expr: b(expr),
+            target: *target,
+        },
+        Expr::Interval { value, unit } => Expr::Interval {
+            value: b(value),
+            unit: *unit,
+        },
+        Expr::Extract { unit, expr } => Expr::Extract {
+            unit: *unit,
+            expr: b(expr),
+        },
+        Expr::Trim { mode, remove, expr } => Expr::Trim {
+            mode: *mode,
+            remove: remove.as_deref().map(b),
+            expr: b(expr),
         },
     }
 }
@@ -604,6 +656,32 @@ mod tests {
             expand_items(&sel.items, &none).unwrap_err().to_string(),
             "ERROR 1096: No tables used"
         );
+    }
+
+    #[test]
+    fn qualify_keeps_typed_nodes() {
+        use crate::eval::Frame;
+        use crate::functions::{typed, typed_parts};
+        let scope = Scope::single(Some("t"), &["a".to_string()]);
+        let call = select("SELECT IFNULL(a, 0)").items.remove(0);
+        let SelectItem::Expr { expr, .. } = call else {
+            panic!("not an expression");
+        };
+        let e = typed(expr, &DataType::BigInt);
+        let inner = Frame::new(Some(2));
+        let outer = Frame::new(None);
+        outer
+            .scope
+            .replace(Some(Scope::single(Some("o"), &["b".to_string()])));
+        let levels = [&inner, &outer];
+        for q in [
+            qualify(&e, &scope, FIELD_LIST).unwrap(),
+            qualify_in(&e, &scope, ScopeChain::new(&levels), FIELD_LIST).unwrap(),
+        ] {
+            let (call, ty) = typed_parts(&q).expect("still typed");
+            assert_eq!(ty, DataType::BigInt);
+            assert_eq!(call.to_string(), "IFNULL(t.a,0)");
+        }
     }
 
     #[test]

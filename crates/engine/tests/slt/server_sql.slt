@@ -247,8 +247,8 @@ SELECT USER(), CURRENT_USER()
 ----
 root@localhost|root@localhost
 
-statement error ERROR 1305: FUNCTION UPPER does not exist
-SELECT UPPER('x')
+statement error ERROR 1305: FUNCTION SOUNDEX does not exist
+SELECT SOUNDEX('x')
 
 statement error ERROR 1305
 SELECT VERSION(1)

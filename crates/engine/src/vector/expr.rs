@@ -9,13 +9,18 @@
 
 use std::borrow::Cow;
 
-use rustql_sql::ast::{BinaryOp, Expr, Literal, UnaryOp};
+use rustql_sql::DataType;
+use rustql_sql::ast::{BinaryOp, CastType, Expr, IntervalUnit, Literal, TrimMode, UnaryOp};
 
 use crate::error::{Error, Result};
 use crate::eval::{
     Scope, and_values, between_values, binary_values, column_position, decides_and, decides_or,
-    group_function_misuse, in_values, is_bool_value, like_values, literal_value, no_such_function,
-    or_values, sysvar_unsupported, unary_value,
+    group_function_misuse, in_values, is_bool_value, like_values, literal_value, or_values,
+    sysvar_unsupported, unary_value,
+};
+use crate::functions::{
+    FnDef, Step, bind_call, case_step, cast, convert_opt, extract, lazy, misplaced, resolve, shift,
+    shift_of, trim_values, typed_parts, with_ctx,
 };
 use crate::value::Value;
 use crate::vector::batch::{Batch, Column};
@@ -66,6 +71,47 @@ pub(crate) enum CExpr {
         high: Box<CExpr>,
         negated: bool,
     },
+    /// A function call: its arguments evaluated as columns, then the
+    /// function called per row, its result converted to `ret` when known.
+    /// A lazy function evaluates each argument only on the rows that need
+    /// it (see `functions::Lazy`).
+    Call {
+        def: &'static FnDef,
+        args: Vec<CExpr>,
+        ret: Option<DataType>,
+    },
+    /// `CAST(expr AS target)`.
+    Cast {
+        expr: Box<CExpr>,
+        target: CastType,
+    },
+    /// `TRIM` (NULL when `remove` or `expr` is).
+    Trim {
+        mode: TrimMode,
+        remove: Option<Box<CExpr>>,
+        expr: Box<CExpr>,
+    },
+    /// A date shift (`d + INTERVAL n unit`, `DATE_ADD(d, INTERVAL n unit)`,
+    /// see `functions::shift`).
+    Shift {
+        base: Box<CExpr>,
+        amount: Box<CExpr>,
+        unit: IntervalUnit,
+        subtract: bool,
+    },
+    /// `EXTRACT(unit FROM expr)`.
+    Extract {
+        unit: IntervalUnit,
+        expr: Box<CExpr>,
+    },
+    /// `CASE`, evaluated as lazily as a lazy function (see
+    /// `functions::case_step`), its result converted to `ret` when known.
+    Case {
+        operand: Option<Box<CExpr>>,
+        whens: Vec<(CExpr, CExpr)>,
+        else_: Option<Box<CExpr>>,
+        ret: Option<DataType>,
+    },
     /// A sub-expression that failed to compile. It raises its error on every
     /// row it is evaluated on, as the row path would.
     Error(Error),
@@ -75,6 +121,14 @@ pub(crate) enum CExpr {
 /// reject while evaluating becomes an `Error` node.
 pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
     let sub = |e: &Expr| Box::new(compile(e, scope));
+    if let Some(s) = shift_of(expr) {
+        return CExpr::Shift {
+            base: sub(s.base),
+            amount: sub(s.amount),
+            unit: s.unit,
+            subtract: s.subtract,
+        };
+    }
     match expr {
         Expr::Literal(l) => CExpr::Literal(l.clone()),
         Expr::Column { db, table, name } => {
@@ -143,7 +197,64 @@ pub(crate) fn compile(expr: &Expr, scope: &Scope) -> CExpr {
             1105,
             "Unknown error: subquery in a batch expression",
         )),
-        Expr::Function { name, .. } => CExpr::Error(no_such_function(name)),
+        Expr::Function { name, args } => {
+            if let Some((inner, ty)) = typed_parts(expr) {
+                return match compile(inner, scope) {
+                    CExpr::Call { def, args, .. } => CExpr::Call {
+                        def,
+                        args,
+                        ret: Some(ty),
+                    },
+                    CExpr::Case {
+                        operand,
+                        whens,
+                        else_,
+                        ..
+                    } => CExpr::Case {
+                        operand,
+                        whens,
+                        else_,
+                        ret: Some(ty),
+                    },
+                    other => other,
+                };
+            }
+            match resolve(name, args.len()) {
+                Ok(def) => CExpr::Call {
+                    def: bind_call(def, args),
+                    args: args.iter().map(|e| compile(e, scope)).collect(),
+                    ret: None,
+                },
+                Err(e) => CExpr::Error(e),
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => CExpr::Case {
+            operand: operand.as_deref().map(sub),
+            whens: whens
+                .iter()
+                .map(|(w, t)| (compile(w, scope), compile(t, scope)))
+                .collect(),
+            else_: else_.as_deref().map(sub),
+            ret: None,
+        },
+        Expr::Cast { expr, target } => CExpr::Cast {
+            expr: sub(expr),
+            target: *target,
+        },
+        Expr::Trim { mode, remove, expr } => CExpr::Trim {
+            mode: *mode,
+            remove: remove.as_deref().map(sub),
+            expr: sub(expr),
+        },
+        Expr::Interval { .. } => CExpr::Error(misplaced(expr)),
+        Expr::Extract { unit, expr } => CExpr::Extract {
+            unit: *unit,
+            expr: sub(expr),
+        },
         Expr::SysVar { .. } => CExpr::Error(sysvar_unsupported()),
     }
 }
@@ -379,7 +490,127 @@ impl CExpr {
                 negated,
             } => strict(&[expr, low, high])
                 .apply(len, |a| Ok(between_values(&a[0], &a[1], &a[2], *negated))),
+            CExpr::Call { def, args, ret } => {
+                let parts: Vec<&CExpr> = args.iter().collect();
+                match lazy(def) {
+                    Some(step) => eval_stepped(&parts, step, ret.as_ref(), batch, rows),
+                    None => strict(&parts).apply(len, |a| {
+                        with_ctx(|ctx| Ok(convert_opt((def.call)(a, ctx)?, ret.as_ref())))
+                    }),
+                }
+            }
+            CExpr::Cast { expr, target } => strict(&[expr]).apply(len, |a| cast(&a[0], target)),
+            CExpr::Shift {
+                base,
+                amount,
+                unit,
+                subtract,
+            } => strict(&[base, amount]).apply(len, |a| shift(&a[0], &a[1], *unit, *subtract)),
+            CExpr::Extract { unit, expr } => {
+                strict(&[expr]).apply(len, |a| Ok(extract(*unit, &a[0])))
+            }
+            CExpr::Trim { mode, remove, expr } => {
+                let children: Vec<&CExpr> =
+                    remove.as_deref().into_iter().chain([&**expr]).collect();
+                strict(&children).apply(len, |a| {
+                    let (remove, s) = if remove.is_some() {
+                        (Some(&a[0]), &a[1])
+                    } else {
+                        (None, &a[0])
+                    };
+                    Ok(trim_values(*mode, remove, s))
+                })
+            }
+            CExpr::Case {
+                operand,
+                whens,
+                else_,
+                ret,
+            } => {
+                let parts: Vec<&CExpr> = operand
+                    .as_deref()
+                    .into_iter()
+                    .chain(whens.iter().flat_map(|(w, t)| [w, t]))
+                    .chain(else_.as_deref())
+                    .collect();
+                let (has_operand, has_else) = (operand.is_some(), else_.is_some());
+                let step = |v: &[Option<Value>]| case_step(has_operand, whens.len(), has_else, v);
+                eval_stepped(&parts, step, ret.as_ref(), batch, rows)
+            }
         }
+    }
+}
+
+/// Evaluates a lazy function or `CASE` over `parts` on the active `rows`:
+/// in rounds, each row asks its rule (`step`) for the next part it needs,
+/// and each part is evaluated, as a column, on just the rows that asked for
+/// it, until every row has its result (converted to `ret` when known). A
+/// row so evaluates exactly the parts the row path evaluates, in the same
+/// order, so it fails where the row path fails; rows from the lowest
+/// failing row on are dropped.
+fn eval_stepped(
+    parts: &[&CExpr],
+    step: impl Fn(&[Option<Value>]) -> Step,
+    ret: Option<&DataType>,
+    batch: &Batch,
+    rows: &[u32],
+) -> Evaluated {
+    let mut out = vec![Value::Null; batch.len];
+    let mut failed: Option<(u32, Error)> = None;
+    // The parts evaluated so far, per active row (by its index in `rows`).
+    let mut vals: Vec<Vec<Option<Value>>> = vec![vec![None; parts.len()]; rows.len()];
+    let mut pending: Vec<usize> = (0..rows.len()).collect();
+    while !pending.is_empty() {
+        let mut asked: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
+        for &k in &pending {
+            let (Some(&r), Some(v)) = (rows.get(k), vals.get(k)) else {
+                continue;
+            };
+            match step(v) {
+                Step::Done(v) => out[r as usize] = convert_opt(v, ret),
+                Step::Eval(i) => match asked.get_mut(i) {
+                    Some(a) => a.push(k),
+                    None => {
+                        let e =
+                            Error::sql(1105, "Unknown error: a lazy rule asked for a missing part");
+                        if failed.as_ref().is_none_or(|(f, _)| r < *f) {
+                            failed = Some((r, e));
+                        }
+                    }
+                },
+            }
+        }
+        let mut next = Vec::new();
+        for (i, (part, ks)) in parts.iter().zip(asked).enumerate() {
+            let before = |r: u32| failed.as_ref().is_none_or(|(f, _)| r < *f);
+            let ks: Vec<usize> = ks.into_iter().filter(|&k| before(rows[k])).collect();
+            if ks.is_empty() {
+                continue;
+            }
+            let rs: Vec<u32> = ks.iter().map(|&k| rows[k]).collect();
+            let (column, f) = part.eval_cow(batch, &rs);
+            if let Some((f, e)) = f
+                && before(f)
+            {
+                failed = Some((f, e));
+            }
+            for k in ks {
+                let r = rows[k];
+                if failed.as_ref().is_some_and(|(f, _)| r >= *f) {
+                    continue;
+                }
+                if let Some(slot) = vals.get_mut(k).and_then(|v| v.get_mut(i)) {
+                    *slot = Some(column.get(r as usize));
+                }
+                next.push(k);
+            }
+        }
+        next.sort_unstable();
+        pending = next;
+    }
+    Evaluated {
+        column: Column::from_values(out),
+        failed,
     }
 }
 
@@ -612,6 +843,49 @@ mod tests {
         ];
         assert_eq!(check_rows("a + 1", &rows, &[1, 4]), None);
         assert_eq!(check_rows("a + 1", &rows, &[0, 2, 4]), Some(2));
+    }
+
+    #[test]
+    fn control_flow_matches_row_path() {
+        let rows = vec![
+            r(i(1), i(2), N),
+            r(i(0), i(MAX), N),
+            r(N, i(3), t("s")),
+            r(i(5), N, N),
+            r(i(0), i(MAX), t("10")),
+        ];
+        for (sql, first_error) in [
+            ("IF(a > 0, b, a)", None),
+            ("IF(a, b, 'x')", None),
+            ("IF(a = 0, b + 1, a)", Some(1)),
+            ("IF(a = 0, a, b + 1)", None),
+            ("COALESCE(a, b + 9223372036854775807)", Some(2)),
+            ("COALESCE(s, a, b)", None),
+            ("IFNULL(b, a + 9223372036854775807)", Some(3)),
+            ("NULLIF(a, 0)", None),
+            ("ISNULL(s) + ISNULL(a)", None),
+            (
+                "CASE WHEN a = 0 THEN b + 1 WHEN a IS NULL THEN 1 ELSE a END",
+                Some(1),
+            ),
+            ("CASE a WHEN 1 THEN b WHEN 0 THEN s ELSE 'z' END", None),
+            (
+                "CASE a WHEN 5 THEN a + 9223372036854775807 WHEN b THEN 0 END",
+                Some(3),
+            ),
+            ("CASE WHEN a = 5 THEN zz END", Some(3)),
+            ("IF(a = 5, zz, 1) + (a + 9223372036854775807)", Some(0)),
+            ("(a + 9223372036854775807) + IF(a = 5, zz, 1)", Some(0)),
+            ("nosuch(a)", Some(0)),
+        ] {
+            assert_eq!(check(sql, &rows), first_error, "{sql}");
+        }
+        // Only the active rows: the failing ones are skipped.
+        assert_eq!(check_rows("IF(a = 0, b + 1, a)", &rows, &[0, 2, 3]), None);
+        assert_eq!(
+            check_rows("COALESCE(a, b + 9223372036854775807)", &rows, &[3, 4]),
+            None
+        );
     }
 
     #[test]

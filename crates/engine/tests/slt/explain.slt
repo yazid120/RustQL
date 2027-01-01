@@ -163,3 +163,34 @@ EXPLAIN SELECT d.v FROM (SELECT v FROM m WHERE v > 10) AS d
     -> Materialize  (cost=110.00 rows=2)
         -> Filter: (m.v > 10)  (cost=110.00 rows=333)
             -> Table scan on m  (cost=110.00 rows=1000)
+
+# Function calls print in lower case. A select list is not printed, so
+# `CASE` and `DATE_ADD` with `INTERVAL` are also shown inside a filter.
+
+query
+EXPLAIN SELECT id FROM m WHERE COALESCE(v, 0) > 10
+----
+-> Filter: (coalesce(m.v,0) > 10)  (cost=110.00 rows=333)
+    -> Table scan on m  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT CASE WHEN v > 10 THEN 'big' ELSE 'small' END FROM m
+----
+-> Table scan on m  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT id FROM m WHERE CASE WHEN v > 10 THEN 1 ELSE 0 END = 1
+----
+-> Filter: (case when (m.v > 10) then 1 else 0 end = 1)  (cost=110.00 rows=100)
+    -> Table scan on m  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH) FROM m
+----
+-> Table scan on m  (cost=110.00 rows=1000)
+
+query
+EXPLAIN SELECT id FROM m WHERE DATE_ADD('2024-01-31', INTERVAL v DAY) > '2024-02-01'
+----
+-> Filter: (date_add('2024-01-31',interval m.v day) > '2024-02-01')  (cost=110.00 rows=333)
+    -> Table scan on m  (cost=110.00 rows=1000)

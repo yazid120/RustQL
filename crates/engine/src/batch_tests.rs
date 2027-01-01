@@ -104,7 +104,7 @@ fn batch_reports_column_types() {
     .unwrap();
     let sql = "SELECT id, name, d, x, id = 1, COUNT(*), NULL, 1 + 1.5 FROM t3 \
                GROUP BY id, name, d, x";
-    let head = vec![
+    let want = vec![
         ColumnType {
             ty: Some(DataType::Int),
             not_null: true,
@@ -122,21 +122,19 @@ fn batch_reports_column_types() {
         col(Some(DataType::BigInt)),
         col(Some(DataType::BigInt)),
         col(None),
+        col(Some(DataType::Double)),
     ];
 
-    // Empty table: nothing to infer the last column from.
+    // The types are known when the plan is made: an empty table gives
+    // them too.
     let out = s.execute_batch(sql);
     assert!(out.error.is_none(), "{:?}", out.error);
-    let mut want = head.clone();
-    want.push(col(None));
     assert_eq!(out.results[0].types, want);
 
     s.execute("INSERT INTO t3 (name, d, x) VALUES ('a', '2024-01-02', 1.5)")
         .unwrap();
     let out = s.execute_batch(sql);
     assert!(out.error.is_none(), "{:?}", out.error);
-    let mut want = head;
-    want.push(col(Some(DataType::Double)));
     assert_eq!(out.results[0].types, want);
 
     // Literals, aggregates, and the value rule for SHOW output.

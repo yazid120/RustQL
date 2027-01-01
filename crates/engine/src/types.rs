@@ -135,11 +135,10 @@ pub fn coerce(v: Value, ty: &DataType, column: &str, row: usize) -> Result<Value
         }
         DataType::Date => match &v {
             Value::Date(_) => Ok(v),
-            Value::DateTime(s) if s.rem_euclid(SECS_PER_DAY) == 0 => {
-                i32::try_from(s.div_euclid(SECS_PER_DAY))
-                    .map(Value::Date)
-                    .map_err(|_| bad_value("date", 1292, &v, column, row))
-            }
+            // A DATETIME stores its date part (as MySQL does); text stays strict.
+            Value::DateTime(s) => i32::try_from(s.div_euclid(SECS_PER_DAY))
+                .map(Value::Date)
+                .map_err(|_| bad_value("date", 1292, &v, column, row)),
             Value::Text(s) => parse_date(s)
                 .map(Value::Date)
                 .ok_or_else(|| bad_value("date", 1292, &v, column, row)),
@@ -299,7 +298,18 @@ mod tests {
             c(Value::DateTime(86_400), &DataType::Date).unwrap(),
             Value::Date(1)
         );
-        assert_eq!(code(c(Value::DateTime(86_401), &DataType::Date)), 1292);
+        // A DATETIME stores its date part; text with a time stays strict.
+        assert_eq!(
+            c(Value::DateTime(86_401), &DataType::Date).unwrap(),
+            Value::Date(1)
+        );
+        assert_eq!(
+            code(c(
+                Value::Text("2024-03-15 10:00:00".into()),
+                &DataType::Date
+            )),
+            1292
+        );
         assert_eq!(
             code(c(Value::Text("zzz".into()), &DataType::DateTime)),
             1292

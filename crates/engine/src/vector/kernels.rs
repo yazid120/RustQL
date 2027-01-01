@@ -35,7 +35,15 @@ use crate::vector::expr::{CExpr, Evaluated};
 pub(super) fn eval(expr: &CExpr, batch: &Batch, rows: &[u32]) -> Option<(Evaluated, bool)> {
     let len = batch.len;
     Some(match expr {
-        CExpr::Literal(_) | CExpr::Column(_) | CExpr::Error(_) => return None,
+        CExpr::Literal(_)
+        | CExpr::Column(_)
+        | CExpr::Error(_)
+        | CExpr::Call { .. }
+        | CExpr::Case { .. }
+        | CExpr::Cast { .. }
+        | CExpr::Shift { .. }
+        | CExpr::Extract { .. }
+        | CExpr::Trim { .. } => return None,
         CExpr::Binary {
             op: op @ (BinaryOp::And | BinaryOp::Or),
             left,

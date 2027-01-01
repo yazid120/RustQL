@@ -487,12 +487,23 @@ impl<'a> Exec<'a> {
         work: impl FnOnce(&mut Self) -> T + Send,
         failed: impl FnOnce(Error) -> T,
     ) -> T {
+        #[cfg(test)]
+        let clock = crate::functions::ClockHandoff::from_caller();
         let joined = std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(STATEMENT_STACK)
-                .spawn_scoped(s, || work(&mut self))
+                .spawn_scoped(s, || {
+                    #[cfg(test)]
+                    clock.enter();
+                    let r = work(&mut self);
+                    #[cfg(test)]
+                    clock.leave();
+                    r
+                })
                 .map(|worker| worker.join())
         });
+        #[cfg(test)]
+        clock.back_to_caller();
         match joined {
             Ok(Ok(r)) => r,
             Ok(Err(panic)) => {
@@ -618,7 +629,9 @@ impl<'a> Exec<'a> {
     fn run_in_txn(&mut self, stmt: &Statement) -> Result<QueryResult> {
         self.st.stmt_insert_id = 0;
         self.st.stmt_types.clear();
+        let scope = crate::functions::begin_statement();
         let r = self.run_statement(stmt);
+        drop(scope);
         if std::mem::take(&mut self.st.purge_due) {
             self.purge_step();
         }

@@ -174,6 +174,24 @@ impl<'a> Found<'a> {
                 }
             }
             Expr::Function { args, .. } => args.iter().for_each(|x| self.expr(x)),
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                operand.iter().chain(else_).for_each(|x| self.expr(x));
+                for (w, t) in whens {
+                    self.expr(w);
+                    self.expr(t);
+                }
+            }
+            Expr::Cast { expr, .. }
+            | Expr::Interval { value: expr, .. }
+            | Expr::Extract { expr, .. } => self.expr(expr),
+            Expr::Trim { remove, expr, .. } => {
+                remove.iter().for_each(|x| self.expr(x));
+                self.expr(expr);
+            }
             Expr::Subquery(s) | Expr::Exists { select: s, .. } => {
                 self.subqueries = true;
                 self.select(s);
