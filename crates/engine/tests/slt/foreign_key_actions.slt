@@ -508,3 +508,53 @@ query
 SELECT COUNT(*) FROM k15
 ----
 0
+
+# ON UPDATE CASCADE into a shorter VARCHAR: the new key is converted to the
+# child's type only when a child row exists
+statement ok
+CREATE TABLE vp (v VARCHAR(50) PRIMARY KEY)
+
+statement ok
+INSERT INTO vp VALUES ('a'), ('b')
+
+statement ok
+CREATE TABLE vc (id INT PRIMARY KEY, v VARCHAR(10), CONSTRAINT vfk FOREIGN KEY (v) REFERENCES vp (v) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO vc VALUES (1, 'a')
+
+statement ok
+UPDATE vp SET v = 'bbbbbbbbbbbbbbbbbbbb' WHERE v = 'b'
+
+statement error ERROR 1451: Cannot delete or update a parent row: a foreign key constraint fails (`foreign_key_actions`.`vc`, CONSTRAINT `vfk` FOREIGN KEY (`v`) REFERENCES `vp` (`v`) ON UPDATE CASCADE)
+UPDATE vp SET v = 'aaaaaaaaaaaaaaaaaaaa' WHERE v = 'a'
+
+query
+SELECT v FROM vp
+----
+a
+bbbbbbbbbbbbbbbbbbbb
+
+query
+SELECT id, v FROM vc
+----
+1|a
+
+# Differs from MySQL (ruling): a self-referencing RESTRICT key moved with
+# its child in one UPDATE succeeds, because the phased write delete-marks
+# both old keys before row 11's restrict scan. MySQL gives 1451 here; the
+# end state is consistent.
+statement ok
+CREATE TABLE sr (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES sr (id))
+
+statement ok
+INSERT INTO sr VALUES (1, NULL), (2, 1)
+
+statement ok
+UPDATE sr SET id = id + 10, up = up + 10
+
+query
+SELECT id, up FROM sr
+----
+11|NULL
+12|11

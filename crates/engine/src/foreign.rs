@@ -316,7 +316,8 @@ impl Exec<'_> {
     /// one is ERROR 1451 under RESTRICT / NO ACTION, and under an update
     /// cascaded into a table the chain is updating; otherwise each is
     /// deleted (`new_key` None, a delete's CASCADE) or set to `new_key` or
-    /// NULLs, one level deeper (ERROR 3008 past `MAX_DEPTH`).
+    /// NULLs, one level deeper (ERROR 3008 past `MAX_DEPTH`). A `new_key`
+    /// the child's columns cannot hold is 1451 once a child row is found.
     fn walk_child(
         &self,
         child: &TableDef,
@@ -330,9 +331,16 @@ impl Exec<'_> {
         let Ok(lookup) = in_child_types(child, fk, old_key) else {
             return Ok(());
         };
-        let act = match (action, new_key) {
+        // An ON UPDATE CASCADE's new key is put in the child's types only
+        // once a child row is found (`pending`): a parent with no child
+        // row may take a value the child's columns cannot hold.
+        let mut pending = None;
+        let mut act = match (action, new_key) {
             (RefAction::Cascade, None) => Some(Act::Delete),
-            (RefAction::Cascade, Some(k)) => Some(Act::Set(in_child_types(child, fk, k)?)),
+            (RefAction::Cascade, Some(k)) => {
+                pending = Some(k);
+                Some(Act::Set(Vec::new()))
+            }
             (RefAction::SetNull, _) => Some(Act::Set(vec![Value::Null; fk.columns.len()])),
             _ => None,
         };
@@ -369,6 +377,13 @@ impl Exec<'_> {
                         .all(|(&i, v)| row.get(i) == Some(v))
                 {
                     return Ok(ScanStep::Reject);
+                }
+                if let Some(k) = pending.take() {
+                    // A new key the child row cannot hold: the row is
+                    // still referenced (InnoDB refuses the cascade too).
+                    let values = in_child_types(child, fk, k)
+                        .map_err(|_| parent_violation(&self.name, child, fk))?;
+                    act = Some(Act::Set(values));
                 }
                 let act = match &act {
                     Some(Act::Set(_)) if chain.updating.contains(&table) => None,
