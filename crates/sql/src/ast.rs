@@ -345,6 +345,8 @@ pub enum AlterItem {
         to: String,
     },
     RenameTable(TableName),
+    AddForeignKey(ForeignKeyClause),
+    DropForeignKey(String),
     AutoIncrement(u64),
     Algorithm(AlterAlgorithm),
     Lock(AlterLock),
@@ -361,6 +363,35 @@ pub struct CreateTable {
     /// Index clauses in source order; a column-level `UNIQUE` is recorded as
     /// an unnamed unique clause on that column when its definition is parsed.
     pub indexes: Vec<IndexClause>,
+    /// Table-level `FOREIGN KEY` clauses in source order.
+    pub foreign_keys: Vec<ForeignKeyClause>,
+}
+
+/// A referential action of `ON DELETE` / `ON UPDATE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefAction {
+    Restrict,
+    Cascade,
+    SetNull,
+    NoAction,
+    SetDefault,
+}
+
+/// A `FOREIGN KEY` clause of `CREATE TABLE` or `ALTER TABLE ... ADD`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignKeyClause {
+    /// The `CONSTRAINT symbol`.
+    pub name: Option<String>,
+    /// The index name written after `FOREIGN KEY`.
+    pub index_name: Option<String>,
+    pub columns: Vec<String>,
+    pub parent: TableName,
+    pub parent_columns: Vec<String>,
+    /// `NoAction` when omitted.
+    pub on_delete: RefAction,
+    pub on_update: RefAction,
+    /// A `MATCH` clause was written (the engine refuses any).
+    pub has_match: bool,
 }
 
 /// An index declared inside `CREATE TABLE`.
@@ -570,6 +601,7 @@ pub enum Privilege {
     Drop,
     Alter,
     Index,
+    References,
     CreateUser,
     Reload,
     Super,
@@ -688,6 +720,7 @@ pub enum Statement {
     /// `USE db`.
     Use(String),
     Describe(TableName),
+    ShowCreateTable(TableName),
     CreateIndex(CreateIndex),
     DropIndex {
         name: String,

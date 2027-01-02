@@ -188,13 +188,15 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
                 v
             })
             .collect(),
-        Statement::Describe(t) | Statement::ShowIndex(t) => db_of(t)
-            .map(|d| Need::AnyOnTable {
-                db: d,
-                table: t.name.to_ascii_lowercase(),
-            })
-            .into_iter()
-            .collect(),
+        Statement::Describe(t) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => {
+            db_of(t)
+                .map(|d| Need::AnyOnTable {
+                    db: d,
+                    table: t.name.to_ascii_lowercase(),
+                })
+                .into_iter()
+                .collect()
+        }
         Statement::CreateDatabase { name, .. } => vec![database(Priv::Create, name)],
         Statement::DropDatabase { name, .. } => vec![database(Priv::Drop, name)],
         Statement::RenameDatabase { from, to } => vec![

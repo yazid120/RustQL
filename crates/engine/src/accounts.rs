@@ -669,6 +669,9 @@ fn expand(list: &[Privilege], level: &Level) -> Result<(PrivSet, bool, bool)> {
             Privilege::Drop => Priv::Drop,
             Privilege::Alter => Priv::Alter,
             Privilege::Index => Priv::Index,
+            Privilege::References => {
+                return Err(crate::session::unsupported("REFERENCES privilege"));
+            }
             Privilege::CreateUser => Priv::CreateUser,
             Privilege::Reload => Priv::Reload,
             Privilege::Super => Priv::Super,

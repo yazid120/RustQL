@@ -448,6 +448,9 @@ impl Work<'_> {
                 self.need(Algorithm::Instant);
                 Ok(())
             }
+            AlterItem::AddForeignKey(_) | AlterItem::DropForeignKey(_) => {
+                Err(crate::session::unsupported("FOREIGN KEY"))
+            }
             AlterItem::RenameTable(to) => {
                 check_identifier(&to.name)?;
                 let to = to.name.to_ascii_lowercase();

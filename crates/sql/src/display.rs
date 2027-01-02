@@ -2,9 +2,9 @@
 
 use crate::ast::{
     AggFunc, AlterAlgorithm, AlterItem, AlterLock, Analyze, BinaryOp, CastType, ColumnDef,
-    ColumnPosition, DataType, Expr, HistogramOp, IntervalUnit, JoinKind, Literal, LockClause,
-    LockStrength, LockWaitPolicy, Quantifier, Select, SelectItem, Statement, TableName, TableRef,
-    TableSource, TrimMode, UnaryOp, VarScope,
+    ColumnPosition, DataType, Expr, ForeignKeyClause, HistogramOp, IntervalUnit, JoinKind, Literal,
+    LockClause, LockStrength, LockWaitPolicy, Quantifier, RefAction, Select, SelectItem, Statement,
+    TableName, TableRef, TableSource, TrimMode, UnaryOp, VarScope,
 };
 use std::fmt::{self, Display, Formatter};
 
@@ -502,6 +502,8 @@ impl Display for AlterItem {
             AlterItem::RenameIndex { from, to } => {
                 write!(f, "RENAME INDEX {} TO {}", quoted(from), quoted(to))
             }
+            AlterItem::AddForeignKey(fk) => write!(f, "ADD {fk}"),
+            AlterItem::DropForeignKey(n) => write!(f, "DROP FOREIGN KEY {}", quoted(n)),
             AlterItem::RenameTable(t) => write!(f, "RENAME TO {t}"),
             AlterItem::AutoIncrement(n) => write!(f, "AUTO_INCREMENT={n}"),
             AlterItem::Algorithm(a) => f.write_str(match a {
@@ -545,6 +547,44 @@ impl Display for Statement {
             }
             other => write!(f, "{other:?}"),
         }
+    }
+}
+
+impl Display for RefAction {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RefAction::Restrict => "RESTRICT",
+            RefAction::Cascade => "CASCADE",
+            RefAction::SetNull => "SET NULL",
+            RefAction::NoAction => "NO ACTION",
+            RefAction::SetDefault => "SET DEFAULT",
+        })
+    }
+}
+
+/// The clause as `ALTER TABLE ... ADD` parses it.
+impl Display for ForeignKeyClause {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if let Some(n) = &self.name {
+            write!(f, "CONSTRAINT {} ", quoted(n))?;
+        } else {
+            f.write_str("CONSTRAINT ")?;
+        }
+        f.write_str("FOREIGN KEY ")?;
+        if let Some(n) = &self.index_name {
+            write!(f, "{} ", quoted(n))?;
+        }
+        write_paren_idents(f, &self.columns)?;
+        write!(f, " REFERENCES {} ", self.parent)?;
+        write_paren_idents(f, &self.parent_columns)?;
+        if self.has_match {
+            f.write_str(" MATCH SIMPLE")?;
+        }
+        write!(
+            f,
+            " ON DELETE {} ON UPDATE {}",
+            self.on_delete, self.on_update
+        )
     }
 }
 

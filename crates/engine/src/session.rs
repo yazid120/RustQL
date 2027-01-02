@@ -422,7 +422,8 @@ fn kind(stmt: &Statement) -> Kind {
         | Statement::Explain { .. }
         | Statement::ShowTables { .. }
         | Statement::Describe(_)
-        | Statement::ShowIndex(_) => Kind::Read,
+        | Statement::ShowIndex(_)
+        | Statement::ShowCreateTable(_) => Kind::Read,
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
         Statement::Analyze(_) => Kind::Analyze,
     }
@@ -1074,6 +1075,7 @@ impl<'a> Exec<'a> {
                 Target::Local(t) => self.describe(t),
                 Target::Other { db, table } => self.on_other(db, |x| x.describe(table)),
             },
+            Statement::ShowCreateTable(_) => Err(unsupported("SHOW CREATE TABLE")),
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),
             Statement::Explain {

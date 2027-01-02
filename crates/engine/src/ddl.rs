@@ -246,6 +246,9 @@ impl Shared {
 
 impl Exec<'_> {
     pub(crate) fn create_table(&mut self, ct: &CreateTable) -> Result<QueryResult> {
+        if !ct.foreign_keys.is_empty() {
+            return Err(crate::session::unsupported("FOREIGN KEY"));
+        }
         let table = crate::names::local(&ct.name, &self.name)?;
         check_identifier(table)?;
         for c in &ct.columns {
