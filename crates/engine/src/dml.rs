@@ -236,7 +236,65 @@ impl Shared {
     }
 }
 
+/// The clustered key of `new`, a new version of the row stored under `key`:
+/// its primary key, or `key` itself for a table with a hidden row id.
+fn row_key(def: &TableDef, key: &[u8], new: &[Value]) -> Vec<u8> {
+    if def.primary_key.is_empty() {
+        key.to_vec()
+    } else {
+        pk_key(def, new)
+    }
+}
+
 impl Exec<'_> {
+    /// The latest version of the clustered record `key` of `def`'s table,
+    /// decoded (the caller holds its X lock, so it stays so); `None` if it
+    /// is delete-marked or gone. UPDATE and DELETE re-read each collected
+    /// row with it before writing: a cascade earlier in the statement may
+    /// have changed or deleted it.
+    pub(crate) fn current_row(&self, def: &TableDef, key: &[u8]) -> Result<Option<Vec<Value>>> {
+        match self.tree(def)?.latest(key)? {
+            Some(l) if !l.deleted => Ok(Some(decode_row(&l.row, &RowShape::of(def))?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Deletes the row `row` stored under `key` (the caller holds its X
+    /// lock): delete-marks it and leaves its index entries, noted for purge.
+    pub(crate) fn delete_one(&self, def: &TableDef, key: &[u8], row: &[Value]) -> Result<()> {
+        let mut tree = self.tree(def)?;
+        delete_mark(&mut tree, self.txn()?, key)?;
+        leave_entries(self, def, row, key, None)
+    }
+
+    /// Writes `new` over `old`, the row stored under `key` (the caller
+    /// holds its X lock), as one row of UPDATE's phase 2: a new version
+    /// when the clustered key stays, else a delete mark of `key` and an
+    /// insert under the new key (`insert_row`); new index entries are
+    /// added (checked under row locks) and the ones `new` lacks noted for
+    /// purge.
+    #[allow(dead_code)] // first used by the foreign-key cascades
+    pub(crate) fn update_one(
+        &self,
+        def: &TableDef,
+        key: &[u8],
+        old: &[Value],
+        new: &[Value],
+    ) -> Result<()> {
+        let new_key = row_key(def, key, new);
+        let bytes = encode_checked(&new_key, new)?;
+        let mut tree = self.tree(def)?;
+        if new_key == key {
+            tree.put_version(self.txn()?, key, &bytes)?;
+            add_entries(self, def, &tree, new, key, Some(old))?;
+            leave_entries(self, def, old, key, Some(new))
+        } else {
+            delete_mark(&mut tree, self.txn()?, key)?;
+            self.insert_row(def, &mut tree, &new_key, new, &bytes)?;
+            leave_entries(self, def, old, key, None)
+        }
+    }
+
     /// Live rows (clustered key and decoded values, latest versions) of
     /// `def`'s table for which `selection` is TRUE, in clustered-key order:
     /// the current read of UPDATE and DELETE. Found through the access
@@ -585,7 +643,7 @@ impl Exec<'_> {
     /// A key that held a delete-marked record: that row's entries the new
     /// row lacks are noted for purge (`dead_row`).
     pub(crate) fn insert_row(
-        &mut self,
+        &self,
         def: &TableDef,
         tree: &mut BTree,
         key: &[u8],
@@ -711,8 +769,12 @@ impl Exec<'_> {
                 .map(|(w, src)| EvalCtx::new(SubqueryRun::new(&w.subqueries), src));
             let ctx = ctx.as_ref();
             let matches = self.matching(&def, &scope, cond.as_ref(), ctx)?;
-            for (r, (key, old)) in matches.into_iter().enumerate() {
+            for (r, (key, _)) in matches.into_iter().enumerate() {
                 let rownum = r + 1;
+                // Re-read under the X lock `matching` took (see `current_row`).
+                let Some(old) = self.current_row(&def, &key)? else {
+                    continue;
+                };
                 let mut new = old.clone();
                 for (&i, expr) in columns.iter().zip(&sets) {
                     let v = eval_ctx(expr, &scope, &old, ctx)?;
@@ -727,11 +789,7 @@ impl Exec<'_> {
                 if new == old {
                     continue;
                 }
-                let new_key = if def.primary_key.is_empty() {
-                    key.clone()
-                } else {
-                    pk_key(&def, &new)
-                };
+                let new_key = row_key(&def, &key, &new);
                 let bytes = encode_checked(&new_key, &new)?;
                 changes.push((key, new_key, bytes, new, old));
             }
@@ -765,9 +823,10 @@ impl Exec<'_> {
         //    (`insert_row`: duplicate checks, insert-intention locks, and
         //    the entries of a delete-marked record it writes over noted for
         //    purge);
-        // 4. add the new entries of the rows that kept their key;
-        // 5. note for purge the entries the new versions no longer have
-        //    (after every version write, so after each row's own).
+        // 4. add the new entries of the rows that kept their key.
+        // Each row's entries its new version no longer has are noted for
+        // purge once that row is written (3 or 4), after its version write.
+        // `update_one` is the same write for one row.
         for (old_key, new_key, _, _, _) in &changes {
             if new_key != old_key {
                 delete_mark(&mut tree, self.txn()?, old_key)?;
@@ -778,19 +837,17 @@ impl Exec<'_> {
                 tree.put_version(self.txn()?, new_key, bytes)?;
             }
         }
-        for (old_key, new_key, bytes, new, _) in &changes {
+        for (old_key, new_key, bytes, new, old) in &changes {
             if new_key != old_key {
                 self.insert_row(&def, &mut tree, new_key, new, bytes)?;
+                leave_entries(self, &def, old, old_key, None)?;
             }
         }
         for (old_key, new_key, _, new, old) in &changes {
             if new_key == old_key {
                 add_entries(self, &def, &tree, new, new_key, Some(old))?;
+                leave_entries(self, &def, old, old_key, Some(new))?;
             }
-        }
-        for (old_key, new_key, _, new, old) in &changes {
-            let same_key = new_key == old_key;
-            leave_entries(self, &def, old, old_key, same_key.then_some(new.as_slice()))?;
         }
         for (_, _, _, new, old) in &changes {
             self.check_parents_changed(&def, new, old)?;
@@ -804,7 +861,6 @@ impl Exec<'_> {
     pub(crate) fn delete(&mut self, del: &Delete) -> Result<QueryResult> {
         let def = self.lookup(names::local(&del.table, &self.name)?)?;
         let scope = table_scope(&def, &self.name);
-        let mut tree = self.tree(&def)?;
         let doomed = match &del.selection {
             Some(c) if has_subquery(c) => {
                 let w = self.plan_write(&del.table, &def.name, &scope, &[(c, WHERE_CLAUSE)])?;
@@ -825,12 +881,16 @@ impl Exec<'_> {
                 self.matching(&def, &scope, cond.as_ref(), None)?
             }
         };
-        let txn = self.txn()?;
-        for (key, row) in &doomed {
-            delete_mark(&mut tree, txn, key)?;
-            leave_entries(self, &def, row, key, None)?;
+        let mut rows = 0;
+        for (key, _) in &doomed {
+            // Re-read under the X lock `matching` took: a row already gone
+            // is skipped, a changed one deleted as it is now.
+            let Some(row) = self.current_row(&def, key)? else {
+                continue;
+            };
+            self.delete_one(&def, key, &row)?;
+            rows += 1;
         }
-        let rows = doomed.len() as u64;
         self.note_changes(&def, rows);
         Ok(QueryResult::Affected { rows })
     }
