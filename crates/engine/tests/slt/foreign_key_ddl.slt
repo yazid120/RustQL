@@ -584,3 +584,132 @@ INSERT INTO kc (id, a) VALUES (9, 9)
 
 statement ok
 DROP TABLE kc, kp
+
+# ---------------------------------------------------------------- name collisions on rename
+
+statement ok
+CREATE TABLE np (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE y (a INT, FOREIGN KEY (a) REFERENCES np (id))
+
+statement ok
+CREATE TABLE z2 (a INT, CONSTRAINT z_ibfk_1 FOREIGN KEY (a) REFERENCES np (id))
+
+# y_ibfk_1 would become z_ibfk_1, taken by z2: 1826, nothing changes
+statement error ERROR 1826: Duplicate foreign key constraint name 'z_ibfk_1'
+RENAME TABLE y TO z
+
+statement error ERROR 1826: Duplicate foreign key constraint name 'z_ibfk_1'
+ALTER TABLE y RENAME TO z
+
+statement error ERROR 1826: Duplicate foreign key constraint name 'z_ibfk_1'
+ALTER TABLE y RENAME TO z, ADD COLUMN extra INT
+
+# a later pair fails: the earlier pair is undone
+statement error ERROR 1826: Duplicate foreign key constraint name 'z_ibfk_1'
+RENAME TABLE y TO y2, y2 TO z
+
+query
+SHOW CREATE TABLE y
+----
+y|CREATE TABLE `y` (
+  `a` int DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `y_ibfk_1` FOREIGN KEY (`a`) REFERENCES `np` (`id`)
+)
+
+# an earlier pair that frees the name makes the later one work
+statement ok
+CREATE TABLE q (a INT, FOREIGN KEY (a) REFERENCES np (id))
+
+statement ok
+RENAME TABLE q TO q3, y TO q
+
+query
+SHOW CREATE TABLE q
+----
+q|CREATE TABLE `q` (
+  `a` int DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `q_ibfk_1` FOREIGN KEY (`a`) REFERENCES `np` (`id`)
+)
+
+statement ok
+DROP TABLE q, q3, z2, np
+
+# ---------------------------------------------------------------- self reference through COPY
+
+statement ok
+CREATE TABLE sr (id INT PRIMARY KEY, up INT, note INT, FOREIGN KEY (up) REFERENCES sr (id))
+
+statement ok
+ALTER TABLE sr DROP COLUMN note, ADD COLUMN first_c INT FIRST, ALGORITHM=COPY
+
+statement ok
+ALTER TABLE sr CHANGE id sid INT NOT NULL
+
+query
+SHOW CREATE TABLE sr
+----
+sr|CREATE TABLE `sr` (
+  `first_c` int DEFAULT NULL,
+  `sid` int NOT NULL,
+  `up` int DEFAULT NULL,
+  PRIMARY KEY (`sid`),
+  KEY `up` (`up`),
+  CONSTRAINT `sr_ibfk_1` FOREIGN KEY (`up`) REFERENCES `sr` (`sid`)
+)
+
+statement ok
+INSERT INTO sr (sid, up) VALUES (1, NULL), (2, 1)
+
+statement error ERROR 1452
+INSERT INTO sr (sid, up) VALUES (3, 9)
+
+statement error ERROR 1451
+DELETE FROM sr WHERE sid = 1
+
+statement ok
+DROP TABLE sr
+
+# ---------------------------------------------------------------- a failed parent rename
+
+statement ok
+CREATE TABLE fp (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fc (a INT, CONSTRAINT ffc FOREIGN KEY (a) REFERENCES fp (id))
+
+statement error ERROR 1050: Table 'fc' already exists
+RENAME TABLE fp TO fc
+
+statement error ERROR 1050: Table 'fc' already exists
+ALTER TABLE fp RENAME TO fc
+
+statement error ERROR 1050
+RENAME TABLE fp TO fp2, fc TO fp2
+
+query
+SHOW CREATE TABLE fc
+----
+fc|CREATE TABLE `fc` (
+  `a` int DEFAULT NULL,
+  KEY `ffc` (`a`),
+  CONSTRAINT `ffc` FOREIGN KEY (`a`) REFERENCES `fp` (`id`)
+)
+
+statement error ERROR 1452
+INSERT INTO fc VALUES (1)
+
+statement ok
+INSERT INTO fp VALUES (1)
+
+statement ok
+INSERT INTO fc VALUES (1)
+
+statement error ERROR 1451
+DELETE FROM fp
+
+statement ok
+DROP TABLE fc, fp

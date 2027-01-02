@@ -1092,10 +1092,30 @@ impl Exec<'_> {
                 &|n| taken.contains(&n.to_ascii_lowercase()),
             )?;
         }
+        if plan.new_name.is_some() {
+            self.check_fk_names_free(&plan.def, &old.name)?;
+        }
         if plan.new_name.is_some() && self.st.foreign_key_checks {
             self.check_dangling(&plan.def, &old.name)?;
         }
         Ok(())
+    }
+
+    /// ERROR 1826 if a foreign key of `def`, a renamed table (it was
+    /// `old`), has a name that a key of another table has.
+    fn check_fk_names_free(&self, def: &TableDef, old: &str) -> Result<()> {
+        let taken = self.foreign_key_names_elsewhere(old)?;
+        match def
+            .foreign_keys
+            .iter()
+            .find(|f| taken.contains(&f.name.to_ascii_lowercase()))
+        {
+            Some(f) => Err(Error::sql(
+                1826,
+                format!("Duplicate foreign key constraint name '{}'", f.name),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// `RENAME TABLE a TO b, ...`: renames each pair in order, in the one
@@ -1115,6 +1135,7 @@ impl Exec<'_> {
             let old_name = std::mem::replace(&mut def.name, to.to_ascii_lowercase());
             let new_name = def.name.clone();
             rename_table_in_keys(&mut def, &old_name, &new_name);
+            self.check_fk_names_free(&def, &old_name)?;
             check_def_size(&def)?;
             if self.st.foreign_key_checks {
                 self.check_dangling(&def, &old_name)?;
