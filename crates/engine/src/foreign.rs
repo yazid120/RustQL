@@ -4,10 +4,17 @@
 
 use std::sync::Arc;
 
-use rustql_sql::{DataType, RefAction};
+use rustql_sql::{DataType, LockWaitPolicy, RefAction};
+use rustql_storage::LockMode;
 
 use crate::catalog::{ForeignKeyDef, TableDef};
 use crate::error::{Error, Result};
+use crate::locking_scan::{ScanStep, locking_scan};
+use crate::query::access::index_access;
+use crate::query::plan::IndexChoice;
+use crate::session::Exec;
+use crate::types::coerce;
+use crate::value::Value;
 
 /// `name` in backquotes, a backquote inside doubled.
 pub(crate) fn quote_ident(name: &str) -> String {
@@ -55,7 +62,6 @@ pub fn clause_text(fk: &ForeignKeyDef, child: &TableDef) -> String {
 }
 
 /// ERROR 1452: a child row of `child` has no parent row.
-#[allow(dead_code)] // first used by the write checks (later task)
 pub fn child_violation(db: &str, child: &TableDef, fk: &ForeignKeyDef) -> Error {
     Error::sql(
         1452,
@@ -80,6 +86,99 @@ pub fn parent_violation(db: &str, child: &TableDef, fk: &ForeignKeyDef) -> Error
             clause_text(fk, child)
         ),
     )
+}
+
+impl Exec<'_> {
+    /// For every foreign key of `child` except one named `skip`: if no value
+    /// of `row`'s key columns is NULL (MATCH SIMPLE), finds the parent row
+    /// with a current read of the parent key, a Shared lock taken through
+    /// `locking_scan` with an `eq_unique` access; no live row is ERROR 1452.
+    /// A missing parent table (a dangling key) is 1452 too. Does nothing
+    /// while `foreign_key_checks` is off.
+    pub fn check_parents(&self, child: &TableDef, row: &[Value], skip: Option<&str>) -> Result<()> {
+        for fk in &child.foreign_keys {
+            if skip.is_some_and(|s| s.eq_ignore_ascii_case(&fk.name)) {
+                continue;
+            }
+            self.check_parent(child, fk, row)?;
+        }
+        Ok(())
+    }
+
+    /// `check_parents` for an UPDATE's new row, only for the keys with a
+    /// column whose value differs from `old`'s.
+    pub fn check_parents_changed(
+        &self,
+        child: &TableDef,
+        new: &[Value],
+        old: &[Value],
+    ) -> Result<()> {
+        for fk in &child.foreign_keys {
+            if fk.columns.iter().any(|&i| new.get(i) != old.get(i)) {
+                self.check_parent(child, fk, new)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_parent(&self, child: &TableDef, fk: &ForeignKeyDef, row: &[Value]) -> Result<()> {
+        if !self.st.foreign_key_checks {
+            return Ok(());
+        }
+        let values: Vec<&Value> = fk.columns.iter().filter_map(|&i| row.get(i)).collect();
+        if values.len() != fk.columns.len() || values.iter().any(|v| **v == Value::Null) {
+            return Ok(());
+        }
+        if self.parent_exists(fk, &values)? {
+            Ok(())
+        } else {
+            Err(child_violation(&self.name, child, fk))
+        }
+    }
+
+    /// Whether the parent table has a live row whose key is `values` (the
+    /// child's values, coerced to the parent's column types), locking it (or
+    /// the gap it is not in) Shared.
+    fn parent_exists(&self, fk: &ForeignKeyDef, values: &[&Value]) -> Result<bool> {
+        let Some(parent) = self.shared.table_def(&fk.parent)? else {
+            return Ok(false);
+        };
+        let mut positions = Vec::with_capacity(fk.parent_columns.len());
+        for c in &fk.parent_columns {
+            match parent.column_index(c) {
+                Some(i) => positions.push(i),
+                None => return Ok(false),
+            }
+        }
+        let Some(key) = parent_key(&parent, &positions) else {
+            return Ok(false);
+        };
+        let mut lookup = Vec::with_capacity(values.len());
+        for (v, &pi) in values.iter().zip(&positions) {
+            let Some(col) = parent.columns.get(pi) else {
+                return Ok(false);
+            };
+            match coerce((*v).clone(), &col.ty, &col.name, 1) {
+                Ok(v) => lookup.push(v),
+                Err(_) => return Ok(false),
+            }
+        }
+        let choice = key.map_or(IndexChoice::Primary, IndexChoice::Secondary);
+        let access = index_access(choice, true, &lookup, None, None);
+        let mut found = false;
+        locking_scan(
+            self,
+            &parent,
+            &access,
+            LockMode::Shared,
+            LockWaitPolicy::Wait,
+            &mut |_, _| {
+                found = true;
+                Ok(ScanStep::Keep)
+            },
+        )?;
+        Ok(found)
+    }
 }
 
 /// `{table}_ibfk_{n}`, n one more than the highest already used by a

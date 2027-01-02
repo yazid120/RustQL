@@ -409,6 +409,7 @@ impl Exec<'_> {
         // Phase 2: write, checking keys under row locks.
         for (key, bytes, row) in &prepared {
             self.insert_row(&def, &mut tree, key, row, bytes)?;
+            self.check_parents(&def, row, None)?;
         }
         if let Some(id) = first_generated {
             self.st.stmt_insert_id = id;
@@ -790,6 +791,9 @@ impl Exec<'_> {
         for (old_key, new_key, _, new, old) in &changes {
             let same_key = new_key == old_key;
             leave_entries(self, &def, old, old_key, same_key.then_some(new.as_slice()))?;
+        }
+        for (_, _, _, new, old) in &changes {
+            self.check_parents_changed(&def, new, old)?;
         }
         let rows = changes.len() as u64;
         self.note_changes(&def, rows);
