@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use rustql_sql::DataType;
+use rustql_sql::ast::RefAction;
 use rustql_storage::{BTree, BufferPool, PageId, Txn};
 
 use crate::encoding::{RowShape, decode_row, encode_row};
 use crate::error::{Error, Result};
 use crate::value::Value;
 
-const FORMAT_VERSION: u8 = 3;
+const FORMAT_VERSION: u8 = 4;
 
 /// The reserved catalog key under which the statistics tree's meta page
 /// id is stored (u64 LE). Table names cannot contain NUL, so no table can
@@ -49,6 +50,32 @@ pub struct IndexDef {
     pub tree_meta: PageId,
 }
 
+/// A FOREIGN KEY declared on a (child) table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignKeyDef {
+    /// As written; compared case-insensitively.
+    pub name: String,
+    /// Child column positions.
+    pub columns: Vec<usize>,
+    /// Lowercased name of the parent table, in the same database.
+    pub parent: String,
+    /// As written; compared case-insensitively.
+    pub parent_columns: Vec<String>,
+    /// Never `SetDefault`: that action is rejected when the key is created.
+    pub on_delete: RefAction,
+    pub on_update: RefAction,
+}
+
+fn action_byte(a: RefAction) -> u8 {
+    match a {
+        RefAction::Restrict => 0,
+        RefAction::Cascade => 1,
+        RefAction::SetNull => 2,
+        RefAction::NoAction => 3,
+        RefAction::SetDefault => unreachable!("SET DEFAULT is never stored"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
     /// Lowercased.
@@ -61,6 +88,8 @@ pub struct TableDef {
     pub next_row_id: u64,
     /// In creation order.
     pub indexes: Vec<IndexDef>,
+    /// In creation order.
+    pub foreign_keys: Vec<ForeignKeyDef>,
     /// Lowercased name of the other database this definition was read
     /// from, when a statement reads a table of a database other than its
     /// session's own; `None` for a table of the session's own database.
@@ -157,6 +186,16 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn action(&mut self) -> Result<RefAction> {
+        Ok(match self.u8()? {
+            0 => RefAction::Restrict,
+            1 => RefAction::Cascade,
+            2 => RefAction::SetNull,
+            3 => RefAction::NoAction,
+            _ => return Err(corrupt("unknown foreign key action")),
+        })
+    }
+
     fn data_type(&mut self) -> Result<DataType> {
         Ok(match self.u8()? {
             0 => DataType::TinyInt,
@@ -180,12 +219,16 @@ impl TableDef {
     /// in the same form), u16 key count and u16 indexes, then tree meta
     /// page, next auto-increment value and next row id (u64 LE), then
     /// (version 2) u16 index count and per index: name, unique (u8), u16
-    /// column count, u16 positions, tree meta (u64 LE). Strings are u32
-    /// length-prefixed.
+    /// column count, u16 positions, tree meta (u64 LE), then (version 4)
+    /// u16 foreign key count and per key: name, u16 column count, u16
+    /// positions, parent name, u16 parent column count, the parent column
+    /// names, ON DELETE and ON UPDATE as one byte each (0 RESTRICT, 1
+    /// CASCADE, 2 SET NULL, 3 NO ACTION). Strings are u32 length-prefixed.
     ///
-    /// Written as version 3 only when a column is instant; otherwise as
-    /// version 2, byte for byte what the writer before instant columns
-    /// wrote, so a definition is no bigger than it was then.
+    /// Written as version 4 only when there is a foreign key, as version 3
+    /// when a column is instant, otherwise as version 2, byte for byte
+    /// what the writer before instant columns wrote, so a definition is no
+    /// bigger than it was then. Version 4 has the version 3 column layout.
     pub fn encode(&self) -> Vec<u8> {
         debug_assert!(
             self.instant_is_suffix(),
@@ -199,7 +242,15 @@ impl TableDef {
     /// with it).
     fn encode_unchecked(&self) -> Vec<u8> {
         let has_instant = self.columns.iter().any(|c| c.instant.is_some());
-        let mut out = vec![if has_instant { FORMAT_VERSION } else { 2 }];
+        let has_fk = !self.foreign_keys.is_empty();
+        let has_presence = has_instant || has_fk;
+        let mut out = vec![if has_fk {
+            FORMAT_VERSION
+        } else if has_instant {
+            3
+        } else {
+            2
+        }];
         put_str(&mut out, &self.name);
         out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
         for c in &self.columns {
@@ -224,7 +275,7 @@ impl TableDef {
                     out.push(1);
                     put_value(&mut out, v);
                 }
-                None if has_instant => out.push(0),
+                None if has_presence => out.push(0),
                 None => {}
             }
         }
@@ -244,6 +295,23 @@ impl TableDef {
                 out.extend_from_slice(&(c as u16).to_le_bytes());
             }
             out.extend_from_slice(&idx.tree_meta.0.to_le_bytes());
+        }
+        if has_fk {
+            out.extend_from_slice(&(self.foreign_keys.len() as u16).to_le_bytes());
+            for fk in &self.foreign_keys {
+                put_str(&mut out, &fk.name);
+                out.extend_from_slice(&(fk.columns.len() as u16).to_le_bytes());
+                for &c in &fk.columns {
+                    out.extend_from_slice(&(c as u16).to_le_bytes());
+                }
+                put_str(&mut out, &fk.parent);
+                out.extend_from_slice(&(fk.parent_columns.len() as u16).to_le_bytes());
+                for c in &fk.parent_columns {
+                    put_str(&mut out, c);
+                }
+                out.push(action_byte(fk.on_delete));
+                out.push(action_byte(fk.on_update));
+            }
         }
         out
     }
@@ -371,6 +439,38 @@ impl TableDef {
                 });
             }
         }
+        let mut foreign_keys = Vec::new();
+        if version >= 4 {
+            let nfk = usize::from(r.u16()?);
+            for _ in 0..nfk {
+                let fname = r.string()?;
+                let n = usize::from(r.u16()?);
+                let mut cols = Vec::new();
+                for _ in 0..n {
+                    let i = usize::from(r.u16()?);
+                    if i >= columns.len() {
+                        return Err(corrupt("foreign key column out of range"));
+                    }
+                    cols.push(i);
+                }
+                let parent = r.string()?;
+                let m = usize::from(r.u16()?);
+                let mut parent_columns = Vec::new();
+                for _ in 0..m {
+                    parent_columns.push(r.string()?);
+                }
+                let on_delete = r.action()?;
+                let on_update = r.action()?;
+                foreign_keys.push(ForeignKeyDef {
+                    name: fname,
+                    columns: cols,
+                    parent,
+                    parent_columns,
+                    on_delete,
+                    on_update,
+                });
+            }
+        }
         if !r.bytes.is_empty() {
             return Err(corrupt("trailing bytes"));
         }
@@ -382,6 +482,7 @@ impl TableDef {
             next_auto_inc,
             next_row_id,
             indexes,
+            foreign_keys,
             other_db: None,
         })
     }
@@ -518,6 +619,7 @@ mod tests {
             next_auto_inc: 1,
             next_row_id: 1,
             indexes,
+            foreign_keys: Vec::new(),
             other_db: None,
         }
     }
@@ -601,6 +703,71 @@ mod tests {
             assert_eq!(bytes, d.encode_v2());
             assert_eq!(TableDef::decode(&bytes).unwrap(), d);
         }
+    }
+
+    fn fk(name: &str, columns: Vec<usize>, parent: &str, pcols: &[&str]) -> ForeignKeyDef {
+        ForeignKeyDef {
+            name: name.to_string(),
+            columns,
+            parent: parent.to_string(),
+            parent_columns: pcols.iter().map(|s| s.to_string()).collect(),
+            on_delete: RefAction::Cascade,
+            on_update: RefAction::SetNull,
+        }
+    }
+
+    fn fk_def() -> TableDef {
+        let mut d = def(vec![idx("ib", false, vec![1], 10)]);
+        d.foreign_keys = vec![
+            fk("fk_a", vec![1], "p", &["Id"]),
+            ForeignKeyDef {
+                on_delete: RefAction::Restrict,
+                on_update: RefAction::NoAction,
+                ..fk("fk_bc", vec![1, 2], "q", &["x", "y"])
+            },
+        ];
+        d
+    }
+
+    #[test]
+    fn fk_entry_round_trips() {
+        let d = fk_def();
+        let bytes = d.encode();
+        assert_eq!(bytes[0], 4);
+        assert_eq!(TableDef::decode(&bytes).unwrap(), d);
+        // Truncations are errors, never panics; so is an unknown action.
+        for cut in 0..bytes.len() {
+            assert!(TableDef::decode(&bytes[..cut]).is_err());
+        }
+        let mut bad = bytes;
+        *bad.last_mut().unwrap() = 9;
+        assert!(matches!(
+            TableDef::decode(&bad),
+            Err(Error::Storage(rustql_storage::Error::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn fk_entry_with_instant_columns_round_trips() {
+        let mut d = instant_def();
+        d.foreign_keys = vec![fk("f", vec![0], "p", &["a"])];
+        let bytes = d.encode();
+        assert_eq!(bytes[0], 4);
+        assert_eq!(TableDef::decode(&bytes).unwrap(), d);
+    }
+
+    #[test]
+    fn no_fk_entry_unchanged() {
+        let d = def(vec![idx("ib", false, vec![1], 10)]);
+        assert_eq!(d.encode(), d.encode_v2());
+        let mut inst = instant_def();
+        let v3 = inst.encode();
+        assert_eq!(v3[0], 3);
+        // With a key the same def is the v3 bytes plus the key tail.
+        inst.foreign_keys = vec![fk("f", vec![0], "p", &["a"])];
+        let v4 = inst.encode();
+        assert_eq!(v4[0], 4);
+        assert_eq!(v4[1..v3.len()], v3[1..]);
     }
 
     #[test]

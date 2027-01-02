@@ -102,6 +102,15 @@ pub struct Database {
     default_synced: Duration,
 }
 
+/// A foreign key that references a table: the `fk`th of `child`'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Referrer {
+    /// Lowercased.
+    pub(crate) child: String,
+    /// Index into the child's `foreign_keys`.
+    pub(crate) fk: usize,
+}
+
 /// The state every session shares.
 pub(crate) struct Shared {
     pub(crate) pool: Arc<BufferPool>,
@@ -111,6 +120,9 @@ pub(crate) struct Shared {
     /// catalog. Taken after the catalog mutex, and nothing is taken while
     /// it is held.
     defs: RwLock<HashMap<String, Arc<TableDef>>>,
+    /// The reverse map of foreign keys (see `referencing`), built lazily,
+    /// cleared with the definitions. Taken after `defs` is released.
+    referrers: RwLock<Option<HashMap<String, Arc<Vec<Referrer>>>>>,
     pub(crate) name: String,
     /// Set by a failed commit, rollback or statement rollback, or by an
     /// error reporting the log poisoned; cleared only by reopening.
@@ -226,12 +238,59 @@ impl Shared {
     /// each catalog write, under the exclusive schema lock.
     pub(crate) fn forget_def(&self, name: &str) {
         self.defs_write().remove(&name.to_ascii_lowercase());
+        self.forget_referrers();
     }
 
     /// Forgets every cached definition (as the exclusive schema lock is
     /// released, so a rolled-back DDL leaves no entry behind).
     pub(crate) fn clear_defs(&self) {
         self.defs_write().clear();
+        self.forget_referrers();
+    }
+
+    fn forget_referrers(&self) {
+        *self
+            .referrers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The foreign keys that reference table `parent`, ordered by child
+    /// name, then by position in the child. (No creation time is stored,
+    /// so this stands in for the order the keys were created in.) Built
+    /// from the whole catalog on first use; cleared by `forget_def` and
+    /// `clear_defs`, so DDL, which forgets each table it changes, never
+    /// leaves a stale map.
+    #[allow(dead_code)] // first used by the foreign key checks (later task)
+    pub(crate) fn referencing(&self, parent: &str) -> Result<Arc<Vec<Referrer>>> {
+        let parent = parent.to_ascii_lowercase();
+        if let Some(map) = self
+            .referrers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return Ok(map.get(&parent).cloned().unwrap_or_default());
+        }
+        let mut map: HashMap<String, Vec<Referrer>> = HashMap::new();
+        let mut tables = self.catalog().tables()?;
+        tables.sort_by(|a, b| a.name.cmp(&b.name));
+        for t in &tables {
+            for (fk, f) in t.foreign_keys.iter().enumerate() {
+                map.entry(f.parent.clone()).or_default().push(Referrer {
+                    child: t.name.clone(),
+                    fk,
+                });
+            }
+        }
+        let map: HashMap<String, Arc<Vec<Referrer>>> =
+            map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+        let got = map.get(&parent).cloned().unwrap_or_default();
+        *self
+            .referrers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(map);
+        Ok(got)
     }
 
     /// Replaces the cached definition of `def`'s table with `def`, if one
@@ -503,6 +562,7 @@ impl Database {
             pool,
             catalog: Mutex::new(catalog),
             defs: RwLock::new(HashMap::new()),
+            referrers: RwLock::new(None),
             name,
             broken: AtomicBool::new(false),
             schema: SchemaLock::default(),
@@ -829,6 +889,7 @@ mod tests {
             next_auto_inc: 12,
             next_row_id: 99,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
             other_db: None,
         };
         let bytes = def.encode();
@@ -2092,5 +2153,83 @@ mod instance_support_tests {
         let (db, _dir) = temp_db("fmt");
         assert_eq!(db.format_version(), 5);
         assert!(!db.is_broken());
+    }
+}
+
+#[cfg(test)]
+mod referrer_tests {
+    use super::*;
+    use crate::catalog::{Column, ForeignKeyDef};
+    use crate::test_util::tmp;
+    use rustql_sql::DataType;
+    use rustql_sql::ast::RefAction;
+    use rustql_storage::PageId;
+
+    fn table(name: &str, parents: &[&str]) -> TableDef {
+        TableDef {
+            name: name.to_string(),
+            columns: vec![Column {
+                name: "a".to_string(),
+                ty: DataType::Int,
+                nullable: true,
+                default: None,
+                auto_increment: false,
+                instant: None,
+            }],
+            primary_key: vec![0],
+            tree_meta: PageId(5),
+            next_auto_inc: 1,
+            next_row_id: 1,
+            indexes: Vec::new(),
+            foreign_keys: parents
+                .iter()
+                .enumerate()
+                .map(|(i, p)| ForeignKeyDef {
+                    name: format!("fk{i}"),
+                    columns: vec![0],
+                    parent: p.to_string(),
+                    parent_columns: vec!["a".to_string()],
+                    on_delete: RefAction::Restrict,
+                    on_update: RefAction::Restrict,
+                })
+                .collect(),
+            other_db: None,
+        }
+    }
+
+    fn store(shared: &Shared, def: &TableDef) {
+        let txn = shared.pool.begin();
+        shared.catalog().put(Some(&txn), def).unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn r(child: &str, fk: usize) -> Referrer {
+        Referrer {
+            child: child.to_string(),
+            fk,
+        }
+    }
+
+    #[test]
+    fn referencing_lists_children() {
+        let (_g, p) = tmp();
+        let db = Database::open(&p).unwrap();
+        let shared = &db.shared;
+        store(shared, &table("p", &[]));
+        store(shared, &table("c2", &["p"]));
+        store(shared, &table("c1", &["p", "p"]));
+        assert_eq!(
+            *shared.referencing("p").unwrap(),
+            vec![r("c1", 0), r("c1", 1), r("c2", 0)]
+        );
+        assert!(shared.referencing("c1").unwrap().is_empty());
+        // A child stored after the map was built shows up once the
+        // definition is forgotten.
+        store(shared, &table("c0", &["p"]));
+        shared.forget_def("c0");
+        assert_eq!(
+            *shared.referencing("p").unwrap(),
+            vec![r("c0", 0), r("c1", 0), r("c1", 1), r("c2", 0)]
+        );
     }
 }

@@ -311,6 +311,8 @@ impl Work<'_> {
                     tree_meta: i.tree_meta,
                 })
                 .collect(),
+            // Task 5 carries the foreign keys across an ALTER.
+            foreign_keys: Vec::new(),
             other_db: self.old.other_db.clone(),
         }
     }
@@ -931,6 +933,7 @@ mod work_tests {
             next_auto_inc: 1,
             next_row_id: 1,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
             other_db: None,
         };
         let mut w = Work::new(&old, true);

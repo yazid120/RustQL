@@ -46,6 +46,7 @@ mod tests {
             next_auto_inc: 1,
             next_row_id: 1,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
             other_db: None,
         };
         for (k, clause) in ct.indexes.iter().enumerate() {
