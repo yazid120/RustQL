@@ -1,6 +1,7 @@
 //! Foreign keys: the rules checked when one is created, generated names,
-//! the index lookups they need, and the clause text that error messages and
-//! `SHOW CREATE TABLE` share.
+//! the index lookups they need, the clause text that error messages and
+//! `SHOW CREATE TABLE` share, the check of child rows against their parents
+//! and the parent-side walk (restrict, cascade, set null).
 
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use rustql_storage::LockMode;
 use crate::catalog::{ForeignKeyDef, TableDef};
 use crate::error::{Error, Result};
 use crate::locking_scan::{ScanStep, locking_scan};
-use crate::query::access::index_access;
+use crate::query::access::{Access, index_access};
 use crate::query::plan::IndexChoice;
 use crate::session::Exec;
 use crate::types::coerce;
@@ -75,7 +76,6 @@ pub fn child_violation(db: &str, child: &TableDef, fk: &ForeignKeyDef) -> Error 
 }
 
 /// ERROR 1451: a parent row is still referenced by a row of `child`.
-#[allow(dead_code)] // first used by the write checks (later task)
 pub fn parent_violation(db: &str, child: &TableDef, fk: &ForeignKeyDef) -> Error {
     Error::sql(
         1451,
@@ -178,6 +178,253 @@ impl Exec<'_> {
             },
         )?;
         Ok(found)
+    }
+}
+
+/// The deepest cascade: a write 15 levels below the statement's own table
+/// is ERROR 3008, so a chain of 16 tables fails and one of 15 runs.
+const MAX_DEPTH: usize = 15;
+
+/// Where a parent-side walk is: how many cascade levels below the
+/// statement's table, and the tables (lowercased) that an `UPDATE` or an
+/// `ON UPDATE CASCADE` / `SET NULL` up the chain is updating. An update
+/// cascaded into one of them acts like RESTRICT (the spec's update-cycle
+/// rule); deletes push nothing.
+pub struct Chain {
+    depth: usize,
+    updating: Vec<String>,
+}
+
+impl Chain {
+    /// The chain of a `DELETE` statement.
+    pub fn for_delete() -> Chain {
+        Chain {
+            depth: 0,
+            updating: Vec::new(),
+        }
+    }
+
+    /// The chain of an `UPDATE` statement of `table`, which counts as the
+    /// top of the chain.
+    pub fn for_update(table: &str) -> Chain {
+        Chain {
+            depth: 0,
+            updating: vec![table.to_ascii_lowercase()],
+        }
+    }
+}
+
+/// What a cascade does to a child row: delete it, or set its key columns
+/// to these values (the parent's new key, or NULLs).
+enum Act {
+    Delete,
+    Set(Vec<Value>),
+}
+
+/// `values` (a parent key, in `fk`'s column order) in the types of
+/// `child`'s key columns.
+fn in_child_types(child: &TableDef, fk: &ForeignKeyDef, values: &[Value]) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(values.len());
+    for (v, &i) in values.iter().zip(&fk.columns) {
+        match child.columns.get(i) {
+            Some(col) => out.push(coerce(v.clone(), &col.ty, &col.name, 1)?),
+            None => out.push(v.clone()),
+        }
+    }
+    Ok(out)
+}
+
+impl Exec<'_> {
+    /// Parent `def`'s row `old` is being deleted (after its delete mark):
+    /// every foreign key referencing `def` (in `Shared::referencing`'s
+    /// order) restricts, cascades or sets NULL, as `on_parent_write` says.
+    pub fn on_parent_delete(&self, def: &TableDef, old: &[Value], chain: &mut Chain) -> Result<()> {
+        self.on_parent_write(def, old, None, chain)
+    }
+
+    /// Parent `def`'s row `old` became `new` (its new version is written):
+    /// every foreign key referencing `def` whose referenced columns changed
+    /// restricts, cascades or sets NULL.
+    pub fn on_parent_update(
+        &self,
+        def: &TableDef,
+        old: &[Value],
+        new: &[Value],
+        chain: &mut Chain,
+    ) -> Result<()> {
+        self.on_parent_write(def, old, Some(new), chain)
+    }
+
+    /// For each foreign key referencing `def`: if `old`'s referenced values
+    /// hold no NULL (and, for an update, differ from `new`'s), the child
+    /// rows with those values are handled by the key's action
+    /// (`walk_child`). Does nothing while `foreign_key_checks` is off.
+    fn on_parent_write(
+        &self,
+        def: &TableDef,
+        old: &[Value],
+        new: Option<&[Value]>,
+        chain: &mut Chain,
+    ) -> Result<()> {
+        if !self.st.foreign_key_checks {
+            return Ok(());
+        }
+        let referrers = self.shared.referencing(&def.name)?;
+        for r in referrers.iter() {
+            let Some(child) = self.shared.table_def(&r.child)? else {
+                continue;
+            };
+            let Some(fk) = child.foreign_keys.get(r.fk) else {
+                continue;
+            };
+            let Some(positions) = fk
+                .parent_columns
+                .iter()
+                .map(|c| def.column_index(c))
+                .collect::<Option<Vec<usize>>>()
+            else {
+                continue;
+            };
+            let pick = |row: &[Value]| -> Vec<Value> {
+                positions
+                    .iter()
+                    .map(|&i| row.get(i).cloned().unwrap_or(Value::Null))
+                    .collect()
+            };
+            let old_key = pick(old);
+            if old_key.contains(&Value::Null) {
+                continue;
+            }
+            let (action, new_key) = match new {
+                None => (fk.on_delete, None),
+                Some(n) => {
+                    let k = pick(n);
+                    if k == old_key {
+                        continue;
+                    }
+                    (fk.on_update, Some(k))
+                }
+            };
+            self.walk_child(&child, fk, &old_key, action, new_key.as_deref(), chain)?;
+        }
+        Ok(())
+    }
+
+    /// The child rows of `fk` (a key of `child`) whose key is `old_key`,
+    /// found by a locking scan of the child's foreign-key index (Shared for
+    /// RESTRICT / NO ACTION, Exclusive for CASCADE / SET NULL): the first
+    /// one is ERROR 1451 under RESTRICT / NO ACTION, and under an update
+    /// cascaded into a table the chain is updating; otherwise each is
+    /// deleted (`new_key` None, a delete's CASCADE) or set to `new_key` or
+    /// NULLs, one level deeper (ERROR 3008 past `MAX_DEPTH`).
+    fn walk_child(
+        &self,
+        child: &TableDef,
+        fk: &ForeignKeyDef,
+        old_key: &[Value],
+        action: RefAction,
+        new_key: Option<&[Value]>,
+        chain: &mut Chain,
+    ) -> Result<()> {
+        // A value the child's columns cannot hold has no child row.
+        let Ok(lookup) = in_child_types(child, fk, old_key) else {
+            return Ok(());
+        };
+        let act = match (action, new_key) {
+            (RefAction::Cascade, None) => Some(Act::Delete),
+            (RefAction::Cascade, Some(k)) => Some(Act::Set(in_child_types(child, fk, k)?)),
+            (RefAction::SetNull, _) => Some(Act::Set(vec![Value::Null; fk.columns.len()])),
+            _ => None,
+        };
+        let mode = if act.is_some() {
+            LockMode::Exclusive
+        } else {
+            LockMode::Shared
+        };
+        // Creation guarantees the index; without it, every row is looked at.
+        let index = child_index(child, &fk.columns);
+        let access = match index {
+            Some(choice) => index_access(
+                choice.map_or(IndexChoice::Primary, IndexChoice::Secondary),
+                false,
+                &lookup,
+                None,
+                None,
+            ),
+            None => Access::Full,
+        };
+        let table = child.name.to_ascii_lowercase();
+        locking_scan(
+            self,
+            child,
+            &access,
+            mode,
+            LockWaitPolicy::Wait,
+            &mut |key, row| {
+                if index.is_none()
+                    && !fk
+                        .columns
+                        .iter()
+                        .zip(&lookup)
+                        .all(|(&i, v)| row.get(i) == Some(v))
+                {
+                    return Ok(ScanStep::Reject);
+                }
+                let act = match &act {
+                    Some(Act::Set(_)) if chain.updating.contains(&table) => None,
+                    a => a.as_ref(),
+                };
+                let Some(act) = act else {
+                    return Err(parent_violation(&self.name, child, fk));
+                };
+                if chain.depth + 1 >= MAX_DEPTH {
+                    return Err(Error::sql(
+                        3008,
+                        format!(
+                            "Foreign key cascade delete/update exceeds max depth of {MAX_DEPTH}."
+                        ),
+                    ));
+                }
+                chain.depth += 1;
+                let r = self.act_on_child(child, fk, key, &row, act, chain);
+                chain.depth -= 1;
+                r.map(|()| ScanStep::Keep)
+            },
+        )
+    }
+
+    /// Deletes child row `row` (stored under `key`, X-locked by the scan)
+    /// and walks its own children, or sets its `fk` columns and then checks
+    /// its other foreign keys and walks the children of its changed
+    /// referenced columns, with `child` counted as updating.
+    fn act_on_child(
+        &self,
+        child: &TableDef,
+        fk: &ForeignKeyDef,
+        key: &[u8],
+        row: &[Value],
+        act: &Act,
+        chain: &mut Chain,
+    ) -> Result<()> {
+        let values = match act {
+            Act::Delete => {
+                self.delete_one(child, key, row)?;
+                return self.on_parent_delete(child, row, chain);
+            }
+            Act::Set(values) => values,
+        };
+        let mut new = row.to_vec();
+        for (&i, v) in fk.columns.iter().zip(values) {
+            if let Some(slot) = new.get_mut(i) {
+                *slot = v.clone();
+            }
+        }
+        self.update_one(child, key, row, &new)?;
+        self.check_parents(child, &new, Some(&fk.name))?;
+        chain.updating.push(child.name.to_ascii_lowercase());
+        let r = self.on_parent_update(child, row, &new, chain);
+        chain.updating.pop();
+        r
     }
 }
 
@@ -511,5 +758,146 @@ mod tests {
         }
         let mut db = Database::open(&p).unwrap();
         assert_eq!(show(&mut db, "child"), before);
+    }
+
+    fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+        match db.execute(sql).unwrap().pop() {
+            Some(QueryResult::Rows { rows, .. }) => rows,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn affected(db: &mut Database, sql: &str) -> u64 {
+        match db.execute(sql).unwrap().pop() {
+            Some(QueryResult::Affected { rows }) => rows,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn err(db: &mut Database, sql: &str) -> String {
+        db.execute(sql).unwrap_err().to_string()
+    }
+
+    fn count(db: &mut Database, table: &str) -> Value {
+        rows(db, &format!("SELECT COUNT(*) FROM {table}"))[0][0].clone()
+    }
+
+    #[test]
+    fn partial_null_child_untouched_by_parent_delete() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE p (id INT PRIMARY KEY, u INT, v VARCHAR(10), UNIQUE KEY (u, v)); \
+             INSERT INTO p VALUES (1, 10, 'a'); \
+             CREATE TABLE cas (id INT PRIMARY KEY, a INT, b VARCHAR(10), \
+               FOREIGN KEY (a, b) REFERENCES p (u, v) ON DELETE CASCADE); \
+             CREATE TABLE res (id INT PRIMARY KEY, a INT, b VARCHAR(10), \
+               FOREIGN KEY (a, b) REFERENCES p (u, v)); \
+             INSERT INTO cas VALUES (1, 10, NULL), (2, NULL, 'a'); \
+             INSERT INTO res VALUES (1, 10, NULL), (2, NULL, 'a')",
+        )
+        .unwrap();
+        assert_eq!(affected(&mut db, "DELETE FROM p"), 1);
+        assert_eq!(count(&mut db, "cas"), Value::Int(2));
+        assert_eq!(count(&mut db, "res"), Value::Int(2));
+    }
+
+    #[test]
+    fn same_txn_parent_child_then_delete() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE p (id INT PRIMARY KEY); \
+             CREATE TABLE c (id INT PRIMARY KEY, pid INT, CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id))",
+        )
+        .unwrap();
+        db.execute("SET autocommit = 0").unwrap();
+        db.execute("INSERT INTO p VALUES (1)").unwrap();
+        db.execute("INSERT INTO c VALUES (1, 1)").unwrap();
+        let e = err(&mut db, "DELETE FROM p WHERE id = 1");
+        assert!(
+            e.starts_with("ERROR 1451: Cannot delete or update a parent row")
+                && e.ends_with("`c`, CONSTRAINT `f` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))"),
+            "{e}"
+        );
+        db.execute("COMMIT").unwrap();
+        assert_eq!(count(&mut db, "p"), Value::Int(1));
+        assert_eq!(count(&mut db, "c"), Value::Int(1));
+    }
+
+    #[test]
+    fn cascade_after_reopen() {
+        let (_g, p) = tmp();
+        {
+            let mut db = Database::open(&p).unwrap();
+            db.execute(
+                "CREATE TABLE p (id INT PRIMARY KEY); \
+                 CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE); \
+                 INSERT INTO p VALUES (1), (2); \
+                 INSERT INTO c VALUES (1, 1), (2, 2)",
+            )
+            .unwrap();
+        }
+        let mut db = Database::open(&p).unwrap();
+        assert!(err(&mut db, "INSERT INTO c VALUES (3, 9)").starts_with("ERROR 1452"));
+        assert_eq!(affected(&mut db, "DELETE FROM p WHERE id = 1"), 1);
+        assert_eq!(rows(&mut db, "SELECT id FROM c"), vec![vec![Value::Int(2)]]);
+    }
+
+    #[test]
+    fn failed_cascade_changes_nothing() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE p (id INT PRIMARY KEY); \
+             INSERT INTO p VALUES (1), (2), (3); \
+             CREATE TABLE c1 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE); \
+             CREATE TABLE c2 (id INT PRIMARY KEY, c1id INT, FOREIGN KEY (c1id) REFERENCES c1 (id) ON DELETE SET NULL); \
+             CREATE TABLE c3 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id)); \
+             INSERT INTO c1 VALUES (1, 1), (2, 2), (3, 3); \
+             INSERT INTO c2 VALUES (1, 1), (2, 2), (3, 3); \
+             INSERT INTO c3 VALUES (1, 3)",
+        )
+        .unwrap();
+        let before: Vec<_> = ["p", "c1", "c2", "c3"]
+            .iter()
+            .map(|t| rows(&mut db, &format!("SELECT * FROM {t}")))
+            .collect();
+        assert!(err(&mut db, "DELETE FROM p").starts_with("ERROR 1451"));
+        let after: Vec<_> = ["p", "c1", "c2", "c3"]
+            .iter()
+            .map(|t| rows(&mut db, &format!("SELECT * FROM {t}")))
+            .collect();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn cascaded_rows_not_counted() {
+        let (_g, p) = tmp();
+        let mut db = Database::open(&p).unwrap();
+        db.execute(
+            "CREATE TABLE p (id INT PRIMARY KEY); \
+             INSERT INTO p VALUES (1), (2); \
+             CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE); \
+             INSERT INTO c VALUES (1, 1), (2, 1), (3, 2); \
+             CREATE TABLE t (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES t (id) ON DELETE CASCADE); \
+             INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2), (4, 1)",
+        )
+        .unwrap();
+        assert_eq!(affected(&mut db, "UPDATE p SET id = 10 WHERE id = 1"), 1);
+        assert_eq!(
+            rows(&mut db, "SELECT pid FROM c"),
+            vec![
+                vec![Value::Int(10)],
+                vec![Value::Int(10)],
+                vec![Value::Int(2)]
+            ]
+        );
+        assert_eq!(affected(&mut db, "DELETE FROM p WHERE id = 10"), 1);
+        assert_eq!(count(&mut db, "c"), Value::Int(1));
+        // The statement's own rows that a cascade removed first are not
+        // counted either.
+        assert_eq!(affected(&mut db, "DELETE FROM t"), 1);
+        assert_eq!(count(&mut db, "t"), Value::Int(0));
     }
 }

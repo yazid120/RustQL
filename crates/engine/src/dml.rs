@@ -34,6 +34,7 @@ use crate::database::{QueryResult, Shared};
 use crate::encoding::{RowShape, decode_row, encode_key, encode_row, row_id_key};
 use crate::error::{Error, Result};
 use crate::eval::{EvalCtx, Scope, WHERE_CLAUSE, eval_ctx, is_true};
+use crate::foreign::Chain;
 use crate::functions::annotate;
 use crate::index::{add_entries, has_null, index_values, leave_entries, unique_violation};
 use crate::locking_scan::{ScanStep, locking_scan};
@@ -273,7 +274,6 @@ impl Exec<'_> {
     /// insert under the new key (`insert_row`); new index entries are
     /// added (checked under row locks) and the ones `new` lacks noted for
     /// purge.
-    #[allow(dead_code)] // first used by the foreign-key cascades
     pub(crate) fn update_one(
         &self,
         def: &TableDef,
@@ -293,6 +293,15 @@ impl Exec<'_> {
             self.insert_row(def, &mut tree, &new_key, new, &bytes)?;
             leave_entries(self, def, old, key, None)
         }
+    }
+
+    /// The foreign-key work of an UPDATE's row `old` once its new version
+    /// `new` is written: its changed child columns are checked against
+    /// their parents, then its changed referenced columns walk its
+    /// children, the statement's table counting as updating.
+    fn row_updated(&self, def: &TableDef, old: &[Value], new: &[Value]) -> Result<()> {
+        self.check_parents_changed(def, new, old)?;
+        self.on_parent_update(def, old, new, &mut Chain::for_update(&def.name))
     }
 
     /// Live rows (clustered key and decoded values, latest versions) of
@@ -826,7 +835,9 @@ impl Exec<'_> {
         // 4. add the new entries of the rows that kept their key.
         // Each row's entries its new version no longer has are noted for
         // purge once that row is written (3 or 4), after its version write.
-        // `update_one` is the same write for one row.
+        // `update_one` is the same write for one row. Then, still in 3 or 4,
+        // its foreign keys are checked and its children walked
+        // (`row_updated`), seeing the rows written before it.
         for (old_key, new_key, _, _, _) in &changes {
             if new_key != old_key {
                 delete_mark(&mut tree, self.txn()?, old_key)?;
@@ -841,16 +852,15 @@ impl Exec<'_> {
             if new_key != old_key {
                 self.insert_row(&def, &mut tree, new_key, new, bytes)?;
                 leave_entries(self, &def, old, old_key, None)?;
+                self.row_updated(&def, old, new)?;
             }
         }
         for (old_key, new_key, _, new, old) in &changes {
             if new_key == old_key {
                 add_entries(self, &def, &tree, new, new_key, Some(old))?;
                 leave_entries(self, &def, old, old_key, Some(new))?;
+                self.row_updated(&def, old, new)?;
             }
-        }
-        for (_, _, _, new, old) in &changes {
-            self.check_parents_changed(&def, new, old)?;
         }
         let rows = changes.len() as u64;
         self.note_changes(&def, rows);
@@ -889,6 +899,7 @@ impl Exec<'_> {
                 continue;
             };
             self.delete_one(&def, key, &row)?;
+            self.on_parent_delete(&def, &row, &mut Chain::for_delete())?;
             rows += 1;
         }
         self.note_changes(&def, rows);
