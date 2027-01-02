@@ -1011,8 +1011,8 @@ fn references_needed_for_foreign_key() {
     ok(&mut a, "USE shop");
     let fk = "CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id))";
     let e = err(&mut a, fk);
-    assert!(e.starts_with("ERROR 1142"), "{e}");
-    assert!(e.contains("REFERENCES") && e.contains("'p'"), "{e}");
+    let denied = "ERROR 1142: REFERENCES command denied to user 'ana'@'localhost' for table 'p'";
+    assert_eq!(e, denied);
     // a table without a foreign key needs only CREATE
     ok(&mut a, "CREATE TABLE plain (id INT PRIMARY KEY)");
     ok(&mut r, "GRANT REFERENCES ON shop.p TO ana");
@@ -1023,11 +1023,7 @@ fn references_needed_for_foreign_key() {
     ok(&mut r, "GRANT ALTER ON shop.c TO ana");
     ok(&mut r, "REVOKE REFERENCES ON shop.p FROM ana");
     let add = "ALTER TABLE plain ADD COLUMN q INT, ADD FOREIGN KEY (q) REFERENCES p (id)";
-    let e = err(&mut a, add);
-    assert!(
-        e.starts_with("ERROR 1142") && e.contains("REFERENCES"),
-        "{e}"
-    );
+    assert_eq!(err(&mut a, add), denied);
     ok(&mut a, "ALTER TABLE c DROP FOREIGN KEY c_ibfk_1");
     ok(&mut r, "GRANT REFERENCES ON shop.p TO ana");
     ok(&mut a, add);
@@ -1063,12 +1059,12 @@ fn show_grants_lists_references() {
     );
 }
 
-#[test]
-fn grant_tables_upgraded_at_open() {
-    let dir = TempDir::new();
+/// Writes `mysql.db` as milestone 12 made it: no `References_priv`. Users:
+/// `boss` (all db privileges on shop), `reader` (SELECT on shop) and
+/// `gadmin` (global CREATE).
+fn old_grant_tables(dir: &TempDir) {
     fs::create_dir_all(dir.path()).unwrap();
-    // The grant tables as milestone 12 made them.
-    let privs = [
+    let priv_names = [
         "Select",
         "Insert",
         "Update",
@@ -1081,8 +1077,8 @@ fn grant_tables_upgraded_at_open() {
         "Reload",
         "Super",
     ];
-    let cols = |n: usize| {
-        privs[..n]
+    let priv_cols = |n: usize| {
+        priv_names[..n]
             .iter()
             .map(|p| format!("{p}_priv VARCHAR(1)"))
             .collect::<Vec<_>>()
@@ -1091,27 +1087,25 @@ fn grant_tables_upgraded_at_open() {
     let mut db = Database::open(&dir.path().join("mysql.db")).unwrap();
     db.execute(&format!(
         "CREATE TABLE user (Host VARCHAR(64), User VARCHAR(32), authentication_string VARCHAR(41), {}, Grant_priv VARCHAR(1), PRIMARY KEY (Host, User))",
-        cols(11)
+        priv_cols(11)
     ))
     .unwrap();
     db.execute(&format!(
         "CREATE TABLE db (Host VARCHAR(64), Db VARCHAR(64), User VARCHAR(32), {}, Grant_priv VARCHAR(1), PRIMARY KEY (Host, Db, User))",
-        cols(8)
+        priv_cols(8)
     ))
     .unwrap();
     db.execute("CREATE TABLE tables_priv (Host VARCHAR(64), Db VARCHAR(64), User VARCHAR(32), Table_name VARCHAR(64), Table_priv VARCHAR(255), PRIMARY KEY (Host, Db, User, Table_name))").unwrap();
     let n = |k: usize| vec!["'N'"; k].join(",");
     let y = |k: usize| vec!["'Y'"; k].join(",");
-    db.execute(&format!(
-        "INSERT INTO user VALUES ('%','boss','',{},'N')",
-        n(11)
-    ))
-    .unwrap();
-    db.execute(&format!(
-        "INSERT INTO user VALUES ('%','reader','',{},'N')",
-        n(11)
-    ))
-    .unwrap();
+    let user = |name: &str, flags: String| {
+        format!("INSERT INTO user VALUES ('%','{name}','',{flags},'N')")
+    };
+    db.execute(&user("boss", n(11))).unwrap();
+    db.execute(&user("reader", n(11))).unwrap();
+    // global CREATE is the fifth privilege column
+    db.execute(&user("gadmin", format!("{},'Y',{}", n(4), n(6))))
+        .unwrap();
     db.execute(&format!(
         "INSERT INTO db VALUES ('%','shop','boss',{},'N')",
         y(8)
@@ -1123,36 +1117,75 @@ fn grant_tables_upgraded_at_open() {
     ))
     .unwrap();
     db.close().unwrap();
+}
 
-    let shown = |dir: &TempDir| {
-        let inst = open(dir);
-        inst.enable_accounts(Some("pw")).unwrap();
-        let mut r = root(&inst);
-        let rows: Vec<String> = ["boss", "reader"]
-            .iter()
-            .flat_map(|u| lines(&mut r, &format!("SHOW GRANTS FOR {u}")))
-            .collect();
-        let cols = lines(&mut r, "SELECT Host FROM mysql.user");
-        drop(r);
-        let described = {
-            let mut c = Connection::new(Arc::clone(&inst));
-            ok(&mut c, "USE mysql");
-            lines(&mut c, "DESCRIBE user")
-        };
-        (rows, cols.len(), described)
-    };
-    let (first, users, described) = shown(&dir);
-    assert!(
-        described.last().unwrap().starts_with("References_priv"),
-        "{described:?}"
+/// Opens the instance with accounts and reads what the upgrade left:
+/// the SHOW GRANTS lines, `user.References_priv` by user, and the columns
+/// of `user`.
+fn upgraded_state(dir: &TempDir) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let inst = open(dir);
+    inst.enable_accounts(Some("pw")).unwrap();
+    let mut r = root(&inst);
+    let grant_lines: Vec<String> = ["boss", "reader", "gadmin"]
+        .iter()
+        .flat_map(|u| lines(&mut r, &format!("SHOW GRANTS FOR {u}")))
+        .collect();
+    let mut c = Connection::new(Arc::clone(&inst));
+    ok(&mut c, "USE mysql");
+    let references = lines(
+        &mut c,
+        "SELECT User, References_priv FROM user ORDER BY User",
     );
-    assert_eq!(users, 3);
-    assert_eq!(first[0], "GRANT USAGE ON *.* TO `boss`@`%`");
-    assert_eq!(first[1], "GRANT ALL PRIVILEGES ON `shop`.* TO `boss`@`%`");
-    assert_eq!(first[2], "GRANT USAGE ON *.* TO `reader`@`%`");
-    assert_eq!(first[3], "GRANT SELECT ON `shop`.* TO `reader`@`%`");
+    let columns = lines(&mut c, "DESCRIBE user");
+    (grant_lines, references, columns)
+}
+
+fn check_upgraded(dir: &TempDir) {
+    let (grant_lines, references, columns) = upgraded_state(dir);
+    assert!(
+        columns.last().unwrap().starts_with("References_priv"),
+        "{columns:?}"
+    );
+    assert_eq!(
+        references,
+        vec!["boss|N", "gadmin|Y", "reader|N", "root|Y"],
+        "user.References_priv"
+    );
+    assert_eq!(grant_lines[0], "GRANT USAGE ON *.* TO `boss`@`%`");
+    assert_eq!(
+        grant_lines[1],
+        "GRANT ALL PRIVILEGES ON `shop`.* TO `boss`@`%`"
+    );
+    assert_eq!(grant_lines[2], "GRANT USAGE ON *.* TO `reader`@`%`");
+    assert_eq!(grant_lines[3], "GRANT SELECT ON `shop`.* TO `reader`@`%`");
+    assert_eq!(
+        grant_lines[4],
+        "GRANT CREATE, REFERENCES ON *.* TO `gadmin`@`%`"
+    );
     // a second open changes nothing
-    let (second, _, described2) = shown(&dir);
-    assert_eq!(first, second);
-    assert_eq!(described, described2);
+    let (again, references_again, columns_again) = upgraded_state(dir);
+    assert_eq!(grant_lines, again);
+    assert_eq!(references, references_again);
+    assert_eq!(columns, columns_again);
+}
+
+#[test]
+fn grant_tables_upgraded_at_open() {
+    let dir = TempDir::new();
+    old_grant_tables(&dir);
+    check_upgraded(&dir);
+}
+
+#[test]
+fn interrupted_upgrade_completes_at_next_open() {
+    let dir = TempDir::new();
+    old_grant_tables(&dir);
+    // A crash after the ALTER, before the rows were filled in.
+    let mut db = Database::open(&dir.path().join("mysql.db")).unwrap();
+    db.execute("ALTER TABLE user ADD COLUMN References_priv VARCHAR(1)")
+        .unwrap();
+    db.execute("ALTER TABLE db ADD COLUMN References_priv VARCHAR(1)")
+        .unwrap();
+    db.close().unwrap();
+    check_upgraded(&dir);
 }

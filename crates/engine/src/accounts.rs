@@ -193,20 +193,47 @@ fn flag(v: &Value) -> Option<bool> {
     }
 }
 
-/// `set` plus `References` when the `References_priv` value is `'Y'`.
-fn with_references(mut set: PrivSet, v: &Value) -> std::result::Result<PrivSet, String> {
-    match flag(v) {
-        Some(true) => set.insert(Priv::References),
-        Some(false) => {}
-        None => return Err("References_priv must be 'Y' or 'N'".to_string()),
-    }
-    Ok(set)
+/// The column names of a grant table, in table order.
+fn column_names(s: &mut Session<'_>, table: &str) -> Result<Vec<String>> {
+    Ok(rows_of(s.execute(&format!("DESCRIBE {table}"))?)
+        .into_iter()
+        .filter_map(|r| r.into_iter().next())
+        .map(|v| v.to_string())
+        .collect())
 }
 
-/// Adds `References_priv` to a `user` or `db` table made before the
-/// `REFERENCES` privilege existed, as an instant `ADD COLUMN`, and gives it
-/// the value of `Create_priv` on every row (MySQL's upgrade rule, so `ALL`
-/// stays `ALL`). Idempotent; runs before the accounts load.
+/// The privileges and grant option of a `user` (`n` = 11) or `db` (`n` = 8)
+/// row, with each flag column looked up by name.
+fn read_flags(
+    names: &[String],
+    row: &[Value],
+    n: usize,
+) -> std::result::Result<(PrivSet, bool), String> {
+    let at = |col: &str| -> std::result::Result<bool, String> {
+        let i = names
+            .iter()
+            .position(|c| c == col)
+            .ok_or(format!("column {col} is missing"))?;
+        flag(&row[i]).ok_or(format!("{col} must be 'Y' or 'N'"))
+    };
+    let mut set = PrivSet::default();
+    for (p, col) in GLOBAL_PRIVS[..n]
+        .iter()
+        .copied()
+        .chain([(Priv::References, "References_priv")])
+    {
+        if at(col)? {
+            set.insert(p);
+        }
+    }
+    Ok((set, at("Grant_priv")?))
+}
+/// Brings a `user` or `db` table made before the `REFERENCES` privilege
+/// existed up to date. `References_priv` is added as an instant `ADD COLUMN`
+/// (so it reads NULL on old rows), and every NULL is then set to the value of
+/// `Create_priv` (MySQL's upgrade rule, so `ALL` stays `ALL`). The fill runs
+/// on every open, so an upgrade cut short after the `ALTER` finishes on the
+/// next one. Runs before the accounts load.
 pub(crate) fn upgrade_tables(s: &mut Session<'_>) -> Result<()> {
     let present: Vec<String> = rows_of(s.execute("SHOW TABLES")?)
         .into_iter()
@@ -217,20 +244,19 @@ pub(crate) fn upgrade_tables(s: &mut Session<'_>) -> Result<()> {
         if !present.iter().any(|p| p == name) {
             continue;
         }
-        let have: Vec<String> = rows_of(s.execute(&format!("DESCRIBE {name}"))?)
-            .into_iter()
-            .filter_map(|r| r.into_iter().next())
-            .map(|v| v.to_string())
-            .collect();
-        if have.iter().any(|c| c == "References_priv") || !have.iter().any(|c| c == "Create_priv") {
+        let have = column_names(s, name)?;
+        if !have.iter().any(|c| c == "Create_priv") {
             continue;
         }
-        s.execute(&format!(
-            "ALTER TABLE {name} ADD COLUMN References_priv VARCHAR(1) DEFAULT 'N', ALGORITHM=INSTANT"
-        ))?;
+        if !have.iter().any(|c| c == "References_priv") {
+            s.execute(&format!(
+                "ALTER TABLE {name} ADD COLUMN References_priv VARCHAR(1), ALGORITHM=INSTANT"
+            ))?;
+        }
         s.execute("BEGIN")?;
-        let set = s.execute(&format!("UPDATE {name} SET References_priv = Create_priv"));
-        match set {
+        match s.execute(&format!(
+            "UPDATE {name} SET References_priv = Create_priv WHERE References_priv IS NULL"
+        )) {
             Ok(_) => {
                 s.execute("COMMIT")?;
             }
@@ -259,18 +285,6 @@ fn account(host: &Value, user: &Value) -> std::result::Result<AccountKey, String
     })
 }
 
-fn priv_columns(cols: &[Value], privs: &[Priv]) -> std::result::Result<PrivSet, String> {
-    let mut set = PrivSet::default();
-    for (p, v) in privs.iter().zip(cols) {
-        match flag(v) {
-            Some(true) => set.insert(*p),
-            Some(false) => {}
-            None => return Err(format!("{} must be 'Y' or 'N'", p.name())),
-        }
-    }
-    Ok(set)
-}
-
 /// Reads the three tables into a snapshot. A bad row is skipped with a
 /// line in the returned warnings, naming its table and key.
 pub(crate) fn read_grants(s: &mut Session<'_>) -> Result<(Grants, Vec<String>)> {
@@ -278,13 +292,13 @@ pub(crate) fn read_grants(s: &mut Session<'_>) -> Result<(Grants, Vec<String>)> 
     let mut users = Vec::new();
     let mut dbs = Vec::new();
     let mut tabs = Vec::new();
-    let privs: Vec<Priv> = GLOBAL_PRIVS.iter().map(|(p, _)| *p).collect();
 
+    let user_cols = column_names(s, "user")?;
+    let db_cols = column_names(s, "db")?;
     for r in rows_of(s.execute("SELECT * FROM user")?) {
         let label = format!("'{}'@'{}'", r[1], r[0]);
         let row = account(&r[0], &r[1]).and_then(|key| {
-            let global = with_references(priv_columns(&r[3..14], &privs)?, &r[15])?;
-            let grant = flag(&r[14]).ok_or("Grant_priv must be 'Y' or 'N'")?;
+            let (global, grant) = read_flags(&user_cols, &r, GLOBAL_PRIVS.len())?;
             Ok(AccountRow {
                 key,
                 auth: text(&r[2]).unwrap_or("").to_string(),
@@ -301,8 +315,7 @@ pub(crate) fn read_grants(s: &mut Session<'_>) -> Result<(Grants, Vec<String>)> 
     for r in rows_of(s.execute("SELECT * FROM db")?) {
         let label = format!("'{}'@'{}' on '{}'", r[2], r[0], r[1]);
         let row = account(&r[0], &r[2]).and_then(|key| {
-            let p = with_references(priv_columns(&r[3..11], &privs[..DB_PRIVS])?, &r[12])?;
-            let grant = flag(&r[11]).ok_or("Grant_priv must be 'Y' or 'N'")?;
+            let (p, grant) = read_flags(&db_cols, &r, DB_PRIVS)?;
             Ok(DbRow {
                 key,
                 db: text(&r[1]).ok_or("Db is not text")?.to_ascii_lowercase(),
@@ -582,9 +595,7 @@ fn bad_row(why: String) -> Error {
 }
 
 /// The privileges and grant option at exactly `level` in the tables as
-/// they are now, and whether the level has a row.
 fn read_level(s: &mut Session<'_>, k: &AccountKey, level: &Level) -> Result<(PrivSet, bool, bool)> {
-    let privs: Vec<Priv> = GLOBAL_PRIVS.iter().map(|(p, _)| *p).collect();
     let rows = match level {
         Level::Global => rows_of(s.execute(&format!("SELECT * FROM user WHERE {}", who(k)))?),
         Level::Database(d) => rows_of(s.execute(&format!(
@@ -603,18 +614,10 @@ fn read_level(s: &mut Session<'_>, k: &AccountKey, level: &Level) -> Result<(Pri
         return Ok((PrivSet::default(), false, false));
     };
     let (set, grant) = match level {
-        Level::Global => (
-            priv_columns(&r[3..14], &privs)
-                .and_then(|s| with_references(s, &r[15]))
-                .map_err(bad_row)?,
-            flag(&r[14]).ok_or_else(|| bad_row("Grant_priv".into()))?,
-        ),
-        Level::Database(_) => (
-            priv_columns(&r[3..11], &privs[..DB_PRIVS])
-                .and_then(|s| with_references(s, &r[12]))
-                .map_err(bad_row)?,
-            flag(&r[11]).ok_or_else(|| bad_row("Grant_priv".into()))?,
-        ),
+        Level::Global => {
+            read_flags(&column_names(s, "user")?, r, GLOBAL_PRIVS.len()).map_err(bad_row)?
+        }
+        Level::Database(_) => read_flags(&column_names(s, "db")?, r, DB_PRIVS).map_err(bad_row)?,
         Level::Table(..) => parse_table_priv(text(&r[4]).unwrap_or("")).map_err(bad_row)?,
     };
     Ok((set, grant, true))
