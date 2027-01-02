@@ -5,15 +5,19 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use rustql_sql::{
-    ColumnDef, CreateIndex, CreateTable, DataType, Expr, HistogramOp, Literal, UnaryOp,
+    ColumnDef, CreateIndex, CreateTable, DataType, Expr, HistogramOp, Literal, RefAction, UnaryOp,
 };
 use rustql_storage::{BTree, PageId, ReadMode};
 
-use crate::catalog::{Column, IndexDef, TableDef};
+use crate::catalog::{Column, ForeignKeyDef, IndexDef, TableDef};
 use crate::database::{QueryResult, Shared};
 use crate::dml::row_too_large;
 use crate::encoding::{RowShape, decode_row};
 use crate::error::{Error, Result};
+use crate::foreign::{
+    child_index, clause_text, next_generated_name, quote_ident, quote_list, validate_foreign_keys,
+    validate_new_parent,
+};
 use crate::index::{
     entry_key, has_null, index_values, unique_conflict, unique_violation, validate_index,
 };
@@ -246,9 +250,6 @@ impl Shared {
 
 impl Exec<'_> {
     pub(crate) fn create_table(&mut self, ct: &CreateTable) -> Result<QueryResult> {
-        if !ct.foreign_keys.is_empty() {
-            return Err(crate::session::unsupported("FOREIGN KEY"));
-        }
         let table = crate::names::local(&ct.name, &self.name)?;
         check_identifier(table)?;
         for c in &ct.columns {
@@ -329,10 +330,115 @@ impl Exec<'_> {
                 tree_meta: PageId(0),
             });
         }
+        self.add_foreign_keys(&mut def, ct)?;
         check_def_size(&def)?;
 
         self.create_trees(&mut def)?;
         Ok(QueryResult::Affected { rows: 0 })
+    }
+
+    /// Resolves `ct`'s foreign key clauses against `def` (1235, 1239, 1060,
+    /// 1072), applies the creation rules (`validate_foreign_keys`), adds the
+    /// automatic child indexes, and, with checks on, validates the dangling
+    /// foreign keys of other tables that name the new table.
+    fn add_foreign_keys(&self, def: &mut TableDef, ct: &CreateTable) -> Result<()> {
+        if ct.foreign_keys.is_empty() && !self.st.foreign_key_checks {
+            return Ok(());
+        }
+        let mut fks: Vec<ForeignKeyDef> = Vec::with_capacity(ct.foreign_keys.len());
+        for clause in &ct.foreign_keys {
+            let unsupported = crate::session::unsupported;
+            if clause.on_delete == RefAction::SetDefault
+                || clause.on_update == RefAction::SetDefault
+            {
+                return Err(unsupported("SET DEFAULT"));
+            }
+            if clause.has_match {
+                return Err(unsupported("MATCH"));
+            }
+            let parent = match crate::names::target(&clause.parent, Some(&self.name))? {
+                crate::names::Target::Local(t) => t.to_ascii_lowercase(),
+                crate::names::Target::Other { .. } => {
+                    return Err(unsupported("foreign keys to another database"));
+                }
+            };
+            let name = match &clause.name {
+                Some(n) => n.clone(),
+                None => next_generated_name(&def.name, &fks),
+            };
+            if clause.columns.len() != clause.parent_columns.len() {
+                return Err(Error::sql(
+                    1239,
+                    format!(
+                        "Incorrect foreign key definition for '{name}': Key reference and table reference don't match"
+                    ),
+                ));
+            }
+            let mut columns = Vec::with_capacity(clause.columns.len());
+            for c in &clause.columns {
+                let i = def.column_index(c).ok_or_else(|| {
+                    Error::sql(1072, format!("Key column '{c}' doesn't exist in table"))
+                })?;
+                if columns.contains(&i) {
+                    return Err(Error::sql(1060, format!("Duplicate column name '{c}'")));
+                }
+                columns.push(i);
+            }
+            fks.push(ForeignKeyDef {
+                name,
+                columns,
+                parent,
+                parent_columns: clause.parent_columns.clone(),
+                on_delete: clause.on_delete,
+                on_update: clause.on_update,
+            });
+        }
+
+        let taken: Vec<String> = self
+            .catalog()
+            .tables()?
+            .iter()
+            .flat_map(|t| t.foreign_keys.iter().map(|f| f.name.to_ascii_lowercase()))
+            .collect();
+        validate_foreign_keys(
+            def,
+            &fks,
+            &|p| self.table_def(p),
+            self.st.foreign_key_checks,
+            &|n| taken.contains(&n.to_ascii_lowercase()),
+        )?;
+
+        // The child index: an existing one, else an automatic one.
+        for (fk, clause) in fks.iter().zip(&ct.foreign_keys) {
+            if child_index(def, &fk.columns).is_some() {
+                continue;
+            }
+            let names: Vec<String> = fk
+                .columns
+                .iter()
+                .filter_map(|&i| def.columns.get(i).map(|c| c.name.clone()))
+                .collect();
+            let wanted = clause.index_name.as_deref().or(clause.name.as_deref());
+            let (name, columns) = validate_index(def, wanted, &names)?;
+            def.indexes.push(IndexDef {
+                name,
+                unique: false,
+                columns,
+                tree_meta: PageId(0),
+            });
+        }
+        def.foreign_keys = fks;
+
+        if self.st.foreign_key_checks {
+            let mut dangling = Vec::new();
+            for r in self.referencing(&def.name)?.iter() {
+                if r.child != def.name {
+                    dangling.push((self.lookup(&r.child)?, r.fk));
+                }
+            }
+            validate_new_parent(def, &dangling)?;
+        }
+        Ok(())
     }
 
     /// Creates the table tree and one tree per index, then stores `def`.
@@ -706,6 +812,61 @@ impl Exec<'_> {
         Ok(QueryResult::Rows {
             columns: vec![format!("Tables_in_{}", self.name)],
             rows,
+        })
+    }
+
+    /// `SHOW CREATE TABLE`: one row, the table's name and a `CREATE TABLE`
+    /// statement that recreates it (see the spec for the layout).
+    pub(crate) fn show_create_table(&self, def: &TableDef) -> Result<QueryResult> {
+        let key_list = |cols: &[usize]| {
+            quote_list(
+                cols.iter()
+                    .filter_map(|&i| def.columns.get(i))
+                    .map(|c| c.name.as_str()),
+            )
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for c in &def.columns {
+            let mut s = format!("{} {}", quote_ident(&c.name), type_name(&c.ty));
+            if !c.nullable {
+                s.push_str(" NOT NULL");
+            }
+            match &c.default {
+                Some(v) => {
+                    let text = v.to_string().replace('\\', "\\\\").replace('\'', "''");
+                    s.push_str(&format!(" DEFAULT '{text}'"));
+                }
+                None if c.nullable => s.push_str(" DEFAULT NULL"),
+                None => {}
+            }
+            if c.auto_increment {
+                s.push_str(" AUTO_INCREMENT");
+            }
+            lines.push(s);
+        }
+        if !def.primary_key.is_empty() {
+            lines.push(format!("PRIMARY KEY ({})", key_list(&def.primary_key)));
+        }
+        for idx in &def.indexes {
+            lines.push(format!(
+                "{} {} ({})",
+                if idx.unique { "UNIQUE KEY" } else { "KEY" },
+                quote_ident(&idx.name),
+                key_list(&idx.columns)
+            ));
+        }
+        for fk in &def.foreign_keys {
+            lines.push(clause_text(fk, def));
+        }
+        let body: Vec<String> = lines.iter().map(|l| format!("  {l}")).collect();
+        let text = format!(
+            "CREATE TABLE {} (\n{}\n)",
+            quote_ident(&def.name),
+            body.join(",\n")
+        );
+        Ok(QueryResult::Rows {
+            columns: vec!["Table".to_string(), "Create Table".to_string()],
+            rows: vec![vec![Value::Text(def.name.clone()), Value::Text(text)]],
         })
     }
 

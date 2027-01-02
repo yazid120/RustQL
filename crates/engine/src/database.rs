@@ -261,7 +261,6 @@ impl Shared {
     /// from the whole catalog on first use; cleared by `forget_def` and
     /// `clear_defs`, so DDL, which forgets each table it changes, never
     /// leaves a stale map.
-    #[allow(dead_code)] // first used by the foreign key checks (later task)
     pub(crate) fn referencing(&self, parent: &str) -> Result<Arc<Vec<Referrer>>> {
         let parent = parent.to_ascii_lowercase();
         if let Some(map) = self

@@ -188,9 +188,14 @@ fn format_value(v: &Value) -> String {
     }
 }
 
+/// One line per row; a value with line breaks (`SHOW CREATE TABLE`) makes one
+/// line per line of text, so an expected block can spell it out.
 fn format_rows(rows: &[Vec<Value>]) -> Vec<String> {
     rows.iter()
-        .map(|row| row.iter().map(format_value).collect::<Vec<_>>().join("|"))
+        .flat_map(|row| {
+            let line = row.iter().map(format_value).collect::<Vec<_>>().join("|");
+            line.split('\n').map(str::to_string).collect::<Vec<_>>()
+        })
         .collect()
 }
 

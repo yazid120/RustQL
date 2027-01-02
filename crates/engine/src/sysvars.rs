@@ -55,6 +55,7 @@ pub(crate) struct SessionCtx<'a> {
     pub(crate) stats_auto_recalc: bool,
     pub(crate) vectorized: bool,
     pub(crate) batch_size: usize,
+    pub(crate) foreign_key_checks: bool,
 }
 
 /// The variables only `SET GLOBAL` sets (any other `SET GLOBAL` is refused
@@ -121,6 +122,7 @@ fn read_var(scope: VarScope, name: &str, ctx: &SessionCtx<'_>) -> Option<Value> 
         }),
         "innodb_stats_auto_recalc" => Value::Int(i64::from(ctx.stats_auto_recalc)),
         "rustql_vectorized" => Value::Int(i64::from(!session || ctx.vectorized)),
+        "foreign_key_checks" => Value::Int(i64::from(!session || ctx.foreign_key_checks)),
         "rustql_batch_size" => int(if session {
             ctx.batch_size as u64
         } else {
@@ -152,6 +154,7 @@ pub(crate) fn var_type(scope: VarScope, name: &str) -> Option<DataType> {
         stats_auto_recalc: true,
         vectorized: true,
         batch_size: DEFAULT_BATCH_SIZE,
+        foreign_key_checks: true,
     };
     Some(match read_var(scope, name, &ctx)? {
         Value::Text(_) => DataType::Text,
@@ -344,6 +347,7 @@ enum SetAction {
     GlobalLockWaitTimeout(u64),
     StatsAutoRecalc(bool),
     Vectorized(bool),
+    ForeignKeyChecks(bool),
     BatchSize(usize),
     /// A known variable the server accepts and ignores.
     Ignore,
@@ -378,6 +382,7 @@ fn set_action(name: &str, v: &Value) -> Result<SetAction> {
         "autocommit" => Ok(SetAction::Autocommit(bool_value(name, v)?)),
         "innodb_stats_auto_recalc" => Ok(SetAction::StatsAutoRecalc(bool_value(name, v)?)),
         "rustql_vectorized" => Ok(SetAction::Vectorized(bool_value(name, v)?)),
+        "foreign_key_checks" => Ok(SetAction::ForeignKeyChecks(bool_value(name, v)?)),
         "rustql_batch_size" => match v {
             Value::Int(n) if (1..=MAX_BATCH_SIZE as i64).contains(n) => {
                 Ok(SetAction::BatchSize(n.unsigned_abs() as usize))
@@ -431,6 +436,7 @@ impl Exec<'_> {
             stats_auto_recalc: self.shared.recalc.auto(),
             vectorized: self.st.vectorized,
             batch_size: self.st.batch_size,
+            foreign_key_checks: self.st.foreign_key_checks,
         }
     }
 
@@ -503,6 +509,7 @@ impl Exec<'_> {
                 }
                 SetAction::StatsAutoRecalc(on) => self.shared.recalc.set_auto(on),
                 SetAction::Vectorized(on) => self.st.vectorized = on,
+                SetAction::ForeignKeyChecks(on) => self.st.foreign_key_checks = on,
                 SetAction::BatchSize(n) => self.st.batch_size = n,
                 SetAction::Ignore => {}
             }
