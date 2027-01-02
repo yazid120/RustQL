@@ -87,3 +87,70 @@ o|CREATE TABLE `o` (
   `v` varchar(5) DEFAULT 'x',
   PRIMARY KEY (`id`)
 )
+
+# README "Foreign keys" examples, as written
+statement ok
+CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(40))
+
+statement ok
+CREATE TABLE orders (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  customer_id INT,
+  CONSTRAINT fk_customer FOREIGN KEY (customer_id) REFERENCES customers (id)
+    ON DELETE CASCADE ON UPDATE RESTRICT
+)
+
+query
+SHOW CREATE TABLE orders
+----
+orders|CREATE TABLE `orders` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `customer_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fk_customer` (`customer_id`),
+  CONSTRAINT `fk_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT
+)
+
+statement ok
+ALTER TABLE orders ADD FOREIGN KEY (customer_id) REFERENCES customers (id)
+
+statement ok
+ALTER TABLE orders DROP FOREIGN KEY orders_ibfk_1
+
+statement ok
+INSERT INTO customers VALUES (1, 'Ana')
+
+statement ok
+INSERT INTO orders (customer_id) VALUES (1)
+
+statement error ERROR 1452
+INSERT INTO orders (customer_id) VALUES (2)
+
+statement ok
+DELETE FROM customers WHERE id = 1
+
+query
+SELECT COUNT(*) FROM orders
+----
+0
+
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+CREATE TABLE lines (id INT PRIMARY KEY, order_id INT, FOREIGN KEY (order_id) REFERENCES orders_later (id))
+
+statement ok
+CREATE TABLE orders_later (id INT PRIMARY KEY)
+
+statement ok
+SET foreign_key_checks = 1
+
+statement ok
+CREATE TABLE su (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES su (id))
+
+statement ok
+INSERT INTO su VALUES (1, NULL), (2, 1)
+
+statement ok
+UPDATE su SET id = id + 10, up = up + 10
