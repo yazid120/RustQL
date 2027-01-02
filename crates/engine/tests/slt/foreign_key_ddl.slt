@@ -1,0 +1,586 @@
+# mode: instance
+# DDL on tables with foreign keys: ADD / DROP FOREIGN KEY, the rules for
+# columns and indexes on both sides, renames, DROP TABLE, and the keys
+# surviving every kind of ALTER.
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY, u INT, v VARCHAR(10), UNIQUE KEY uu (u))
+
+statement ok
+INSERT INTO p VALUES (1, 10, 'a'), (2, 20, 'b')
+
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, pid INT)
+
+statement ok
+INSERT INTO c VALUES (1, 1), (2, 2), (3, NULL)
+
+# ---------------------------------------------------------------- ADD
+
+# over valid rows, with the automatic child index
+statement ok
+ALTER TABLE c ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE
+
+query
+SHOW CREATE TABLE c
+----
+c|CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fk1` (`pid`),
+  CONSTRAINT `fk1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`) ON DELETE CASCADE
+)
+
+# the key is live
+statement error ERROR 1452: Cannot add or update a child row: a foreign key constraint fails (`foreign_key_ddl`.`c`, CONSTRAINT `fk1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`) ON DELETE CASCADE)
+INSERT INTO c VALUES (4, 9)
+
+# a duplicate name
+statement error ERROR 1826: Duplicate foreign key constraint name 'fk1'
+ALTER TABLE c ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES p (id)
+
+# an orphan row: 1452, and the table is unchanged
+statement ok
+CREATE TABLE o (id INT PRIMARY KEY, pid INT)
+
+statement ok
+INSERT INTO o VALUES (1, 1), (2, 7)
+
+statement error ERROR 1452: Cannot add or update a child row: a foreign key constraint fails (`foreign_key_ddl`.`o`, CONSTRAINT `o_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+ALTER TABLE o ADD FOREIGN KEY (pid) REFERENCES p (id)
+
+query
+SHOW CREATE TABLE o
+----
+o|CREATE TABLE `o` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  PRIMARY KEY (`id`)
+)
+
+# the same rules as CREATE TABLE
+statement error ERROR 1072: Key column 'nope' doesn't exist in table
+ALTER TABLE o ADD FOREIGN KEY (nope) REFERENCES p (id)
+
+statement error ERROR 1239: Incorrect foreign key definition for 'o_ibfk_1': Key reference and table reference don't match
+ALTER TABLE o ADD FOREIGN KEY (pid) REFERENCES p (id, u)
+
+statement error ERROR 1824: Failed to open the referenced table 'nope'
+ALTER TABLE o ADD FOREIGN KEY (pid) REFERENCES nope (id)
+
+statement error ERROR 1822: Failed to add the foreign key constraint. Missing index for constraint 'o_ibfk_1' in the referenced table 'p'
+ALTER TABLE o ADD FOREIGN KEY (pid) REFERENCES p (v)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'SET DEFAULT'
+ALTER TABLE o ADD FOREIGN KEY (pid) REFERENCES p (id) ON DELETE SET DEFAULT
+
+# with checks off, ADD is INPLACE and checks no rows
+statement error ERROR 1846: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE o ADD FOREIGN KEY (pid) REFERENCES p (id), ALGORITHM=INPLACE
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+ALTER TABLE o ADD FOREIGN KEY (pid) REFERENCES p (id), ALGORITHM=INSTANT
+
+statement ok
+SET foreign_key_checks = 0
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE o ADD CONSTRAINT fo FOREIGN KEY (pid) REFERENCES p (id), ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE o ADD CONSTRAINT fo FOREIGN KEY (pid) REFERENCES p (id), ALGORITHM=INPLACE
+
+statement ok
+SET foreign_key_checks = 1
+
+query
+SHOW CREATE TABLE o
+----
+o|CREATE TABLE `o` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fo` (`pid`),
+  CONSTRAINT `fo` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)
+)
+
+statement ok
+ALTER TABLE o DROP FOREIGN KEY fo
+
+statement ok
+DROP TABLE o
+
+# ---------------------------------------------------------------- DROP
+
+# the index stays
+statement ok
+ALTER TABLE c DROP FOREIGN KEY fk1
+
+query
+SHOW CREATE TABLE c
+----
+c|CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fk1` (`pid`)
+)
+
+statement ok
+INSERT INTO c VALUES (4, 9)
+
+statement ok
+DELETE FROM c WHERE id = 4
+
+statement error ERROR 1091: Can't DROP 'nope'; check that column/key exists
+ALTER TABLE c DROP FOREIGN KEY nope
+
+# a drop and an add of the same name in one statement
+statement ok
+ALTER TABLE c ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE
+
+statement error ERROR 1846: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE.
+ALTER TABLE c DROP FOREIGN KEY fk1, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE c DROP FOREIGN KEY fk1, ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES p (id) ON DELETE SET NULL
+
+query
+SHOW CREATE TABLE c
+----
+c|CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fk1` (`pid`),
+  CONSTRAINT `fk1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`) ON DELETE SET NULL
+)
+
+# ---------------------------------------------------------------- columns
+
+statement error ERROR 1828: Cannot drop column 'pid': needed in a foreign key constraint 'fk1'
+ALTER TABLE c DROP COLUMN pid
+
+statement error ERROR 1829: Cannot drop column 'id': needed in a foreign key constraint 'fk1' of table 'c'
+ALTER TABLE p DROP COLUMN id
+
+# unless the key goes in the same statement (either order)
+statement ok
+ALTER TABLE c ADD COLUMN extra INT
+
+statement ok
+ALTER TABLE c DROP COLUMN pid, DROP FOREIGN KEY fk1
+
+statement ok
+ALTER TABLE c ADD COLUMN pid INT
+
+statement ok
+UPDATE c SET pid = id WHERE id < 3
+
+statement ok
+ALTER TABLE c ADD CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES p (id) ON DELETE SET NULL
+
+# 1830: NOT NULL on a SET NULL column
+statement error ERROR 1830: Column 'pid' cannot be NOT NULL: needed in a foreign key constraint 'fk1' SET NULL
+ALTER TABLE c MODIFY pid INT NOT NULL
+
+# 3780: a type that breaks compatibility, on either side
+statement error ERROR 3780: Referencing column 'pid' and referenced column 'id' in foreign key constraint 'fk1' are incompatible.
+ALTER TABLE c MODIFY pid VARCHAR(5)
+
+statement error ERROR 3780: Referencing column 'pid' and referenced column 'id' in foreign key constraint 'fk1' are incompatible.
+ALTER TABLE p MODIFY id BIGINT
+
+# a compatible change keeps the key
+statement ok
+ALTER TABLE p MODIFY u INT NOT NULL
+
+# renaming a child column rewrites the key
+statement ok
+ALTER TABLE c RENAME COLUMN pid TO parent_id
+
+query
+SHOW CREATE TABLE c
+----
+c|CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `extra` int DEFAULT NULL,
+  `parent_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fk1` (`parent_id`),
+  CONSTRAINT `fk1` FOREIGN KEY (`parent_id`) REFERENCES `p` (`id`) ON DELETE SET NULL
+)
+
+# renaming a parent column rewrites the keys that reference it
+statement ok
+ALTER TABLE p CHANGE id pk INT NOT NULL
+
+query
+SHOW CREATE TABLE c
+----
+c|CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `extra` int DEFAULT NULL,
+  `parent_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fk1` (`parent_id`),
+  CONSTRAINT `fk1` FOREIGN KEY (`parent_id`) REFERENCES `p` (`pk`) ON DELETE SET NULL
+)
+
+statement ok
+DELETE FROM p WHERE pk = 1
+
+query
+SELECT id, parent_id FROM c ORDER BY id
+----
+1|NULL
+2|2
+3|NULL
+
+statement ok
+ALTER TABLE p CHANGE pk id INT NOT NULL
+
+# ---------------------------------------------------------------- indexes
+
+# the only index that serves the child columns
+statement error ERROR 1553: Cannot drop index 'fk1': needed in a foreign key constraint
+ALTER TABLE c DROP INDEX fk1
+
+statement error ERROR 1553: Cannot drop index 'fk1': needed in a foreign key constraint
+DROP INDEX fk1 ON c
+
+# another index leading the same columns will do
+statement ok
+ALTER TABLE c ADD INDEX extra_idx (parent_id, extra)
+
+statement ok
+ALTER TABLE c DROP INDEX fk1
+
+statement error ERROR 1553: Cannot drop index 'extra_idx': needed in a foreign key constraint
+ALTER TABLE c DROP INDEX extra_idx
+
+# dropping one and adding another in one statement
+statement ok
+ALTER TABLE c DROP INDEX extra_idx, ADD INDEX again (parent_id)
+
+# the parent side: the primary key and the unique index found by the key
+statement error ERROR 1553: Cannot drop index 'PRIMARY': needed in a foreign key constraint
+ALTER TABLE p DROP PRIMARY KEY
+
+# the parent key's replacement in the same statement is fine
+statement ok
+ALTER TABLE p DROP PRIMARY KEY, ADD PRIMARY KEY (id)
+
+statement ok
+CREATE TABLE cu (a INT, CONSTRAINT fu FOREIGN KEY (a) REFERENCES p (u))
+
+statement error ERROR 1553: Cannot drop index 'uu': needed in a foreign key constraint
+ALTER TABLE p DROP INDEX uu
+
+statement error ERROR 1553: Cannot drop index 'uu': needed in a foreign key constraint
+DROP INDEX uu ON p
+
+# another unique key with exactly those columns remains
+statement ok
+ALTER TABLE p ADD UNIQUE KEY uu2 (u)
+
+statement ok
+ALTER TABLE p DROP INDEX uu
+
+statement error ERROR 1553: Cannot drop index 'uu2': needed in a foreign key constraint
+ALTER TABLE p DROP INDEX uu2
+
+statement ok
+DROP TABLE cu
+
+# ---------------------------------------------------------------- renames
+
+statement ok
+CREATE TABLE a1 (id INT PRIMARY KEY, up INT, CONSTRAINT mine FOREIGN KEY (up) REFERENCES a1 (id), FOREIGN KEY (id) REFERENCES p (id))
+
+statement ok
+RENAME TABLE p TO pp
+
+query
+SHOW CREATE TABLE c
+----
+c|CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `extra` int DEFAULT NULL,
+  `parent_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `again` (`parent_id`),
+  CONSTRAINT `fk1` FOREIGN KEY (`parent_id`) REFERENCES `pp` (`id`) ON DELETE SET NULL
+)
+
+# the keys follow the parent
+statement ok
+DELETE FROM pp WHERE id = 2
+
+query
+SELECT id, parent_id FROM c ORDER BY id
+----
+1|NULL
+2|NULL
+3|NULL
+
+statement ok
+ALTER TABLE pp RENAME TO p
+
+query
+SHOW CREATE TABLE a1
+----
+a1|CREATE TABLE `a1` (
+  `id` int NOT NULL,
+  `up` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `mine` (`up`),
+  CONSTRAINT `mine` FOREIGN KEY (`up`) REFERENCES `a1` (`id`),
+  CONSTRAINT `a1_ibfk_1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
+)
+
+# renaming a child: generated names follow, explicit names do not; a
+# self-reference follows the table
+statement ok
+RENAME TABLE a1 TO b1
+
+query
+SHOW CREATE TABLE b1
+----
+b1|CREATE TABLE `b1` (
+  `id` int NOT NULL,
+  `up` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `mine` (`up`),
+  CONSTRAINT `mine` FOREIGN KEY (`up`) REFERENCES `b1` (`id`),
+  CONSTRAINT `b1_ibfk_1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
+)
+
+statement ok
+ALTER TABLE b1 RENAME TO a1
+
+query
+SHOW CREATE TABLE a1
+----
+a1|CREATE TABLE `a1` (
+  `id` int NOT NULL,
+  `up` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `mine` (`up`),
+  CONSTRAINT `mine` FOREIGN KEY (`up`) REFERENCES `a1` (`id`),
+  CONSTRAINT `a1_ibfk_1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
+)
+
+# a self-referencing table still works after the rename
+statement ok
+INSERT INTO p VALUES (5, 50, 'e')
+
+statement ok
+INSERT INTO a1 VALUES (5, NULL)
+
+statement error ERROR 1452
+INSERT INTO a1 VALUES (6, 99)
+
+# a parent renamed through ALTER: a child's key follows
+statement ok
+ALTER TABLE p RENAME TO pq, ALGORITHM=INSTANT
+
+query
+SHOW CREATE TABLE a1
+----
+a1|CREATE TABLE `a1` (
+  `id` int NOT NULL,
+  `up` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `mine` (`up`),
+  CONSTRAINT `mine` FOREIGN KEY (`up`) REFERENCES `a1` (`id`),
+  CONSTRAINT `a1_ibfk_1` FOREIGN KEY (`id`) REFERENCES `pq` (`id`)
+)
+
+statement ok
+ALTER TABLE pq RENAME TO p
+
+# a name that dangling keys point at: the key is validated as the table
+# takes the name
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+CREATE TABLE dg (x INT, CONSTRAINT fdg FOREIGN KEY (x) REFERENCES later (k))
+
+statement ok
+SET foreign_key_checks = 1
+
+statement ok
+CREATE TABLE early (k VARCHAR(5) PRIMARY KEY)
+
+statement error ERROR 3780: Referencing column 'x' and referenced column 'k' in foreign key constraint 'fdg' are incompatible.
+RENAME TABLE early TO later
+
+statement error ERROR 3780
+ALTER TABLE early RENAME TO later
+
+statement ok
+DROP TABLE early
+
+statement ok
+CREATE TABLE early (k INT PRIMARY KEY)
+
+statement ok
+RENAME TABLE early TO later
+
+statement ok
+INSERT INTO later VALUES (1)
+
+statement ok
+INSERT INTO dg VALUES (1)
+
+statement error ERROR 1452
+INSERT INTO dg VALUES (2)
+
+statement ok
+DROP TABLE dg, later
+
+# ---------------------------------------------------------------- DROP TABLE
+
+statement ok
+DROP TABLE a1
+
+statement ok
+CREATE TABLE dc (a INT, CONSTRAINT fdc FOREIGN KEY (a) REFERENCES p (id))
+
+statement error ERROR 3730: Cannot drop table 'p' referenced by a foreign key constraint 'fk1' on table 'c'.
+DROP TABLE p
+
+# every child in the statement: fine, in either order
+statement ok
+DROP TABLE c, dc, p
+
+statement ok
+CREATE TABLE p2 (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE c2 (a INT, CONSTRAINT f2 FOREIGN KEY (a) REFERENCES p2 (id))
+
+statement error ERROR 3730: Cannot drop table 'p2' referenced by a foreign key constraint 'f2' on table 'c2'.
+DROP TABLE p2
+
+# a table that references itself may be dropped
+statement ok
+CREATE TABLE selfref (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES selfref (id))
+
+statement ok
+DROP TABLE selfref
+
+# with checks off the parent goes and the key dangles
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+DROP TABLE p2
+
+statement ok
+SET foreign_key_checks = 1
+
+query
+SHOW CREATE TABLE c2
+----
+c2|CREATE TABLE `c2` (
+  `a` int DEFAULT NULL,
+  KEY `f2` (`a`),
+  CONSTRAINT `f2` FOREIGN KEY (`a`) REFERENCES `p2` (`id`)
+)
+
+statement error ERROR 1452
+INSERT INTO c2 VALUES (1)
+
+statement ok
+DROP TABLE c2
+
+# ---------------------------------------------------------------- ALTER keeps keys
+
+statement ok
+CREATE TABLE kp (id INT PRIMARY KEY, code INT, UNIQUE KEY kc (code))
+
+statement ok
+CREATE TABLE kc (id INT PRIMARY KEY, a INT, b INT, note VARCHAR(10), CONSTRAINT ka FOREIGN KEY (a) REFERENCES kp (id) ON DELETE CASCADE, CONSTRAINT kb FOREIGN KEY (b) REFERENCES kp (code) ON DELETE SET NULL)
+
+statement ok
+INSERT INTO kp VALUES (1, 100), (2, 200)
+
+statement ok
+INSERT INTO kc VALUES (1, 1, 100, 'x'), (2, 2, 200, 'y')
+
+# the text every ALTER below must leave unchanged (the child, and the parent
+# through it)
+# COPY on the child
+statement ok
+ALTER TABLE kc ALGORITHM=COPY
+
+# INPLACE (an index) on the child
+statement ok
+ALTER TABLE kc ADD INDEX kn (note), ALGORITHM=INPLACE
+
+# INSTANT (a column added last, a default)
+statement ok
+ALTER TABLE kc ADD COLUMN z INT, ALGORITHM=INSTANT
+
+statement ok
+ALTER TABLE kc ALTER COLUMN note SET DEFAULT 'q', ALGORITHM=INSTANT
+
+# a column added first and another dropped: positions move
+statement ok
+ALTER TABLE kc ADD COLUMN first_col INT FIRST
+
+statement ok
+ALTER TABLE kc DROP COLUMN z
+
+statement ok
+ALTER TABLE kc MODIFY note VARCHAR(30) AFTER id
+
+query
+SHOW CREATE TABLE kc
+----
+kc|CREATE TABLE `kc` (
+  `first_col` int DEFAULT NULL,
+  `id` int NOT NULL,
+  `note` varchar(30) DEFAULT NULL,
+  `a` int DEFAULT NULL,
+  `b` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `ka` (`a`),
+  KEY `kb` (`b`),
+  KEY `kn` (`note`),
+  CONSTRAINT `ka` FOREIGN KEY (`a`) REFERENCES `kp` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `kb` FOREIGN KEY (`b`) REFERENCES `kp` (`code`) ON DELETE SET NULL
+)
+
+# the parent rebuilt: its children still cascade
+statement ok
+ALTER TABLE kp ALGORITHM=COPY
+
+statement ok
+ALTER TABLE kp ADD COLUMN extra INT FIRST
+
+statement ok
+DELETE FROM kp WHERE id = 1
+
+query
+SELECT id, a, b FROM kc ORDER BY id
+----
+2|2|200
+
+statement ok
+DELETE FROM kp WHERE code = 200
+
+query
+SELECT COUNT(*) FROM kc
+----
+0
+
+statement error ERROR 1452
+INSERT INTO kc (id, a) VALUES (9, 9)
+
+statement ok
+DROP TABLE kc, kp

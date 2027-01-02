@@ -3,12 +3,14 @@
 //! `SHOW CREATE TABLE` share, the check of child rows against their parents
 //! and the parent-side walk (restrict, cascade, set null).
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use rustql_sql::{DataType, LockWaitPolicy, RefAction};
-use rustql_storage::LockMode;
+use rustql_storage::{LockMode, ReadMode};
 
 use crate::catalog::{ForeignKeyDef, TableDef};
+use crate::encoding::{RowShape, decode_row};
 use crate::error::{Error, Result};
 use crate::locking_scan::{ScanStep, locking_scan};
 use crate::query::access::{Access, index_access};
@@ -121,7 +123,31 @@ impl Exec<'_> {
         Ok(())
     }
 
-    fn check_parent(&self, child: &TableDef, fk: &ForeignKeyDef, row: &[Value]) -> Result<()> {
+    /// `check_parent` of the foreign keys at `keys` (positions in
+    /// `def.foreign_keys`) for every row of `def`'s table, as they are now
+    /// (latest versions; DDL runs with no other transaction open). The
+    /// first row without a parent is ERROR 1452.
+    pub(crate) fn check_existing_rows(&self, def: &TableDef, keys: &[usize]) -> Result<()> {
+        let shape = RowShape::of(def);
+        for entry in self
+            .tree(def)?
+            .rows(Bound::Unbounded, Bound::Unbounded, ReadMode::Latest)?
+        {
+            let (_, bytes) = entry?;
+            let row = decode_row(&bytes, &shape)?;
+            for fk in keys.iter().filter_map(|&i| def.foreign_keys.get(i)) {
+                self.check_parent(def, fk, &row)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_parent(
+        &self,
+        child: &TableDef,
+        fk: &ForeignKeyDef,
+        row: &[Value],
+    ) -> Result<()> {
         if !self.st.foreign_key_checks {
             return Ok(());
         }
@@ -440,6 +466,104 @@ impl Exec<'_> {
         let r = self.on_parent_update(child, row, &new, chain);
         chain.updating.pop();
         r
+    }
+}
+
+/// An index or primary key an ALTER or DROP INDEX removes: its name and
+/// columns, and whether it was unique (a primary key is).
+#[derive(Debug, Clone)]
+pub struct DroppedKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+}
+
+/// ERROR 1553 if, with `dropped` gone from `new`, a foreign key of `new`
+/// has no index leading its columns (`child_index`), or a key of
+/// `referrers` (foreign keys of other tables that reference `new`; the keys
+/// of `new` itself that reference it count too) has no primary or unique key
+/// over its parent columns (`parent_key`). Only a key the dropped index
+/// served is reported, by the index's name.
+pub fn check_keys_serve(
+    new: &TableDef,
+    referrers: &[&ForeignKeyDef],
+    dropped: &[DroppedKey],
+) -> Result<()> {
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let needed = |d: &DroppedKey| {
+        Error::sql(
+            1553,
+            format!(
+                "Cannot drop index '{}': needed in a foreign key constraint",
+                d.name
+            ),
+        )
+    };
+    let same = |a: &[String], b: &[&str]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+    };
+    for fk in &new.foreign_keys {
+        if child_index(new, &fk.columns).is_some() {
+            continue;
+        }
+        let cols: Vec<&str> = fk
+            .columns
+            .iter()
+            .filter_map(|&i| new.columns.get(i))
+            .map(|c| c.name.as_str())
+            .collect();
+        if let Some(d) = dropped
+            .iter()
+            .find(|d| d.columns.len() >= cols.len() && same(&d.columns[..cols.len()], &cols))
+        {
+            return Err(needed(d));
+        }
+    }
+    let own = new.foreign_keys.iter().filter(|f| f.parent == new.name);
+    for fk in referrers.iter().copied().chain(own) {
+        let Some(positions) = fk
+            .parent_columns
+            .iter()
+            .map(|c| new.column_index(c))
+            .collect::<Option<Vec<usize>>>()
+        else {
+            continue;
+        };
+        if parent_key(new, &positions).is_some() {
+            continue;
+        }
+        let cols: Vec<&str> = fk.parent_columns.iter().map(String::as_str).collect();
+        if let Some(d) = dropped.iter().find(|d| d.unique && same(&d.columns, &cols)) {
+            return Err(needed(d));
+        }
+    }
+    Ok(())
+}
+
+/// `name`, a generated foreign key name of table `old` (`{old}_ibfk_{n}`),
+/// renamed for table `new`; any other name as it is.
+pub fn renamed_fk_name(name: &str, old: &str, new: &str) -> String {
+    let prefix = format!("{}_ibfk_", old.to_ascii_lowercase());
+    let lower = name.to_ascii_lowercase();
+    match lower.strip_prefix(&prefix) {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{new}_ibfk_{n}")
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// `def` (already named `new`) was table `old`: its generated foreign key
+/// names follow the new name, and a key that references the table itself
+/// now names `new`.
+pub fn rename_table_in_keys(def: &mut TableDef, old: &str, new: &str) {
+    for fk in &mut def.foreign_keys {
+        fk.name = renamed_fk_name(&fk.name, old, new);
+        if fk.parent.eq_ignore_ascii_case(old) {
+            fk.parent = new.to_ascii_lowercase();
+        }
     }
 }
 
