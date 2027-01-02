@@ -60,7 +60,7 @@ fn exec(inst: &Instance, sql: &str) {
 
 fn all_n(user: &str) -> String {
     format!(
-        "INSERT INTO user VALUES ('%','{user}','','N','N','N','N','N','N','N','N','N','N','N','N')"
+        "INSERT INTO user VALUES ('%','{user}','','N','N','N','N','N','N','N','N','N','N','N','N','N')"
     )
 }
 
@@ -140,7 +140,7 @@ fn recovery_resets_root_localhost_too() {
     inst.enable_accounts(Some("pw")).unwrap();
     exec(
         &inst,
-        "INSERT INTO user VALUES ('localhost','root','*OTHER','N','N','N','N','N','N','N','N','N','N','N','N')",
+        "INSERT INTO user VALUES ('localhost','root','*OTHER','N','N','N','N','N','N','N','N','N','N','N','N','N')",
     );
     drop(inst);
     let inst = open(&dir);
@@ -168,11 +168,11 @@ fn bad_rows_are_skipped_with_warning() {
     inst.enable_accounts(None).unwrap();
     exec(
         &inst,
-        "INSERT INTO user VALUES ('10.0.0.%','far','','N','N','N','N','N','N','N','N','N','N','N','N')",
+        "INSERT INTO user VALUES ('10.0.0.%','far','','N','N','N','N','N','N','N','N','N','N','N','N','N')",
     );
     exec(
         &inst,
-        "INSERT INTO user VALUES ('%','odd','','X','N','N','N','N','N','N','N','N','N','N','N')",
+        "INSERT INTO user VALUES ('%','odd','','X','N','N','N','N','N','N','N','N','N','N','N','N')",
     );
     inst.reload_grants().unwrap();
     let g = inst.grants().unwrap();
@@ -470,11 +470,11 @@ fn flush_reads_direct_edits() {
     ok(&mut r, "USE mysql");
     ok(
         &mut r,
-        "INSERT INTO user VALUES ('%','cy','','Y','N','N','N','N','N','N','N','N','N','N','N')",
+        "INSERT INTO user VALUES ('%','cy','','Y','N','N','N','N','N','N','N','N','N','N','N','N')",
     );
     ok(
         &mut r,
-        "INSERT INTO user VALUES ('10.0.0.%','dz','','N','N','N','N','N','N','N','N','N','N','N','N')",
+        "INSERT INTO user VALUES ('10.0.0.%','dz','','N','N','N','N','N','N','N','N','N','N','N','N','N')",
     );
     assert!(inst.grants().unwrap().login("cy", false).is_none());
     ok(&mut r, "FLUSH PRIVILEGES");
@@ -529,7 +529,7 @@ fn reload_returns_each_new_skipped_row_warning_once() {
     ok(&mut r, "USE mysql");
     ok(
         &mut r,
-        "INSERT INTO user VALUES ('10.0.0.%','far','','N','N','N','N','N','N','N','N','N','N','N','N')",
+        "INSERT INTO user VALUES ('10.0.0.%','far','','N','N','N','N','N','N','N','N','N','N','N','N','N')",
     );
     let first = inst.reload_grants().unwrap();
     assert_eq!(first.len(), 1, "{first:?}");
@@ -994,4 +994,165 @@ fn grant_tables_refuse_alter() {
     ] {
         assert_eq!(err(&mut c, sql), DENIED, "{sql}");
     }
+}
+
+// ---- the REFERENCES privilege (milestone 13, task 7) ----
+
+#[test]
+fn references_needed_for_foreign_key() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    ok(&mut r, "CREATE DATABASE shop");
+    ok(&mut r, "USE shop");
+    ok(&mut r, "CREATE TABLE p (id INT PRIMARY KEY)");
+    ok(&mut r, "CREATE USER ana IDENTIFIED BY 'pw'");
+    ok(&mut r, "GRANT CREATE ON shop.* TO ana");
+    let mut a = as_user(&inst, "ana", "%");
+    ok(&mut a, "USE shop");
+    let fk = "CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id))";
+    let e = err(&mut a, fk);
+    assert!(e.starts_with("ERROR 1142"), "{e}");
+    assert!(e.contains("REFERENCES") && e.contains("'p'"), "{e}");
+    // a table without a foreign key needs only CREATE
+    ok(&mut a, "CREATE TABLE plain (id INT PRIMARY KEY)");
+    ok(&mut r, "GRANT REFERENCES ON shop.p TO ana");
+    ok(&mut a, fk);
+
+    // ADD FOREIGN KEY needs ALTER and REFERENCES; DROP needs only ALTER
+    ok(&mut r, "GRANT ALTER ON shop.plain TO ana");
+    ok(&mut r, "GRANT ALTER ON shop.c TO ana");
+    ok(&mut r, "REVOKE REFERENCES ON shop.p FROM ana");
+    let add = "ALTER TABLE plain ADD COLUMN q INT, ADD FOREIGN KEY (q) REFERENCES p (id)";
+    let e = err(&mut a, add);
+    assert!(
+        e.starts_with("ERROR 1142") && e.contains("REFERENCES"),
+        "{e}"
+    );
+    ok(&mut a, "ALTER TABLE c DROP FOREIGN KEY c_ibfk_1");
+    ok(&mut r, "GRANT REFERENCES ON shop.p TO ana");
+    ok(&mut a, add);
+}
+
+#[test]
+fn show_grants_lists_references() {
+    let (_d, inst) = setup();
+    let mut r = root(&inst);
+    ok(&mut r, "CREATE DATABASE shop");
+    ok(&mut r, "USE shop");
+    ok(&mut r, "CREATE TABLE t (a INT)");
+    ok(&mut r, "CREATE USER ana IDENTIFIED BY 'pw'");
+    ok(
+        &mut r,
+        "GRANT REFERENCES, SELECT, INDEX, DROP ON shop.* TO ana",
+    );
+    ok(&mut r, "GRANT REFERENCES, UPDATE ON shop.t TO ana");
+    assert_eq!(
+        lines(&mut r, "SHOW GRANTS FOR ana"),
+        vec![
+            "GRANT USAGE ON *.* TO `ana`@`%`",
+            "GRANT SELECT, DROP, INDEX, REFERENCES ON `shop`.* TO `ana`@`%`",
+            "GRANT UPDATE, REFERENCES ON `shop`.`t` TO `ana`@`%`",
+        ]
+    );
+    ok(&mut r, "GRANT ALL ON *.* TO ana");
+    assert!(lines(&mut r, "SHOW GRANTS FOR ana")[0].starts_with("GRANT ALL PRIVILEGES ON *.*"));
+    ok(&mut r, "REVOKE REFERENCES ON shop.* FROM ana");
+    assert_eq!(
+        lines(&mut r, "SHOW GRANTS FOR ana")[1],
+        "GRANT SELECT, DROP, INDEX ON `shop`.* TO `ana`@`%`"
+    );
+}
+
+#[test]
+fn grant_tables_upgraded_at_open() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path()).unwrap();
+    // The grant tables as milestone 12 made them.
+    let privs = [
+        "Select",
+        "Insert",
+        "Update",
+        "Delete",
+        "Create",
+        "Drop",
+        "Alter",
+        "Index",
+        "Create_user",
+        "Reload",
+        "Super",
+    ];
+    let cols = |n: usize| {
+        privs[..n]
+            .iter()
+            .map(|p| format!("{p}_priv VARCHAR(1)"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut db = Database::open(&dir.path().join("mysql.db")).unwrap();
+    db.execute(&format!(
+        "CREATE TABLE user (Host VARCHAR(64), User VARCHAR(32), authentication_string VARCHAR(41), {}, Grant_priv VARCHAR(1), PRIMARY KEY (Host, User))",
+        cols(11)
+    ))
+    .unwrap();
+    db.execute(&format!(
+        "CREATE TABLE db (Host VARCHAR(64), Db VARCHAR(64), User VARCHAR(32), {}, Grant_priv VARCHAR(1), PRIMARY KEY (Host, Db, User))",
+        cols(8)
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE tables_priv (Host VARCHAR(64), Db VARCHAR(64), User VARCHAR(32), Table_name VARCHAR(64), Table_priv VARCHAR(255), PRIMARY KEY (Host, Db, User, Table_name))").unwrap();
+    let n = |k: usize| vec!["'N'"; k].join(",");
+    let y = |k: usize| vec!["'Y'"; k].join(",");
+    db.execute(&format!(
+        "INSERT INTO user VALUES ('%','boss','',{},'N')",
+        n(11)
+    ))
+    .unwrap();
+    db.execute(&format!(
+        "INSERT INTO user VALUES ('%','reader','',{},'N')",
+        n(11)
+    ))
+    .unwrap();
+    db.execute(&format!(
+        "INSERT INTO db VALUES ('%','shop','boss',{},'N')",
+        y(8)
+    ))
+    .unwrap();
+    db.execute(&format!(
+        "INSERT INTO db VALUES ('%','shop','reader','Y',{},'N')",
+        n(7)
+    ))
+    .unwrap();
+    db.close().unwrap();
+
+    let shown = |dir: &TempDir| {
+        let inst = open(dir);
+        inst.enable_accounts(Some("pw")).unwrap();
+        let mut r = root(&inst);
+        let rows: Vec<String> = ["boss", "reader"]
+            .iter()
+            .flat_map(|u| lines(&mut r, &format!("SHOW GRANTS FOR {u}")))
+            .collect();
+        let cols = lines(&mut r, "SELECT Host FROM mysql.user");
+        drop(r);
+        let described = {
+            let mut c = Connection::new(Arc::clone(&inst));
+            ok(&mut c, "USE mysql");
+            lines(&mut c, "DESCRIBE user")
+        };
+        (rows, cols.len(), described)
+    };
+    let (first, users, described) = shown(&dir);
+    assert!(
+        described.last().unwrap().starts_with("References_priv"),
+        "{described:?}"
+    );
+    assert_eq!(users, 3);
+    assert_eq!(first[0], "GRANT USAGE ON *.* TO `boss`@`%`");
+    assert_eq!(first[1], "GRANT ALL PRIVILEGES ON `shop`.* TO `boss`@`%`");
+    assert_eq!(first[2], "GRANT USAGE ON *.* TO `reader`@`%`");
+    assert_eq!(first[3], "GRANT SELECT ON `shop`.* TO `reader`@`%`");
+    // a second open changes nothing
+    let (second, _, described2) = shown(&dir);
+    assert_eq!(first, second);
+    assert_eq!(described, described2);
 }

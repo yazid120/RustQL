@@ -356,6 +356,7 @@ impl Instance {
     fn bootstrap_accounts(&self, root_password: Option<&str>) -> Result<()> {
         {
             let mut s = self.mysql_session()?;
+            accounts::upgrade_tables(&mut s)?;
             accounts::ensure_tables(&mut s)?;
         }
         self.with_accounts(|s| accounts::bootstrap(s, root_password))

@@ -103,6 +103,24 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
     let reads = |found: &[&TableName]| -> Vec<Need> {
         found.iter().flat_map(|n| table(Priv::Select, n)).collect()
     };
+    // REFERENCES on each distinct parent, in order of first appearance.
+    let references = |parents: &[&TableName]| -> Vec<Need> {
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let mut out = Vec::new();
+        for p in parents.iter().copied() {
+            let Some(d) = db_of(p) else { continue };
+            let key = (d.clone(), p.name.to_ascii_lowercase());
+            if !seen.contains(&key) {
+                seen.push(key.clone());
+                out.push(Need::Table {
+                    privilege: Priv::References,
+                    db: key.0,
+                    table: key.1,
+                });
+            }
+        }
+        out
+    };
     // The tables a write statement reads besides its target (named first).
     let read_by_write = || reads(names::scan(stmt).tables.get(1..).unwrap_or_default());
     match stmt {
@@ -130,7 +148,13 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
             out.extend(read_by_write());
             out
         }
-        Statement::CreateTable(c) => table(Priv::Create, &c.name),
+        Statement::CreateTable(c) => {
+            let mut out = table(Priv::Create, &c.name);
+            out.extend(references(
+                &c.foreign_keys.iter().map(|f| &f.parent).collect::<Vec<_>>(),
+            ));
+            out
+        }
         Statement::DropTable { names, .. } => {
             names.iter().flat_map(|n| table(Priv::Drop, n)).collect()
         }
@@ -159,10 +183,14 @@ pub(crate) fn needs(stmt: &Statement, current_db: Option<&str>) -> Vec<Need> {
                 table(Priv::Alter, t)
             };
             for item in items {
-                if let AlterItem::RenameTable(new) = item {
-                    out.extend(table(Priv::Drop, t));
-                    out.extend(table(Priv::Create, new));
-                    out.extend(table(Priv::Insert, new));
+                match item {
+                    AlterItem::RenameTable(new) => {
+                        out.extend(table(Priv::Drop, t));
+                        out.extend(table(Priv::Create, new));
+                        out.extend(table(Priv::Insert, new));
+                    }
+                    AlterItem::AddForeignKey(f) => out.extend(references(&[&f.parent])),
+                    _ => {}
                 }
             }
             out

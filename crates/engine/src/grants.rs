@@ -13,12 +13,13 @@ pub enum Priv {
     Drop,
     Alter,
     Index,
+    References,
     CreateUser,
     Reload,
     Super,
 }
 
-const ALL_PRIVS: [Priv; 11] = [
+const ALL_PRIVS: [Priv; 12] = [
     Priv::Select,
     Priv::Insert,
     Priv::Update,
@@ -27,6 +28,7 @@ const ALL_PRIVS: [Priv; 11] = [
     Priv::Drop,
     Priv::Alter,
     Priv::Index,
+    Priv::References,
     Priv::CreateUser,
     Priv::Reload,
     Priv::Super,
@@ -43,6 +45,7 @@ impl Priv {
             Priv::Drop => "DROP",
             Priv::Alter => "ALTER",
             Priv::Index => "INDEX",
+            Priv::References => "REFERENCES",
             Priv::CreateUser => "CREATE USER",
             Priv::Reload => "RELOAD",
             Priv::Super => "SUPER",
@@ -73,9 +76,9 @@ impl PrivSet {
     /// Every privilege that exists at `level` (never `GRANT OPTION`).
     pub fn all_for(level: Level) -> PrivSet {
         let n = if matches!(level, Level::Global) {
-            11
+            12
         } else {
-            8
+            9
         };
         let mut s = PrivSet::default();
         for p in &ALL_PRIVS[..n] {

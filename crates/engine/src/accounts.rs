@@ -49,13 +49,13 @@ fn tables() -> [(&'static str, Vec<&'static str>, String); 3] {
     let user_cols = [
         vec!["Host", "User", "authentication_string"],
         GLOBAL_PRIVS.iter().map(|(_, c)| *c).collect(),
-        vec!["Grant_priv"],
+        vec!["Grant_priv", "References_priv"],
     ]
     .concat();
     let db_cols = [
         vec!["Host", "Db", "User"],
         GLOBAL_PRIVS[..DB_PRIVS].iter().map(|(_, c)| *c).collect(),
-        vec!["Grant_priv"],
+        vec!["Grant_priv", "References_priv"],
     ]
     .concat();
     [
@@ -63,7 +63,7 @@ fn tables() -> [(&'static str, Vec<&'static str>, String); 3] {
             "user",
             user_cols,
             format!(
-                "CREATE TABLE user (Host VARCHAR(64), User VARCHAR(32), authentication_string VARCHAR(41), {}, Grant_priv VARCHAR(1), PRIMARY KEY (Host, User))",
+                "CREATE TABLE user (Host VARCHAR(64), User VARCHAR(32), authentication_string VARCHAR(41), {}, Grant_priv VARCHAR(1), References_priv VARCHAR(1), PRIMARY KEY (Host, User))",
                 yn(&GLOBAL_PRIVS)
             ),
         ),
@@ -71,7 +71,7 @@ fn tables() -> [(&'static str, Vec<&'static str>, String); 3] {
             "db",
             db_cols,
             format!(
-                "CREATE TABLE db (Host VARCHAR(64), Db VARCHAR(64), User VARCHAR(32), {}, Grant_priv VARCHAR(1), PRIMARY KEY (Host, Db, User))",
+                "CREATE TABLE db (Host VARCHAR(64), Db VARCHAR(64), User VARCHAR(32), {}, Grant_priv VARCHAR(1), References_priv VARCHAR(1), PRIMARY KEY (Host, Db, User))",
                 yn(&GLOBAL_PRIVS[..DB_PRIVS])
             ),
         ),
@@ -143,7 +143,7 @@ pub(crate) fn bootstrap(s: &mut Session<'_>, root_password: Option<&str>) -> Res
     let existing = rows_of(s.execute("SELECT Host, User FROM user")?);
     let hash = quote(&hash_password(root_password.unwrap_or("")));
     let insert = |s: &mut Session<'_>, host: &str| -> Result<()> {
-        let all_y = vec!["'Y'"; GLOBAL_PRIVS.len() + 1].join(",");
+        let all_y = vec!["'Y'"; GLOBAL_PRIVS.len() + 2].join(",");
         s.execute(&format!(
             "INSERT INTO user VALUES ({}, 'root', {hash}, {all_y})",
             quote(host)
@@ -164,7 +164,7 @@ pub(crate) fn bootstrap(s: &mut Session<'_>, root_password: Option<&str>) -> Res
             let sets: String = GLOBAL_PRIVS
                 .iter()
                 .map(|(_, c)| *c)
-                .chain(["Grant_priv"])
+                .chain(["Grant_priv", "References_priv"])
                 .map(|c| format!(", {c} = 'Y'"))
                 .collect();
             s.execute(&format!(
@@ -191,6 +191,56 @@ fn flag(v: &Value) -> Option<bool> {
         "N" => Some(false),
         _ => None,
     }
+}
+
+/// `set` plus `References` when the `References_priv` value is `'Y'`.
+fn with_references(mut set: PrivSet, v: &Value) -> std::result::Result<PrivSet, String> {
+    match flag(v) {
+        Some(true) => set.insert(Priv::References),
+        Some(false) => {}
+        None => return Err("References_priv must be 'Y' or 'N'".to_string()),
+    }
+    Ok(set)
+}
+
+/// Adds `References_priv` to a `user` or `db` table made before the
+/// `REFERENCES` privilege existed, as an instant `ADD COLUMN`, and gives it
+/// the value of `Create_priv` on every row (MySQL's upgrade rule, so `ALL`
+/// stays `ALL`). Idempotent; runs before the accounts load.
+pub(crate) fn upgrade_tables(s: &mut Session<'_>) -> Result<()> {
+    let present: Vec<String> = rows_of(s.execute("SHOW TABLES")?)
+        .into_iter()
+        .filter_map(|r| r.into_iter().next())
+        .map(|v| v.to_string().to_lowercase())
+        .collect();
+    for name in ["user", "db"] {
+        if !present.iter().any(|p| p == name) {
+            continue;
+        }
+        let have: Vec<String> = rows_of(s.execute(&format!("DESCRIBE {name}"))?)
+            .into_iter()
+            .filter_map(|r| r.into_iter().next())
+            .map(|v| v.to_string())
+            .collect();
+        if have.iter().any(|c| c == "References_priv") || !have.iter().any(|c| c == "Create_priv") {
+            continue;
+        }
+        s.execute(&format!(
+            "ALTER TABLE {name} ADD COLUMN References_priv VARCHAR(1) DEFAULT 'N', ALGORITHM=INSTANT"
+        ))?;
+        s.execute("BEGIN")?;
+        let set = s.execute(&format!("UPDATE {name} SET References_priv = Create_priv"));
+        match set {
+            Ok(_) => {
+                s.execute("COMMIT")?;
+            }
+            Err(e) => {
+                let _ = s.execute("ROLLBACK");
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The account of a row's first columns, or why the row is bad.
@@ -233,7 +283,7 @@ pub(crate) fn read_grants(s: &mut Session<'_>) -> Result<(Grants, Vec<String>)> 
     for r in rows_of(s.execute("SELECT * FROM user")?) {
         let label = format!("'{}'@'{}'", r[1], r[0]);
         let row = account(&r[0], &r[1]).and_then(|key| {
-            let global = priv_columns(&r[3..14], &privs)?;
+            let global = with_references(priv_columns(&r[3..14], &privs)?, &r[15])?;
             let grant = flag(&r[14]).ok_or("Grant_priv must be 'Y' or 'N'")?;
             Ok(AccountRow {
                 key,
@@ -251,7 +301,7 @@ pub(crate) fn read_grants(s: &mut Session<'_>) -> Result<(Grants, Vec<String>)> 
     for r in rows_of(s.execute("SELECT * FROM db")?) {
         let label = format!("'{}'@'{}' on '{}'", r[2], r[0], r[1]);
         let row = account(&r[0], &r[2]).and_then(|key| {
-            let p = priv_columns(&r[3..11], &privs[..DB_PRIVS])?;
+            let p = with_references(priv_columns(&r[3..11], &privs[..DB_PRIVS])?, &r[12])?;
             let grant = flag(&r[11]).ok_or("Grant_priv must be 'Y' or 'N'")?;
             Ok(DbRow {
                 key,
@@ -303,6 +353,10 @@ fn parse_table_priv(list: &str) -> std::result::Result<(PrivSet, bool), String> 
     let mut set = PrivSet::default();
     let mut grant = false;
     for name in list.split(',').filter(|n| !n.is_empty()) {
+        if name == "References" {
+            set.insert(Priv::References);
+            continue;
+        }
         match TABLE_PRIV_NAMES.iter().position(|n| *n == name) {
             Some(i) if i < DB_PRIVS => set.insert(privs[i]),
             Some(_) => grant = true,
@@ -550,11 +604,15 @@ fn read_level(s: &mut Session<'_>, k: &AccountKey, level: &Level) -> Result<(Pri
     };
     let (set, grant) = match level {
         Level::Global => (
-            priv_columns(&r[3..14], &privs).map_err(bad_row)?,
+            priv_columns(&r[3..14], &privs)
+                .and_then(|s| with_references(s, &r[15]))
+                .map_err(bad_row)?,
             flag(&r[14]).ok_or_else(|| bad_row("Grant_priv".into()))?,
         ),
         Level::Database(_) => (
-            priv_columns(&r[3..11], &privs[..DB_PRIVS]).map_err(bad_row)?,
+            priv_columns(&r[3..11], &privs[..DB_PRIVS])
+                .and_then(|s| with_references(s, &r[12]))
+                .map_err(bad_row)?,
             flag(&r[11]).ok_or_else(|| bad_row("Grant_priv".into()))?,
         ),
         Level::Table(..) => parse_table_priv(text(&r[4]).unwrap_or("")).map_err(bad_row)?,
@@ -586,7 +644,10 @@ fn write_level(
         GLOBAL_PRIVS[..n]
             .iter()
             .map(|(p, c)| format!("{c} = {}", yn(set.contains(*p))))
-            .chain([format!("Grant_priv = {}", yn(grant))])
+            .chain([
+                format!("Grant_priv = {}", yn(grant)),
+                format!("References_priv = {}", yn(set.contains(Priv::References))),
+            ])
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -607,12 +668,13 @@ fn write_level(
                 s.execute(&format!("UPDATE db SET {} WHERE {at}", sets(DB_PRIVS)))?;
             } else {
                 s.execute(&format!(
-                    "INSERT INTO db VALUES ({}, {}, {}, {}, {})",
+                    "INSERT INTO db VALUES ({}, {}, {}, {}, {}, {})",
                     quote(&k.host),
                     quote(d),
                     quote(&k.user),
                     flags(DB_PRIVS).join(", "),
-                    yn(grant)
+                    yn(grant),
+                    yn(set.contains(Priv::References))
                 ))?;
             }
         }
@@ -629,6 +691,9 @@ fn write_level(
                 .filter(|(_, (p, _))| set.contains(*p))
                 .map(|(i, _)| TABLE_PRIV_NAMES[i])
                 .collect();
+            if set.contains(Priv::References) {
+                names.push("References");
+            }
             if grant {
                 names.push("Grant");
             }
@@ -669,9 +734,7 @@ fn expand(list: &[Privilege], level: &Level) -> Result<(PrivSet, bool, bool)> {
             Privilege::Drop => Priv::Drop,
             Privilege::Alter => Priv::Alter,
             Privilege::Index => Priv::Index,
-            Privilege::References => {
-                return Err(crate::session::unsupported("REFERENCES privilege"));
-            }
+            Privilege::References => Priv::References,
             Privilege::CreateUser => Priv::CreateUser,
             Privilege::Reload => Priv::Reload,
             Privilege::Super => Priv::Super,
@@ -727,7 +790,7 @@ pub(crate) fn run(
                         Err(failed(name, &k))
                     };
                 }
-                let all_n = vec!["'N'"; GLOBAL_PRIVS.len() + 1].join(", ");
+                let all_n = vec!["'N'"; GLOBAL_PRIVS.len() + 2].join(", ");
                 let hash = hash_password(password.as_deref().unwrap_or(""));
                 s.execute(&format!(
                     "INSERT INTO user VALUES ({}, {}, {}, {all_n})",
