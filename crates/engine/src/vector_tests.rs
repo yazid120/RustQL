@@ -1085,3 +1085,96 @@ fn altered_tables_scan_same() {
         assert_same(&mut db, sql);
     }
 }
+
+/// Tables changed by cascades scan, join and aggregate the same on both
+/// paths: `fp` parents, `fc` children (ON DELETE CASCADE, ON UPDATE
+/// CASCADE), `fg` grandchildren of `fc` (ON DELETE SET NULL), after parent
+/// deletes and key updates that cascade two levels down, some rolled back.
+#[test]
+fn foreign_key_cascades_same() {
+    let (_g, mut db) = open();
+    db.execute(
+        "CREATE TABLE fp (id INT PRIMARY KEY, name VARCHAR(10)); \
+         CREATE TABLE fc (id INT PRIMARY KEY, pid INT, amount INT, \
+         CONSTRAINT fc_p FOREIGN KEY (pid) REFERENCES fp (id) ON DELETE CASCADE ON UPDATE CASCADE); \
+         CREATE TABLE fg (id INT PRIMARY KEY, cid INT, w INT, \
+         CONSTRAINT fg_c FOREIGN KEY (cid) REFERENCES fc (id) ON DELETE SET NULL)",
+    )
+    .unwrap();
+    let fp: Vec<String> = (1..=20i64)
+        .map(|i| format!("({i}, 'p{}')", i % 4))
+        .collect();
+    let fc: Vec<String> = (1..=120i64)
+        .map(|i| {
+            format!(
+                "({i}, {}, {})",
+                lit((i % 17 != 0).then_some(i % 20 + 1)),
+                i * 3 % 50
+            )
+        })
+        .collect();
+    let fg: Vec<String> = (1..=200i64)
+        .map(|i| {
+            format!(
+                "({i}, {}, {})",
+                lit((i % 13 != 0).then_some(i % 120 + 1)),
+                i % 9
+            )
+        })
+        .collect();
+    for (table, rows) in [("fp", fp), ("fc", fc), ("fg", fg)] {
+        db.execute(&format!("INSERT INTO {table} VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    for sql in [
+        // Cascades two levels: fc rows deleted, their fg rows set to NULL.
+        "DELETE FROM fp WHERE id IN (3, 7, 11)",
+        // Key updates cascade into fc.pid.
+        "UPDATE fp SET id = id + 100 WHERE id % 5 = 0",
+        // Rolled back: nothing of it may show.
+        "BEGIN; DELETE FROM fp WHERE id < 6; UPDATE fp SET id = id + 1000 WHERE id > 100; ROLLBACK",
+        "DELETE FROM fp WHERE name = 'p1' AND id > 12",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    // The cascades did run.
+    assert_eq!(
+        rows(&mut db, "SELECT COUNT(*) FROM fc WHERE pid > 100"),
+        [vec![Value::Int(16)]]
+    );
+    assert!(
+        !rows(
+            &mut db,
+            "SELECT id FROM fg WHERE cid IS NULL AND id % 13 <> 0"
+        )
+        .is_empty()
+    );
+    assert!(rows(&mut db, "SELECT fc.id FROM fc LEFT JOIN fp ON fp.id = fc.pid WHERE fc.pid IS NOT NULL AND fp.id IS NULL").is_empty());
+    let joins = [
+        "SELECT fp.id, fp.name, fc.id, fc.amount FROM fp JOIN fc ON fc.pid = fp.id",
+        "SELECT fc.id, fg.id, fg.w FROM fc JOIN fg ON fg.cid = fc.id WHERE fg.w > 2",
+        "SELECT fg.id, fc.pid FROM fg LEFT JOIN fc ON fc.id = fg.cid",
+        "SELECT fp.name, COUNT(*), SUM(fc.amount) FROM fp JOIN fc ON fc.pid = fp.id GROUP BY fp.name",
+    ];
+    // The foreign-key indexes serve the joins on the keys; a join on
+    // other columns hashes.
+    let hashed = "SELECT fc.id, fg.id FROM fc JOIN fg ON fg.w = fc.amount WHERE fc.pid > 100";
+    let plan = lines(&mut db, &format!("EXPLAIN {hashed}")).join("\n");
+    assert!(plan.contains("hash join"), "{hashed}:\n{plan}");
+    let grouped =
+        "SELECT pid, COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM fc GROUP BY pid";
+    assert!(takes_batch_path(&db, grouped));
+    for sql in joins.iter().copied().chain([
+        hashed,
+        grouped,
+        "SELECT * FROM fc",
+        "SELECT * FROM fg WHERE cid IS NULL",
+        "SELECT cid IS NULL, COUNT(*), AVG(w) FROM fg GROUP BY cid IS NULL",
+        "SELECT fp.id, COUNT(fg.id) FROM fp LEFT JOIN fc ON fc.pid = fp.id \
+         LEFT JOIN fg ON fg.cid = fc.id GROUP BY fp.id",
+        "SELECT fc.pid, fp.name FROM fc JOIN fp ON fp.id = fc.pid WHERE fc.pid > 100 ORDER BY fc.id",
+    ]) {
+        assert!(!rows(&mut db, sql).is_empty(), "{sql}");
+        assert_same(&mut db, sql);
+    }
+}

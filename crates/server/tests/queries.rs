@@ -473,3 +473,57 @@ fn alter_table_over_the_wire() {
         r => panic!("{r:?}"),
     }
 }
+
+#[test]
+fn foreign_keys_over_the_wire() {
+    let (mut c, db) = connect(ClientOpts::default());
+    ok(&mut c, "CREATE TABLE p (id INT PRIMARY KEY)");
+    ok(
+        &mut c,
+        "CREATE TABLE ch (id INT PRIMARY KEY, pid INT, \
+         CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id))",
+    );
+    // SHOW CREATE TABLE: two text columns (TEXT, as other SHOW results
+    // send them), the name and the statement.
+    match c.query(b"SHOW CREATE TABLE ch").as_slice() {
+        [Reply::Rows { columns, rows, .. }] => {
+            let shape: Vec<(&str, u8)> = columns.iter().map(|(n, t, _)| (n.as_str(), *t)).collect();
+            assert_eq!(shape, [("Table", 0xFC), ("Create Table", 0xFC)]);
+            assert_eq!(
+                rows,
+                &[vec![
+                    s("ch"),
+                    s(
+                        "CREATE TABLE `ch` (\n  `id` int NOT NULL,\n  `pid` int DEFAULT NULL,\n  \
+                       PRIMARY KEY (`id`),\n  KEY `f` (`pid`),\n  \
+                       CONSTRAINT `f` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)\n)"
+                    )
+                ]]
+            );
+        }
+        r => panic!("{r:?}"),
+    }
+    let clause = "CONSTRAINT `f` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)";
+    let (code, state, msg) = err(&mut c, b"INSERT INTO ch VALUES (1, 9)");
+    assert_eq!((code, state.as_str()), (1452, "23000"));
+    assert_eq!(
+        msg,
+        format!(
+            "Cannot add or update a child row: a foreign key constraint fails (`{}`.`ch`, {clause})",
+            db.name().to_lowercase()
+        )
+    );
+    ok(&mut c, "INSERT INTO p VALUES (9)");
+    ok(&mut c, "INSERT INTO ch VALUES (1, 9)");
+    let (code, state, msg) = err(&mut c, b"DELETE FROM p WHERE id = 9");
+    assert_eq!((code, state.as_str()), (1451, "23000"));
+    assert_eq!(
+        msg,
+        format!(
+            "Cannot delete or update a parent row: a foreign key constraint fails (`{}`.`ch`, {clause})",
+            db.name().to_lowercase()
+        )
+    );
+    // The connection is still in step.
+    assert_eq!(rows(&mut c, "SELECT pid FROM ch"), [vec![s("9")]]);
+}
