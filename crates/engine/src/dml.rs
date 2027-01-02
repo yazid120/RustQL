@@ -300,7 +300,7 @@ impl Exec<'_> {
     /// their parents, then its changed referenced columns walk its
     /// children, the statement's table counting as updating.
     fn row_updated(&self, def: &TableDef, old: &[Value], new: &[Value]) -> Result<()> {
-        self.check_parents_changed(def, new, old)?;
+        self.check_parents_changed(def, new, old, None)?;
         self.on_parent_update(def, old, new, &mut Chain::for_update(&def.name))
     }
 

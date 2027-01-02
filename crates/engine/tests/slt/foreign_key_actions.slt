@@ -558,3 +558,121 @@ SELECT id, up FROM sr
 ----
 11|NULL
 12|11
+
+# A cascaded change checks only the child's other foreign keys whose
+# columns it changed (as InnoDB does). Two keys to one parent: the cascade
+# of the first must not look for the parent row the statement just removed
+# or moved through the second.
+statement ok
+CREATE TABLE mp (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO mp VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE nn (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES mp (id) ON DELETE SET NULL, FOREIGN KEY (b) REFERENCES mp (id) ON DELETE SET NULL)
+
+statement ok
+INSERT INTO nn VALUES (1, 1, 1)
+
+statement ok
+DELETE FROM mp WHERE id = 1
+
+query
+SELECT id, a, b FROM nn
+----
+1|NULL|NULL
+
+# SET NULL through one key, CASCADE through the other: the row goes
+statement ok
+CREATE TABLE nd (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES mp (id) ON DELETE SET NULL, FOREIGN KEY (b) REFERENCES mp (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO nd VALUES (1, 2, 2)
+
+statement ok
+DELETE FROM mp WHERE id = 2
+
+query
+SELECT COUNT(*) FROM nd
+----
+0
+
+# ON UPDATE CASCADE through both keys
+statement ok
+CREATE TABLE nu (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES mp (id) ON UPDATE CASCADE, FOREIGN KEY (b) REFERENCES mp (id) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO nu VALUES (1, 3, 3)
+
+statement ok
+UPDATE mp SET id = 5 WHERE id = 3
+
+query
+SELECT id, a, b FROM nu
+----
+1|5|5
+
+# a key left dangling (checks off) does not block a SET NULL through
+# another key, which leaves its column alone
+statement ok
+CREATE TABLE gp (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO gp VALUES (1)
+
+statement ok
+CREATE TABLE gq (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE gc (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES gp (id) ON DELETE SET NULL, FOREIGN KEY (b) REFERENCES gq (id))
+
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+INSERT INTO gc VALUES (1, 1, 99)
+
+statement ok
+SET foreign_key_checks = 1
+
+statement ok
+DELETE FROM gp WHERE id = 1
+
+query
+SELECT id, a, b FROM gc
+----
+1|NULL|99
+
+# a cascade that changes a column of another key to a value without a
+# parent is still 1452 on that key, and the statement is undone
+statement ok
+CREATE TABLE hp (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO hp VALUES (1)
+
+statement ok
+CREATE TABLE hp2 (x INT, y INT, PRIMARY KEY (x, y))
+
+statement ok
+INSERT INTO hp2 VALUES (1, 7)
+
+statement ok
+CREATE TABLE hc (id INT PRIMARY KEY, a INT, b INT, CONSTRAINT hfa FOREIGN KEY (a) REFERENCES hp (id) ON UPDATE CASCADE, CONSTRAINT hfab FOREIGN KEY (a, b) REFERENCES hp2 (x, y))
+
+statement ok
+INSERT INTO hc VALUES (1, 1, 7)
+
+statement error ERROR 1452: Cannot add or update a child row: a foreign key constraint fails (`foreign_key_actions`.`hc`, CONSTRAINT `hfab` FOREIGN KEY (`a`,`b`) REFERENCES `hp2` (`x`,`y`))
+UPDATE hp SET id = 5 WHERE id = 1
+
+query
+SELECT id FROM hp
+----
+1
+
+query
+SELECT id, a, b FROM hc
+----
+1|1|7

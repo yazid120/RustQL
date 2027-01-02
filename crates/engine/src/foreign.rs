@@ -108,14 +108,18 @@ impl Exec<'_> {
     }
 
     /// `check_parents` for an UPDATE's new row, only for the keys with a
-    /// column whose value differs from `old`'s.
+    /// column whose value differs from `old`'s, except one named `skip`.
     pub fn check_parents_changed(
         &self,
         child: &TableDef,
         new: &[Value],
         old: &[Value],
+        skip: Option<&str>,
     ) -> Result<()> {
         for fk in &child.foreign_keys {
+            if skip.is_some_and(|s| s.eq_ignore_ascii_case(&fk.name)) {
+                continue;
+            }
             if fk.columns.iter().any(|&i| new.get(i) != old.get(i)) {
                 self.check_parent(child, fk, new)?;
             }
@@ -436,7 +440,9 @@ impl Exec<'_> {
 
     /// Deletes child row `row` (stored under `key`, X-locked by the scan)
     /// and walks its own children, or sets its `fk` columns and then checks
-    /// its other foreign keys and walks the children of its changed
+    /// its other foreign keys whose columns it changed (as InnoDB does: an
+    /// unchanged key may point at the parent row this statement has just
+    /// removed or moved) and walks the children of its changed
     /// referenced columns, with `child` counted as updating.
     fn act_on_child(
         &self,
@@ -461,7 +467,7 @@ impl Exec<'_> {
             }
         }
         self.update_one(child, key, row, &new)?;
-        self.check_parents(child, &new, Some(&fk.name))?;
+        self.check_parents_changed(child, &new, row, Some(&fk.name))?;
         chain.updating.push(child.name.to_ascii_lowercase());
         let r = self.on_parent_update(child, row, &new, chain);
         chain.updating.pop();

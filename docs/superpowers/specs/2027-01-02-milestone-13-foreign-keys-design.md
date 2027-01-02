@@ -227,9 +227,12 @@ were created:
    - it runs the child row's parent-side work in turn (its own children),
      so a cascade can chain;
    - an `ON UPDATE CASCADE` or `SET NULL` change runs the child's checks
-     against its *other* foreign keys, but not against the foreign key that
-     triggered it, as InnoDB does. (A cascaded value equals the parent's new
-     key or is NULL, so that check could only fail on write order.)
+     against only its *other* foreign keys whose columns the cascade
+     changed, but not against the foreign key that triggered it, as InnoDB
+     does. (A cascaded value equals the parent's new key or is NULL, so that
+     check could only fail on write order. An unchanged key is not checked
+     either: it may point at the parent row this statement has just removed
+     or moved, as when two keys of the child reference the same parent.)
    - it is not counted in the statement's affected rows (as in MySQL).
 3. **Depth.** A chain deeper than 15 levels is ERROR 3008 `Foreign key
    cascade delete/update exceeds max depth of 15.`
@@ -535,7 +538,8 @@ Settled without asking, each with what it costs if wrong:
    collected row before writing it (InnoDB's result). Cost: a small extra
    read per row in `DELETE` and `UPDATE`.
 2. **A cascaded change skips the check of the foreign key that caused it**
-   and checks the child's other foreign keys (InnoDB). Cost: none known.
+   and checks only the child's other foreign keys whose columns it changed
+   (InnoDB). Cost: none known.
 3. **The statement's own `UPDATE` counts for the update-cycle rule**, so a
    self-referencing `ON UPDATE CASCADE` refuses key changes with children,
    as MySQL does. Cost: such updates need `foreign_key_checks = 0` or a
