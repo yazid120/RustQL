@@ -274,7 +274,7 @@ pub(crate) fn open_tree(db: &Shared, idx: &IndexDef) -> Result<BTree> {
 /// it replaces under the same `ck`, if any) already has (see
 /// `insert_entry`).
 pub(crate) fn add_entries(
-    db: &mut Exec<'_>,
+    db: &Exec<'_>,
     def: &TableDef,
     table: &BTree,
     row: &[Value],
@@ -303,7 +303,7 @@ pub(crate) fn add_entries(
 ///
 /// After each lock, whatever it returned, the insert is tried again.
 fn insert_entry(
-    db: &mut Exec<'_>,
+    db: &Exec<'_>,
     table: &BTree,
     shape: &RowShape,
     idx: &IndexDef,

@@ -1232,3 +1232,102 @@ fn crash_during_analyze() {
     }
     assert_eq!(seen, (true, true));
 }
+
+/// A crash anywhere in a cascading `DELETE` leaves the parent and all its
+/// children, or none of them. Parent 1 has 500 children of about 900 bytes
+/// each, over more pages than the 32 frames hold, so the cascade evicts
+/// dirty pages and the small checkpoint interval makes checkpoints inside
+/// it; parent 2 has 10 children the delete must not touch. Per disk seed,
+/// the failure is armed after `k` file operations for `k` = 0, `stride`,
+/// 2 × `stride`, … (`stride` 3, 5, 7 or 11 by seed) until the delete
+/// commits; each round loses power and reopens. Recovery must leave
+/// (parent 1, 500 children) or (none, none), with the indexes consistent
+/// and the history purged.
+#[test]
+fn crash_during_cascade() {
+    const CHILDREN: i64 = 500;
+    let count = |db: &mut Database, sql: &str| match q(db, sql).as_slice() {
+        [row] => match row.as_slice() {
+            [Value::Int(n)] => *n,
+            other => panic!("{sql}: {other:?}"),
+        },
+        other => panic!("{sql}: {other:?}"),
+    };
+    for seed in 0..4u64 {
+        let disk = SimDisk::new(seed);
+        let mut db = try_open_sim(&disk, sim_opts()).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE p (id INT PRIMARY KEY); \
+             CREATE TABLE c (id INT PRIMARY KEY, pid INT, pad VARCHAR(1000), \
+             CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE); \
+             INSERT INTO p VALUES (1), (2)",
+        );
+        let pad = "x".repeat(900);
+        for chunk in 0..CHILDREN / 50 {
+            let values: Vec<String> = (chunk * 50..(chunk + 1) * 50)
+                .map(|i| format!("({i}, 1, '{pad}')"))
+                .collect();
+            run(
+                &mut db,
+                &format!("INSERT INTO c VALUES {}", values.join(", ")),
+            );
+        }
+        let values: Vec<String> = (0..10)
+            .map(|i| format!("({}, 2, 'two')", 1000 + i))
+            .collect();
+        run(
+            &mut db,
+            &format!("INSERT INTO c VALUES {}", values.join(", ")),
+        );
+        db.close().unwrap();
+
+        let stride = [3, 5, 7, 11][seed as usize];
+        let mut failed_rounds = 0;
+        for round in 0.. {
+            let k = round * stride;
+            let ctx = format!("seed {seed}, fail after {k}");
+            assert!(round < 1000, "{ctx}: the delete never committed");
+            let mut db = try_open_sim(&disk, sim_opts()).unwrap();
+            disk.set_fail_after(Some(k));
+            let committed = match db.execute("DELETE FROM p WHERE id = 1") {
+                Ok(_) => true,
+                Err(e) if is_injected(&e) => false,
+                Err(e) => panic!("{ctx}: {e}"),
+            };
+            power_loss(&disk, db);
+            let mut db = try_open_sim(&disk, sim_opts()).unwrap();
+            let got = (
+                count(&mut db, "SELECT COUNT(*) FROM p WHERE id = 1"),
+                count(&mut db, "SELECT COUNT(*) FROM c WHERE pid = 1"),
+            );
+            assert!(got == (1, CHILDREN) || got == (0, 0), "{ctx}: {got:?}");
+            if committed {
+                assert_eq!(got, (0, 0), "{ctx}: a committed delete was lost");
+            }
+            assert_eq!(
+                q(&mut db, "SELECT id FROM p WHERE id = 2"),
+                ints(&[2]),
+                "{ctx}"
+            );
+            assert_eq!(
+                q(
+                    &mut db,
+                    "SELECT COUNT(*) FROM c WHERE pid = 2 AND pad = 'two'"
+                ),
+                ints(&[10]),
+                "{ctx}"
+            );
+            assert_fully_purged(&db, "c", &ctx);
+            check_indexes(&db, "p").unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            check_indexes(&db, "c").unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            db.close().unwrap();
+            if got == (0, 0) {
+                break;
+            }
+            failed_rounds += 1;
+        }
+        eprintln!("crash_during_cascade: seed {seed}, {failed_rounds} rounds before the commit");
+        assert!(failed_rounds > 0, "seed {seed}: no crash struck the delete");
+    }
+}

@@ -1,0 +1,262 @@
+# mode: instance
+# CREATE TABLE with FOREIGN KEY: the creation rules, the child index,
+# foreign_key_checks and dangling keys.
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY, u INT, v VARCHAR(10), w VARCHAR(20), z INT, UNIQUE KEY uu (u), UNIQUE KEY uv (u, v))
+
+# 1239: the column counts differ
+statement error ERROR 1239: Incorrect foreign key definition for 'f1': Key reference and table reference don't match
+CREATE TABLE c (a INT, b INT, CONSTRAINT f1 FOREIGN KEY (a, b) REFERENCES p (id))
+
+# 1072: a child column that does not exist
+statement error ERROR 1072: Key column 'nope' doesn't exist in table
+CREATE TABLE c (a INT, FOREIGN KEY (nope) REFERENCES p (id))
+
+# 1060: a child column twice
+statement error ERROR 1060: Duplicate column name 'a'
+CREATE TABLE c (a INT, FOREIGN KEY (a, a) REFERENCES p (u, v))
+
+# 3734: a parent column that does not exist
+statement error ERROR 3734: Failed to add the foreign key constraint. Missing column 'nope' for constraint 'f3' in the referenced table 'p'
+CREATE TABLE c (a INT, CONSTRAINT f3 FOREIGN KEY (a) REFERENCES p (nope))
+
+# 1824: the parent does not exist
+statement error ERROR 1824: Failed to open the referenced table 'missing'
+CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES missing (id))
+
+# 1822: the parent columns are not a primary or unique key (z is not indexed,
+# v alone only leads the unique index uv)
+statement error ERROR 1822: Failed to add the foreign key constraint. Missing index for constraint 'f4' in the referenced table 'p'
+CREATE TABLE c (a INT, CONSTRAINT f4 FOREIGN KEY (a) REFERENCES p (z))
+
+statement error ERROR 1822
+CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES p (v))
+
+# the order of the parent columns matters
+statement error ERROR 1822
+CREATE TABLE c (a VARCHAR(10), b INT, FOREIGN KEY (a, b) REFERENCES p (v, u))
+
+# 3780: incompatible types
+statement error ERROR 3780: Referencing column 'a' and referenced column 'id' in foreign key constraint 'f5' are incompatible.
+CREATE TABLE c (a VARCHAR(5), CONSTRAINT f5 FOREIGN KEY (a) REFERENCES p (id))
+
+statement error ERROR 3780
+CREATE TABLE c (a BIGINT, FOREIGN KEY (a) REFERENCES p (id))
+
+# VARCHAR lengths may differ
+statement ok
+CREATE TABLE vl (a VARCHAR(5), b INT, CONSTRAINT fv FOREIGN KEY (b, a) REFERENCES p (u, v))
+
+# 1830: SET NULL on a NOT NULL column
+statement error ERROR 1830: Column 'a' cannot be NOT NULL: needed in a foreign key constraint 'f6' SET NULL
+CREATE TABLE c (a INT NOT NULL, CONSTRAINT f6 FOREIGN KEY (a) REFERENCES p (id) ON DELETE SET NULL)
+
+statement error ERROR 1830
+CREATE TABLE c (a INT NOT NULL, FOREIGN KEY (a) REFERENCES p (id) ON UPDATE SET NULL)
+
+# 1235: AUTO_INCREMENT with ON UPDATE CASCADE or SET NULL
+statement error ERROR 1235: This version of RustQL doesn't yet support 'AUTO_INCREMENT column in a foreign key with ON UPDATE CASCADE or SET NULL'
+CREATE TABLE c (a INT PRIMARY KEY AUTO_INCREMENT, FOREIGN KEY (a) REFERENCES p (id) ON UPDATE CASCADE)
+
+# (an AUTO_INCREMENT column is a primary key column, so SET NULL meets 1830 first)
+statement error ERROR 1830
+CREATE TABLE c (a INT PRIMARY KEY AUTO_INCREMENT, FOREIGN KEY (a) REFERENCES p (id) ON DELETE SET NULL)
+
+# AUTO_INCREMENT with the other actions is fine
+statement ok
+CREATE TABLE ai (a INT PRIMARY KEY AUTO_INCREMENT, FOREIGN KEY (a) REFERENCES p (id) ON DELETE CASCADE)
+
+# 1235: SET DEFAULT, MATCH, a parent in another database
+statement error ERROR 1235: This version of RustQL doesn't yet support 'SET DEFAULT'
+CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES p (id) ON DELETE SET DEFAULT)
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'MATCH'
+CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES p (id) MATCH FULL)
+
+statement ok
+CREATE DATABASE other
+
+statement error ERROR 1235: This version of RustQL doesn't yet support 'foreign keys to another database'
+CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES other.p (id))
+
+# the current database's own name is accepted
+statement ok
+CREATE TABLE cd (a INT, FOREIGN KEY (a) REFERENCES foreign_keys.p (id))
+
+# a failed CREATE leaves nothing behind
+statement error ERROR 1146
+SELECT * FROM c
+
+# 1826: names are unique across the database's tables, without case
+statement ok
+CREATE TABLE n1 (a INT, CONSTRAINT Dup FOREIGN KEY (a) REFERENCES p (id))
+
+statement error ERROR 1826: Duplicate foreign key constraint name 'dup'
+CREATE TABLE n2 (a INT, CONSTRAINT dup FOREIGN KEY (a) REFERENCES p (id))
+
+statement error ERROR 1826
+CREATE TABLE n3 (a INT, b INT, CONSTRAINT x FOREIGN KEY (a) REFERENCES p (id), CONSTRAINT X FOREIGN KEY (b) REFERENCES p (id))
+
+# generated names
+statement ok
+CREATE TABLE g (a INT, b INT, FOREIGN KEY (a) REFERENCES p (id), CONSTRAINT g_ibfk_7 FOREIGN KEY (b) REFERENCES p (id), FOREIGN KEY (a) REFERENCES p (u))
+
+query
+SHOW CREATE TABLE g
+----
+g|CREATE TABLE `g` (
+  `a` int DEFAULT NULL,
+  `b` int DEFAULT NULL,
+  KEY `a` (`a`),
+  KEY `g_ibfk_7` (`b`),
+  CONSTRAINT `g_ibfk_1` FOREIGN KEY (`a`) REFERENCES `p` (`id`),
+  CONSTRAINT `g_ibfk_7` FOREIGN KEY (`b`) REFERENCES `p` (`id`),
+  CONSTRAINT `g_ibfk_8` FOREIGN KEY (`a`) REFERENCES `p` (`u`)
+)
+
+statement error ERROR 1239
+CREATE TABLE g2 (a INT, FOREIGN KEY (a) REFERENCES p (u, v))
+
+# the child index: the symbol names an automatic index
+statement ok
+CREATE TABLE i1 (x INT, CONSTRAINT fk_a FOREIGN KEY (x) REFERENCES p (id))
+
+query
+SHOW INDEX FROM i1
+----
+i1|1|fk_a|1|x|YES|BTREE
+
+# the index name after FOREIGN KEY wins over the symbol
+statement ok
+CREATE TABLE i2 (x INT, CONSTRAINT s2 FOREIGN KEY ixname (x) REFERENCES p (id))
+
+query
+SHOW INDEX FROM i2
+----
+i2|1|ixname|1|x|YES|BTREE
+
+# neither: the usual automatic name (x is taken, so x_2)
+statement ok
+CREATE TABLE i3 (x INT, y INT, KEY x (y), FOREIGN KEY (x) REFERENCES p (id))
+
+query
+SHOW INDEX FROM i3
+----
+i3|1|x|1|y|YES|BTREE
+i3|1|x_2|1|x|YES|BTREE
+
+statement ok
+CREATE TABLE i4 (x INT, FOREIGN KEY (x) REFERENCES p (id))
+
+query
+SHOW INDEX FROM i4
+----
+i4|1|x|1|x|YES|BTREE
+
+# an existing index whose leading columns are the child columns is reused
+statement ok
+CREATE TABLE r1 (x INT, y INT, KEY kxy (x, y), FOREIGN KEY ix (x) REFERENCES p (id))
+
+query
+SHOW INDEX FROM r1
+----
+r1|1|kxy|1|x|YES|BTREE
+r1|1|kxy|2|y|YES|BTREE
+
+# the primary key counts
+statement ok
+CREATE TABLE r2 (x INT, y INT, PRIMARY KEY (x, y), FOREIGN KEY (x) REFERENCES p (id))
+
+query
+SHOW INDEX FROM r2
+----
+r2|0|PRIMARY|1|x|(empty)|BTREE
+r2|0|PRIMARY|2|y|(empty)|BTREE
+
+# two keys on the same column share one index
+statement ok
+CREATE TABLE r3 (x INT, FOREIGN KEY (x) REFERENCES p (id), FOREIGN KEY (x) REFERENCES p (u))
+
+query
+SHOW INDEX FROM r3
+----
+r3|1|x|1|x|YES|BTREE
+
+# a self-reference
+statement ok
+CREATE TABLE s (id INT PRIMARY KEY, boss INT, FOREIGN KEY (boss) REFERENCES s (id))
+
+statement error ERROR 1822
+CREATE TABLE s2 (id INT PRIMARY KEY, boss INT, FOREIGN KEY (boss) REFERENCES s2 (boss))
+
+# foreign_key_checks
+query
+SELECT @@foreign_key_checks
+----
+1
+
+statement ok
+SET foreign_key_checks = 0
+
+query
+SELECT @@foreign_key_checks
+----
+0
+
+statement error ERROR 1227
+SET GLOBAL foreign_key_checks = 0
+
+# a child of a missing parent
+statement ok
+CREATE TABLE dc (id INT PRIMARY KEY, pid INT, CONSTRAINT fd FOREIGN KEY (pid) REFERENCES dp (id))
+
+# the rules that need no parent still apply
+statement error ERROR 1830
+CREATE TABLE dc3 (pid INT NOT NULL, FOREIGN KEY (pid) REFERENCES dp (id) ON DELETE SET NULL)
+
+statement error ERROR 1826
+CREATE TABLE dc4 (pid INT, CONSTRAINT fd FOREIGN KEY (pid) REFERENCES dp (id))
+
+# a child whose types will not fit, also dangling
+statement ok
+CREATE TABLE dc2 (pid VARCHAR(5), FOREIGN KEY (pid) REFERENCES dp2 (id))
+
+statement ok
+SET foreign_key_checks = 1
+
+query
+SELECT @@foreign_key_checks
+----
+1
+
+statement error ERROR 1824
+CREATE TABLE dc5 (pid INT, FOREIGN KEY (pid) REFERENCES dp9 (id))
+
+# the dangling parent, created without a unique key
+statement error ERROR 1822: Failed to add the foreign key constraint. Missing index for constraint 'fd' in the referenced table 'dp'
+CREATE TABLE dp (id INT, KEY k (id))
+
+statement error ERROR 1146
+SELECT * FROM dp
+
+# ... or with the wrong type
+statement error ERROR 3780
+CREATE TABLE dp2 (id INT PRIMARY KEY)
+
+# ... or without the column
+statement error ERROR 3734
+CREATE TABLE dp (x INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE dp (id INT PRIMARY KEY)
+
+# with checks off, no dangling key is validated
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+CREATE TABLE dp2 (id INT PRIMARY KEY)
+
+statement ok
+SET foreign_key_checks = 1

@@ -7,17 +7,24 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use rustql_sql::{AlterAlgorithm, AlterItem, AlterLock, ColumnDef, ColumnPosition, DataType};
+use rustql_sql::{
+    AlterAlgorithm, AlterItem, AlterLock, ColumnDef, ColumnPosition, DataType, RefAction,
+};
 use rustql_storage::{BTree, PageId, ReadMode, TryInsert};
 
-use crate::catalog::{Column, IndexDef, TableDef};
+use crate::catalog::{Column, ForeignKeyDef, IndexDef, TableDef};
 use crate::database::QueryResult;
 use crate::ddl::{
-    check_def_size, check_identifier, column_default, column_from_def, validate_table,
+    auto_child_index, check_def_size, check_identifier, column_default, column_from_def,
+    resolve_foreign_key, validate_table,
 };
 use crate::dml::{duplicate, encode_checked, pk_key};
 use crate::encoding::{RowShape, decode_row, row_id_key};
 use crate::error::{Error, Result};
+use crate::foreign::{
+    DroppedKey, check_keys_serve, rename_table_in_keys, renamed_fk_name, validate_foreign_keys,
+    validate_new_parent,
+};
 use crate::index::validate_index;
 use crate::session::Exec;
 use crate::stats::StatsChange;
@@ -85,6 +92,23 @@ pub(crate) struct AlterPlan {
     pub auto_increment: Option<u64>,
     /// Applied after commit, in order.
     pub stats: Vec<StatsChange>,
+    /// Other tables whose foreign keys reference this one and change with it
+    /// (a renamed table or column), rewritten.
+    pub children: Vec<TableDef>,
+    /// Positions in `def.foreign_keys` that `validate_foreign_keys` checks:
+    /// the keys this statement adds, and those whose columns changed type.
+    pub validate: Vec<usize>,
+    /// Positions in `def.foreign_keys` this statement adds.
+    pub added: Vec<usize>,
+}
+
+/// What the planner needs to know besides the table: the database, whether
+/// `foreign_key_checks` is on, and the foreign keys of other tables that
+/// reference it.
+pub(crate) struct AlterCtx<'a> {
+    pub db: &'a str,
+    pub checks: bool,
+    pub children: &'a [(Arc<TableDef>, usize)],
 }
 
 /// The value rows that exist when column `col` is added get in it: its
@@ -182,8 +206,22 @@ struct WorkIndex {
     tree_meta: PageId,
 }
 
+/// A foreign key of the working definition, its columns by name (as
+/// `WorkIndex`).
+struct WorkFk {
+    name: String,
+    columns: Vec<String>,
+    parent: String,
+    parent_columns: Vec<String>,
+    on_delete: RefAction,
+    on_update: RefAction,
+    /// Added by this statement.
+    added: bool,
+}
+
 /// The working copy the items apply to, in order.
 struct Work<'a> {
+    ctx: &'a AlterCtx<'a>,
     old: &'a TableDef,
     table_is_empty: bool,
     /// The table's name so far (lowercased).
@@ -192,6 +230,11 @@ struct Work<'a> {
     sources: Vec<ColumnSource>,
     primary_key: Vec<String>,
     indexes: Vec<WorkIndex>,
+    fks: Vec<WorkFk>,
+    /// The indexes and primary key this statement drops.
+    dropped: Vec<DroppedKey>,
+    /// The column renames, in order.
+    renames: Vec<(String, String)>,
     algorithm: Algorithm,
     requested: AlterAlgorithm,
     auto_increment: Option<u64>,
@@ -256,18 +299,142 @@ impl Work<'_> {
         Ok(())
     }
 
-    /// Renames column `from` to `to` in the keys.
+    /// Renames column `from` to `to` in the keys, and in the foreign keys
+    /// (the child columns, and the parent columns of a key that references
+    /// this table).
     fn rename_refs(&mut self, from: &str, to: &str) {
         let keys = self
             .indexes
             .iter_mut()
             .map(|i| &mut i.columns)
-            .chain(std::iter::once(&mut self.primary_key));
+            .chain(std::iter::once(&mut self.primary_key))
+            .chain(self.fks.iter_mut().map(|f| &mut f.columns));
         for key in keys {
             for c in key.iter_mut().filter(|c| c.eq_ignore_ascii_case(from)) {
                 *c = to.to_string();
             }
         }
+        for fk in self.fks.iter_mut().filter(|f| f.parent == self.name) {
+            for c in fk
+                .parent_columns
+                .iter_mut()
+                .filter(|c| c.eq_ignore_ascii_case(from))
+            {
+                *c = to.to_string();
+            }
+        }
+        self.renames.push((from.to_string(), to.to_string()));
+    }
+
+    /// ERROR 1828 if a foreign key of this table uses column `name`, 1829 if
+    /// a key (of this or another table) references it.
+    fn check_column_unused_by_keys(&self, name: &str) -> Result<()> {
+        if let Some(fk) = self
+            .fks
+            .iter()
+            .find(|f| f.columns.iter().any(|c| c.eq_ignore_ascii_case(name)))
+        {
+            return Err(Error::sql(
+                1828,
+                format!(
+                    "Cannot drop column '{name}': needed in a foreign key constraint '{}'",
+                    fk.name
+                ),
+            ));
+        }
+        let referenced = |fk: &str, child: &str| {
+            Error::sql(
+                1829,
+                format!(
+                    "Cannot drop column '{name}': needed in a foreign key constraint '{fk}' of table '{child}'"
+                ),
+            )
+        };
+        if let Some(fk) = self.fks.iter().find(|f| {
+            f.parent == self.name
+                && f.parent_columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(name))
+        }) {
+            return Err(referenced(&fk.name, &self.name));
+        }
+        // Other tables name the column as it was before this statement.
+        let mut original = name.to_string();
+        for (from, to) in self.renames.iter().rev() {
+            if original.eq_ignore_ascii_case(to) {
+                original.clone_from(from);
+            }
+        }
+        for (child, i) in self.ctx.children {
+            if let Some(fk) = child.foreign_keys.get(*i)
+                && fk
+                    .parent_columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&original))
+            {
+                return Err(referenced(&fk.name, &child.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// `DROP FOREIGN KEY name`: its index stays. ERROR 1091 if there is no
+    /// such key.
+    fn drop_foreign_key(&mut self, name: &str) -> Result<()> {
+        let pos = self
+            .fks
+            .iter()
+            .position(|f| f.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| cant_drop(name))?;
+        self.fks.remove(pos);
+        self.need(Algorithm::Inplace);
+        Ok(())
+    }
+
+    /// Notes that index `idx` (of the working definition) is being dropped.
+    fn note_dropped(&mut self, name: &str, columns: Vec<String>, unique: bool) {
+        self.dropped.push(DroppedKey {
+            name: name.to_string(),
+            columns,
+            unique,
+        });
+    }
+
+    /// `ADD FOREIGN KEY`: resolved as CREATE TABLE resolves it
+    /// (`resolve_foreign_key`), with the automatic child index
+    /// (`auto_child_index`); the rules that read the parent run after every
+    /// item (`Exec::alter_table`). COPY with checks on, so that every row is
+    /// checked; INPLACE with them off.
+    fn add_foreign_key(&mut self, clause: &rustql_sql::ForeignKeyClause) -> Result<()> {
+        let def = self.def();
+        let fk = resolve_foreign_key(clause, self.ctx.db, &def, &def.foreign_keys)?;
+        let names = |cols: &[usize]| -> Vec<String> {
+            cols.iter().map(|&i| def.columns[i].name.clone()).collect()
+        };
+        if let Some(idx) = auto_child_index(&def, &fk, clause)? {
+            self.indexes.push(WorkIndex {
+                name: idx.name,
+                unique: false,
+                columns: names(&idx.columns),
+                tree_meta: PageId(0),
+            });
+            self.indexes_changed = true;
+        }
+        self.fks.push(WorkFk {
+            name: fk.name.clone(),
+            columns: names(&fk.columns),
+            parent: fk.parent,
+            parent_columns: fk.parent_columns,
+            on_delete: fk.on_delete,
+            on_update: fk.on_update,
+            added: true,
+        });
+        self.need(if self.ctx.checks {
+            Algorithm::Copy
+        } else {
+            Algorithm::Inplace
+        });
+        Ok(())
     }
 
     /// Removes column `name` from every key; an index left without columns
@@ -311,6 +478,18 @@ impl Work<'_> {
                     tree_meta: i.tree_meta,
                 })
                 .collect(),
+            foreign_keys: self
+                .fks
+                .iter()
+                .map(|f| ForeignKeyDef {
+                    name: f.name.clone(),
+                    columns: positions(&f.columns),
+                    parent: f.parent.clone(),
+                    parent_columns: f.parent_columns.clone(),
+                    on_delete: f.on_delete,
+                    on_update: f.on_update,
+                })
+                .collect(),
             other_db: self.old.other_db.clone(),
         }
     }
@@ -320,6 +499,7 @@ impl Work<'_> {
             AlterItem::AddColumn { def, position } => self.add_column(def, position.as_ref()),
             AlterItem::DropColumn(name) => {
                 let i = self.find(name)?;
+                self.check_column_unused_by_keys(&self.columns[i].name)?;
                 let col = self.columns.remove(i);
                 self.sources.remove(i);
                 self.drop_refs(&col.name);
@@ -411,7 +591,8 @@ impl Work<'_> {
                     .iter()
                     .position(|i| i.name.eq_ignore_ascii_case(name))
                     .ok_or_else(|| cant_drop(name))?;
-                self.indexes.remove(pos);
+                let idx = self.indexes.remove(pos);
+                self.note_dropped(&idx.name, idx.columns, idx.unique);
                 self.indexes_changed = true;
                 self.need(Algorithm::Inplace);
                 Ok(())
@@ -420,7 +601,8 @@ impl Work<'_> {
                 if self.primary_key.is_empty() {
                     return Err(cant_drop("PRIMARY"));
                 }
-                self.primary_key.clear();
+                let columns = std::mem::take(&mut self.primary_key);
+                self.note_dropped("PRIMARY", columns, true);
                 self.need(Algorithm::Copy);
                 Ok(())
             }
@@ -448,10 +630,19 @@ impl Work<'_> {
                 self.need(Algorithm::Instant);
                 Ok(())
             }
+            AlterItem::AddForeignKey(clause) => self.add_foreign_key(clause),
+            // Dropped before any other item (`plan_alter`).
+            AlterItem::DropForeignKey(_) => Ok(()),
             AlterItem::RenameTable(to) => {
                 check_identifier(&to.name)?;
                 let to = to.name.to_ascii_lowercase();
                 if to != self.name {
+                    for fk in &mut self.fks {
+                        fk.name = renamed_fk_name(&fk.name, &self.name, &to);
+                        if fk.parent == self.name {
+                            fk.parent.clone_from(&to);
+                        }
+                    }
                     self.stats.push(StatsChange::RenameTable {
                         from: std::mem::replace(&mut self.name, to.clone()),
                         to,
@@ -544,10 +735,116 @@ impl Work<'_> {
     }
 }
 
+/// What `Work::plan_foreign_keys` decides.
+struct KeyPlan {
+    children: Vec<TableDef>,
+    validate: Vec<usize>,
+    added: Vec<usize>,
+}
+
+impl Work<'_> {
+    /// The foreign key rules of the finished working definition `def`:
+    /// ERROR 1553 for a dropped index a key still needs, the keys of other
+    /// tables that reference this one rewritten for a rename (and checked
+    /// again if a column they use changed type, 3780), and which of this
+    /// table's own keys to validate (`validate_foreign_keys`): those added,
+    /// and those with a column whose type or nullability changed.
+    fn plan_foreign_keys(&self, def: &TableDef) -> Result<KeyPlan> {
+        let mut children: Vec<TableDef> = Vec::new();
+        let mut keys: Vec<(usize, usize)> = Vec::new();
+        for (c, i) in self.ctx.children {
+            let at = match children.iter().position(|x| x.name == c.name) {
+                Some(p) => p,
+                None => {
+                    children.push((**c).clone());
+                    children.len() - 1
+                }
+            };
+            if let Some(fk) = children[at].foreign_keys.get_mut(*i) {
+                for col in &mut fk.parent_columns {
+                    for (from, to) in &self.renames {
+                        if col.eq_ignore_ascii_case(from) {
+                            col.clone_from(to);
+                        }
+                    }
+                }
+                fk.parent.clone_from(&self.name);
+                keys.push((at, *i));
+            }
+        }
+        let refs: Vec<&ForeignKeyDef> = keys
+            .iter()
+            .map(|&(at, i)| &children[at].foreign_keys[i])
+            .collect();
+        check_keys_serve(def, &refs, &self.dropped)?;
+
+        // Columns of the new definition whose type or nullability differ
+        // from the one they come from.
+        let changed: Vec<bool> = def
+            .columns
+            .iter()
+            .zip(&self.sources)
+            .map(|(c, s)| match s {
+                ColumnSource::Old(j) => {
+                    let o = &self.old.columns[*j];
+                    o.ty != c.ty || o.nullable != c.nullable || o.auto_increment != c.auto_increment
+                }
+                ColumnSource::Added => false,
+            })
+            .collect();
+        let changed_names: Vec<&str> = def
+            .columns
+            .iter()
+            .zip(&changed)
+            .filter(|&(_, &c)| c)
+            .map(|(c, _)| c.name.as_str())
+            .collect();
+        let uses = |names: &[String]| {
+            names
+                .iter()
+                .any(|n| changed_names.iter().any(|c| c.eq_ignore_ascii_case(n)))
+        };
+        if !changed_names.is_empty() {
+            let touched: Vec<(Arc<TableDef>, usize)> = keys
+                .iter()
+                .filter(|&&(at, i)| uses(&children[at].foreign_keys[i].parent_columns))
+                .map(|&(at, i)| (Arc::new(children[at].clone()), i))
+                .collect();
+            validate_new_parent(def, &touched)?;
+        }
+        let mut validate = Vec::new();
+        let mut added = Vec::new();
+        for (i, f) in self.fks.iter().enumerate() {
+            if f.added {
+                added.push(i);
+            }
+            let child_changed = def.foreign_keys[i].columns.iter().any(|&p| changed[p]);
+            let parent_changed = f.parent == self.name && uses(&f.parent_columns);
+            if f.added || child_changed || parent_changed {
+                validate.push(i);
+            }
+        }
+        // Only the tables whose keys really changed are written.
+        let originals = self.ctx.children;
+        children.retain(|c| {
+            originals
+                .iter()
+                .find(|(o, _)| o.name == c.name)
+                .is_some_and(|(o, _)| **o != *c)
+        });
+        Ok(KeyPlan {
+            children,
+            validate,
+            added,
+        })
+    }
+}
+
 impl<'a> Work<'a> {
     /// The working copy of `old`, before any item.
-    fn new(old: &'a TableDef, table_is_empty: bool) -> Work<'a> {
+    fn new(old: &'a TableDef, table_is_empty: bool, ctx: &'a AlterCtx<'a>) -> Work<'a> {
         Work {
+            ctx,
             old,
             table_is_empty,
             name: old.name.clone(),
@@ -572,6 +869,25 @@ impl<'a> Work<'a> {
                     tree_meta: i.tree_meta,
                 })
                 .collect(),
+            fks: old
+                .foreign_keys
+                .iter()
+                .map(|f| WorkFk {
+                    name: f.name.clone(),
+                    columns: f
+                        .columns
+                        .iter()
+                        .map(|&c| old.columns[c].name.clone())
+                        .collect(),
+                    parent: f.parent.clone(),
+                    parent_columns: f.parent_columns.clone(),
+                    on_delete: f.on_delete,
+                    on_update: f.on_update,
+                    added: false,
+                })
+                .collect(),
+            dropped: Vec::new(),
+            renames: Vec::new(),
             algorithm: Algorithm::Instant,
             requested: AlterAlgorithm::Default,
             auto_increment: None,
@@ -586,13 +902,21 @@ impl<'a> Work<'a> {
 /// rule, and picks the cheapest algorithm every item allows, raised to the
 /// one `ALGORITHM=` asks for (ERROR 1846 if that is cheaper).
 /// `table_is_empty` decides whether a `NOT NULL DATE` can be added without
-/// a default.
+/// a default. `DROP FOREIGN KEY` items apply first, so that a statement may
+/// drop a key and the column or index it used, or add a key of the same
+/// name.
 pub(crate) fn plan_alter(
     old: &TableDef,
     items: &[AlterItem],
     table_is_empty: bool,
+    ctx: &AlterCtx<'_>,
 ) -> Result<AlterPlan> {
-    let mut w = Work::new(old, table_is_empty);
+    let mut w = Work::new(old, table_is_empty, ctx);
+    for item in items {
+        if let AlterItem::DropForeignKey(name) = item {
+            w.drop_foreign_key(name)?;
+        }
+    }
     for item in items {
         w.apply(item)?;
     }
@@ -605,6 +929,7 @@ pub(crate) fn plan_alter(
     let asked = Algorithm::requested(w.requested);
     let algorithm = asked.map_or(w.algorithm, |a| a.max(w.algorithm));
     let mut def = w.def();
+    let keys = w.plan_foreign_keys(&def)?;
     if algorithm == Algorithm::Copy {
         // The rebuild writes full rows into new trees. (Cleared before the
         // checks: a COPY may have moved instant columns.)
@@ -658,6 +983,9 @@ pub(crate) fn plan_alter(
         new_name: (w.name != old.name).then_some(w.name),
         auto_increment: w.auto_increment,
         stats,
+        children: keys.children,
+        validate: keys.validate,
+        added: keys.added,
     })
 }
 
@@ -673,12 +1001,19 @@ impl Exec<'_> {
     pub(crate) fn alter_table(&mut self, table: &str, items: &[AlterItem]) -> Result<QueryResult> {
         let old = self.lookup(table)?;
         let table_is_empty = self.is_empty(&old)?;
-        let mut plan = plan_alter(&old, items, table_is_empty)?;
+        let children = self.child_keys(&old.name)?;
+        let ctx = AlterCtx {
+            db: &self.name,
+            checks: self.st.foreign_key_checks,
+            children: &children,
+        };
+        let mut plan = plan_alter(&old, items, table_is_empty, &ctx)?;
         if let Some(new) = &plan.new_name
             && self.catalog().get(new)?.is_some()
         {
             return Err(table_exists(new));
         }
+        self.validate_plan_keys(&old, &plan)?;
         let rows = if plan.algorithm == Algorithm::Copy {
             self.copy_rebuild(&old, &mut plan)?
         } else {
@@ -713,6 +1048,13 @@ impl Exec<'_> {
         self.catalog().put(self.st.txn.as_ref(), &plan.def)?;
         self.forget_def(&old.name);
         self.forget_def(&plan.def.name);
+        for child in &plan.children {
+            self.catalog().put(self.st.txn.as_ref(), child)?;
+            self.forget_def(&child.name);
+        }
+        if self.st.foreign_key_checks {
+            self.check_existing_rows(&plan.def, &plan.added)?;
+        }
         // The counter follows the stored entry, which the DDL transaction
         // holds until its commit: past this point only a failed commit can
         // undo it, and that breaks the database.
@@ -721,6 +1063,59 @@ impl Exec<'_> {
         }
         self.st.stats_at_commit.extend(plan.stats);
         Ok(QueryResult::Affected { rows })
+    }
+
+    /// The foreign key rules that read other tables, for the keys of
+    /// `plan.validate` (`validate_foreign_keys`), and for a rename, the
+    /// dangling keys that name the table's new name (`check_dangling`).
+    fn validate_plan_keys(&self, old: &TableDef, plan: &AlterPlan) -> Result<()> {
+        if !plan.validate.is_empty() {
+            let fks: Vec<ForeignKeyDef> = plan
+                .validate
+                .iter()
+                .filter_map(|&i| plan.def.foreign_keys.get(i).cloned())
+                .collect();
+            let mut taken = self.foreign_key_names_elsewhere(&old.name)?;
+            taken.extend(
+                plan.def
+                    .foreign_keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !plan.validate.contains(i))
+                    .map(|(_, f)| f.name.to_ascii_lowercase()),
+            );
+            validate_foreign_keys(
+                &plan.def,
+                &fks,
+                &|p| self.table_def(p),
+                self.st.foreign_key_checks,
+                &|n| taken.contains(&n.to_ascii_lowercase()),
+            )?;
+        }
+        if plan.new_name.is_some() {
+            self.check_fk_names_free(&plan.def, &old.name)?;
+        }
+        if plan.new_name.is_some() && self.st.foreign_key_checks {
+            self.check_dangling(&plan.def, &old.name)?;
+        }
+        Ok(())
+    }
+
+    /// ERROR 1826 if a foreign key of `def`, a renamed table (it was
+    /// `old`), has a name that a key of another table has.
+    fn check_fk_names_free(&self, def: &TableDef, old: &str) -> Result<()> {
+        let taken = self.foreign_key_names_elsewhere(old)?;
+        match def
+            .foreign_keys
+            .iter()
+            .find(|f| taken.contains(&f.name.to_ascii_lowercase()))
+        {
+            Some(f) => Err(Error::sql(
+                1826,
+                format!("Duplicate foreign key constraint name '{}'", f.name),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// `RENAME TABLE a TO b, ...`: renames each pair in order, in the one
@@ -737,10 +1132,34 @@ impl Exec<'_> {
             if self.catalog().get(to)?.is_some() {
                 return Err(table_exists(to));
             }
-            def.name = to.to_ascii_lowercase();
+            let old_name = std::mem::replace(&mut def.name, to.to_ascii_lowercase());
+            let new_name = def.name.clone();
+            rename_table_in_keys(&mut def, &old_name, &new_name);
+            self.check_fk_names_free(&def, &old_name)?;
             check_def_size(&def)?;
+            if self.st.foreign_key_checks {
+                self.check_dangling(&def, &old_name)?;
+            }
+            // The keys of other tables that reference it follow the name.
+            let mut moved: Vec<TableDef> = Vec::new();
+            for (child, i) in self.child_keys(&old_name)? {
+                let at = match moved.iter().position(|m| m.name == child.name) {
+                    Some(p) => p,
+                    None => {
+                        moved.push((*child).clone());
+                        moved.len() - 1
+                    }
+                };
+                if let Some(fk) = moved[at].foreign_keys.get_mut(i) {
+                    fk.parent.clone_from(&def.name);
+                }
+            }
             self.catalog().remove(self.st.txn.as_ref(), from)?;
             self.catalog().put(self.st.txn.as_ref(), &def)?;
+            for child in &moved {
+                self.catalog().put(self.st.txn.as_ref(), child)?;
+                self.forget_def(&child.name);
+            }
             self.forget_def(from);
             self.forget_def(to);
             self.st.stats_at_commit.push(StatsChange::RenameTable {
@@ -928,9 +1347,15 @@ mod work_tests {
             next_auto_inc: 1,
             next_row_id: 1,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
             other_db: None,
         };
-        let mut w = Work::new(&old, true);
+        let ctx = AlterCtx {
+            db: "test",
+            checks: true,
+            children: &[],
+        };
+        let mut w = Work::new(&old, true, &ctx);
         w.primary_key = vec!["a".to_string(), "gone".to_string()];
         w.def();
     }

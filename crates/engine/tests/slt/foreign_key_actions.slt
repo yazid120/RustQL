@@ -1,0 +1,678 @@
+# mode: instance
+# Foreign keys: checks of child rows on INSERT and UPDATE.
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY, u INT, v VARCHAR(50), UNIQUE KEY uv (u, v))
+
+statement ok
+INSERT INTO p VALUES (1, 10, 'a'), (2, 20, 'b')
+
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, pid INT, note INT, CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES p (id))
+
+statement ok
+INSERT INTO c VALUES (1, 1, 0)
+
+# 1452 on INSERT, exact text
+statement error ERROR 1452: Cannot add or update a child row: a foreign key constraint fails (`foreign_key_actions`.`c`, CONSTRAINT `fk1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+INSERT INTO c VALUES (2, 99, 0)
+
+# a multi-row insert that fails leaves nothing
+query
+SELECT COUNT(*) FROM c
+----
+1
+
+# 1452 on UPDATE
+statement error ERROR 1452: Cannot add or update a child row: a foreign key constraint fails (`foreign_key_actions`.`c`, CONSTRAINT `fk1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+UPDATE c SET pid = 99 WHERE id = 1
+
+statement ok
+UPDATE c SET pid = 2 WHERE id = 1
+
+# a NULL child value passes
+statement ok
+INSERT INTO c VALUES (3, NULL, 0)
+
+statement ok
+UPDATE c SET pid = NULL WHERE id = 1
+
+# checks off lets an orphan in
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+INSERT INTO c VALUES (4, 77, 0)
+
+statement ok
+SET foreign_key_checks = 1
+
+# an UPDATE of a non-key column on an orphan passes: no child column changed
+statement ok
+UPDATE c SET note = 5 WHERE id = 4
+
+# but changing the key column to another orphan value fails
+statement error ERROR 1452
+UPDATE c SET pid = 78 WHERE id = 4
+
+statement ok
+UPDATE c SET pid = 1 WHERE id = 4
+
+# composite_partial_null_not_checked
+statement ok
+CREATE TABLE cc (id INT PRIMARY KEY, a INT, b VARCHAR(50), FOREIGN KEY (a, b) REFERENCES p (u, v))
+
+statement ok
+INSERT INTO cc VALUES (1, 10, 'a'), (2, NULL, 'zzz'), (3, 999, NULL), (4, NULL, NULL)
+
+statement error ERROR 1452
+INSERT INTO cc VALUES (5, 10, 'zzz')
+
+statement error ERROR 1452
+UPDATE cc SET a = 20 WHERE id = 1
+
+statement ok
+UPDATE cc SET a = 20, b = 'b' WHERE id = 1
+
+# varchar_lengths_differ: child VARCHAR(10), parent VARCHAR(50)
+statement ok
+CREATE TABLE vl (id INT PRIMARY KEY, a INT, b VARCHAR(10), FOREIGN KEY (a, b) REFERENCES p (u, v))
+
+statement ok
+INSERT INTO vl VALUES (1, 10, 'a')
+
+statement error ERROR 1452
+INSERT INTO vl VALUES (2, 10, 'b')
+
+# multi_row_insert_parent_then_child and self_reference_to_same_row
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES t (id))
+
+statement ok
+INSERT INTO t VALUES (1, NULL), (2, 1)
+
+statement ok
+INSERT INTO t VALUES (3, 3)
+
+statement error ERROR 1452
+INSERT INTO t VALUES (4, 5), (5, 4)
+
+query
+SELECT id, up FROM t ORDER BY id
+----
+1|NULL
+2|1
+3|3
+
+# insert_select_from_parent
+statement ok
+CREATE TABLE p2 (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO p2 VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE c2 (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES p2 (id))
+
+statement ok
+INSERT INTO c2 SELECT id FROM p2
+
+query
+SELECT COUNT(*) FROM c2
+----
+3
+
+# the same self reference via INSERT ... SELECT
+statement ok
+CREATE TABLE t2 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES t2 (id))
+
+statement ok
+INSERT INTO t2 VALUES (1, NULL)
+
+statement ok
+INSERT INTO t2 SELECT id + 1, id FROM t2
+
+# dangling_fk_insert_fails
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+CREATE TABLE dc (id INT PRIMARY KEY, pid INT, CONSTRAINT fd FOREIGN KEY (pid) REFERENCES dp (id))
+
+statement ok
+INSERT INTO dc VALUES (1, NULL)
+
+statement ok
+INSERT INTO dc VALUES (2, 5)
+
+statement ok
+SET foreign_key_checks = 1
+
+statement error ERROR 1452: Cannot add or update a child row: a foreign key constraint fails (`foreign_key_actions`.`dc`, CONSTRAINT `fd` FOREIGN KEY (`pid`) REFERENCES `dp` (`id`))
+INSERT INTO dc VALUES (3, 5)
+
+# a value coerced to the parent's type
+statement ok
+INSERT INTO c VALUES (10, '2', 0)
+
+statement error ERROR 1452
+INSERT INTO c VALUES (11, '3', 0)
+
+# ---- Parent-side checks and actions ----
+
+statement ok
+CREATE TABLE rp (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO rp VALUES (1, 0), (2, 0)
+
+statement ok
+CREATE TABLE rc (id INT PRIMARY KEY, pid INT, CONSTRAINT rfk FOREIGN KEY (pid) REFERENCES rp (id))
+
+statement ok
+INSERT INTO rc VALUES (1, 1)
+
+# 1451 on DELETE and UPDATE, exact text
+statement error ERROR 1451: Cannot delete or update a parent row: a foreign key constraint fails (`foreign_key_actions`.`rc`, CONSTRAINT `rfk` FOREIGN KEY (`pid`) REFERENCES `rp` (`id`))
+DELETE FROM rp WHERE id = 1
+
+statement error ERROR 1451: Cannot delete or update a parent row: a foreign key constraint fails (`foreign_key_actions`.`rc`, CONSTRAINT `rfk` FOREIGN KEY (`pid`) REFERENCES `rp` (`id`))
+UPDATE rp SET id = 5 WHERE id = 1
+
+# a parent UPDATE that leaves the key unchanged does nothing
+statement ok
+UPDATE rp SET v = 9 WHERE id = 1
+
+statement ok
+UPDATE rp SET id = id, v = 8
+
+# an unreferenced parent row goes
+statement ok
+DELETE FROM rp WHERE id = 2
+
+query
+SELECT id, v FROM rp
+----
+1|8
+
+# ON DELETE CASCADE three levels deep
+statement ok
+CREATE TABLE g1 (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE g2 (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES g1 (id) ON DELETE CASCADE)
+
+statement ok
+CREATE TABLE g3 (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES g2 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO g1 VALUES (1), (2)
+
+statement ok
+INSERT INTO g2 VALUES (10, 1), (11, 1), (20, 2)
+
+statement ok
+INSERT INTO g3 VALUES (100, 10), (101, 11), (200, 20), (300, NULL)
+
+statement ok
+DELETE FROM g1 WHERE id = 1
+
+query
+SELECT id FROM g2
+----
+20
+
+query
+SELECT id FROM g3
+----
+200
+300
+
+# ON UPDATE CASCADE of a composite key
+statement ok
+CREATE TABLE cp (a INT, b VARCHAR(10), PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO cp VALUES (1, 'x'), (2, 'y')
+
+statement ok
+CREATE TABLE cch (id INT PRIMARY KEY, a INT, b VARCHAR(10), FOREIGN KEY (a, b) REFERENCES cp (a, b) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO cch VALUES (1, 1, 'x'), (2, 1, 'x'), (3, 2, 'y'), (4, 1, NULL)
+
+statement ok
+UPDATE cp SET a = 5, b = 'z' WHERE a = 1
+
+query
+SELECT id, a, b FROM cch
+----
+1|5|z
+2|5|z
+3|2|y
+4|1|NULL
+
+# ON DELETE is NO ACTION there
+statement error ERROR 1451
+DELETE FROM cp WHERE a = 5
+
+# ON DELETE SET NULL and ON UPDATE SET NULL
+statement ok
+CREATE TABLE np (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO np VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE nc (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES np (id) ON DELETE SET NULL ON UPDATE SET NULL)
+
+statement ok
+INSERT INTO nc VALUES (1, 1), (2, 2), (3, 3)
+
+statement ok
+DELETE FROM np WHERE id = 1
+
+statement ok
+UPDATE np SET id = 20 WHERE id = 2
+
+query
+SELECT id, p FROM nc
+----
+1|NULL
+2|NULL
+3|3
+
+query
+SELECT id FROM nc WHERE p IS NULL
+----
+1
+2
+
+# a self-referencing tree deleted whole by ON DELETE CASCADE
+statement ok
+CREATE TABLE tr (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES tr (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO tr VALUES (1, NULL), (2, 1), (3, 1), (4, 2), (5, 4), (6, NULL), (7, 6)
+
+statement ok
+DELETE FROM tr WHERE id = 1
+
+query
+SELECT id, up FROM tr
+----
+6|NULL
+7|6
+
+# rows a cascade removed are skipped by the statement's own delete
+statement ok
+INSERT INTO tr VALUES (1, NULL), (2, 1), (3, 2)
+
+statement ok
+DELETE FROM tr
+
+query
+SELECT COUNT(*) FROM tr
+----
+0
+
+# ON DELETE SET NULL on a self-referencing table while deleting every row
+statement ok
+CREATE TABLE sn (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES sn (id) ON DELETE SET NULL)
+
+statement ok
+INSERT INTO sn VALUES (1, NULL), (2, 1), (3, 2), (4, 1)
+
+statement ok
+DELETE FROM sn
+
+query
+SELECT COUNT(*) FROM sn
+----
+0
+
+statement ok
+INSERT INTO sn VALUES (2, NULL), (4, 2)
+
+query
+SELECT id FROM sn WHERE up IS NULL
+----
+2
+
+# a self-referencing ON UPDATE CASCADE key update with children: 1451
+statement ok
+CREATE TABLE uc (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES uc (id) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO uc VALUES (1, NULL), (2, 1)
+
+statement error ERROR 1451: Cannot delete or update a parent row: a foreign key constraint fails (`foreign_key_actions`.`uc`, CONSTRAINT `uc_ibfk_1` FOREIGN KEY (`up`) REFERENCES `uc` (`id`) ON UPDATE CASCADE)
+UPDATE uc SET id = 10 WHERE id = 1
+
+statement ok
+UPDATE uc SET id = 20 WHERE id = 2
+
+query
+SELECT id, up FROM uc
+----
+1|NULL
+20|1
+
+# an UPDATE checks each row's parents once that row is written, seeing
+# only the rows written before it
+statement ok
+CREATE TABLE rb (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES rb (id))
+
+statement ok
+INSERT INTO rb VALUES (1, NULL), (2, NULL), (3, NULL)
+
+statement error ERROR 1452
+UPDATE rb SET up = id + 1
+
+statement ok
+DELETE FROM rb WHERE id = 3
+
+# row 1 becomes (10, 20) before row 2 becomes (20, 20): checked at the end
+# of the statement it would pass, row by row it fails
+statement error ERROR 1452
+UPDATE rb SET id = id * 10, up = 20
+
+query
+SELECT id, up FROM rb
+----
+1|NULL
+2|NULL
+
+# the same with the referenced row written first passes
+statement ok
+UPDATE rb SET id = id * 10, up = 10
+
+query
+SELECT id, up FROM rb
+----
+10|10
+20|10
+
+# a cascade chain of 16 tables exceeds the depth; of 15 it runs
+statement ok
+CREATE TABLE k1 (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO k1 VALUES (1)
+
+statement ok
+CREATE TABLE k2 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k1 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k2 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k3 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k2 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k3 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k4 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k3 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k4 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k5 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k4 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k5 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k6 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k5 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k6 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k7 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k6 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k7 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k8 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k7 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k8 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k9 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k8 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k9 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k10 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k9 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k10 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k11 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k10 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k11 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k12 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k11 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k12 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k13 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k12 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k13 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k14 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k13 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k14 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k15 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k14 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k15 VALUES (1, 1)
+
+statement ok
+CREATE TABLE k16 (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES k15 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO k16 VALUES (1, 1)
+
+statement error ERROR 3008: Foreign key cascade delete/update exceeds max depth of 15.
+DELETE FROM k1
+
+query
+SELECT COUNT(*) FROM k16
+----
+1
+
+statement ok
+DELETE FROM k16
+
+statement ok
+DELETE FROM k1
+
+query
+SELECT COUNT(*) FROM k15
+----
+0
+
+# ON UPDATE CASCADE into a shorter VARCHAR: the new key is converted to the
+# child's type only when a child row exists
+statement ok
+CREATE TABLE vp (v VARCHAR(50) PRIMARY KEY)
+
+statement ok
+INSERT INTO vp VALUES ('a'), ('b')
+
+statement ok
+CREATE TABLE vc (id INT PRIMARY KEY, v VARCHAR(10), CONSTRAINT vfk FOREIGN KEY (v) REFERENCES vp (v) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO vc VALUES (1, 'a')
+
+statement ok
+UPDATE vp SET v = 'bbbbbbbbbbbbbbbbbbbb' WHERE v = 'b'
+
+statement error ERROR 1451: Cannot delete or update a parent row: a foreign key constraint fails (`foreign_key_actions`.`vc`, CONSTRAINT `vfk` FOREIGN KEY (`v`) REFERENCES `vp` (`v`) ON UPDATE CASCADE)
+UPDATE vp SET v = 'aaaaaaaaaaaaaaaaaaaa' WHERE v = 'a'
+
+query
+SELECT v FROM vp
+----
+a
+bbbbbbbbbbbbbbbbbbbb
+
+query
+SELECT id, v FROM vc
+----
+1|a
+
+# Differs from MySQL (ruling): a self-referencing RESTRICT key moved with
+# its child in one UPDATE succeeds, because the phased write delete-marks
+# both old keys before row 11's restrict scan. MySQL gives 1451 here; the
+# end state is consistent.
+statement ok
+CREATE TABLE sr (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES sr (id))
+
+statement ok
+INSERT INTO sr VALUES (1, NULL), (2, 1)
+
+statement ok
+UPDATE sr SET id = id + 10, up = up + 10
+
+query
+SELECT id, up FROM sr
+----
+11|NULL
+12|11
+
+# A cascaded change checks only the child's other foreign keys whose
+# columns it changed (as InnoDB does). Two keys to one parent: the cascade
+# of the first must not look for the parent row the statement just removed
+# or moved through the second.
+statement ok
+CREATE TABLE mp (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO mp VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE nn (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES mp (id) ON DELETE SET NULL, FOREIGN KEY (b) REFERENCES mp (id) ON DELETE SET NULL)
+
+statement ok
+INSERT INTO nn VALUES (1, 1, 1)
+
+statement ok
+DELETE FROM mp WHERE id = 1
+
+query
+SELECT id, a, b FROM nn
+----
+1|NULL|NULL
+
+# SET NULL through one key, CASCADE through the other: the row goes
+statement ok
+CREATE TABLE nd (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES mp (id) ON DELETE SET NULL, FOREIGN KEY (b) REFERENCES mp (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO nd VALUES (1, 2, 2)
+
+statement ok
+DELETE FROM mp WHERE id = 2
+
+query
+SELECT COUNT(*) FROM nd
+----
+0
+
+# ON UPDATE CASCADE through both keys
+statement ok
+CREATE TABLE nu (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES mp (id) ON UPDATE CASCADE, FOREIGN KEY (b) REFERENCES mp (id) ON UPDATE CASCADE)
+
+statement ok
+INSERT INTO nu VALUES (1, 3, 3)
+
+statement ok
+UPDATE mp SET id = 5 WHERE id = 3
+
+query
+SELECT id, a, b FROM nu
+----
+1|5|5
+
+# a key left dangling (checks off) does not block a SET NULL through
+# another key, which leaves its column alone
+statement ok
+CREATE TABLE gp (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO gp VALUES (1)
+
+statement ok
+CREATE TABLE gq (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE gc (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a) REFERENCES gp (id) ON DELETE SET NULL, FOREIGN KEY (b) REFERENCES gq (id))
+
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+INSERT INTO gc VALUES (1, 1, 99)
+
+statement ok
+SET foreign_key_checks = 1
+
+statement ok
+DELETE FROM gp WHERE id = 1
+
+query
+SELECT id, a, b FROM gc
+----
+1|NULL|99
+
+# a cascade that changes a column of another key to a value without a
+# parent is still 1452 on that key, and the statement is undone
+statement ok
+CREATE TABLE hp (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO hp VALUES (1)
+
+statement ok
+CREATE TABLE hp2 (x INT, y INT, PRIMARY KEY (x, y))
+
+statement ok
+INSERT INTO hp2 VALUES (1, 7)
+
+statement ok
+CREATE TABLE hc (id INT PRIMARY KEY, a INT, b INT, CONSTRAINT hfa FOREIGN KEY (a) REFERENCES hp (id) ON UPDATE CASCADE, CONSTRAINT hfab FOREIGN KEY (a, b) REFERENCES hp2 (x, y))
+
+statement ok
+INSERT INTO hc VALUES (1, 1, 7)
+
+statement error ERROR 1452: Cannot add or update a child row: a foreign key constraint fails (`foreign_key_actions`.`hc`, CONSTRAINT `hfab` FOREIGN KEY (`a`,`b`) REFERENCES `hp2` (`x`,`y`))
+UPDATE hp SET id = 5 WHERE id = 1
+
+query
+SELECT id FROM hp
+----
+1
+
+query
+SELECT id, a, b FROM hc
+----
+1|1|7

@@ -89,6 +89,8 @@ pub(crate) struct SessionState {
     pub(crate) vectorized: bool,
     /// `@@rustql_batch_size`: rows per batch of the vectorized operators.
     pub(crate) batch_size: usize,
+    /// `@@foreign_key_checks`: whether foreign keys are enforced.
+    pub(crate) foreign_key_checks: bool,
     /// Tables the open transaction dropped: their statistics are deleted
     /// once it commits (where their trees are freed), kept if it rolls back.
     pub(crate) forget_at_commit: Vec<String>,
@@ -130,6 +132,7 @@ impl SessionState {
             lock_wait_timeout,
             vectorized: true,
             batch_size: DEFAULT_BATCH_SIZE,
+            foreign_key_checks: true,
             forget_at_commit: Vec::new(),
             stats_at_commit: Vec::new(),
             instance: None,
@@ -160,6 +163,7 @@ pub struct SessionSettings {
     pub lock_wait_timeout: Duration,
     pub vectorized: bool,
     pub batch_size: usize,
+    pub foreign_key_checks: bool,
     pub last_insert_id: u64,
 }
 
@@ -183,6 +187,7 @@ impl<'db> Session<'db> {
             lock_wait_timeout: s.lock_wait_timeout,
             vectorized: s.vectorized,
             batch_size: s.batch_size,
+            foreign_key_checks: s.foreign_key_checks,
             last_insert_id: s.last_insert_id,
         }
     }
@@ -197,6 +202,7 @@ impl<'db> Session<'db> {
         s.lock_wait_timeout = settings.lock_wait_timeout;
         s.vectorized = settings.vectorized;
         s.batch_size = settings.batch_size;
+        s.foreign_key_checks = settings.foreign_key_checks;
         s.last_insert_id = settings.last_insert_id;
     }
 
@@ -422,7 +428,8 @@ fn kind(stmt: &Statement) -> Kind {
         | Statement::Explain { .. }
         | Statement::ShowTables { .. }
         | Statement::Describe(_)
-        | Statement::ShowIndex(_) => Kind::Read,
+        | Statement::ShowIndex(_)
+        | Statement::ShowCreateTable(_) => Kind::Read,
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => Kind::Write,
         Statement::Analyze(_) => Kind::Analyze,
     }
@@ -1073,6 +1080,16 @@ impl<'a> Exec<'a> {
             Statement::Describe(name) => match self.target(name)? {
                 Target::Local(t) => self.describe(t),
                 Target::Other { db, table } => self.on_other(db, |x| x.describe(table)),
+            },
+            Statement::ShowCreateTable(name) => match self.target(name)? {
+                Target::Local(t) => {
+                    let def = self.lookup(t)?;
+                    self.show_create_table(&def)
+                }
+                Target::Other { db, table } => self.on_other(db, |x| {
+                    let def = x.lookup(table)?;
+                    x.show_create_table(&def)
+                }),
             },
             Statement::Insert(ins) => self.insert(ins),
             Statement::Select(sel) => self.select(sel),

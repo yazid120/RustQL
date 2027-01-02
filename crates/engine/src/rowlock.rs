@@ -105,7 +105,7 @@ impl Exec<'_> {
     /// that closes a deadlock with this transaction as the victim is ERROR
     /// 1213. Call it with no tree latch held.
     pub(crate) fn lock_row(
-        &mut self,
+        &self,
         tree: &BTree,
         key: LockKey,
         mode: LockMode,
@@ -120,7 +120,7 @@ impl Exec<'_> {
     /// any (see `rustql_storage::Txn::lock_new`): the only lock READ
     /// COMMITTED may give back early (`Txn::release_new`).
     pub(crate) fn lock_row_new(
-        &mut self,
+        &self,
         tree: &BTree,
         key: LockKey,
         mode: LockMode,

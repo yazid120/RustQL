@@ -1,0 +1,156 @@
+# mode: instance
+# SHOW CREATE TABLE.
+
+statement ok
+CREATE TABLE parent (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE child (id INT PRIMARY KEY AUTO_INCREMENT, pid INT, note VARCHAR(20) NOT NULL DEFAULT 'it''s', UNIQUE KEY (note), CONSTRAINT fk_parent FOREIGN KEY (pid) REFERENCES parent (id) ON DELETE CASCADE)
+
+query
+SHOW CREATE TABLE child
+----
+child|CREATE TABLE `child` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `pid` int DEFAULT NULL,
+  `note` varchar(20) NOT NULL DEFAULT 'it''s',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `note` (`note`),
+  KEY `fk_parent` (`pid`),
+  CONSTRAINT `fk_parent` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`) ON DELETE CASCADE
+)
+
+# every type, with defaults that need quoting
+statement ok
+CREATE TABLE ty (a TINYINT, b BOOLEAN, c INT DEFAULT 0, d BIGINT NOT NULL DEFAULT 0, e DOUBLE DEFAULT 1.5, f VARCHAR(7) DEFAULT 'it''s\\', g TEXT, h DATE DEFAULT '2027-01-02', i DATETIME, j VARCHAR(3) NOT NULL DEFAULT '', k VARCHAR(3) DEFAULT NULL, l INT NOT NULL)
+
+query
+SHOW CREATE TABLE ty
+----
+ty|CREATE TABLE `ty` (
+  `a` tinyint DEFAULT NULL,
+  `b` tinyint(1) DEFAULT NULL,
+  `c` int DEFAULT '0',
+  `d` bigint NOT NULL DEFAULT '0',
+  `e` double DEFAULT '1.5',
+  `f` varchar(7) DEFAULT 'it''s\\',
+  `g` text DEFAULT NULL,
+  `h` date DEFAULT '2027-01-02',
+  `i` datetime DEFAULT NULL,
+  `j` varchar(3) NOT NULL DEFAULT '',
+  `k` varchar(3) DEFAULT NULL,
+  `l` int NOT NULL
+)
+
+# no primary key: no PRIMARY KEY line; composite keys, several actions
+statement error ERROR 1824
+CREATE TABLE hidden (a INT, b INT, FOREIGN KEY (a, b) REFERENCES ty_p (x, y))
+
+statement ok
+CREATE TABLE ty_p (x INT, y INT, PRIMARY KEY (x, y), UNIQUE KEY (x))
+
+statement ok
+CREATE TABLE hidden (a INT, b INT, KEY `k``q` (b, a), UNIQUE KEY (a, b), FOREIGN KEY (a, b) REFERENCES ty_p (x, y) ON UPDATE CASCADE ON DELETE SET NULL, CONSTRAINT `we``ird` FOREIGN KEY (b) REFERENCES ty_p (x) ON DELETE RESTRICT ON UPDATE NO ACTION)
+
+query
+SHOW CREATE TABLE hidden
+----
+hidden|CREATE TABLE `hidden` (
+  `a` int DEFAULT NULL,
+  `b` int DEFAULT NULL,
+  KEY `k``q` (`b`,`a`),
+  UNIQUE KEY `a` (`a`,`b`),
+  CONSTRAINT `hidden_ibfk_1` FOREIGN KEY (`a`,`b`) REFERENCES `ty_p` (`x`,`y`) ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT `we``ird` FOREIGN KEY (`b`) REFERENCES `ty_p` (`x`) ON DELETE RESTRICT
+)
+
+statement error ERROR 1146: Table 'show_create_table.nope' doesn't exist
+SHOW CREATE TABLE nope
+
+query
+SHOW CREATE TABLE show_create_table.parent
+----
+parent|CREATE TABLE `parent` (
+  `id` int NOT NULL,
+  PRIMARY KEY (`id`)
+)
+
+# a table of another database
+statement ok
+CREATE DATABASE other; USE other; CREATE TABLE o (id INT PRIMARY KEY, v VARCHAR(5) DEFAULT 'x'); USE show_create_table
+
+query
+SHOW CREATE TABLE other.o
+----
+o|CREATE TABLE `o` (
+  `id` int NOT NULL,
+  `v` varchar(5) DEFAULT 'x',
+  PRIMARY KEY (`id`)
+)
+
+# README "Foreign keys" examples, as written
+statement ok
+CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(40))
+
+statement ok
+CREATE TABLE orders (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  customer_id INT,
+  CONSTRAINT fk_customer FOREIGN KEY (customer_id) REFERENCES customers (id)
+    ON DELETE CASCADE ON UPDATE RESTRICT
+)
+
+query
+SHOW CREATE TABLE orders
+----
+orders|CREATE TABLE `orders` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `customer_id` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `fk_customer` (`customer_id`),
+  CONSTRAINT `fk_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT
+)
+
+statement ok
+ALTER TABLE orders ADD FOREIGN KEY (customer_id) REFERENCES customers (id)
+
+statement ok
+ALTER TABLE orders DROP FOREIGN KEY orders_ibfk_1
+
+statement ok
+INSERT INTO customers VALUES (1, 'Ana')
+
+statement ok
+INSERT INTO orders (customer_id) VALUES (1)
+
+statement error ERROR 1452
+INSERT INTO orders (customer_id) VALUES (2)
+
+statement ok
+DELETE FROM customers WHERE id = 1
+
+query
+SELECT COUNT(*) FROM orders
+----
+0
+
+statement ok
+SET foreign_key_checks = 0
+
+statement ok
+CREATE TABLE lines (id INT PRIMARY KEY, order_id INT, FOREIGN KEY (order_id) REFERENCES orders_later (id))
+
+statement ok
+CREATE TABLE orders_later (id INT PRIMARY KEY)
+
+statement ok
+SET foreign_key_checks = 1
+
+statement ok
+CREATE TABLE su (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES su (id))
+
+statement ok
+INSERT INTO su VALUES (1, NULL), (2, 1)
+
+statement ok
+UPDATE su SET id = id + 10, up = up + 10

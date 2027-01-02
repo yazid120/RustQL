@@ -19,6 +19,7 @@ Full design: [`docs/superpowers/specs/2026-12-05-rustql-design.md`](docs/superpo
   - [x] 7a: cost-based optimizer: persistent sampled statistics, `ANALYZE TABLE`, histograms, index dives, cost-based access paths, join order and join methods, `EXPLAIN` estimates, `EXPLAIN ANALYZE`, and a benchmark against the rule-based baseline, MySQL and SQLite. See [Cost-based optimizer](#cost-based-optimizer).
   - [x] 7b: vectorized (column-batch) execution of scans, filters, projections, hash aggregates and hash-join probes, with a benchmark of row against vectorized. `SET rustql_vectorized = OFF` switches back to the row path and `SET rustql_batch_size = N` (1..65536, default 1024) sets the batch size; results are identical either way. See [7b-compare.md](docs/benchmarks/7b-compare.md).
 - [x] Milestone 12: `ALTER TABLE` and `RENAME TABLE`, run the InnoDB way (instant, in place or copy), with `ALGORITHM=` and `LOCK=`. See [Changing tables](#changing-tables).
+- [x] Milestone 13: foreign keys (`FOREIGN KEY ... REFERENCES`, `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL` actions, parent-row locking, `foreign_key_checks`, `SHOW CREATE TABLE`, the `REFERENCES` privilege). See [Foreign keys](#foreign-keys).
 
 ## Storage architecture
 
@@ -392,7 +393,78 @@ Differences from InnoDB:
 - There is no `KILL QUERY`, so a long COPY runs until it completes or fails.
 - Table privileges do not move on rename (MySQL does not move them either).
 
-Not supported (`ERROR 1064` or `1235`): `SHOW CREATE TABLE`, `CONVERT TO CHARACTER SET`, `ORDER BY`, `FORCE`, partitions, `ENGINE=`, table and column comments, `CHECK` and foreign-key clauses, `ADD FULLTEXT`/`SPATIAL`, prefix indexes (`col(10)`), and `DISABLE`/`ENABLE KEYS`.
+Not supported (`ERROR 1064` or `1235`): `CONVERT TO CHARACTER SET`, `ORDER BY`, `FORCE`, partitions, `ENGINE=`, table and column comments, `CHECK` constraints, `ADD FULLTEXT`/`SPATIAL`, prefix indexes (`col(10)`), and `DISABLE`/`ENABLE KEYS`.
+
+### Foreign keys
+
+Since milestone 13, a table can say that its rows belong to rows of another table, as in InnoDB. Every write is checked against the other table, row by row, inside the statement.
+
+```sql
+CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(40));
+CREATE TABLE orders (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  customer_id INT,
+  CONSTRAINT fk_customer FOREIGN KEY (customer_id) REFERENCES customers (id)
+    ON DELETE CASCADE ON UPDATE RESTRICT
+);
+ALTER TABLE orders ADD FOREIGN KEY (customer_id) REFERENCES customers (id);  -- named orders_ibfk_1
+ALTER TABLE orders DROP FOREIGN KEY orders_ibfk_1;
+```
+
+```
+[CONSTRAINT [name]] FOREIGN KEY [index_name] (col, ...)
+    REFERENCES parent (col, ...) [ON DELETE action] [ON UPDATE action]
+action: RESTRICT | NO ACTION | CASCADE | SET NULL
+```
+
+The clause is a table element of `CREATE TABLE`, or follows `ALTER TABLE ... ADD`; `ALTER TABLE ... DROP FOREIGN KEY name` removes one. Without a name, the key is called `table_ibfk_n`. Names are unique within a database. A `REFERENCES` written inside a column definition is parsed and ignored, as in MySQL. `CONSTRAINT`, `FOREIGN` and `REFERENCES` are now reserved words.
+
+- **Child index.** The child columns need an index that starts with them, in order; the primary key counts. If there is none, an ordinary index is created (named `index_name`, else the constraint name). Dropping the foreign key keeps the index, and an index a foreign key relies on cannot be dropped (`ERROR 1553`).
+- **Parent key.** The parent columns must be exactly the columns of the parent's primary key or of one of its `UNIQUE` indexes, and each pair of columns must have the same type (only `VARCHAR` lengths may differ).
+- **NULL.** A child row with a `NULL` in any foreign-key column is not checked (`MATCH SIMPLE`).
+- **Actions.** `RESTRICT` and `NO ACTION` (the default) refuse a parent delete or key change while children exist (`ERROR 1451`). `CASCADE` deletes the children, or gives them the parent's new key. `SET NULL` sets the child columns to `NULL`, so they cannot be `NOT NULL`. A cascade is an ordinary row change of the child table, so it can cascade again; a chain deeper than 15 levels is `ERROR 3008`. An `ON UPDATE CASCADE` or `ON UPDATE SET NULL` that would change a table already being updated higher up the chain (the statement's own table counts) acts like `RESTRICT` (`ERROR 1451`), as in MySQL; so a self-referencing `ON UPDATE CASCADE` refuses to change a key that has children, while `ON DELETE CASCADE` deletes a self-referencing tree whole. A child row with no parent is `ERROR 1452`. Both messages print the constraint the way `SHOW CREATE TABLE` does. A statement that fails changes nothing, cascaded rows included.
+- **Locking.** A child insert or update takes a shared lock on the parent row it points at (or, under REPEATABLE READ, on the gap where the row would be), so no other transaction can delete that parent until this one ends. A parent delete or key change scans the child's foreign-key index with locks: shared locks for `RESTRICT`, exclusive locks for `CASCADE` and `SET NULL`, next-key locks under REPEATABLE READ and record locks under READ COMMITTED. These are current reads, never snapshot reads. Rows that a cascade changes are not counted in the statement's affected rows.
+- **DDL.** `DROP TABLE` of a referenced table is `ERROR 3730` unless its children are dropped in the same statement. `RENAME TABLE` and `RENAME COLUMN`/`CHANGE` rewrite the foreign keys on both sides. Dropping a column a foreign key uses is `ERROR 1828` (child side) or `1829` (parent side). `ALTER ... ADD FOREIGN KEY` checks every existing row and is a COPY; with `foreign_key_checks = 0` it does not read rows and is INPLACE. `DROP FOREIGN KEY` is INPLACE.
+
+```sql
+INSERT INTO customers VALUES (1, 'Ana');
+INSERT INTO orders (customer_id) VALUES (1);
+INSERT INTO orders (customer_id) VALUES (2);   -- ERROR 1452
+DELETE FROM customers WHERE id = 1;            -- the order goes too
+```
+
+**`foreign_key_checks`.** A session variable, 1 by default (`SET foreign_key_checks = 0`, also `OFF`; `SET GLOBAL` is refused). With 0 nothing is checked and nothing cascades, and a foreign key may name a parent that does not exist yet (a dangling key), which is how a dump creates children before parents. `DROP TABLE` of a parent is then allowed too. A dangling key is looked up by name each time it is used: with checks on, a child write with no `NULL` fails `1452` until a suitable table exists. Turning checks back on does not re-check existing rows.
+
+```sql
+SET foreign_key_checks = 0;
+CREATE TABLE lines (id INT PRIMARY KEY, order_id INT, FOREIGN KEY (order_id) REFERENCES orders_later (id));
+CREATE TABLE orders_later (id INT PRIMARY KEY);
+SET foreign_key_checks = 1;
+```
+
+**`SHOW CREATE TABLE [db.]t`** prints MySQL's two columns, `Table` and `Create Table`, for any table: columns, `PRIMARY KEY`, indexes in creation order, then the foreign keys (`ON DELETE NO ACTION` and `ON UPDATE NO ACTION` are left out). The text runs as a statement and prints the same again. It needs any privilege on the table.
+
+```sql
+SHOW CREATE TABLE orders;
+-- CREATE TABLE `orders` (
+--   `id` int NOT NULL AUTO_INCREMENT,
+--   `customer_id` int DEFAULT NULL,
+--   PRIMARY KEY (`id`),
+--   KEY `fk_customer` (`customer_id`),
+--   CONSTRAINT `fk_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT
+-- )
+```
+
+**Privileges.** Creating a foreign key needs `REFERENCES` on the parent table, besides `CREATE` or `ALTER` on the child (`ERROR 1142`); `ALL` includes it, and `SHOW GRANTS` lists it after `INDEX`. Dropping one needs `ALTER`. Checks and cascades need no privilege on the other table. An existing instance gains the `References_priv` column in `mysql.user` and `mysql.db` when it is opened, filled from `Create_priv`, so accounts with `ALL` keep `ALL`.
+
+Differences from MySQL 8.0:
+
+- The parent columns must be a primary key or a `UNIQUE` index exactly (MySQL 8.0 also takes any index that starts with them; 8.4 refuses that by default, as RustQL does).
+- The parent must be in the same database: `REFERENCES other.t` is `ERROR 1235`.
+- `ON ... SET DEFAULT` and `MATCH FULL`/`MATCH PARTIAL` are `ERROR 1235`, as is an `AUTO_INCREMENT` child column with `ON UPDATE CASCADE` or `SET NULL`.
+- A multi-row `UPDATE` of a self-referencing table with `RESTRICT` that moves a parent key and its child's reference together (rows `(1, NULL)` and `(2, 1)` with `SET id = id + 10, up = up + 10`) succeeds, because the end state is consistent; MySQL refuses it with `ERROR 1451`.
+- `SHOW CREATE TABLE` prints no table options (`ENGINE=`, `CHARSET=`, `AUTO_INCREMENT=`), since RustQL's `CREATE TABLE` accepts none.
+- There is no `information_schema`; `SHOW CREATE TABLE` is the way to read foreign keys back.
 
 ## Cost-based optimizer
 
@@ -720,6 +792,7 @@ Statements: `CREATE USER [IF NOT EXISTS]`, `DROP USER [IF EXISTS]`, `ALTER USER 
 | `DROP` | global, database, table | `DROP TABLE`, `DROP DATABASE` |
 | `ALTER` | global, database, table | `ALTER TABLE`, `RENAME TABLE` (which also needs `DROP` on the old name and `CREATE` and `INSERT` on the new one; `DROP` alone does not allow it), `RENAME DATABASE` (with `DROP` on the old name and `CREATE` on the new) |
 | `INDEX` | global, database, table | `CREATE INDEX`, `DROP INDEX`, and adding or dropping an index with `ALTER TABLE` |
+| `REFERENCES` | global, database, table | creating a foreign key that points at the table |
 | `CREATE USER` | global | `CREATE`, `DROP`, `RENAME USER`, `ALTER USER`, `SET PASSWORD FOR` another account |
 | `RELOAD` | global | `FLUSH PRIVILEGES` |
 | `SUPER` | global | `SET GLOBAL ...` |

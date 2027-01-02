@@ -266,6 +266,7 @@ fn derived_def(query: &DerivedTable) -> TableDef {
         next_auto_inc: 0,
         next_row_id: 0,
         indexes: Vec::new(),
+        foreign_keys: Vec::new(),
         other_db: None,
     }
 }

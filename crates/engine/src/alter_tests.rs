@@ -46,6 +46,7 @@ mod tests {
             next_auto_inc: 1,
             next_row_id: 1,
             indexes: Vec::new(),
+            foreign_keys: Vec::new(),
             other_db: None,
         };
         for (k, clause) in ct.indexes.iter().enumerate() {
@@ -61,6 +62,12 @@ mod tests {
         def
     }
 
+    const CTX: AlterCtx<'static> = AlterCtx {
+        db: "test",
+        checks: true,
+        children: &[],
+    };
+
     fn items(sql: &str) -> Vec<AlterItem> {
         match parse(&format!("ALTER TABLE t {sql}")).unwrap().remove(0) {
             Statement::AlterTable { items, .. } => items,
@@ -70,11 +77,11 @@ mod tests {
 
     /// Plans `ALTER TABLE t <sql>` on `def`, a table holding rows.
     fn alter(def: &TableDef, sql: &str) -> Result<AlterPlan> {
-        plan_alter(def, &items(sql), false)
+        plan_alter(def, &items(sql), false, &CTX)
     }
 
     fn alter_empty(def: &TableDef, sql: &str) -> Result<AlterPlan> {
-        plan_alter(def, &items(sql), true)
+        plan_alter(def, &items(sql), true, &CTX)
     }
 
     fn algorithm(def: &TableDef, sql: &str) -> Algorithm {
@@ -101,6 +108,60 @@ mod tests {
             "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, v VARCHAR(10), \
              n INT NOT NULL, d INT DEFAULT 1, KEY kb (b), UNIQUE KEY ua (a))",
         )
+    }
+
+    fn with_fk() -> TableDef {
+        let mut t = table("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, KEY ka (a))");
+        t.foreign_keys.push(crate::catalog::ForeignKeyDef {
+            name: "t_ibfk_1".to_string(),
+            columns: vec![1],
+            parent: "p".to_string(),
+            parent_columns: vec!["id".to_string()],
+            on_delete: rustql_sql::RefAction::Cascade,
+            on_update: rustql_sql::RefAction::NoAction,
+        });
+        t
+    }
+
+    #[test]
+    fn foreign_keys_survive_every_algorithm() {
+        let t = with_fk();
+        // INSTANT, INPLACE and COPY; a column added first moves the key's
+        // column position.
+        for sql in [
+            "ADD COLUMN z INT",
+            "ADD INDEX kb (b)",
+            "ADD COLUMN z INT FIRST",
+            "DROP COLUMN b",
+            "MODIFY b VARCHAR(5) AFTER id",
+            "RENAME COLUMN a TO aa",
+        ] {
+            let plan = alter(&t, sql).unwrap();
+            assert_eq!(plan.def.foreign_keys.len(), 1, "{sql}");
+            let fk = &plan.def.foreign_keys[0];
+            let col = &plan.def.columns[fk.columns[0]].name;
+            assert!(col == "a" || col == "aa", "{sql}: {col}");
+        }
+    }
+
+    #[test]
+    fn foreign_key_column_rules() {
+        let t = with_fk();
+        assert_eq!(err(alter(&t, "DROP COLUMN a")).0, 1828);
+        assert_eq!(err(alter(&t, "DROP INDEX ka")).0, 1553);
+        assert_eq!(err(alter(&t, "DROP FOREIGN KEY nope")).0, 1091);
+        assert_eq!(
+            alter(&t, "DROP FOREIGN KEY t_ibfk_1, DROP COLUMN a")
+                .unwrap()
+                .def
+                .foreign_keys
+                .len(),
+            0
+        );
+        assert_eq!(
+            algorithm(&t, "DROP FOREIGN KEY t_ibfk_1"),
+            Algorithm::Inplace
+        );
     }
 
     #[test]

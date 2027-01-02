@@ -258,7 +258,9 @@ impl<'a> Found<'a> {
             Statement::RenameTable(pairs) => {
                 self.tables.extend(pairs.iter().flat_map(|(a, b)| [a, b]));
             }
-            Statement::Describe(t) | Statement::ShowIndex(t) => self.tables.push(t),
+            Statement::Describe(t) | Statement::ShowIndex(t) | Statement::ShowCreateTable(t) => {
+                self.tables.push(t)
+            }
             Statement::Analyze(a) => self.tables.extend(&a.tables),
             Statement::SetVariables(list) => list.iter().for_each(|a| self.expr(&a.value)),
             _ => {}

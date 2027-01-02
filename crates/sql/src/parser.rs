@@ -6,12 +6,62 @@ use crate::lexer::{Tok, Token, tokenize, tokenize_statement};
 
 /// Words that cannot be used as unquoted identifiers or implicit aliases.
 /// `OFFSET` and `FULL` are not reserved, as in MySQL.
-const RESERVED: [&str; 52] = [
-    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
-    "DROP", "TABLE", "AND", "OR", "NOT", "NULL", "IS", "LIKE", "IN", "BETWEEN", "AS", "PRIMARY",
-    "KEY", "DEFAULT", "TRUE", "FALSE", "DIV", "MOD", "SHOW", "DESC", "DESCRIBE", "JOIN", "INNER",
-    "LEFT", "RIGHT", "OUTER", "CROSS", "NATURAL", "ON", "USING", "GROUP", "BY", "HAVING", "ORDER",
-    "ASC", "LIMIT", "DISTINCT", "EXPLAIN", "INDEX", "UNIQUE", "FOR", "LOCK",
+const RESERVED: [&str; 55] = [
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "INSERT",
+    "INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "TABLE",
+    "AND",
+    "OR",
+    "NOT",
+    "NULL",
+    "IS",
+    "LIKE",
+    "IN",
+    "BETWEEN",
+    "AS",
+    "PRIMARY",
+    "KEY",
+    "DEFAULT",
+    "TRUE",
+    "FALSE",
+    "DIV",
+    "MOD",
+    "SHOW",
+    "DESC",
+    "DESCRIBE",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "OUTER",
+    "CROSS",
+    "NATURAL",
+    "ON",
+    "USING",
+    "GROUP",
+    "BY",
+    "HAVING",
+    "ORDER",
+    "ASC",
+    "LIMIT",
+    "DISTINCT",
+    "EXPLAIN",
+    "INDEX",
+    "UNIQUE",
+    "FOR",
+    "LOCK",
+    "CONSTRAINT",
+    "FOREIGN",
+    "REFERENCES",
 ];
 
 /// Maximum nesting of parentheses / prefix operators, to bound recursion.
@@ -960,6 +1010,9 @@ impl Parser<'_> {
             return Ok(Statement::ShowDatabaseStatus { like });
         }
         if self.accept_kw("CREATE") {
+            if self.accept_kw("TABLE") {
+                return self.table_name().map(Statement::ShowCreateTable);
+            }
             if !(self.accept_kw("DATABASE") || self.accept_kw("SCHEMA")) {
                 return Err(self.err());
             }
@@ -1147,6 +1200,10 @@ impl Parser<'_> {
         lock: &mut bool,
     ) -> Result<(), ParseError> {
         if self.accept_kw("ADD") {
+            if let Some(fk) = self.opt_foreign_key()? {
+                items.push(AlterItem::AddForeignKey(fk));
+                return Ok(());
+            }
             if self.accept_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 items.push(AlterItem::AddPrimaryKey(self.paren_ident_list()?));
@@ -1191,7 +1248,10 @@ impl Parser<'_> {
             );
         }
         if self.accept_kw("DROP") {
-            if self.accept_kw("PRIMARY") {
+            if self.accept_kw("FOREIGN") {
+                self.expect_kw("KEY")?;
+                items.push(AlterItem::DropForeignKey(self.ident()?));
+            } else if self.accept_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 items.push(AlterItem::DropPrimaryKey);
             } else if self.accept_kw("INDEX") || self.accept_kw("KEY") {
@@ -1332,6 +1392,8 @@ impl Parser<'_> {
             Privilege::Alter
         } else if self.accept_kw("INDEX") {
             Privilege::Index
+        } else if self.accept_kw("REFERENCES") {
+            Privilege::References
         } else if self.accept_kw("RELOAD") {
             Privilege::Reload
         } else if self.accept_kw("SUPER") {
@@ -1556,8 +1618,11 @@ impl Parser<'_> {
         let mut columns = Vec::new();
         let mut primary_keys = Vec::new();
         let mut indexes = Vec::new();
+        let mut foreign_keys = Vec::new();
         loop {
-            if self.accept_kw("PRIMARY") {
+            if let Some(fk) = self.opt_foreign_key()? {
+                foreign_keys.push(fk);
+            } else if self.accept_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 primary_keys.push(self.paren_ident_list()?);
             } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") || self.is_kw("KEY") {
@@ -1590,7 +1655,93 @@ impl Parser<'_> {
             columns,
             primary_keys,
             indexes,
+            foreign_keys,
         })
+    }
+
+    /// `[CONSTRAINT [symbol]] FOREIGN KEY ...` when one starts here.
+    fn opt_foreign_key(&mut self) -> Result<Option<ForeignKeyClause>, ParseError> {
+        let mut name = None;
+        if self.accept_kw("CONSTRAINT") {
+            if !self.is_kw("FOREIGN") {
+                name = Some(self.ident()?);
+            }
+            if !self.is_kw("FOREIGN") {
+                return Err(self.err());
+            }
+        } else if !self.is_kw("FOREIGN") {
+            return Ok(None);
+        }
+        self.expect_kw("FOREIGN")?;
+        self.expect_kw("KEY")?;
+        let index_name = if self.is_punct("(") {
+            None
+        } else {
+            Some(self.ident()?)
+        };
+        let columns = self.paren_ident_list()?;
+        let mut fk = self.references_tail()?;
+        fk.name = name;
+        fk.index_name = index_name;
+        fk.columns = columns;
+        Ok(Some(fk))
+    }
+
+    /// `REFERENCES tbl (cols) [MATCH ...] [ON DELETE|UPDATE action]...`;
+    /// the caller fills in the child side.
+    fn references_tail(&mut self) -> Result<ForeignKeyClause, ParseError> {
+        self.expect_kw("REFERENCES")?;
+        let parent = self.table_name()?;
+        let parent_columns = self.paren_ident_list()?;
+        let mut has_match = false;
+        if self.accept_kw("MATCH") {
+            if !(self.accept_kw("FULL") || self.accept_kw("PARTIAL") || self.accept_kw("SIMPLE")) {
+                return Err(self.err());
+            }
+            has_match = true;
+        }
+        let (mut on_delete, mut on_update) = (None, None);
+        while self.accept_kw("ON") {
+            let slot = if self.accept_kw("DELETE") {
+                &mut on_delete
+            } else {
+                self.expect_kw("UPDATE")?;
+                &mut on_update
+            };
+            if slot.is_some() {
+                return Err(self.err());
+            }
+            *slot = Some(self.ref_action()?);
+        }
+        Ok(ForeignKeyClause {
+            name: None,
+            index_name: None,
+            columns: Vec::new(),
+            parent,
+            parent_columns,
+            on_delete: on_delete.unwrap_or(RefAction::NoAction),
+            on_update: on_update.unwrap_or(RefAction::NoAction),
+            has_match,
+        })
+    }
+
+    fn ref_action(&mut self) -> Result<RefAction, ParseError> {
+        if self.accept_kw("RESTRICT") {
+            Ok(RefAction::Restrict)
+        } else if self.accept_kw("CASCADE") {
+            Ok(RefAction::Cascade)
+        } else if self.accept_kw("SET") {
+            if self.accept_kw("NULL") {
+                Ok(RefAction::SetNull)
+            } else {
+                self.expect_kw("DEFAULT")?;
+                Ok(RefAction::SetDefault)
+            }
+        } else {
+            self.expect_kw("NO")?;
+            self.expect_kw("ACTION")?;
+            Ok(RefAction::NoAction)
+        }
     }
 
     fn column_def(&mut self, indexes: &mut Vec<IndexClause>) -> Result<ColumnDef, ParseError> {
@@ -1618,6 +1769,8 @@ impl Parser<'_> {
             } else if self.accept_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 def.primary_key = true;
+            } else if self.is_kw("REFERENCES") {
+                self.references_tail()?;
             } else if self.accept_kw("UNIQUE") {
                 self.accept_kw("KEY");
                 indexes.push(IndexClause {
@@ -2908,6 +3061,7 @@ mod tests {
             ],
             primary_keys: vec![vec!["id".into()]],
             indexes: vec![],
+            foreign_keys: vec![],
         });
         assert_eq!(got, vec![expected]);
     }
@@ -4889,6 +5043,7 @@ mod tests {
             "ALTER TABLE t ADD c INT AUTO_INCREMENT PRIMARY KEY, ADD d DATE, ADD e DOUBLE",
             "ALTER TABLE t RENAME COLUMN a TO b, ALTER COLUMN c SET DEFAULT 'x', ALTER d DROP DEFAULT",
             "ALTER TABLE t ADD INDEX (a), ADD UNIQUE KEY u (a, b), ADD PRIMARY KEY (id), DROP KEY k, DROP PRIMARY KEY, RENAME INDEX i TO j",
+            "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY ix (a, b) REFERENCES db.p (x, y) MATCH FULL ON UPDATE SET NULL ON DELETE CASCADE, ADD FOREIGN KEY (a) REFERENCES p (x) ON DELETE SET DEFAULT, DROP FOREIGN KEY fk",
             "ALTER TABLE t RENAME TO u",
             "ALTER TABLE t RENAME AS db.u",
             "ALTER TABLE t AUTO_INCREMENT = 100, ALGORITHM=INPLACE, LOCK EXCLUSIVE",
@@ -4905,5 +5060,118 @@ mod tests {
                 "{sql} -> {printed}"
             );
         }
+    }
+
+    fn fk(
+        name: Option<&str>,
+        index: Option<&str>,
+        cols: &[&str],
+        parent: TableName,
+        pcols: &[&str],
+    ) -> ForeignKeyClause {
+        ForeignKeyClause {
+            name: name.map(String::from),
+            index_name: index.map(String::from),
+            columns: cols.iter().map(|s| s.to_string()).collect(),
+            parent,
+            parent_columns: pcols.iter().map(|s| s.to_string()).collect(),
+            on_delete: RefAction::NoAction,
+            on_update: RefAction::NoAction,
+            has_match: false,
+        }
+    }
+
+    fn create_fks(sql: &str) -> Vec<ForeignKeyClause> {
+        match first_of(sql) {
+            Statement::CreateTable(c) => c.foreign_keys,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn foreign_key_clauses() {
+        let mut want = fk(
+            Some("fk"),
+            Some("ix"),
+            &["pid"],
+            TableName::bare("p"),
+            &["id"],
+        );
+        want.on_delete = RefAction::Cascade;
+        want.on_update = RefAction::SetNull;
+        assert_eq!(
+            create_fks(
+                "CREATE TABLE c (id INT, pid INT, CONSTRAINT fk FOREIGN KEY ix (pid) REFERENCES p (id) ON UPDATE SET NULL ON DELETE CASCADE)"
+            ),
+            vec![want]
+        );
+        let parent = TableName {
+            db: Some("db".into()),
+            name: "p".into(),
+        };
+        assert_eq!(
+            create_fks("CREATE TABLE c (a INT, b INT, FOREIGN KEY (a, b) REFERENCES db.p (x, y))"),
+            vec![fk(None, None, &["a", "b"], parent, &["x", "y"])]
+        );
+        assert!(
+            create_fks("CREATE TABLE c (pid INT REFERENCES p(id) ON DELETE CASCADE)").is_empty()
+        );
+
+        let mut d = fk(None, None, &["pid"], TableName::bare("p"), &["id"]);
+        d.on_delete = RefAction::SetDefault;
+        let (_, items) = alter(
+            "ALTER TABLE c ADD CONSTRAINT FOREIGN KEY (pid) REFERENCES p (id) ON DELETE SET DEFAULT, DROP FOREIGN KEY old",
+        );
+        assert_eq!(
+            items,
+            vec![
+                AlterItem::AddForeignKey(d),
+                AlterItem::DropForeignKey("old".into())
+            ]
+        );
+        let mut m = fk(None, None, &["pid"], TableName::bare("p"), &["id"]);
+        m.has_match = true;
+        let (_, items) = alter("ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p (id) MATCH FULL");
+        assert_eq!(items, vec![AlterItem::AddForeignKey(m)]);
+
+        for sql in [
+            "CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE ON DELETE RESTRICT)",
+            "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE ON UPDATE RESTRICT",
+            "CREATE TABLE constraint (a INT)",
+            "CREATE TABLE c (a INT, CONSTRAINT x CHECK (a > 0))",
+        ] {
+            let e = parse(sql).unwrap_err();
+            assert!(
+                e.unsupported.is_none() && e.code.is_none_or(|c| c == 1064),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn show_create_table_form() {
+        assert_eq!(
+            first_of("SHOW CREATE TABLE db.t"),
+            Statement::ShowCreateTable(TableName {
+                db: Some("db".into()),
+                name: "t".into()
+            })
+        );
+    }
+
+    #[test]
+    fn references_privilege() {
+        assert_eq!(
+            first_of("GRANT REFERENCES ON db.* TO 'u'@'%'"),
+            Statement::Grant {
+                privileges: vec![Privilege::References],
+                level: PrivLevel::Database("db".into()),
+                account: Account {
+                    user: "u".into(),
+                    host: "%".into()
+                },
+                grant_option: false
+            }
+        );
     }
 }

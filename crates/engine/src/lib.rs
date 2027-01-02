@@ -20,6 +20,7 @@ mod dml;
 pub mod encoding;
 pub mod error;
 pub mod eval;
+mod foreign;
 mod functions;
 pub mod grants;
 mod index;

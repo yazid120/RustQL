@@ -56,9 +56,10 @@ fn no_database() -> Error {
 /// database, or any other statement that names a table.
 fn needs_database(stmt: &Statement) -> bool {
     match stmt {
-        Statement::Select(_) | Statement::Describe(_) | Statement::ShowIndex(_) => {
-            names::scan(stmt).tables.iter().any(|t| t.db.is_none())
-        }
+        Statement::Select(_)
+        | Statement::Describe(_)
+        | Statement::ShowIndex(_)
+        | Statement::ShowCreateTable(_) => names::scan(stmt).tables.iter().any(|t| t.db.is_none()),
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
